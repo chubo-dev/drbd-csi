@@ -1,0 +1,108 @@
+# Three-guest replication baseline
+
+Run only on disposable guests with no host block devices attached. This is a
+manual experiment using DRBD utilities, separate from the driver. The supplied
+[probe](probe.sh) is read-only. The steps after the probe write to guest disks.
+
+## Fixture
+
+Use an empty private directory per run. Start one guest first. After validating
+the module, repeat with two more guests. The reference run used QEMU 9.1.0,
+Intel macOS, HVF, two vCPUs and 1280 MiB RAM per guest. Use a fresh overlay
+over the [Alpine 3.24.1 x86_64 BIOS cloud-init image](https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/cloud/generic_alpine-3.24.1-x86_64-bios-cloudinit-r0.qcow2).
+Verify the adjacent SHA-512 checksum before booting. Keep keys, seed ISOs,
+logs and overlays outside the repository.
+
+Prepare a NoCloud seed per node with hostname drbd1, drbd2 or drbd3, a unique
+instance ID and an ephemeral SSH public key for management. Disable password
+login. Use eth0 for management. Run `python3 hub.py` on the host for the
+private eth1 network. It binds only loopback and exits after one hour. Reserve
+ports 32101–32103, 32201–32203 and 32301–32303. Do not share a hub across runs.
+
+Example from a fresh fixture directory, with the verified image as
+`base.qcow2` and seeds as `seed1.iso` through `seed3.iso`. Run each VM in a
+separate terminal. Set n to the guest number and use a distinct MAC per NIC.
+
+```sh
+set -eu
+n=1
+test ! -e vm$n.qcow2 && test ! -e disk$n.qcow2 || exit 1
+qemu-img create -f qcow2 -F qcow2 -b base.qcow2 vm$n.qcow2 5G
+qemu-img create -f qcow2 disk$n.qcow2 2G
+qemu-system-x86_64 -machine pc,accel=hvf -cpu host -smp 2 -m 1280 \
+  -drive file=vm$n.qcow2,if=none,id=os,format=qcow2 \
+  -device virtio-blk-pci,drive=os,bootindex=1 \
+  -drive file=disk$n.qcow2,if=none,id=data,format=qcow2 \
+  -device virtio-blk-pci,drive=data,serial=labdisk$n -cdrom seed$n.iso \
+  -netdev user,id=mgmt,hostfwd=tcp:127.0.0.1:3210$n-:22 \
+  -device virtio-net-pci,romfile=,netdev=mgmt,mac=52:54:00:00:01:0$n \
+  -netdev socket,id=drbd,udp=127.0.0.1:3220$n,localaddr=127.0.0.1:3230$n \
+  -device virtio-net-pci,romfile=,netdev=drbd,mac=52:54:00:00:02:0$n
+```
+
+In each guest enable the matching main and community APK repositories and
+install linux-virt, drbd9-virt, drbd-utils, lvm2, lvm2-extra, device-mapper,
+thin-provisioning-tools, iproute2, coreutils and python3. Reboot after kernel
+updates. Check that the DRBD version resolves to 9 before loading anything.
+On this Alpine image we needed `override drbd * extra` in a guest-only
+`/etc/depmod.d/lab.conf` followed by `depmod -a`. If an unexpected module
+is loaded, stop and rebuild that guest. This is a lab workaround.
+
+```sh
+set -eu
+case "$(hostname)" in drbd1) n=1;; drbd2) n=2;; drbd3) n=3;; *) exit 1;; esac
+ip link set eth1 up
+ip addr replace 10.99.0.1$n/24 dev eth1
+modinfo -F version drbd | grep '^9[.]'
+modprobe drbd usermode_helper=disabled
+modprobe drbd_transport_tcp
+modprobe dm_thin_pool
+sh probe.sh
+```
+
+## Configure and verify
+
+1. Copy [lab0.res](lab0.res) to /run/lab0.res on each guest. Verify with
+   `drbdadm -c /run/lab0.res dump lab0`. Use that same configuration for all
+   drbdadm operations.
+2. On drbd1 and drbd2 only, verify the unused 2 GiB virtio disk has serial
+   labdisk1 or labdisk2 matching its hostname, no partitions, signatures,
+   holders or mounts, and no existing VG. Stop on any uncertainty. On that
+   disk create VG drbdlab, thin pool pool of 768 MiB and thin LV lab0 of
+   128 MiB. Run `drbdadm -c /run/lab0.res create-md lab0` once there.
+   Record `lvs -o lv_name,lv_size,data_percent,metadata_percent`.
+3. Bring up lab0 on all three nodes. Check `drbdsetup status --verbose lab0`
+   for three connected Secondaries with two new Inconsistent disks and a
+   Diskless witness. Only for this verified blank fixture, initialize the
+   first sync on drbd1 with `drbdadm -c /run/lab0.res primary --force lab0`.
+   Never use force on existing data or during failover. Wait for Established
+   and both disks UpToDate. Repeat the LVM report.
+4. Write a 4 KiB test record on the Primary. Save the direct read hash on
+   the host. A normal promotion on drbd2 should fail. Demote drbd1, promote
+   drbd2 normally and compare the direct read. Use the same offset every time.
+
+```sh
+# Only inside this blank fixture, with no filesystem on minor 100.
+set -eo pipefail
+printf '%s' first-ack | dd of=/dev/drbd100 bs=4096 conv=sync,fsync
+dd if=/dev/drbd100 bs=4096 count=1 iflag=direct | sha256sum
+```
+
+5. On drbd1 take eth1 down. Wait for drbd2 to show drbd1 disconnected
+   and the witness connected. Check quorum before writing a new record.
+   Then take eth1 down on the witness. Wait for both connections to drop.
+   Record what the kernel reports and test a different write. Never promote
+   on a disconnected peer.
+6. Restore eth1 on the witness and drbd1. Wait for full resync, demote
+   drbd2, promote drbd1 and verify the last acknowledged record. With all
+   peers healthy, take down eth1 on drbd1 alone. After quorum loss, test
+   a direct write with `oflag=direct`. Expect an I/O error. Reconnect,
+   wait for resync and compare the last good record on each disk through
+   another clean handoff.
+7. Demote the writer and run `drbdadm -c /run/lab0.res down lab0` on
+   each guest. Confirm empty status, power off all three and stop the hub.
+   Retain the fixture for inspection or discard only its own disposable
+   images after confirming all processes exited. No host PV or VG cleanup
+   is needed.
+
+See the [measured baseline](baseline.md) for the observed failure sequences.
