@@ -1,0 +1,187 @@
+# StateStore contract
+
+Every backend implements one single-key protocol. Correctness relies only on
+conditional writes to one key, never on cross-key ordering or atomicity. No key
+is ever physically deleted. A backend failing any probe check stays read-only.
+
+| Call | Success | Other outcomes |
+| --- | --- | --- |
+| `get(key)` authoritative | `Found(rec, rev)` or `Absent` | `Unavailable` |
+| `create(key, rec)` if absent | `Created(rev)` | `Conflict`, `Ambiguous`, `TooLarge` |
+| `update(key, rec, rev)` | `Updated(rev')` | `Conflict`, `Ambiguous`, `TooLarge` |
+| `list(prefix, cursor)` | up to 500 `(key, rec, rev)`, next cursor | `Unavailable`, `Expired` |
+| `watch(prefix, token)` | dirty keys and a new token | `Gap` |
+
+There is no delete call. A revision is opaque and compared for equality on one
+key only. Each successful mutation stores a fresh operation ID and revision. A key never
+returns to a revision it held before. An authoritative read reflects every
+write acknowledged before it began. `list` and `watch` are hints, so any
+recycle or reuse decision rests on a `get`.
+
+## Records and keys
+
+Each record is JSON of at most 8 KiB with an integer `schema` major version and
+a random 128-bit `op` naming the write that produced it. Volumes and nodes also
+carry a random 128-bit `incarnation` per key life. The following array illustrates
+three separate
+records with shortened IDs.
+
+```json
+[
+{"schema":1,"kind":"volume","incarnation":"6f1c…","op":"a41d…","name":"pg-data",
+ "state":"pending","attempt":1,"minor":1000,"port":7000,"size_bytes":10737418240,
+ "replicas":["n1","n2"],"witness":"n3","torn_down":[]},
+{"schema":1,"kind":"slot","op":"77c2…","state":"held","volume":"pg-data",
+ "incarnation":"6f1c…","attempt":1},
+{"schema":1,"kind":"node","incarnation":"c3d0…","op":"19fa…","name":"n1",
+ "state":"active","node_uid":"5e2a…","boot":"8d41…","failure_domain":"rack-a"}
+]
+```
+
+Keys are `volumes/<name>`, `nodes/<name>`, `slots/minor/<n>`, `slots/port/<n>`
+and `meta/epoch`, with names as DNS labels of at most 63 bytes. Caps are 4096
+volumes, 256 nodes, 4096 values per slot range, three replicas, one witness and
+four `torn_down` entries. The limits on volumes and nodes bound controller tables.
+A list count cannot enforce an atomic quota for distinct names. Count
+tombstones too, refuse new admissions on overflow, and continue reconciling
+existing owners in bounded pages. Enforce a hard storage quota at the backend
+if required. No online tombstone compaction in v0.1.
+
+## Outcomes and retries
+
+`Conflict` means this request wrote nothing. `Ambiguous` covers timeouts,
+dropped connections and leader changes after sending, and the write may apply
+at any later time. The caller retries the identical request, same `op` and
+expected revision, within a bounded retry budget, sending no other write for that
+intent and never switching candidate or key. Each copy is conditional, so at
+most one applies. Exhaustion leaves the operation uncertain and blocks
+conflicting work until reconciled. After `Ambiguous` then `Conflict`, the caller
+reads. A stored
+`op` equal to ours means our write applied and nothing followed. A different
+`op` means history is unknown, since ours may have applied and been overwritten
+or never applied. The caller abandons the intent and decides afresh from the
+current record. Every step below is safe under both histories.
+
+## Lifecycles and tombstone reuse
+
+`create` succeeds once per key over the store's life. The key then exists
+forever, so a delayed or duplicated `create` only gets `Conflict` and cannot
+revive an old life. This removes delete and recreate ABA.
+
+Volume states are `pending`, `ready`, `deleting` and `deleted`. Deletion is an
+`update` to `deleting` with slots still held. Each replica and the witness join
+`torn_down` by `update` once their kernel state is gone. The controller first drains
+in-flight operations, verifies all
+former writers and diskless clients have released the device, and then
+recycles each slot held by that incarnation and moves the volume to `deleted`.
+Reuse is only an `update` from the `deleted` revision to `pending` with a new
+`incarnation` and attempt 1. Old-life writes fail on the changed revision.
+Nodes are `active` or `retired`, where retiring is an operator `update`
+attesting the host is wiped or permanently off. A retired key is reused only by
+`update` with a new `incarnation` and `node_uid`.
+
+No timer or TTL releases anything. With a listed node unreachable, the volume
+stays `deleting` with slots held and alerts until that node confirms teardown,
+possibly after reboot, or an operator retires it.
+
+## Slots
+
+Each minor and port value has one slot key, `free` or `held`, never removed.
+Slots are created only as `free`, so a stale `create` for a previously unseen
+slot grants nothing however late it lands. Ownership comes only from `update` of
+a `free` revision and counts only while the volume names that incarnation,
+attempt and value.
+
+1. `create(volumes/v)` or reuse a `deleted` tombstone, `pending`, attempt 1.
+2. Compute the pair once per attempt as the first eligible minor and port in a list
+   snapshot (free, absent or held by an older attempt of this same
+   incarnation) from offset `hash(name, incarnation, attempt)`. Record it by
+   `update(volumes/v)`. Only the writer of the stored `op` continues.
+3. For the minor, then the port, read the slot. If absent, `create` it `free`
+   and reread. If `free`, send one `update` to `held` naming `(v, incarnation,
+   attempt)`. If held by an earlier attempt of this incarnation, adopt it by one
+   `update`. A foreign hold or `Conflict` ends the attempt.
+4. After confirming both holds for this attempt, `update(volumes/v)` from the step 2
+   revision to `ready`.
+
+A new attempt is one `update(volumes/v)` raising `attempt` with a new pair. A
+controller takes over after one pending revision persists for five minutes on
+its local monotonic clock. After 16 attempts atomically enter `deleting`, alert and
+clean up before any new incarnation.
+
+Only step 3 of attempt `N` writes holds naming `N`, one `update` per value with
+an expected revision fixed before sending, and retries copy it. So attempt `N`
+creates at most two holds ever and a volume at most 32. This bounds count, not
+time. An indefinitely delayed command may land arbitrarily late, so cleanup
+relies on periodic relisting and a late stale hold blocks only its value until
+swept. Liveness assumes commands eventually resolve.
+
+The sweeper reads a hold `(v, inc, N)` and then `volumes/v`. The hold is
+orphaned if the volume shows another incarnation, an attempt above `N`, a pair
+for `N` lacking this value, or `deleted`. These are permanent because
+incarnations never repeat, attempts only grow, pairs are fixed per attempt and
+`deleted` is left only with a new incarnation. The sweeper then sends
+`update(slot, free, rev)` at the slot revision it read. An absent volume means
+lost data and disables writes. Takeover adoption and sweeper recycling both
+write at that same slot revision, so exactly one applies. If the sweeper wins,
+adoption conflicts and attempt `N+1` ends. No interleaving recycles a current
+hold.
+
+## Trace of two concurrent creations
+
+| Step | Controller A, volume `a` | Controller B, volume `b` |
+| --- | --- | --- |
+| 1 | creates `volumes/a` attempt 1 | creates `volumes/b` attempt 1 |
+| 2 | records pair (1000, 7000) | records pair (1000, 7001) |
+| 3 | holds minor 1000 for `(a, 1)` | gets `Conflict` on 1000, attempt 1 ends |
+| 4 | holds port 7000, crashes before step 4 | records attempt 2 with (1001, 7001) |
+| 5 | | holds 1001 and 7001, commits `b` ready |
+| 6 | C sees `a` stalled, records attempt 2 with (1000, 7000) | |
+| 7 | C adopts both holds for `(a, 2)` and commits `a` ready | |
+
+A resumed A gets `Conflict` at step 4, sees a foreign `op` and stops. A delayed
+A port update lands before C reads the slot and is adopted, or fails on C's
+newer revision. If C crashes, the sweeper recycles A's holds after attempt 3.
+
+## List and watch recovery
+
+A consumer takes a watch token before the first page, or from it when paging is
+consistent, reads every page, reconciles and watches from that token. Events
+may be coalesced, duplicated or valueless and only mark keys for a reread. On
+`Gap`, `Expired`, a reconnect without resume or a detected reset, it drops its
+cache and relists. It also relists every ten minutes.
+
+The core cannot detect a reset from opaque revisions or tokens. The adapter
+can. It reads `meta/epoch`, created once with a random value, at session start
+and each relist, and disables writes if the epoch is absent or changed or a
+native index falls below the highest it has seen. A snapshot restore can
+reissue old revisions, so restore rotates the epoch and writes resume only
+after a fresh probe and relist. Epoch detection alone cannot fence delayed
+requests. Restore offline into a new key namespace with old writers and old
+credentials fenced, then reconcile live devices before enabling publication.
+
+## Node identity and schema evolution
+
+`node_uid` is random, generated once and kept on durable local storage that
+survives reboots and agent reinstalls. Never reconstruct it from the store, ephemeral container
+storage, tmpfs or a cache. An agent registers by `create(nodes/<name>)` and
+refuses to act if the active key holds another `node_uid` until an operator
+retires it. Each boot writes the kernel boot ID into `boot`, invalidating older
+observations. Readers keep unknown fields, skip higher major versions and
+rewrite one key at a time by `update` after all readers upgrade.
+
+## Backend mapping and write enablement
+
+| Backend | Revision | Create | Update | Authoritative read | Paging and resume |
+| --- | --- | --- | --- | --- | --- |
+| OpenWonton Variables | modify index | check index 0 | check index | leader, not stale | next token, blocking index |
+| OpenGyoza KV | modify index | `cas=0` | `cas=<index>` | `consistent` | one list, blocking index |
+| Kubernetes | `resourceVersion` | `409 AlreadyExists` | `resourceVersion` | no `resourceVersion` | `continue`, `410 Gone` |
+
+These mappings are unverified. Writes stay off until a probe on a never-deleted
+scratch prefix passes on the deployed version. It checks that racing creates
+yield one `Created`, stale updates conflict, a fresh operation ID changes revision,
+no revision repeats across leader changes and restarts, reads after a leader
+change see the last acknowledged write, partition timeouts resolve to applied
+or not, 8 KiB records round-trip, paging under concurrent writes misses no
+stable key, reset tokens yield `Gap` and `node_uid` is on persistent storage.
