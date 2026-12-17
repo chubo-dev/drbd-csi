@@ -1,23 +1,23 @@
 # drbd-csi
 
-A planned Rust CSI driver for replicated block storage on small Linux clusters.
+Experimental Rust CSI driver for replicated block storage on small Linux clusters.
 OpenWonton on [Chubo OS](https://github.com/chubo-dev/chubo) is the first target.
 Kubernetes on Talos will use the same reconciliation logic.
 
-**Status — design and planning.** There is no deployable driver yet.
+**Status — model and simulation.** There is no deployable driver yet.
 The [design brief](docs/design.md) describes the proposed behavior and the evidence
 needed before running real workloads.
 
 ## Start here
 
-The first four issues have no prerequisites. Each has a separate deliverable.
+Run the portable checks with `sh scripts/check.sh`. They need Rust and the
+pinned toolchain components. They do not need root, Linux or storage devices.
 
-| Work | First deliverable | What it unblocks |
-| --- | --- | --- |
-| [#1 Rust workspace](https://github.com/chubo-dev/drbd-csi/issues/1) | Portable build and test commands | Core and adapter development |
-| [#2 Writer handoff](https://github.com/chubo-dev/drbd-csi/issues/2) | Promotion and refusal rules for partitions | State machine and kernel checks |
-| [#3 Store contract](https://github.com/chubo-dev/drbd-csi/issues/3) | CAS, watch recovery and reservation semantics | Shared backend tests |
-| [#4 Disposable Linux lab](https://github.com/chubo-dev/drbd-csi/issues/4) | Two replicas with data and a diskless witness | DRBD, LVM and Chubo integration |
+- [Writer handoff](docs/design/ownership.md) defines when promotion must wait.
+- [State store](docs/design/store.md) describes the single-key CAS protocol.
+- [Simulation](docs/simulation.md) explains the model bounds and replay.
+- [Three-guest lab](lab/qemu/baseline.md) records real DRBD quorum and thin
+  provisioning observations from disposable Linux guests.
 
 Use the [contribution workflow](CONTRIBUTING.md) to find unassigned work
 with no open blockers before starting a branch.
