@@ -33,3 +33,7 @@ jobs:
         run: rustup toolchain install
       - name: Unprivileged checks
         run: sh scripts/check.sh
+      - name: Replay deterministic fault histories
+        env:
+          DRBD_SEEDS: ${{ github.event_name == 'push' && runner.os == 'Linux' && '65536' || '128' }}
+        run: cargo test --release --locked --offline -p drbd-csi-sim --test histories -- --ignored --nocapture
