@@ -1,0 +1,15 @@
+[package]
+name = "drbd-csi-sim"
+description = "Deterministic simulation harness for the decision core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+drbd-csi-core.workspace = true
+drbd-csi-store.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,30 @@
+# Keep OS calls, wall time and nondeterministic ordering out of the core.
+# Clippy reads the nearest clippy.toml so these rules apply to this crate only.
+
+disallowed-types = [
+    { path = "std::time::Instant", reason = "time must be an explicit input" },
+    { path = "std::time::SystemTime", reason = "time must be an explicit input" },
+    { path = "std::fs::File", reason = "the core performs no I/O" },
+    { path = "std::fs::OpenOptions", reason = "the core performs no I/O" },
+    { path = "std::process::Command", reason = "the core performs no I/O" },
+    { path = "std::net::TcpStream", reason = "the core performs no I/O" },
+    { path = "std::net::TcpListener", reason = "the core performs no I/O" },
+    { path = "std::net::UdpSocket", reason = "the core performs no I/O" },
+    { path = "std::collections::HashMap", reason = "iteration order is seeded by the OS, use BTreeMap" },
+    { path = "std::collections::HashSet", reason = "iteration order is seeded by the OS, use BTreeSet" },
+]
+
+disallowed-methods = [
+    { path = "std::time::Instant::now", reason = "time must be an explicit input" },
+    { path = "std::time::SystemTime::now", reason = "time must be an explicit input" },
+    { path = "std::thread::sleep", reason = "the core never blocks" },
+    { path = "std::thread::spawn", reason = "ordering must be an explicit input" },
+    { path = "std::env::var", reason = "configuration must be an explicit input" },
+    { path = "std::env::var_os", reason = "configuration must be an explicit input" },
+    { path = "std::env::args", reason = "configuration must be an explicit input" },
+    { path = "std::env::args_os", reason = "configuration must be an explicit input" },
+    { path = "std::fs::read", reason = "the core performs no I/O" },
+    { path = "std::fs::read_to_string", reason = "the core performs no I/O" },
+    { path = "std::fs::write", reason = "the core performs no I/O" },
+    { path = "std::process::exit", reason = "the core returns errors instead of exiting" },
+]
