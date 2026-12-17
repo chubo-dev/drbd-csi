@@ -4,6 +4,7 @@
 //! calls live here and never in `drbd-csi-core`. Linux adapters compile only on
 //! Linux so the rest of the workspace builds and tests on macOS.
 
+pub mod lvs;
 pub mod metadata;
 
 #[cfg(target_os = "linux")]
