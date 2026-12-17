@@ -1,0 +1,8 @@
+//! Controller and node driver for DRBD replicated volumes.
+//!
+//! This crate executes commands produced by the core against the host. OS
+//! calls live here and never in `drbd-csi-core`. Linux adapters compile only on
+//! Linux so the rest of the workspace builds and tests on macOS.
+
+#[cfg(target_os = "linux")]
+pub mod linux;
