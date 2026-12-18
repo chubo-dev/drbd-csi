@@ -29,6 +29,7 @@
 //! [`sizing`] computes a separate local capacity bound for one metadata profile.
 //! [`readback`] compares read-back superblock geometry with that bound only.
 
+pub mod preflight;
 pub mod readback;
 pub mod sizing;
 
