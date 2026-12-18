@@ -153,3 +153,35 @@ empty payloads.
 A match only describes this controller observation. Different builds can
 advertise the same operations. The check neither verifies payloads nor
 sends DRBD commands. Never use a previous match to authorize a request.
+
+### Dump resource names (lab only)
+
+Run `./target/release/examples/drbd_discover --resources-934` only in the
+isolated DRBD 9.3.4 guest, with the module already loaded and no resource
+being created or deleted. Family lookups may trigger kernel module autoload.
+It looks up both families and requires the profile above immediately before
+sending, then sends one `DRBD_ADM_GET_RESOURCES` (30) dump request. The
+request uses version 2, the 8-byte DRBD header with minor `u32::MAX` and
+flags 0, and no attributes. It then repeats the lookup and requires the same
+`drbd` ID. Family IDs are never cached.
+
+Each reply row must be `NLM_F_MULTI`, command 30, version 2, minor
+`u32::MAX` and return code 101 (`NO_ERROR`), as built by
+[drbd_nl.c:6787-6844](https://github.com/LINBIT/drbd/blob/e59b287b199f7224468af85b68a10e83c68213f5/drbd/drbd_nl.c#L6787-L6844).
+A row needs an unflagged `cfg_context` (2) containing only a NUL-terminated
+resource name (2), plus nested (`0x8000`) attributes 4, 15 and 19. Their
+framing is checked and their content ignored. Names must be unique, at most
+127 bytes of ASCII letters, digits, `-`, `_` or `.`, and must not start with
+`-` or `.`. The dump must end with `NLMSG_DONE`, flagged `NLM_F_MULTI`, with
+status 0. Errors, a different sender, sequence, port or flags (including
+`NLM_F_DUMP_INTR`), truncation, receive overrun, duplicates, more than 256
+datagrams, 1024 resources or a dump result arriving after the 5-second
+deadline fail the probe. A blocking receive can overrun the deadline.
+Controller lookups have separate timeouts. Names are printed one
+per line only after the whole dump succeeds.
+
+The output is never authoritative. The kernel walks resources with a cursor
+between datagrams. Deleting a resource during the dump can silently skip
+entries or end the walk early without an interrupt flag. The before and after
+profile checks cannot detect that, or a reload that keeps the same ID. Never
+use this listing to authorize a change.
