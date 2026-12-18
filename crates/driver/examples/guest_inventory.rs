@@ -6,9 +6,13 @@
 //! (128 MiB, token 7, incarnation 42). `-` means unbound. Nothing is applied.
 //!
 //! The read-only modes run without concurrent effects. The report is
-//! settled. The store, reservation and user facts are simulated as clear and
-//! reserved for token 7. Open or non-thin LVs are still rejected because the
-//! real inventory omits their pool UUID.
+//! settled. The store and reservation are simulated for token 7. Open or
+//! non-thin LVs are still rejected because the real inventory omits their
+//! pool UUID. A `Present` or `Delete` proposal is printed only after real
+//! read-only user and mapping evidence (`guest_inventory/users.rs`) is
+//! collected, fed back into `lv::decide` and accepted by
+//! `lv::mapping::check`; any evidence error exits nonzero. Other proposals,
+//! including `Deleted` after absence, still use simulated clear users.
 //!
 //! The separate `apply-create VG_UUID POOL_UUID HOSTNAME` mode is the only
 //! mutating mode. See `guest_inventory/create.rs` and `lab/qemu/lifecycle.md`.
@@ -16,6 +20,9 @@
 #[cfg(target_os = "linux")]
 #[path = "guest_inventory/create.rs"]
 mod create;
+#[cfg(target_os = "linux")]
+#[path = "guest_inventory/users.rs"]
+mod users;
 
 #[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
@@ -132,14 +139,43 @@ fn observe() -> std::process::ExitCode {
             open: Some(0),
         },
     };
-    match lv::decide(&intent, &intent, &obs) {
+    let show = |d: Decision<'_>| match d {
         Decision::Create => println!("Create"),
         Decision::Record(u) => println!("Record {u}"),
         Decision::Present => println!("Present"),
         Decision::Delete(u) => println!("Delete {u}"),
         Decision::Deleted => println!("Deleted"),
         Decision::Refuse(r) => println!("Refuse {r:?}"),
+    };
+    let simulated = lv::decide(&intent, &intent, &obs);
+    if !matches!(simulated, Decision::Present | Decision::Delete(_)) {
+        show(simulated);
+        return ExitCode::SUCCESS;
     }
+    // Present and Delete never rest on simulated user facts. Only `detached`
+    // (no DRBD in this fixture) remains an assumption.
+    let ev = match users::collect() {
+        Ok(ev) => ev,
+        Err(e) => return fail(&format!("user evidence: {e}")),
+    };
+    let real = Observation {
+        users: Users {
+            detached: Some(true),
+            unmounted: Some(ev.unmounted),
+            open: Some(ev.open),
+        },
+        ..obs
+    };
+    // A bound Create can be Present even with users. The fixture requires
+    // exclusion for both operations before the shell proceeds.
+    if !real.users.clear() {
+        return fail("device is in use");
+    }
+    let decision = lv::decide(&intent, &intent, &real);
+    if let Err(e) = lv::mapping::check(&intent, &intent, &real, &ev.dm_uuid, &ev.size) {
+        return fail(&format!("mapping evidence: {e:?}"));
+    }
+    show(decision);
     ExitCode::SUCCESS
 }
 

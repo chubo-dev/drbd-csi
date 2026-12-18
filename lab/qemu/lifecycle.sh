@@ -90,6 +90,8 @@ recover)
     sha256sum -c lifecycle/expected
     umount lifecycle/mnt
     check_trial
+    # The observer prints Delete only after real alias, sysfs, holder,
+    # mountinfo and dmsetup open-count evidence. Require that exact decision.
     expect delete "$uuid" "Delete $uuid"
     lvremove --yes --select "vg_uuid=$vg && lv_uuid=$uuid"
     expect delete "$uuid" Deleted

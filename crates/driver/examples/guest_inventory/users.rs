@@ -1,0 +1,311 @@
+//! Real, read-only user and mapping evidence for the bound `csilab/trial` LV
+//! in one disposable QEMU guest. Lab use only.
+//!
+//! Collected facts: both fixed aliases `/dev/csilab/trial` and
+//! `/dev/mapper/csilab-trial` resolve to block devices with the same rdev;
+//! `/sys/dev/block/MAJ:MIN/dev` names that rdev; its `dm/uuid` and `size`
+//! (checked by the caller with `lv::mapping::check`); an empty `holders`
+//! directory; no `/proc/self/mountinfo` entry with that `MAJ:MIN`; and the
+//! device-mapper open count from one bounded `/sbin/dmsetup` run with fixed
+//! arguments and a cleared environment. Both aliases are re-read at the end
+//! and must still name the same rdev. Any error or malformed output fails.
+//!
+//! Limits: these are point-in-time reads, not a pin. A single mount
+//! namespace, no DRBD (detached), and no concurrent writers, openers or
+//! remaps between the reads and any later effect are fixture assumptions.
+//! Mounts in other namespaces, openers that race the reads and stacked
+//! users other than sysfs holders are not detected.
+
+use std::io::Read;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const ALIASES: [&str; 2] = ["/dev/csilab/trial", "/dev/mapper/csilab-trial"];
+const SYSFS_LIMIT: u64 = 4096;
+const MOUNTINFO_LIMIT: u64 = 1 << 20;
+const DMSETUP_LIMIT: u64 = 256;
+const DMSETUP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Raw positive evidence. `dm_uuid` and `size` are unparsed sysfs bytes.
+pub struct Evidence {
+    pub dm_uuid: Vec<u8>,
+    pub size: Vec<u8>,
+    pub unmounted: bool,
+    pub open: u32,
+}
+
+pub fn collect() -> Result<Evidence, String> {
+    let rdev = alias_device()?;
+    let (maj, min) = split(rdev);
+    let base = format!("/sys/dev/block/{maj}:{min}");
+    if bounded(&format!("{base}/dev"), SYSFS_LIMIT)? != format!("{maj}:{min}\n").as_bytes() {
+        return Err("sysfs dev mismatch".into());
+    }
+    let dm_uuid = bounded(&format!("{base}/dm/uuid"), SYSFS_LIMIT)?;
+    let size = bounded(&format!("{base}/size"), SYSFS_LIMIT)?;
+    let mut holders =
+        std::fs::read_dir(format!("{base}/holders")).map_err(|_| "cannot read holders")?;
+    if holders.next().is_some() {
+        return Err("device has holders".into());
+    }
+    let info = bounded("/proc/self/mountinfo", MOUNTINFO_LIMIT)?;
+    let mounted = mounted(&info, maj, min).map_err(|e| format!("mountinfo: {e}"))?;
+    let open = dmsetup_open(maj, min)?;
+    if alias_device()? != rdev {
+        return Err("device changed during observation".into());
+    }
+    Ok(Evidence {
+        dm_uuid,
+        size,
+        unmounted: !mounted,
+        open,
+    })
+}
+
+/// Both aliases must be block devices with the same nonzero rdev.
+fn alias_device() -> Result<u64, String> {
+    let mut rdev = None;
+    for a in ALIASES {
+        let m = std::fs::metadata(a).map_err(|_| format!("missing {a}"))?;
+        if !m.file_type().is_block_device() || m.rdev() == 0 {
+            return Err(format!("{a} is not a block device"));
+        }
+        match rdev {
+            None => rdev = Some(m.rdev()),
+            Some(r) if r == m.rdev() => {}
+            Some(_) => return Err("aliases differ".into()),
+        }
+    }
+    rdev.ok_or_else(|| "no alias".into())
+}
+
+/// Linux `dev_t` encoding as in glibc and musl `major`/`minor`.
+fn split(dev: u64) -> (u32, u32) {
+    let maj = ((dev >> 32) & 0xffff_f000) | ((dev >> 8) & 0xfff);
+    let min = ((dev >> 12) & 0xffff_ff00) | (dev & 0xff);
+    (maj as u32, min as u32)
+}
+
+fn bounded(path: &str, limit: u64) -> Result<Vec<u8>, String> {
+    let f = std::fs::File::open(path).map_err(|_| format!("cannot read {path}"))?;
+    let mut buf = Vec::new();
+    f.take(limit + 1)
+        .read_to_end(&mut buf)
+        .map_err(|_| format!("cannot read {path}"))?;
+    if buf.len() as u64 > limit {
+        return Err(format!("{path} too large"));
+    }
+    Ok(buf)
+}
+
+/// Decimal `u32` without sign or leading zero (except `0`).
+fn dec(b: &[u8]) -> Option<u32> {
+    if b.is_empty() || (b.len() > 1 && b[0] == b'0') {
+        return None;
+    }
+    b.iter().try_fold(0u32, |n, &c| {
+        c.is_ascii_digit().then_some(())?;
+        n.checked_mul(10)?.checked_add(u32::from(c - b'0'))
+    })
+}
+
+fn parse_dev(b: &[u8]) -> Option<(u32, u32)> {
+    let i = b.iter().position(|&c| c == b':')?;
+    Some((dec(&b[..i])?, dec(&b[i + 1..])?))
+}
+
+/// Whether any well-formed mountinfo line names `maj:min`. Every line must
+/// parse (proc(5): ID PARENT MAJ:MIN ROOT MOUNT OPTS [OPTIONAL...] - TYPE
+/// SOURCE SUPER), otherwise the whole table is rejected.
+fn mounted(raw: &[u8], maj: u32, min: u32) -> Result<bool, &'static str> {
+    let body = raw.strip_suffix(b"\n").ok_or("missing final newline")?;
+    if body.is_empty() {
+        return Err("empty");
+    }
+    let mut found = false;
+    for line in body.split(|&c| c == b'\n') {
+        let f: Vec<&[u8]> = line.split(|&c| c == b' ').collect();
+        if f.iter().any(|x| x.is_empty() || x.contains(&0)) {
+            return Err("empty field");
+        }
+        let sep = f
+            .iter()
+            .skip(6)
+            .position(|x| *x == b"-")
+            .ok_or("missing separator")?
+            + 6;
+        if f.len() != sep + 4 {
+            return Err("field count");
+        }
+        dec(f[0]).zip(dec(f[1])).ok_or("bad mount id")?;
+        if parse_dev(f[2]).ok_or("bad device")? == (maj, min) {
+            found = true;
+        }
+    }
+    Ok(found)
+}
+
+/// One line: optional space padding around a decimal count.
+fn parse_open(raw: &[u8]) -> Option<u32> {
+    let line = raw.strip_suffix(b"\n")?;
+    if line.contains(&b'\n') {
+        return None;
+    }
+    let start = line.iter().position(|&c| c != b' ')?;
+    let end = line.iter().rposition(|&c| c != b' ')? + 1;
+    dec(&line[start..end])
+}
+
+/// One bounded `dmsetup info` by device number. No retry.
+fn dmsetup_open(maj: u32, min: u32) -> Result<u32, String> {
+    let deadline = Instant::now() + DMSETUP_TIMEOUT;
+    let (maj, min) = (maj.to_string(), min.to_string());
+    let mut child = Command::new("/sbin/dmsetup")
+        .args([
+            "info",
+            "-c",
+            "--noheadings",
+            "-o",
+            "open",
+            "-j",
+            &maj,
+            "-m",
+            &min,
+        ])
+        .env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .env("LC_ALL", "C")
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "dmsetup spawn failed")?;
+    let out = child.stdout.take().ok_or("dmsetup stdout")?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        out.take(DMSETUP_LIMIT + 1)
+            .read_to_end(&mut buf)
+            .map(|_| buf)
+    });
+    // A successful child exit does not imply EOF. Never join a blocked
+    // reader if a descendant has inherited stdout. This one-shot observer
+    // exits on error and only manages the direct child.
+    loop {
+        let status = child.try_wait();
+        if Instant::now() >= deadline || status.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("dmsetup wait failed or timed out".into());
+        }
+        if let Ok(Some(st)) = status {
+            if !st.success() {
+                return Err("dmsetup failed".into());
+            }
+            if reader.is_finished() {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let buf = reader
+        .join()
+        .ok()
+        .and_then(Result::ok)
+        .ok_or("dmsetup read failed")?;
+    if Instant::now() >= deadline || buf.len() as u64 > DMSETUP_LIMIT {
+        return Err("late or oversized dmsetup output".into());
+    }
+    parse_open(&buf).ok_or_else(|| "malformed dmsetup output".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LINE: &[u8] =
+        b"36 35 253:3 / /root/lifecycle/mnt rw,relatime - ext4 /dev/mapper/csilab-trial rw\n";
+
+    #[test]
+    fn splits_dev_t() {
+        assert_eq!(split(0xfd10), (253, 16));
+        assert_eq!(split(0), (0, 0));
+        assert_eq!(split(0x0000_0fff_ffff_ffff), (0xfff, u32::MAX));
+        assert_eq!(split(0xffff_f000_0000_0000 | 0xfff00), (0xffff_ffff, 0));
+    }
+
+    #[test]
+    fn finds_mounts() {
+        let root = b"1 0 254:0 / / rw - ext4 /dev/vda3 rw\n";
+        let opt = b"2 1 253:3 / /m rw shared:1 master:2 - ext4 /dev/dm-3 rw\n";
+        assert_eq!(mounted(root, 253, 3), Ok(false));
+        assert_eq!(mounted(LINE, 253, 3), Ok(true));
+        assert_eq!(mounted(opt, 253, 3), Ok(true));
+        assert_eq!(mounted(&[&root[..], LINE].concat(), 253, 3), Ok(true));
+        assert_eq!(mounted(LINE, 253, 30), Ok(false));
+        assert_eq!(mounted(LINE, 25, 3), Ok(false));
+    }
+
+    #[test]
+    fn rejects_adverse_mountinfo() {
+        let good = LINE.to_vec();
+        let mut nul = good.clone();
+        nul[10] = 0;
+        for bad in [
+            b"".to_vec(),
+            b"\n".to_vec(),
+            good[..good.len() - 1].to_vec(),
+            [&good[..], b"\n"].concat(),
+            [&good[..], &good[..good.len() - 1]].concat(),
+            b"36 35 253:3 / /m rw ext4 /dev/x rw\n".to_vec(),
+            b"36 35 253:3 / /m - ext4 /dev/x rw\n".to_vec(),
+            b"36 35 253:3 / /m rw - ext4 /dev/x\n".to_vec(),
+            b"36 35 253:3 / /m rw - ext4 /dev/x rw extra\n".to_vec(),
+            b"36 35 253:3 / /m  rw - ext4 /dev/x rw\n".to_vec(),
+            b"36 35 0253:3 / /m rw - ext4 /dev/x rw\n".to_vec(),
+            b"36 35 253:03 / /m rw - ext4 /dev/x rw\n".to_vec(),
+            b"36 35 253 / /m rw - ext4 /dev/x rw\n".to_vec(),
+            b"36 35 253:3:1 / /m rw - ext4 /dev/x rw\n".to_vec(),
+            b"36 35 -253:3 / /m rw - ext4 /dev/x rw\n".to_vec(),
+            b"36 35 4294967296:3 / /m rw - ext4 /dev/x rw\n".to_vec(),
+            b"x 35 253:3 / /m rw - ext4 /dev/x rw\n".to_vec(),
+            b"36 35 253:3 / /m rw\t- ext4 /dev/x rw\n".to_vec(),
+            nul,
+        ] {
+            assert!(
+                mounted(&bad, 253, 3).is_err(),
+                "{:?}",
+                String::from_utf8_lossy(&bad)
+            );
+        }
+    }
+
+    #[test]
+    fn parses_open_count() {
+        assert_eq!(parse_open(b"0\n"), Some(0));
+        assert_eq!(parse_open(b"    0\n"), Some(0));
+        assert_eq!(parse_open(b"  2  \n"), Some(2));
+        assert_eq!(parse_open(b"4294967295\n"), Some(u32::MAX));
+        for bad in [
+            &b""[..],
+            b"\n",
+            b"0",
+            b"   \n",
+            b"0\n0\n",
+            b"0\n\n",
+            b"\n0\n",
+            b"-1\n",
+            b"+1\n",
+            b"01\n",
+            b"0 0\n",
+            b"\t0\n",
+            b"0\0\n",
+            b"x\n",
+            b"4294967296\n",
+            b"Device does not exist.\n",
+        ] {
+            assert_eq!(parse_open(bad), None, "{:?}", String::from_utf8_lossy(bad));
+        }
+    }
+}
