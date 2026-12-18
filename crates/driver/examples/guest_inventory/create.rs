@@ -35,10 +35,15 @@ const EXTENT_BYTES: u64 = 4 * MIB;
 const CHUNK_BYTES: u64 = 64 * 1024;
 /// Conservative fixed lab metadata charge.
 const META_CHARGE: u64 = MIB;
+/// Fixed lab admission budget, not a production policy. With the 1 MiB
+/// charge, the 3 MiB metadata reserve makes a 4 MiB metadata LV with any
+/// observed metadata use refuse `InsufficientMeta`, so `create-pressure`
+/// can reach metadata exhaustion of the admission budget without filling
+/// the real device. The normal fixture provisions 8 MiB of metadata.
 const POLICY: PoolPolicy = PoolPolicy {
     max_age: 5_000,
     data_reserve: 64 * MIB,
-    meta_reserve: MIB,
+    meta_reserve: 3 * MIB,
 };
 const TAG: &str = "drbdcsi.00000000000000000000000000000007.0000000000000000000000000000002a";
 const LVCREATE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -261,4 +266,74 @@ pub fn apply_create(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<(), St
         .check_create(&intent, &intent, &obs, &size, META_CHARGE)
         .map_err(|e| format!("check_create: {e:?}"))?;
     lvcreate()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use drbd_csi::pool::{Demand, PoolModel, PoolObservation, Refusal, ReservationId};
+
+    /// The demand `CreateReservations::admit` charges for the fixed intent.
+    fn demand() -> Demand {
+        let size = lv_size(
+            Profile::Drbd934FlexInternalV09,
+            LV_BYTES,
+            EXTENT_BYTES,
+            CHUNK_BYTES,
+        )
+        .unwrap();
+        assert_eq!(size.lv_bytes(), LV_BYTES);
+        assert_eq!(size.data_charge_bytes(), LV_BYTES);
+        Demand {
+            data: size.data_charge_bytes(),
+            meta: META_CHARGE,
+        }
+    }
+
+    fn admit(data_total: u64, meta_total: u64, meta_used: u64) -> Result<(), Refusal> {
+        let mut m = PoolModel::new();
+        m.observe(
+            10,
+            PoolObservation {
+                observed_at: 10,
+                data_total,
+                data_used: 0,
+                meta_total,
+                meta_used,
+            },
+        )?;
+        m.admit(10, &POLICY, ReservationId(1), demand())
+    }
+
+    /// The `create-pressure` geometries in lifecycle.sh, in order.
+    #[test]
+    fn pressure_sequence_refuses_data_then_meta_then_admits() {
+        assert_eq!(POLICY.data_reserve, 64 * MIB);
+        assert_eq!(POLICY.meta_reserve, 3 * MIB);
+        // Nonzero metadata use, as a real thin pool always reports.
+        for used in [4096, 64 * 1024, MIB] {
+            assert_eq!(
+                admit(160 * MIB, 4 * MIB, used),
+                Err(Refusal::InsufficientData)
+            );
+            assert_eq!(
+                admit(768 * MIB, 4 * MIB, used),
+                Err(Refusal::InsufficientMeta)
+            );
+            assert_eq!(admit(768 * MIB, 8 * MIB, used), Ok(()));
+        }
+        // Boundaries: the data budget needs exactly 192 MiB; 4 MiB of
+        // metadata fits only with zero observed use.
+        assert_eq!(admit(192 * MIB, 8 * MIB, 4096), Ok(()));
+        assert_eq!(
+            admit(192 * MIB - 1, 8 * MIB, 4096),
+            Err(Refusal::InsufficientData)
+        );
+        assert_eq!(admit(768 * MIB, 4 * MIB, 0), Ok(()));
+        assert_eq!(admit(768 * MIB, 8 * MIB, 4 * MIB), Ok(()));
+        assert_eq!(
+            admit(768 * MIB, 8 * MIB, 4 * MIB + 1),
+            Err(Refusal::InsufficientMeta)
+        );
+    }
 }
