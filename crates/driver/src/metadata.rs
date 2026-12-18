@@ -5,7 +5,9 @@
 //! bound (LV UUID, incarnation) under a matching durable intent.
 //!
 //! [`sizing`] computes a separate local capacity bound for one metadata profile.
+//! [`readback`] compares read-back superblock geometry with that bound only.
 
+pub mod readback;
 pub mod sizing;
 
 /// Typed binding of a backing device to one volume life.
