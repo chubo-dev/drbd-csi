@@ -8,9 +8,11 @@
 //! Wire format follows Linux v6.18 include/uapi/linux/{netlink,genetlink}.h
 //! and net/netlink/genetlink.c (ctrl_fill_info). Integers are native endian.
 
+mod events;
 mod profile;
 mod resources;
 
+pub use events::Refresh;
 pub use resources::{
     ConnectionState, DeviceState, DiskState, Drbd934State, PeerConnection, PeerDevice,
     ReplicationState, ResourceState, Role,
@@ -127,7 +129,44 @@ fn operations(data: &[u8]) -> io::Result<Vec<(u8, u32)>> {
     Ok(commands)
 }
 
+#[cfg(test)]
 fn decode(data: &[u8], sent: &[u8], name: &[u8]) -> io::Result<Option<Family>> {
+    Ok(decode_group(data, sent, name, None)?.map(|(family, _)| family))
+}
+
+// The pinned DRBD profile advertises just one group. Resolve its
+// runtime ID by exact name and reject additional or malformed entries.
+fn group(data: &[u8], want: &[u8]) -> io::Result<u32> {
+    let mut found = None;
+    attrs(data, |ordinal, entry| {
+        if ordinal != 1 || found.is_some() {
+            return Err(invalid());
+        }
+        let mut named = false;
+        attrs(entry, |kind, value| {
+            match kind {
+                1 if !named && value == want => named = true,
+                2 if found.is_none() => found = Some(word(value)?),
+                _ => return Err(invalid()),
+            }
+            Ok(())
+        })?;
+        if !named || found.is_none_or(|id| id == 0) {
+            return Err(invalid());
+        }
+        Ok(())
+    })?;
+    found.ok_or_else(invalid)
+}
+
+// Same as `decode`; with `want`, also returns that exactly-once multicast group.
+fn decode_group(
+    data: &[u8],
+    sent: &[u8],
+    name: &[u8],
+    want: Option<&[u8]>,
+) -> io::Result<Option<(Family, Option<u32>)>> {
+    let mut mcast = None;
     if !(20..=MAX_REPLY).contains(&data.len())
         || word(&data[..4])? as usize != data.len()
         || data[8..16] != sent[8..16]
@@ -171,7 +210,11 @@ fn decode(data: &[u8], sent: &[u8], name: &[u8]) -> io::Result<Option<Family>> {
             4 => family.header_size = word(value)?,
             5 => family.max_attr = word(value)?,
             6 => family.operations = operations(value)?,
-            7 => {} // no multicast subscription or group selection here
+            7 => {
+                if let Some(want) = want {
+                    mcast = Some(group(value, want)?);
+                }
+            }
             _ => return Err(invalid()),
         }
         Ok(())
@@ -179,10 +222,41 @@ fn decode(data: &[u8], sent: &[u8], name: &[u8]) -> io::Result<Option<Family>> {
     if !seen[1..=5].iter().all(|v| *v)
         || family.id < CONTROLLER
         || (family.id == CONTROLLER) != (name == b"nlctrl\0")
+        || (want.is_some() && mcast.is_none())
     {
         return Err(invalid());
     }
-    Ok(Some(family))
+    Ok(Some((family, mcast)))
+}
+
+/// Lab-only, read-only: subscribe to the 9.3.4 `events` group, take and
+/// discard an initial snapshot, wait once (up to 5 s), then return a fresh,
+/// complete snapshot with the invalidation reason. Event bytes are never
+/// interpreted. Not atomic; authorizes nothing, including promotion.
+#[cfg(target_os = "linux")]
+pub fn watch_drbd_934_state() -> io::Result<(Drbd934State, Refresh)> {
+    events::watch(&mut events::Live::default())
+}
+
+/// Lab-only: full fresh resnapshot after an uncertain command outcome,
+/// without waiting. Never issues or replays any command.
+#[cfg(target_os = "linux")]
+pub fn recover_drbd_934_state() -> io::Result<(Drbd934State, Refresh)> {
+    events::recover(&mut events::Live::default())
+}
+
+// Fresh `drbd` ID and `events` group, both families matching the profile.
+#[cfg(target_os = "linux")]
+fn fresh_drbd_934_events() -> io::Result<(u16, u32)> {
+    let drbd = query_group(Name::Drbd.wire(), Some(b"events\0"))?;
+    let drbd2 = discover(Name::Drbd2)?;
+    match drbd {
+        Some((f, Some(group))) if profile::matches(Some(&f), drbd2.as_ref()) => Ok((f.id, group)),
+        _ => Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "unrecognized DRBD controller profile",
+        )),
+    }
 }
 
 /// Compare both live controller reports with the observed DRBD 9.3.4 profile.
@@ -217,6 +291,11 @@ pub fn discover(name: Name) -> io::Result<Option<Family>> {
 
 #[cfg(target_os = "linux")]
 fn query(name: &[u8]) -> io::Result<Option<Family>> {
+    Ok(query_group(name, None)?.map(|(family, _)| family))
+}
+
+#[cfg(target_os = "linux")]
+fn query_group(name: &[u8], want: Option<&[u8]>) -> io::Result<Option<(Family, Option<u32>)>> {
     use nix::sys::socket::{
         self, AddressFamily, MsgFlags, NetlinkAddr, SockFlag, SockProtocol, SockType, sockopt,
     };
@@ -245,7 +324,7 @@ fn query(name: &[u8]) -> io::Result<Option<Family>> {
     if !sender.is_some_and(|s| s.pid() == 0 && s.groups() == 0) {
         return Err(invalid());
     }
-    decode(&buf[..n], &sent, name)
+    decode_group(&buf[..n], &sent, name, want)
 }
 
 #[cfg(test)]
@@ -365,6 +444,55 @@ mod tests {
         let mut mismatch = error(-2);
         mismatch[44] ^= 1;
         assert!(decode(&mismatch, &sent, name).is_err());
+    }
+
+    fn mcast(name: &[u8], id: &[u8]) -> Vec<u8> {
+        [attr(1, name), attr(2, id)].concat()
+    }
+
+    #[test]
+    fn exact_events_group_only_when_watching() {
+        let name = Name::Drbd.wire();
+        let sent = request(name, 7);
+        let with = |groups: &[Vec<u8>]| {
+            let mut list = Vec::new();
+            for (i, g) in groups.iter().enumerate() {
+                list.extend(attr(i as u16 + 1, g));
+            }
+            let mut msg = body(name);
+            msg.extend(attr(7, &list));
+            reply(&sent, CONTROLLER, &msg)
+        };
+        let events = mcast(b"events\0", &9u32.to_ne_bytes());
+        let other = mcast(b"notify\0", &4u32.to_ne_bytes());
+        let raw = with(std::slice::from_ref(&events));
+        let (family, group) = decode_group(&raw, &sent, name, Some(b"events\0"))
+            .unwrap()
+            .unwrap();
+        assert_eq!((family.id, group), (35, Some(9)));
+        // Plain discovery ignores groups, preserving existing behavior.
+        assert_eq!(decode(&raw, &sent, name).unwrap().unwrap().id, 35);
+        assert_eq!(
+            decode(&reply(&sent, CONTROLLER, &body(name)), &sent, name)
+                .unwrap()
+                .unwrap()
+                .id,
+            35
+        );
+        for bad in [
+            with(std::slice::from_ref(&other)),
+            with(&[events.clone(), other.clone()]),
+            with(&[events.clone(), events.clone()]),
+            with(&[mcast(b"events\0", &0u32.to_ne_bytes())]),
+            with(&[mcast(b"events\0", &9u16.to_ne_bytes())]),
+            with(&[mcast(b"events\0", &9u64.to_ne_bytes())]),
+            with(&[mcast(b"events", &9u32.to_ne_bytes())]),
+            with(&[attr(1, b"events\0")]),
+            with(&[[events.clone(), attr(3, &[0; 4])].concat()]),
+            reply(&sent, CONTROLLER, &body(name)),
+        ] {
+            assert!(decode_group(&bad, &sent, name, Some(b"events\0")).is_err());
+        }
     }
 
     #[cfg(target_os = "linux")]

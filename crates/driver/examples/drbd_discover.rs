@@ -1,5 +1,5 @@
-//! Print controller observations. Only `--resources-934` and `--state-934`
-//! issue DRBD commands: read-only dumps for the isolated lab guest.
+//! Print controller observations. Only `--resources-934`, `--state-934` and
+//! `--watch-934` issue DRBD commands: read-only dumps for the isolated lab guest.
 
 #[cfg(target_os = "linux")]
 fn main() -> std::io::Result<()> {
@@ -24,55 +24,13 @@ fn main() -> std::io::Result<()> {
         } else if arg == "--state-934" {
             // All four dumps complete and join before anything is printed.
             // Lab observation only; the backing path is never printed.
-            let state = drbd_csi::genl::dump_drbd_934_state()?;
-            let mut out = String::new();
-            for r in state.resources {
-                out.push_str(&format!(
-                    "resource {} role={:?} suspended={} suspended_no_data={} \
-                     suspended_fencing={} suspended_quorum={} fail_io={}\n",
-                    r.name,
-                    r.role,
-                    r.suspended,
-                    r.suspended_no_data,
-                    r.suspended_fencing,
-                    r.suspended_quorum,
-                    r.fail_io
-                ));
-            }
-            for d in state.devices {
-                out.push_str(&format!(
-                    "device {}/{} minor={} disk={:?} intentional_diskless={} quorum={} open={}\n",
-                    d.resource, d.volume, d.minor, d.disk, d.intentional_diskless, d.quorum, d.open
-                ));
-            }
-            // Names, IDs and decoded state only: never the connection name,
-            // addresses or network config.
-            for c in state.connections {
-                let role = c.peer_role.map_or("Unknown".into(), |r| format!("{r:?}"));
-                out.push_str(&format!(
-                    "connection {} peer={} state={:?} peer_role={role}\n",
-                    c.resource, c.peer_node_id, c.state
-                ));
-            }
-            for p in state.peer_devices {
-                let disk = p.peer_disk.map_or("Unknown".into(), |d| format!("{d:?}"));
-                out.push_str(&format!(
-                    "peer_device {}/{} peer={} minor={} replication={:?} peer_disk={disk} \
-                     peer_intentional_diskless={} resync_susp_user={} resync_susp_peer={} \
-                     resync_susp_dependency={} resync_susp_max_parallel={}\n",
-                    p.resource,
-                    p.volume,
-                    p.peer_node_id,
-                    p.minor,
-                    p.replication,
-                    p.peer_intentional_diskless,
-                    p.resync_susp_user,
-                    p.resync_susp_peer,
-                    p.resync_susp_dependency,
-                    p.resync_susp_max_parallel
-                ));
-            }
-            print!("{out}");
+            print_state(drbd_csi::genl::dump_drbd_934_state()?);
+        } else if arg == "--watch-934" {
+            // One bounded wait, then a full fresh resnapshot. Event bytes are
+            // never printed; the reason goes to stderr only after success.
+            let (state, reason) = drbd_csi::genl::watch_drbd_934_state()?;
+            print_state(state);
+            eprintln!("refresh reason: {reason:?}");
         } else {
             return Err(usage());
         }
@@ -91,10 +49,62 @@ fn main() -> std::io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
+fn print_state(state: drbd_csi::genl::Drbd934State) {
+    let mut out = String::new();
+    for r in state.resources {
+        out.push_str(&format!(
+            "resource {} role={:?} suspended={} suspended_no_data={} \
+             suspended_fencing={} suspended_quorum={} fail_io={}\n",
+            r.name,
+            r.role,
+            r.suspended,
+            r.suspended_no_data,
+            r.suspended_fencing,
+            r.suspended_quorum,
+            r.fail_io
+        ));
+    }
+    for d in state.devices {
+        out.push_str(&format!(
+            "device {}/{} minor={} disk={:?} intentional_diskless={} quorum={} open={}\n",
+            d.resource, d.volume, d.minor, d.disk, d.intentional_diskless, d.quorum, d.open
+        ));
+    }
+    // Names, IDs and decoded state only: never the connection name,
+    // addresses or network config.
+    for c in state.connections {
+        let role = c.peer_role.map_or("Unknown".into(), |r| format!("{r:?}"));
+        out.push_str(&format!(
+            "connection {} peer={} state={:?} peer_role={role}\n",
+            c.resource, c.peer_node_id, c.state
+        ));
+    }
+    for p in state.peer_devices {
+        let disk = p.peer_disk.map_or("Unknown".into(), |d| format!("{d:?}"));
+        out.push_str(&format!(
+            "peer_device {}/{} peer={} minor={} replication={:?} peer_disk={disk} \
+             peer_intentional_diskless={} resync_susp_user={} resync_susp_peer={} \
+             resync_susp_dependency={} resync_susp_max_parallel={}\n",
+            p.resource,
+            p.volume,
+            p.peer_node_id,
+            p.minor,
+            p.replication,
+            p.peer_intentional_diskless,
+            p.resync_susp_user,
+            p.resync_susp_peer,
+            p.resync_susp_dependency,
+            p.resync_susp_max_parallel
+        ));
+    }
+    print!("{out}");
+}
+
+#[cfg(target_os = "linux")]
 fn usage() -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::InvalidInput,
-        "usage: drbd_discover [--check-934 | --resources-934 | --state-934]",
+        "usage: drbd_discover [--check-934 | --resources-934 | --state-934 | --watch-934]",
     )
 }
 
