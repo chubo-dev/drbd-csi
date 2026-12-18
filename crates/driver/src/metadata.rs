@@ -27,10 +27,15 @@
 //! A failed update that never applied leaves the original plan intact.
 //!
 //! [`sizing`] computes a separate local capacity bound for one metadata profile.
-//! [`readback`] compares read-back superblock geometry with that bound only.
+//! [`readback`] compares read-back superblock geometry with that bound and
+//! checks node assignment, log cleanliness and bitmap indices. Identity
+//! must be verified separately.
+//! [`recovery`] joins [`decide`], [`preflight::check`] and that structural
+//! check on one fresh snapshot before reusing previously attached metadata.
 
 pub mod preflight;
 pub mod readback;
+pub mod recovery;
 pub mod sizing;
 
 /// Typed binding of a backing device to one volume life.
