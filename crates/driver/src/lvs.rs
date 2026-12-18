@@ -189,7 +189,7 @@ pub(crate) fn valid_lv_name(s: &str) -> bool {
 }
 
 /// Modern LVM UUID with alphanumeric groups of length 6-4-4-4-4-4-6.
-fn valid_uuid(s: &str) -> bool {
+pub(crate) fn valid_uuid(s: &str) -> bool {
     s.len() == 38
         && s.bytes().enumerate().all(|(i, b)| match i {
             6 | 11 | 16 | 21 | 26 | 31 => b == b'-',
