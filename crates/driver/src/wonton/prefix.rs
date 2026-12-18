@@ -27,6 +27,10 @@ use super::{
     MAX_REPLY_BYTES, Method, Request, SCRATCH_PREFIX, Transport, Variables, object, var_path,
 };
 
+mod session;
+
+pub use session::PrefixSession;
+
 /// Most metadata rows accepted in one list reply.
 pub const MAX_PREFIX_ROWS: usize = 128;
 
