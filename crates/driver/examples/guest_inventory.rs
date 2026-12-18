@@ -15,11 +15,16 @@
 //! including `Deleted` after absence, still use simulated clear users.
 //!
 //! The separate `apply-create VG_UUID POOL_UUID HOSTNAME` mode is the only
-//! mutating mode. See `guest_inventory/create.rs` and `lab/qemu/lifecycle.md`.
+//! LVM mutation. `recover-binding VG_UUID POOL_UUID HOSTNAME` writes only
+//! the private binding record after a reboot. See `guest_inventory/create.rs`,
+//! `guest_inventory/intent.rs` and `lab/qemu/lifecycle.md`.
 
 #[cfg(target_os = "linux")]
 #[path = "guest_inventory/create.rs"]
 mod create;
+#[cfg(target_os = "linux")]
+#[path = "guest_inventory/intent.rs"]
+mod intent;
 #[cfg(target_os = "linux")]
 #[path = "guest_inventory/users.rs"]
 mod users;
@@ -39,6 +44,23 @@ fn main() -> std::process::ExitCode {
             }
             Err(e) => {
                 eprintln!("guest_inventory: apply-create refused: {e}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
+    if std::env::args().nth(1).as_deref() == Some("recover-binding") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        let [vg, pool, host] = args.as_slice() else {
+            eprintln!("guest_inventory: usage: recover-binding VG_UUID POOL_UUID HOSTNAME");
+            return std::process::ExitCode::FAILURE;
+        };
+        return match intent::recover(vg, pool, host) {
+            Ok(uuid) => {
+                println!("Recovered {uuid}");
+                std::process::ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("guest_inventory: recover-binding refused: {e}");
                 std::process::ExitCode::FAILURE
             }
         };

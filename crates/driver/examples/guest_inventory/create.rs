@@ -4,9 +4,11 @@
 //! Before any effect it re-verifies the fixture identity (root, QEMU DMI,
 //! `csi` + digits hostname equal to the `/dev/vdb` serial, 4,194,304 sectors,
 //! persisted `lifecycle/identity` and `lifecycle/boot` for this boot, no
-//! `lifecycle/oracle`), then runs one real [`CreateReservations`] tick, reads
-//! the full VG inventory (only the pool may exist), admits the simulated
-//! unbound intent and calls `check_create`. On success it runs exactly one
+//! `lifecycle/oracle`, `intent` or `binding`), then runs one real
+//! [`CreateReservations`] tick, reads the full VG inventory (only the pool may
+//! exist), admits the simulated unbound intent, exclusively persists
+//! `lifecycle/intent` (see `intent.rs`) and calls `check_create` immediately
+//! before the effect. On success it runs exactly one
 //! fixed `/sbin/lvcreate` for `csilab/trial` (128 MiB, the token 7 tag),
 //! with a cleared environment, null stdio and a bounded wait. A timeout kills
 //! and reaps the child and fails. Nothing is retried or released; the process
@@ -53,15 +55,42 @@ fn read(path: &str) -> Result<String, String> {
 }
 
 fn line(path: &str) -> Result<String, String> {
-    let s = read(path)?;
+    single_line(path, read(path)?)
+}
+
+pub fn saved_line(path: &str) -> Result<String, String> {
+    single_line(path, crate::intent::read_private(path)?)
+}
+
+fn single_line(path: &str, s: String) -> Result<String, String> {
     match s.strip_suffix('\n') {
         Some(l) if !l.contains('\n') => Ok(l.to_owned()),
         _ => Err(format!("malformed {path}")),
     }
 }
 
-/// Fresh fixture identity. Fails closed on any mismatch.
-fn check_fixture(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<(), String> {
+/// The fixed unbound create intent shared by create and recovery.
+pub fn fixed_intent<'a>(vg_uuid: &'a str, pool_uuid: &'a str) -> Intent<'a> {
+    Intent {
+        op: Op::Create,
+        key: ReplicaKey {
+            volume: VolumeId::new(1).unwrap(),
+            incarnation: Incarnation(42),
+            node: NodeId::new(1).unwrap(),
+            generation: Generation::FIRST,
+            boot: BootId(1),
+        },
+        vg_uuid,
+        pool_uuid,
+        name: "trial",
+        size: LV_BYTES,
+        token: OpToken(7),
+        binding: Binding::Unbound,
+    }
+}
+
+/// Guest identity common to create and recovery. Returns the current boot ID.
+pub fn check_guest(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<String, String> {
     let uid = read("/proc/self/status")?
         .lines()
         .find_map(|l| l.strip_prefix("Uid:").map(str::to_owned))
@@ -94,19 +123,28 @@ fn check_fixture(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<(), Strin
     {
         return Err("wrong disk node".into());
     }
-    let id = line("/root/lifecycle/identity")?;
+    let id = saved_line("/root/lifecycle/identity")?;
     let mut f = id.split_whitespace();
     if f.next() != Some(vg_uuid) || f.next() != Some(pool_uuid) || f.next().is_some() {
         return Err("persisted identity mismatch".into());
     }
     let boot = line("/proc/sys/kernel/random/boot_id")?;
-    if boot.is_empty() || line("/root/lifecycle/boot")? != boot {
+    if !crate::intent::valid_boot(&boot) {
+        return Err("malformed boot id".into());
+    }
+    Ok(boot)
+}
+
+/// Fresh fixture identity for create. Fails closed on any mismatch.
+fn check_fixture(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<String, String> {
+    let boot = check_guest(vg_uuid, pool_uuid, host)?;
+    if saved_line("/root/lifecycle/boot")? != boot {
         return Err("persisted boot mismatch".into());
     }
-    match std::fs::symlink_metadata("/root/lifecycle/oracle") {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        _ => Err("oracle already exists".into()),
-    }
+    crate::intent::absent("/root/lifecycle/oracle")?;
+    crate::intent::absent(crate::intent::INTENT)?;
+    crate::intent::absent(crate::intent::BINDING)?;
+    Ok(boot)
 }
 
 /// One fixed `lvcreate`. No retry.
@@ -157,7 +195,7 @@ pub fn apply_create(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<(), St
         lv_uuid: pool_uuid,
     };
     id.validate().map_err(|_| "invalid identity")?;
-    check_fixture(vg_uuid, pool_uuid, host)?;
+    let boot = check_fixture(vg_uuid, pool_uuid, host)?;
 
     let size = lv_size(
         Profile::Drbd934FlexInternalV09,
@@ -185,23 +223,8 @@ pub fn apply_create(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<(), St
         return Err("VG holds an LV other than the pool".into());
     }
 
-    let key = ReplicaKey {
-        volume: VolumeId::new(1).unwrap(),
-        incarnation: Incarnation(42),
-        node: NodeId::new(1).unwrap(),
-        generation: Generation::FIRST,
-        boot: BootId(1),
-    };
-    let intent = Intent {
-        op: Op::Create,
-        key,
-        vg_uuid,
-        pool_uuid,
-        name: "trial",
-        size: LV_BYTES,
-        token: OpToken(7),
-        binding: Binding::Unbound,
-    };
+    let intent = fixed_intent(vg_uuid, pool_uuid);
+    let key = intent.key;
     // Simulated: settled single writer, clear users. No reservation is claimed;
     // check_create substitutes the one it holds.
     let obs = Observation {
@@ -220,6 +243,9 @@ pub fn apply_create(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<(), St
     reservations
         .admit(&intent, &size, META_CHARGE)
         .map_err(|e| format!("admit: {e:?}"))?;
+    // One-shot durable intent after admission. Any failure here is final.
+    crate::intent::persist(host, vg_uuid, pool_uuid, &boot)?;
+    // Revalidated immediately before the only effect.
     reservations
         .check_create(&intent, &intent, &obs, &size, META_CHARGE)
         .map_err(|e| format!("check_create: {e:?}"))?;
