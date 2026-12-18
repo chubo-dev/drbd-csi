@@ -64,7 +64,7 @@ pub fn check(
         .filter(|&b| b != b'-');
     for (slot, b) in want
         .iter_mut()
-        .zip(PREFIX.iter().copied().chain(ids).chain([b'\n']))
+        .zip(PREFIX.iter().copied().chain(ids).chain(*b"\n"))
     {
         *slot = b;
     }
