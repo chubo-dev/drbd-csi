@@ -1,8 +1,12 @@
-//! Pure decision gate: initialize DRBD metadata or recover existing metadata.
+//! Decide whether to initialize DRBD metadata or recover existing metadata.
 //!
-//! No I/O, sizing or system commands. Callers supply typed observations; the
-//! gate only answers `Initialize` when the device is proven new for exactly the
+//! No I/O or system commands. Callers supply typed observations. The gate
+//! only answers `Initialize` when the device is proven new for exactly the
 //! bound (LV UUID, incarnation) under a matching durable intent.
+//!
+//! [`sizing`] computes a separate local capacity bound for one metadata profile.
+
+pub mod sizing;
 
 /// Typed binding of a backing device to one volume life.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
