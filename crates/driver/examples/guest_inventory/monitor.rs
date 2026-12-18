@@ -1,0 +1,364 @@
+//! `guest_inventory monitor-pool VG_UUID POOL_UUID HOSTNAME SAMPLES`: a
+//! read-only, bounded periodic capacity probe of `csilab/pool`, independent
+//! of create and delete. Lab use in one disposable QEMU guest only.
+//!
+//! One real [`PoolMonitor`] under the create lab policy polls every 1000 ms
+//! (5000 ms poll timeout). Before each due poll the guest identity is
+//! rechecked with the same boot ID. The first tick runs immediately; later
+//! ticks sleep until `next_due` measured from the same monotonic start.
+//! After each successful poll one hypothetical full create charge
+//! (`ReservationId(1)`, 128 MiB data, 1 MiB metadata) is admitted once and
+//! thereafter revalidated, never released or charged twice. A refused first
+//! admission is retried only after the next successful poll. Any error,
+//! identity drift, stale result or unexpected scheduler outcome stops
+//! immediately. Any observed pressure makes the final exit nonzero even
+//! after recovery. Nothing is written and no LVM action is taken.
+
+use crate::create::{META_CHARGE, Mono, POLICY, check_guest, fixed_size};
+use drbd_csi::lvs::PoolIdentity;
+use drbd_csi::poll::monitor::{PoolMonitor, Tick};
+use drbd_csi::poll::process::LvsRunner;
+use drbd_csi::poll::{Clock, PoolPoller, Runner};
+use drbd_csi::pool::{Demand, Millis, Refusal, ReservationId};
+use std::time::{Duration, Instant};
+
+/// The single hypothetical charge. Never adopted from or shared with others.
+pub const ID: ReservationId = ReservationId(1);
+pub const MAX_SAMPLES: u32 = 60;
+pub const INTERVAL: Millis = 1_000;
+pub const POLL_TIMEOUT: Millis = 5_000;
+
+/// Canonical decimal 1..=60: no sign, padding or leading zero.
+pub fn parse_samples(s: &str) -> Result<u32, String> {
+    let ok = !s.is_empty()
+        && s.len() <= 2
+        && s.bytes().all(|b| b.is_ascii_digit())
+        && !s.starts_with('0');
+    match s.parse::<u32>() {
+        Ok(n) if ok && (1..=MAX_SAMPLES).contains(&n) => Ok(n),
+        _ => Err("invalid sample count".into()),
+    }
+}
+
+/// Run exactly `samples` due polls. Returns whether any pressure was seen.
+///
+/// `guard` runs before each due poll; `now` reads the monitor's monotonic
+/// origin; `sleep` waits the given milliseconds; `out` receives each line.
+pub fn run<R: Runner, C: Clock>(
+    m: &mut PoolMonitor<'_, R, C>,
+    samples: u32,
+    demand: Demand,
+    mut guard: impl FnMut() -> Result<(), String>,
+    mut now: impl FnMut() -> Millis,
+    mut sleep: impl FnMut(Millis),
+    mut out: impl FnMut(String),
+) -> Result<bool, String> {
+    if samples == 0 || samples > MAX_SAMPLES {
+        return Err("invalid sample count".into());
+    }
+    let mut held = false;
+    let mut pressure = false;
+    for i in 1..=samples {
+        if i > 1 {
+            let due = m.next_due().ok_or("monitor halted")?;
+            let t = now();
+            if t < due {
+                sleep(due - t);
+            }
+        }
+        guard()?;
+        let o = match m.tick() {
+            Tick::Polled(Ok(o)) => o,
+            Tick::Polled(Err(e)) => return Err(format!("poll failed: {e:?}")),
+            t => return Err(format!("unexpected tick: {t:?}")),
+        };
+        let r = if held {
+            m.revalidate(ID, demand)
+        } else {
+            m.admit(ID, demand)
+        };
+        let status = match r {
+            Ok(()) => {
+                held = true;
+                "Held"
+            }
+            Err(Refusal::InsufficientData) => {
+                pressure = true;
+                "InsufficientData"
+            }
+            Err(Refusal::InsufficientMeta) => {
+                pressure = true;
+                "InsufficientMeta"
+            }
+            Err(e) => return Err(format!("capacity: {e:?}")),
+        };
+        out(format!(
+            "sample {i} data_total={} data_used={} meta_total={} meta_used={} {status}",
+            o.data_total, o.data_used, o.meta_total, o.meta_used
+        ));
+    }
+    Ok(pressure)
+}
+
+pub fn monitor_pool(
+    vg_uuid: &str,
+    pool_uuid: &str,
+    host: &str,
+    samples: &str,
+) -> Result<bool, String> {
+    let samples = parse_samples(samples)?;
+    let id = PoolIdentity {
+        vg_name: "csilab",
+        vg_uuid,
+        lv_name: "pool",
+        lv_uuid: pool_uuid,
+    };
+    id.validate().map_err(|_| "invalid identity")?;
+    let boot = check_guest(vg_uuid, pool_uuid, host)?;
+    let demand = Demand {
+        data: fixed_size()?.lv_bytes(),
+        meta: META_CHARGE,
+    };
+    let start = Instant::now();
+    let poller = PoolPoller::new(id, LvsRunner, Mono(start), POLL_TIMEOUT).map_err(|_| "poller")?;
+    let mut m = PoolMonitor::new(poller, POLICY, INTERVAL).map_err(|_| "monitor")?;
+    let mut clock = Mono(start);
+    run(
+        &mut m,
+        samples,
+        demand,
+        || match check_guest(vg_uuid, pool_uuid, host)? {
+            b if b == boot => Ok(()),
+            _ => Err("boot changed".into()),
+        },
+        || clock.now(),
+        |ms| std::thread::sleep(Duration::from_millis(ms)),
+        |line| println!("{line}"),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use drbd_csi::poll::{ReportBuf, RunError};
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
+    use std::rc::Rc;
+
+    const VU: &str = "aaaaaa-bbbb-cccc-dddd-eeee-ffff-gggggg";
+    const LU: &str = "AAAAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGGGG";
+    const TID: PoolIdentity<'static> = PoolIdentity {
+        vg_name: "csilab",
+        vg_uuid: VU,
+        lv_name: "pool",
+        lv_uuid: LU,
+    };
+    const MIB: u64 = 1 << 20;
+    const D: Demand = Demand {
+        data: 128 * MIB,
+        meta: META_CHARGE,
+    };
+
+    #[derive(Clone, Default)]
+    struct Clk(Rc<Cell<Millis>>);
+    impl Clock for Clk {
+        fn now(&mut self) -> Millis {
+            self.0.get()
+        }
+    }
+
+    type Script = Rc<RefCell<VecDeque<Result<Vec<u8>, RunError>>>>;
+
+    /// Each run takes 10 ms of fake time.
+    struct Fake(Script, Clk);
+    impl Runner for Fake {
+        fn run(
+            &mut self,
+            _: &[&str],
+            _: &[(&str, &str)],
+            stdout: &mut ReportBuf,
+            _: Millis,
+        ) -> Result<usize, RunError> {
+            let c = &self.1.0;
+            c.set(c.get() + 10);
+            let out = self.0.borrow_mut().pop_front().expect("scripted")?;
+            stdout[..out.len()].copy_from_slice(&out);
+            Ok(out.len())
+        }
+    }
+
+    fn report(
+        data_mib: u64,
+        data_pct: &str,
+        meta_mib: u64,
+        meta_pct: &str,
+    ) -> Result<Vec<u8>, RunError> {
+        Ok(serde_json::json!({"report": [{"lv": [{
+            "vg_name": "csilab", "vg_uuid": VU, "lv_name": "pool", "lv_uuid": LU,
+            "lv_attr": "twi-aotz--",
+            "lv_size": (data_mib * MIB).to_string(),
+            "lv_metadata_size": (meta_mib * MIB).to_string(),
+            "data_percent": data_pct, "metadata_percent": meta_pct
+        }]}]})
+        .to_string()
+        .into_bytes())
+    }
+
+    /// Room for exactly one full charge (128 + 64 reserve <= 230.4 < 320).
+    fn fits() -> Result<Vec<u8>, RunError> {
+        report(256, "10.00", 8, "1.00")
+    }
+    fn short_data() -> Result<Vec<u8>, RunError> {
+        report(256, "60.00", 8, "1.00")
+    }
+    fn short_meta() -> Result<Vec<u8>, RunError> {
+        report(256, "10.00", 4, "1.00")
+    }
+
+    struct Rig {
+        m: PoolMonitor<'static, Fake, Clk>,
+        clk: Clk,
+        script: Script,
+    }
+
+    fn rig(outs: Vec<Result<Vec<u8>, RunError>>) -> Rig {
+        let clk = Clk::default();
+        let script: Script = Rc::new(RefCell::new(outs.into()));
+        let p = PoolPoller::new(
+            TID,
+            Fake(script.clone(), clk.clone()),
+            clk.clone(),
+            POLL_TIMEOUT,
+        )
+        .unwrap();
+        let m = PoolMonitor::new(p, POLICY, INTERVAL).unwrap();
+        Rig { m, clk, script }
+    }
+
+    fn go(r: &mut Rig, n: u32) -> (Result<bool, String>, Vec<String>) {
+        let mut lines = Vec::new();
+        let (c1, c2) = (r.clk.0.clone(), r.clk.0.clone());
+        let res = run(
+            &mut r.m,
+            n,
+            D,
+            || Ok(()),
+            || c1.get(),
+            |ms| c2.set(c2.get() + ms),
+            |l| lines.push(l),
+        );
+        (res, lines)
+    }
+
+    fn statuses(lines: &[String]) -> Vec<&str> {
+        lines
+            .iter()
+            .map(|l| l.rsplit(' ').next().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn sample_counts_are_canonical_and_bounded() {
+        assert_eq!(parse_samples("1"), Ok(1));
+        assert_eq!(parse_samples("60"), Ok(60));
+        for bad in [
+            "", "0", "61", "01", "+1", "-1", " 1", "1 ", "1.0", "100", "x",
+        ] {
+            assert!(parse_samples(bad).is_err(), "{bad:?}");
+        }
+        let mut r = rig(vec![]);
+        assert!(go(&mut r, 0).0.is_err());
+        assert!(go(&mut r, 61).0.is_err());
+    }
+
+    #[test]
+    fn initial_refusal_then_admit_on_next_poll() {
+        let mut r = rig(vec![short_data(), short_meta(), fits(), fits()]);
+        let (res, lines) = go(&mut r, 4);
+        assert_eq!(res, Ok(true));
+        assert_eq!(
+            statuses(&lines),
+            ["InsufficientData", "InsufficientMeta", "Held", "Held"]
+        );
+        assert!(lines[0].starts_with("sample 1 data_total=268435456 "));
+        assert!(r.script.borrow().is_empty());
+        // Exactly one charge: a second identical one does not fit.
+        assert_eq!(
+            r.m.admit(ReservationId(2), D),
+            Err(Refusal::InsufficientData)
+        );
+        assert!(r.m.release(ID));
+    }
+
+    #[test]
+    fn held_pressure_recovery_without_double_charge() {
+        let mut r = rig(vec![fits(), short_data(), short_meta(), fits()]);
+        let (res, lines) = go(&mut r, 4);
+        assert_eq!(res, Ok(true), "pressure is sticky after recovery");
+        assert_eq!(
+            statuses(&lines),
+            ["Held", "InsufficientData", "InsufficientMeta", "Held"]
+        );
+        assert_eq!(r.m.admit(ID, D), Err(Refusal::DuplicateReservation));
+        assert_eq!(
+            r.m.admit(ReservationId(2), D),
+            Err(Refusal::InsufficientData)
+        );
+        assert!(r.m.release(ID));
+        assert!(!r.m.release(ID));
+    }
+
+    #[test]
+    fn steady_headroom_succeeds_on_schedule() {
+        let mut r = rig(vec![fits(), fits(), fits()]);
+        let (res, lines) = go(&mut r, 3);
+        assert_eq!(res, Ok(false));
+        assert_eq!(statuses(&lines), ["Held"; 3]);
+        // Polls complete at 10, 1020, 2030: completion plus interval.
+        assert_eq!(r.m.next_due(), Some(3_030));
+    }
+
+    #[test]
+    fn poll_failure_stops_without_retry() {
+        let mut r = rig(vec![fits(), Err(RunError::NonZero), fits()]);
+        let (res, lines) = go(&mut r, 3);
+        assert_eq!(res, Err("poll failed: Run(NonZero)".into()));
+        assert_eq!(lines.len(), 1);
+        assert_eq!(r.script.borrow().len(), 1, "no further LVM action");
+    }
+
+    #[test]
+    fn guard_failure_stops_before_polling() {
+        let mut r = rig(vec![fits(), fits()]);
+        let mut n = 0;
+        let c = r.clk.0.clone();
+        let res = run(
+            &mut r.m,
+            2,
+            D,
+            || {
+                n += 1;
+                if n == 2 {
+                    Err("boot changed".into())
+                } else {
+                    Ok(())
+                }
+            },
+            || c.get(),
+            |ms| c.set(c.get() + ms),
+            |_| {},
+        );
+        assert_eq!(res, Err("boot changed".into()));
+        assert_eq!(r.script.borrow().len(), 1);
+    }
+
+    #[test]
+    fn early_or_stale_wakeup_is_an_error() {
+        // A sleep that does not advance leaves the tick Idle.
+        let mut r = rig(vec![fits(), fits()]);
+        let c = r.clk.0.clone();
+        let res = run(&mut r.m, 2, D, || Ok(()), || c.get(), |_| {}, |_| {});
+        assert_eq!(res, Err("unexpected tick: Idle".into()));
+        assert_eq!(r.script.borrow().len(), 1);
+    }
+}

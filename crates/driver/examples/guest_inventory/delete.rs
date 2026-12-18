@@ -191,7 +191,7 @@ fn absence(vg: &str, uuid: &str) -> Result<(), String> {
 }
 
 const ATTEMPT_TAG: &str = "drbd-csi-delete v1 lv=";
-const INTENT_TAG: &str = "drbd-csi-intent v1 ";
+const INTENT_TAG: &str = "drbd-csi-intent v2 ";
 
 /// Canonical v1 delete attempt: marker, bound LV UUID, then the exact
 /// validated persisted create intent line (host, VG, pool, original boot and
@@ -363,7 +363,8 @@ mod tests {
         );
         assert_eq!(line.matches('\n').count(), 1);
         assert!(line.ends_with('\n'));
-        let long = format!("drbd-csi-intent v1 {}\n", "x".repeat(512));
+        assert!(attempt_line(LV, &intent_line(&host).replace(" v2 ", " v1 ")).is_err());
+        let long = format!("drbd-csi-intent v2 {}\n", "x".repeat(512));
         assert!(attempt_line(LV, &long).is_err());
     }
 
@@ -385,7 +386,7 @@ mod tests {
         assert!(attempt_line(LV, good.trim_end()).is_err());
         assert!(attempt_line(LV, &format!("{good}\n")).is_err());
         assert!(attempt_line(LV, &good.replace("drbd-csi-intent", "drbd-csi-other")).is_err());
-        assert!(attempt_line(LV, "drbd-csi-intent v1 \n").is_err());
+        assert!(attempt_line(LV, "drbd-csi-intent v2 \n").is_err());
     }
 
     #[test]
