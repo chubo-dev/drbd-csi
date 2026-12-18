@@ -1,6 +1,6 @@
-//! Read-only resource-name dump for the isolated DRBD 9.3.4 lab guest.
+//! Read-only resource and local device dumps for the isolated DRBD 9.3.4 lab guest.
 //!
-//! Sends one DRBD_ADM_GET_RESOURCES (30) dump request and returns names only.
+//! The names-only query sends one DRBD_ADM_GET_RESOURCES (30) dump request.
 //! The result is never authoritative: the kernel walks resources with a
 //! cursor, so a resource deleted between datagrams can silently end or skip
 //! the walk without NLM_F_DUMP_INTR. The family profile is checked immediately
@@ -10,6 +10,12 @@
 //!
 //! Layout pinned to drbd-headers 778d527 (uapi/linux/drbd_genl.h) and
 //! drbd 9.3.4 drbd_nl.c:6787-6844 (drbd_nl_get_resources_dumpit).
+//!
+//! `dump_drbd_934_state` adds typed resource roles (DRBD_ADM_GET_RESOURCES 30)
+//! and local device state (DRBD_ADM_GET_DEVICES 31, drbd_nl.c:6910-6987,
+//! drbd_nl_gen.c:2353-2406). The two dumps are separate and not atomic with
+//! each other. Quorum and disk state are lab observations; they never grant
+//! writes or authorize any action.
 
 use std::collections::HashSet;
 
@@ -18,6 +24,7 @@ use std::io;
 use super::invalid;
 
 const GET_RESOURCES: u8 = 30;
+const GET_DEVICES: u8 = 31;
 const FAMILY_VERSION: u8 = 2;
 const MINOR_ANY: u32 = u32::MAX;
 const NO_ERROR: i32 = 101;
@@ -29,23 +36,114 @@ const NLM_F_DUMP: u16 = 0x300;
 const NESTED: u16 = 0x8000;
 const CFG_CONTEXT: u16 = 2;
 const RESOURCE_NAME: u16 = 2;
-// Other top-level attributes emitted for each row; content is not interpreted.
-const IGNORED: [u16; 3] = [4, 15, 19]; // resource_opts, resource_info, resource_statistics
+const CTX_VOLUME: u16 = 1;
+// Top-level attributes emitted for each resource row.
+const RESOURCE_OPTS: u16 = 4 | NESTED;
+const RESOURCE_INFO: u16 = 15 | NESTED;
+const RESOURCE_STATS: u16 = 19 | NESTED;
+// Top-level attributes emitted for each device row.
+const DISK_CONF: u16 = 3 | NESTED;
+const DEVICE_CONF: u16 = 14 | NESTED;
+const DEVICE_INFO: u16 = 16 | NESTED;
+const DEVICE_STATS: u16 = 20 | NESTED;
 const HEADER: usize = 16 + 4 + 8;
 const SEQ: u32 = 1;
 const MAX_NAME: usize = 127;
+const MAX_PATH: usize = 128; // including the NUL
+const MAX_MINOR: u32 = 1_048_575;
+const MAX_VOLUME: u32 = 65_534;
 const MAX_DATAGRAM: usize = 65536;
 const MAX_DATAGRAMS: usize = 256;
 const MAX_RESOURCES: usize = 1024;
 
-fn request(family: u16, port: u32) -> Vec<u8> {
+/// Resource role reported by DRBD 9.3.4.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Role {
+    /// R_PRIMARY (1).
+    Primary,
+    /// R_SECONDARY (2).
+    Secondary,
+}
+
+/// Local disk state reported by DRBD 9.3.4.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DiskState {
+    /// 0
+    Diskless,
+    /// 1
+    Attaching,
+    /// 2
+    Detaching,
+    /// 3
+    Failed,
+    /// 4
+    Negotiating,
+    /// 5
+    Inconsistent,
+    /// 6
+    Outdated,
+    /// 8
+    Consistent,
+    /// 9
+    UpToDate,
+}
+
+/// One resource row. Lab observation only; authorizes nothing.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResourceState {
+    /// Validated resource name.
+    pub name: String,
+    /// Reported role.
+    pub role: Role,
+    /// res_susp
+    pub suspended: bool,
+    /// res_susp_nod
+    pub suspended_no_data: bool,
+    /// res_susp_fen
+    pub suspended_fencing: bool,
+    /// res_susp_quorum
+    pub suspended_quorum: bool,
+    /// res_fail_io
+    pub fail_io: bool,
+}
+
+/// One local device row. The backing path is validated and discarded.
+/// Quorum here never grants writes.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeviceState {
+    /// Owning resource name.
+    pub resource: String,
+    /// Volume number.
+    pub volume: u32,
+    /// Device minor.
+    pub minor: u32,
+    /// Local disk state.
+    pub disk: DiskState,
+    /// is_intentional_diskless
+    pub intentional_diskless: bool,
+    /// dev_has_quorum
+    pub quorum: bool,
+    /// dev_is_open
+    pub open: bool,
+}
+
+/// Two consecutive, non-atomic dumps joined by resource name.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Drbd934State {
+    /// Resources in dump order.
+    pub resources: Vec<ResourceState>,
+    /// Devices in dump order.
+    pub devices: Vec<DeviceState>,
+}
+
+fn request(family: u16, port: u32, cmd: u8) -> Vec<u8> {
     let mut msg = vec![0; HEADER];
     msg[0..4].copy_from_slice(&(HEADER as u32).to_ne_bytes());
     msg[4..6].copy_from_slice(&family.to_ne_bytes());
     msg[6..8].copy_from_slice(&(NLM_F_REQUEST | NLM_F_DUMP).to_ne_bytes());
     msg[8..12].copy_from_slice(&SEQ.to_ne_bytes());
     msg[12..16].copy_from_slice(&port.to_ne_bytes());
-    msg[16..20].copy_from_slice(&[GET_RESOURCES, FAMILY_VERSION, 0, 0]);
+    msg[16..20].copy_from_slice(&[cmd, FAMILY_VERSION, 0, 0]);
     msg[20..24].copy_from_slice(&MINOR_ANY.to_ne_bytes());
     // flags 0, no attributes
     msg
@@ -60,7 +158,10 @@ fn u32_at(b: &[u8], i: usize) -> u32 {
 }
 
 // Bounded TLV walk. Each step consumes at least four bytes.
-fn tlvs(mut data: &[u8], mut visit: impl FnMut(u16, &[u8]) -> io::Result<()>) -> io::Result<()> {
+fn tlvs<'a>(
+    mut data: &'a [u8],
+    mut visit: impl FnMut(u16, &'a [u8]) -> io::Result<()>,
+) -> io::Result<()> {
     while !data.is_empty() {
         if data.len() < 4 {
             return Err(invalid());
@@ -91,64 +192,201 @@ fn safe_name(value: &[u8]) -> io::Result<String> {
     String::from_utf8(name.to_vec()).map_err(|_| invalid())
 }
 
-fn row(payload: &[u8]) -> io::Result<String> {
+/// Each listed kind at most once (exact kind, flags included); others rejected.
+fn fields<const N: usize>(data: &[u8], kinds: [u16; N]) -> io::Result<[Option<&[u8]>; N]> {
+    let mut out = [None; N];
+    tlvs(data, |kind, value| {
+        let i = kinds.iter().position(|&k| k == kind).ok_or_else(invalid)?;
+        if out[i].replace(value).is_some() {
+            return Err(invalid());
+        }
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+fn req(value: Option<&[u8]>) -> io::Result<&[u8]> {
+    value.ok_or_else(invalid)
+}
+
+fn u32_field(value: &[u8]) -> io::Result<u32> {
+    if value.len() != 4 {
+        return Err(invalid());
+    }
+    Ok(u32_at(value, 0))
+}
+
+fn flag(value: &[u8]) -> io::Result<bool> {
+    match value {
+        [0] => Ok(false),
+        [1] => Ok(true),
+        _ => Err(invalid()),
+    }
+}
+
+fn framed(value: &[u8]) -> io::Result<()> {
+    tlvs(value, |_, _| Ok(()))
+}
+
+/// Checks the DRBD genl header and returns (minor, attributes).
+fn header(payload: &[u8], cmd: u8) -> io::Result<(u32, &[u8])> {
     if payload.len() < 12
-        || payload[0..4] != [GET_RESOURCES, FAMILY_VERSION, 0, 0]
-        || u32_at(payload, 4) != MINOR_ANY
+        || payload[0..4] != [cmd, FAMILY_VERSION, 0, 0]
         || u32_at(payload, 8) as i32 != NO_ERROR
     {
         return Err(invalid());
     }
-    let mut name = None;
-    let mut seen = [false; IGNORED.len()];
-    tlvs(&payload[12..], |kind, value| {
-        if kind == CFG_CONTEXT {
-            if name.is_some() {
-                return Err(invalid());
-            }
-            let mut inner = None;
-            tlvs(value, |k, v| {
-                if k != RESOURCE_NAME || inner.is_some() {
-                    return Err(invalid());
-                }
-                inner = Some(safe_name(v)?);
-                Ok(())
-            })?;
-            name = Some(inner.ok_or_else(invalid)?);
-            return Ok(());
-        }
-        let slot = IGNORED
-            .iter()
-            .position(|&k| kind == k | NESTED)
-            .ok_or_else(invalid)?;
-        if std::mem::replace(&mut seen[slot], true) {
-            return Err(invalid());
-        }
-        tlvs(value, |_, _| Ok(())) // framing only
-    })?;
-    if !seen.iter().all(|s| *s) {
+    Ok((u32_at(payload, 4), &payload[12..]))
+}
+
+fn resource_row(payload: &[u8]) -> io::Result<(String, &[u8])> {
+    let (minor, attrs) = header(payload, GET_RESOURCES)?;
+    if minor != MINOR_ANY {
         return Err(invalid());
     }
-    name.ok_or_else(invalid)
+    let [ctx, opts, info, stats] = fields(
+        attrs,
+        [CFG_CONTEXT, RESOURCE_OPTS, RESOURCE_INFO, RESOURCE_STATS],
+    )?;
+    let [name] = fields(req(ctx)?, [RESOURCE_NAME])?;
+    let name = safe_name(req(name)?)?;
+    framed(req(opts)?)?;
+    framed(req(stats)?)?;
+    let info = req(info)?;
+    framed(info)?;
+    Ok((name, info))
+}
+
+fn name_row(payload: &[u8]) -> io::Result<String> {
+    Ok(resource_row(payload)?.0)
+}
+
+fn state_row(payload: &[u8]) -> io::Result<ResourceState> {
+    let (name, info) = resource_row(payload)?;
+    let [role, susp, nod, fen, quorum, fail_io] = fields(info, [1, 2, 3, 4, 5, 6])?;
+    let role = match u32_field(req(role)?)? {
+        1 => Role::Primary,
+        2 => Role::Secondary,
+        _ => return Err(invalid()),
+    };
+    Ok(ResourceState {
+        name,
+        role,
+        suspended: flag(req(susp)?)?,
+        suspended_no_data: flag(req(nod)?)?,
+        suspended_fencing: flag(req(fen)?)?,
+        suspended_quorum: flag(req(quorum)?)?,
+        fail_io: flag(req(fail_io)?)?,
+    })
+}
+
+fn disk_state(value: u32) -> io::Result<DiskState> {
+    Ok(match value {
+        0 => DiskState::Diskless,
+        1 => DiskState::Attaching,
+        2 => DiskState::Detaching,
+        3 => DiskState::Failed,
+        4 => DiskState::Negotiating,
+        5 => DiskState::Inconsistent,
+        6 => DiskState::Outdated,
+        8 => DiskState::Consistent,
+        9 => DiskState::UpToDate,
+        _ => return Err(invalid()),
+    })
+}
+
+/// Validates the backing path shape; the content is discarded.
+fn check_path(value: &[u8]) -> io::Result<()> {
+    match value.split_last() {
+        Some((&0, rest)) if value.len() <= MAX_PATH && !rest.contains(&0) => Ok(()),
+        _ => Err(invalid()),
+    }
+}
+
+fn device_row(payload: &[u8]) -> io::Result<DeviceState> {
+    let (minor, attrs) = header(payload, GET_DEVICES)?;
+    if minor > MAX_MINOR {
+        return Err(invalid());
+    }
+    let [ctx, conf, info, stats, disk_conf] = fields(
+        attrs,
+        [
+            CFG_CONTEXT,
+            DEVICE_CONF,
+            DEVICE_INFO,
+            DEVICE_STATS,
+            DISK_CONF,
+        ],
+    )?;
+    let [volume, name] = fields(req(ctx)?, [CTX_VOLUME, RESOURCE_NAME])?;
+    let volume = u32_field(req(volume)?)?;
+    if volume > MAX_VOLUME {
+        return Err(invalid());
+    }
+    let resource = safe_name(req(name)?)?;
+    framed(req(conf)?)?;
+    framed(req(stats)?)?;
+    if let Some(d) = disk_conf {
+        framed(d)?;
+    }
+    let [disk, intentional, quorum, path, open] = fields(req(info)?, [1, 2, 3, 4, 5])?;
+    check_path(req(path)?)?;
+    Ok(DeviceState {
+        resource,
+        volume,
+        minor,
+        disk: disk_state(u32_field(req(disk)?)?)?,
+        intentional_diskless: flag(req(intentional)?)?,
+        quorum: flag(req(quorum)?)?,
+        open: flag(req(open)?)?,
+    })
+}
+
+fn unique_names(names: Vec<String>) -> io::Result<Vec<String>> {
+    let mut seen = HashSet::new();
+    if !names.iter().all(|n| seen.insert(n.as_str())) {
+        return Err(invalid());
+    }
+    Ok(names)
+}
+
+/// Joins both dumps: unique names, minors and resource/volume pairs, and
+/// every device must belong to a dumped resource.
+fn join(resources: Vec<ResourceState>, devices: Vec<DeviceState>) -> io::Result<Drbd934State> {
+    let mut names = HashSet::new();
+    if !resources.iter().all(|r| names.insert(r.name.as_str())) {
+        return Err(invalid());
+    }
+    let mut minors = HashSet::new();
+    let mut pairs = HashSet::new();
+    for d in &devices {
+        if !names.contains(d.resource.as_str())
+            || !minors.insert(d.minor)
+            || !pairs.insert((d.resource.as_str(), d.volume))
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(Drbd934State { resources, devices })
 }
 
 /// Incremental validator for one dump. Output is only released on DONE.
-struct Dump {
+struct Dump<R> {
     family: u16,
     port: u32,
-    names: Vec<String>,
-    unique: HashSet<String>,
+    decode: fn(&[u8]) -> io::Result<R>,
+    rows: Vec<R>,
     datagrams: usize,
     done: bool,
 }
 
-impl Dump {
-    fn new(family: u16, port: u32) -> Self {
+impl<R> Dump<R> {
+    fn new(family: u16, port: u32, decode: fn(&[u8]) -> io::Result<R>) -> Self {
         Self {
             family,
             port,
-            names: Vec::new(),
-            unique: HashSet::new(),
+            decode,
+            rows: Vec::new(),
             datagrams: 0,
             done: false,
         }
@@ -183,11 +421,11 @@ impl Dump {
             match u16_at(msg, 4) {
                 NLMSG_DONE if msg.len() == 20 && u32_at(msg, 16) == 0 => self.done = true,
                 kind if kind == self.family && kind != NLMSG_DONE && kind != NLMSG_ERROR => {
-                    let name = row(&msg[16..])?;
-                    if self.names.len() >= MAX_RESOURCES || !self.unique.insert(name.clone()) {
+                    let row = (self.decode)(&msg[16..])?;
+                    if self.rows.len() >= MAX_RESOURCES {
                         return Err(invalid());
                     }
-                    self.names.push(name);
+                    self.rows.push(row);
                 }
                 _ => return Err(invalid()),
             }
@@ -195,13 +433,24 @@ impl Dump {
         Ok(self.done)
     }
 
-    fn finish(self) -> io::Result<Vec<String>> {
+    fn finish(self) -> io::Result<Vec<R>> {
         if self.done {
-            Ok(self.names)
+            Ok(self.rows)
         } else {
             Err(invalid())
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn same_family(id: u16) -> io::Result<()> {
+    if super::fresh_drbd_934_id()? != id {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "DRBD family changed during dump",
+        ));
+    }
+    Ok(())
 }
 
 /// Lab-only: list DRBD resource names on the isolated 9.3.4 guest.
@@ -209,18 +458,27 @@ impl Dump {
 #[cfg(target_os = "linux")]
 pub fn dump_drbd_934_resource_names() -> io::Result<Vec<String>> {
     let id = super::fresh_drbd_934_id()?;
-    let names = dump(id)?;
-    if super::fresh_drbd_934_id()? != id {
-        return Err(io::Error::new(
-            io::ErrorKind::Interrupted,
-            "DRBD family changed during dump",
-        ));
-    }
-    Ok(names)
+    let names = dump(id, GET_RESOURCES, name_row)?;
+    same_family(id)?;
+    unique_names(names)
+}
+
+/// Lab-only: typed resource roles and local device state on the isolated
+/// 9.3.4 guest from two consecutive, non-atomic dumps on fresh sockets. The
+/// family ID is checked before, between and after. The result is an
+/// unauthoritative observation; quorum cannot grant writes. Never cache it.
+#[cfg(target_os = "linux")]
+pub fn dump_drbd_934_state() -> io::Result<Drbd934State> {
+    let id = super::fresh_drbd_934_id()?;
+    let resources = dump(id, GET_RESOURCES, state_row)?;
+    same_family(id)?;
+    let devices = dump(id, GET_DEVICES, device_row)?;
+    same_family(id)?;
+    join(resources, devices)
 }
 
 #[cfg(target_os = "linux")]
-fn dump(family: u16) -> io::Result<Vec<String>> {
+fn dump<R>(family: u16, cmd: u8, decode: fn(&[u8]) -> io::Result<R>) -> io::Result<Vec<R>> {
     use nix::sys::socket::{
         self, AddressFamily, MsgFlags, NetlinkAddr, SockFlag, SockProtocol, SockType, sockopt,
     };
@@ -241,11 +499,11 @@ fn dump(family: u16) -> io::Result<Vec<String>> {
     let timeout = TimeVal::seconds(2);
     socket::setsockopt(&sock, sockopt::ReceiveTimeout, &timeout)?;
     socket::setsockopt(&sock, sockopt::SendTimeout, &timeout)?;
-    let sent = request(family, local.pid());
+    let sent = request(family, local.pid(), cmd);
     if socket::sendto(fd, &sent, &kernel, MsgFlags::empty())? != sent.len() {
         return Err(invalid());
     }
-    let mut state = Dump::new(family, local.pid());
+    let mut state = Dump::new(family, local.pid(), decode);
     // The extra byte exposes a datagram larger than the accepted maximum.
     let mut buf = vec![0; MAX_DATAGRAM + 1];
     loop {
@@ -273,6 +531,7 @@ mod tests {
 
     const FAM: u16 = 30;
     const PORT: u32 = 77;
+    const IGNORED: [u16; 3] = [4, 15, 19];
 
     fn attr(kind: u16, value: &[u8]) -> Vec<u8> {
         let mut b = Vec::from(((value.len() + 4) as u16).to_ne_bytes());
@@ -316,17 +575,30 @@ mod tests {
         nlmsg(NLMSG_DONE, NLM_F_MULTI, &0i32.to_ne_bytes())
     }
 
-    fn run(datagrams: &[Vec<u8>]) -> io::Result<Vec<String>> {
-        let mut d = Dump::new(FAM, PORT);
+    fn run_with<R>(
+        decode: fn(&[u8]) -> io::Result<R>,
+        datagrams: &[Vec<u8>],
+    ) -> io::Result<Vec<R>> {
+        let mut d = Dump::new(FAM, PORT, decode);
         for g in datagrams {
             d.feed(g)?; // feeding after DONE is itself an error
         }
         d.finish()
     }
 
+    fn run(datagrams: &[Vec<u8>]) -> io::Result<Vec<String>> {
+        unique_names(run_with(name_row, datagrams)?)
+    }
+
     #[test]
     fn request_layout() {
-        let r = request(FAM, PORT);
+        let d = request(FAM, PORT, GET_DEVICES);
+        assert_eq!(d.len(), 28);
+        assert_eq!(&d[16..20], &[31, 2, 0, 0]);
+        let mut same = d.clone();
+        same[16] = GET_RESOURCES;
+        assert_eq!(same, request(FAM, PORT, GET_RESOURCES));
+        let r = request(FAM, PORT, GET_RESOURCES);
         assert_eq!(r.len(), 28);
         assert_eq!(u32_at(&r, 0), 28);
         assert_eq!(u16_at(&r, 4), FAM);
@@ -466,7 +738,7 @@ mod tests {
     #[test]
     fn bounds_rows_and_datagrams() {
         // Too many datagrams, even if each is valid.
-        let mut d = Dump::new(FAM, PORT);
+        let mut d = Dump::new(FAM, PORT, name_row);
         for i in 0..MAX_DATAGRAMS {
             assert!(!d.feed(&row_msg(format!("r{i}\0").as_bytes())).unwrap());
         }
@@ -485,9 +757,339 @@ mod tests {
         over.push(done());
         assert!(run(&over).is_err());
         assert!(
-            Dump::new(FAM, PORT)
+            Dump::new(FAM, PORT, name_row)
                 .feed(&vec![0; MAX_DATAGRAM + 1])
                 .is_err()
         );
+    }
+
+    // --- state dump fixtures ---
+
+    fn rinfo(role: u32, flags: [u8; 5]) -> Vec<u8> {
+        let mut inner = attr(1, &role.to_ne_bytes());
+        for (i, f) in flags.iter().enumerate() {
+            inner.extend(attr(2 + i as u16, &[*f]));
+        }
+        inner
+    }
+
+    fn res_attrs(name: &[u8], info: &[u8]) -> Vec<u8> {
+        [
+            attr(CFG_CONTEXT, &attr(RESOURCE_NAME, name)),
+            attr(RESOURCE_OPTS, &attr(1, &5u32.to_ne_bytes())),
+            attr(RESOURCE_INFO, info),
+            attr(RESOURCE_STATS, &attr(1, &[0; 8])),
+        ]
+        .concat()
+    }
+
+    fn res_msg(name: &[u8], info: &[u8]) -> Vec<u8> {
+        nlmsg(FAM, NLM_F_MULTI, &row_body(&res_attrs(name, info)))
+    }
+
+    struct Dev<'a> {
+        minor: u32,
+        volume: u32,
+        name: &'a [u8],
+        info: Vec<u8>,
+        disk_conf: bool,
+    }
+
+    fn dinfo(disk: u32, intentional: u8, quorum: u8, path: &[u8], open: u8) -> Vec<u8> {
+        [
+            attr(1, &disk.to_ne_bytes()),
+            attr(2, &[intentional]),
+            attr(3, &[quorum]),
+            attr(4, path),
+            attr(5, &[open]),
+        ]
+        .concat()
+    }
+
+    fn observed(minor: u32, volume: u32, name: &[u8]) -> Dev<'_> {
+        Dev {
+            minor,
+            volume,
+            name,
+            info: dinfo(0, 0, 1, b"\0", 0),
+            disk_conf: false,
+        }
+    }
+
+    fn dev_body(minor: u32, attrs: &[u8]) -> Vec<u8> {
+        let mut b = vec![GET_DEVICES, FAMILY_VERSION, 0, 0];
+        b.extend(minor.to_ne_bytes());
+        b.extend(NO_ERROR.to_ne_bytes());
+        b.extend(attrs);
+        b
+    }
+
+    fn dev_attrs(d: &Dev) -> Vec<u8> {
+        let ctx = [
+            attr(CTX_VOLUME, &d.volume.to_ne_bytes()),
+            attr(RESOURCE_NAME, d.name),
+        ]
+        .concat();
+        let mut a = [
+            attr(CFG_CONTEXT, &ctx),
+            attr(DEVICE_CONF, &attr(1, &[0; 4])),
+            attr(DEVICE_INFO, &d.info),
+            attr(DEVICE_STATS, &attr(1, &[0; 8])),
+        ]
+        .concat();
+        if d.disk_conf {
+            a.extend(attr(DISK_CONF, &attr(1, b"/dev/x\0")));
+        }
+        a
+    }
+
+    fn dev_msg(d: &Dev) -> Vec<u8> {
+        nlmsg(FAM, NLM_F_MULTI, &dev_body(d.minor, &dev_attrs(d)))
+    }
+
+    fn state(res: &[Vec<u8>], dev: &[Vec<u8>]) -> io::Result<Drbd934State> {
+        let r = run_with(state_row, &[[res.concat(), done()].concat()])?;
+        let d = run_with(device_row, &[[dev.concat(), done()].concat()])?;
+        join(r, d)
+    }
+
+    #[test]
+    fn observed_guest_state() {
+        let s = state(
+            &[res_msg(b"r0\0", &rinfo(2, [0; 5]))],
+            &[dev_msg(&observed(100, 0, b"r0\0"))],
+        )
+        .unwrap();
+        assert_eq!(
+            s.resources,
+            [ResourceState {
+                name: "r0".into(),
+                role: Role::Secondary,
+                suspended: false,
+                suspended_no_data: false,
+                suspended_fencing: false,
+                suspended_quorum: false,
+                fail_io: false,
+            }]
+        );
+        assert_eq!(
+            s.devices,
+            [DeviceState {
+                resource: "r0".into(),
+                volume: 0,
+                minor: 100,
+                disk: DiskState::Diskless,
+                intentional_diskless: false,
+                quorum: true,
+                open: false,
+            }]
+        );
+    }
+
+    #[test]
+    fn empty_and_attached_state() {
+        assert_eq!(
+            state(&[], &[]).unwrap(),
+            Drbd934State {
+                resources: vec![],
+                devices: vec![]
+            }
+        );
+        // A resource without devices is fine.
+        assert_eq!(
+            state(&[res_msg(b"r0\0", &rinfo(1, [1; 5]))], &[])
+                .unwrap()
+                .resources[0]
+                .role,
+            Role::Primary
+        );
+        let path = [[b'p'; 127].as_slice(), b"\0"].concat();
+        let attached = Dev {
+            minor: MAX_MINOR,
+            volume: MAX_VOLUME,
+            name: b"r1\0",
+            info: dinfo(9, 0, 1, &path, 1),
+            disk_conf: true,
+        };
+        let s = state(
+            &[
+                res_msg(b"r0\0", &rinfo(1, [0, 1, 0, 1, 0])),
+                res_msg(b"r1\0", &rinfo(2, [0; 5])),
+            ],
+            &[dev_msg(&observed(0, 0, b"r0\0")), dev_msg(&attached)],
+        )
+        .unwrap();
+        let r0 = &s.resources[0];
+        assert!(!r0.suspended && r0.suspended_no_data && r0.suspended_quorum);
+        assert!(!r0.suspended_fencing && !r0.fail_io);
+        let d = &s.devices[1];
+        assert_eq!(
+            (d.minor, d.volume, d.disk),
+            (MAX_MINOR, MAX_VOLUME, DiskState::UpToDate)
+        );
+        assert!(d.open && d.quorum && !d.intentional_diskless);
+        for (raw, want) in [
+            (1, DiskState::Attaching),
+            (2, DiskState::Detaching),
+            (3, DiskState::Failed),
+            (4, DiskState::Negotiating),
+            (5, DiskState::Inconsistent),
+            (6, DiskState::Outdated),
+            (8, DiskState::Consistent),
+        ] {
+            assert_eq!(disk_state(raw).unwrap(), want);
+        }
+    }
+
+    #[test]
+    fn rejects_join_conflicts() {
+        let r0 = res_msg(b"r0\0", &rinfo(2, [0; 5]));
+        let r1 = res_msg(b"r1\0", &rinfo(2, [0; 5]));
+        for (res, dev) in [
+            (vec![r0.clone(), r0.clone()], vec![]),
+            (vec![r0.clone()], vec![dev_msg(&observed(1, 0, b"r1\0"))]), // orphan
+            (
+                vec![r0.clone(), r1.clone()],
+                vec![
+                    dev_msg(&observed(1, 0, b"r0\0")),
+                    dev_msg(&observed(1, 0, b"r1\0")),
+                ],
+            ), // duplicate minor
+            (
+                vec![r0.clone()],
+                vec![
+                    dev_msg(&observed(1, 0, b"r0\0")),
+                    dev_msg(&observed(2, 0, b"r0\0")),
+                ],
+            ), // duplicate pair
+        ] {
+            assert!(state(&res, &dev).is_err());
+        }
+        assert!(
+            state(
+                &[r0],
+                &[
+                    dev_msg(&observed(1, 0, b"r0\0")),
+                    dev_msg(&observed(2, 1, b"r0\0"))
+                ]
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn rejects_bad_resource_info() {
+        let bad_infos = [
+            rinfo(0, [0; 5]),
+            rinfo(3, [0; 5]),
+            rinfo(2, [0, 0, 2, 0, 0]),
+            rinfo(2, [0; 5])[8..].to_vec(),             // missing role
+            [rinfo(2, [0; 5]), attr(6, &[0])].concat(), // duplicate
+            [rinfo(2, [0; 5]), attr(7, &[0])].concat(), // unknown
+            [
+                attr(1 | 0x4000, &2u32.to_ne_bytes()),
+                rinfo(2, [0; 5])[8..].to_vec(),
+            ]
+            .concat(),
+            [attr(1, &[2, 0]), rinfo(2, [0; 5])[8..].to_vec()].concat(),
+            [
+                rinfo(2, [0; 5])[..40].to_vec(),
+                attr(6, &0u32.to_ne_bytes()),
+            ]
+            .concat(),
+        ];
+        for info in bad_infos {
+            assert!(state(&[res_msg(b"r0\0", &info)], &[]).is_err());
+        }
+        // The names-only path keeps treating resource_info as framing only.
+        assert!(run(&[[res_msg(b"r0\0", &rinfo(7, [9; 5])), done()].concat()]).is_ok());
+        // An interrupted second dump yields nothing.
+        let r = [res_msg(b"r0\0", &rinfo(2, [0; 5])), done()].concat();
+        assert!(run_with(state_row, &[r]).is_ok());
+        assert!(run_with(device_row, &[dev_msg(&observed(1, 0, b"r0\0"))]).is_err());
+    }
+
+    #[test]
+    fn rejects_bad_device_rows() {
+        let good = observed(100, 0, b"r0\0");
+        let one = |m: Vec<u8>| run_with(device_row, &[[m, done()].concat()]);
+        assert!(one(dev_msg(&good)).is_ok());
+        let infos = [
+            dinfo(7, 0, 1, b"\0", 0),
+            dinfo(10, 0, 1, b"\0", 0),
+            dinfo(0, 2, 1, b"\0", 0),
+            dinfo(0, 0, 1, b"", 0),
+            dinfo(0, 0, 1, b"/dev", 0),
+            dinfo(0, 0, 1, b"/d\0v\0", 0),
+            dinfo(0, 0, 1, &[[b'p'; 128].as_slice(), b"\0"].concat(), 0),
+            [dinfo(0, 0, 1, b"\0", 0), attr(6, &[0])].concat(),
+            [dinfo(0, 0, 1, b"\0", 0), attr(5, &[0])].concat(),
+            dinfo(0, 0, 1, b"\0", 0)[..24].to_vec(), // missing path/open
+            [
+                attr(1 | 0x4000, &0u32.to_ne_bytes()),
+                dinfo(0, 0, 1, b"\0", 0)[8..].to_vec(),
+            ]
+            .concat(),
+        ];
+        for info in infos {
+            assert!(
+                one(dev_msg(&Dev {
+                    info,
+                    ..observed(100, 0, b"r0\0")
+                }))
+                .is_err()
+            );
+        }
+        assert!(one(dev_msg(&observed(MAX_MINOR + 1, 0, b"r0\0"))).is_err());
+        assert!(one(dev_msg(&observed(1, MAX_VOLUME + 1, b"r0\0"))).is_err());
+        assert!(one(dev_msg(&observed(1, 0, b"r 0\0"))).is_err());
+        // Wrong command, missing/duplicate/unknown/flagged top-level attributes.
+        let attrs = dev_attrs(&good);
+        let mut wrong_cmd = dev_body(100, &attrs);
+        wrong_cmd[0] = GET_RESOURCES;
+        let ctx = attr(
+            CFG_CONTEXT,
+            &[
+                attr(CTX_VOLUME, &0u32.to_ne_bytes()),
+                attr(RESOURCE_NAME, b"r0\0"),
+            ]
+            .concat(),
+        );
+        let rest = &attrs[ctx.len()..];
+        let shapes = [
+            rest.to_vec(),
+            [ctx.clone(), ctx.clone(), rest.to_vec()].concat(),
+            [ctx.clone(), rest.to_vec(), attr(DEVICE_STATS, &[])].concat(),
+            [ctx.clone(), rest.to_vec(), attr(21 | NESTED, &[])].concat(),
+            [ctx.clone(), rest.to_vec(), attr(DISK_CONF, &[8, 0, 1, 0])].concat(),
+            [
+                ctx.clone(),
+                rest.to_vec(),
+                attr(DISK_CONF, &[]),
+                attr(DISK_CONF, &[]),
+            ]
+            .concat(),
+            [
+                attr(CFG_CONTEXT, &attr(RESOURCE_NAME, b"r0\0")),
+                rest.to_vec(),
+            ]
+            .concat(),
+            [
+                attr(
+                    CFG_CONTEXT,
+                    &[attr(CTX_VOLUME, &[0; 2]), attr(RESOURCE_NAME, b"r0\0")].concat(),
+                ),
+                rest.to_vec(),
+            ]
+            .concat(),
+            [attr(CFG_CONTEXT | NESTED, &ctx[4..]), rest.to_vec()].concat(),
+        ];
+        assert!(one(nlmsg(FAM, NLM_F_MULTI, &wrong_cmd)).is_err());
+        for a in shapes {
+            assert!(one(nlmsg(FAM, NLM_F_MULTI, &dev_body(100, &a))).is_err());
+        }
+        let mut wrong_ret = dev_body(100, &attrs);
+        wrong_ret[8..12].copy_from_slice(&0i32.to_ne_bytes());
+        assert!(one(nlmsg(FAM, NLM_F_MULTI, &wrong_ret)).is_err());
     }
 }

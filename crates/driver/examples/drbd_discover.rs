@@ -1,5 +1,5 @@
-//! Print controller observations. Only `--resources-934` issues a DRBD
-//! command: one read-only resource dump for the isolated lab guest.
+//! Print controller observations. Only `--resources-934` and `--state-934`
+//! issue DRBD commands: read-only dumps for the isolated lab guest.
 
 #[cfg(target_os = "linux")]
 fn main() -> std::io::Result<()> {
@@ -19,6 +19,31 @@ fn main() -> std::io::Result<()> {
             for name in names {
                 out.push_str(&name);
                 out.push('\n');
+            }
+            print!("{out}");
+        } else if arg == "--state-934" {
+            // Both dumps complete and join before anything is printed.
+            // Lab observation only; the backing path is never printed.
+            let state = drbd_csi::genl::dump_drbd_934_state()?;
+            let mut out = String::new();
+            for r in state.resources {
+                out.push_str(&format!(
+                    "resource {} role={:?} suspended={} suspended_no_data={} \
+                     suspended_fencing={} suspended_quorum={} fail_io={}\n",
+                    r.name,
+                    r.role,
+                    r.suspended,
+                    r.suspended_no_data,
+                    r.suspended_fencing,
+                    r.suspended_quorum,
+                    r.fail_io
+                ));
+            }
+            for d in state.devices {
+                out.push_str(&format!(
+                    "device {}/{} minor={} disk={:?} intentional_diskless={} quorum={} open={}\n",
+                    d.resource, d.volume, d.minor, d.disk, d.intentional_diskless, d.quorum, d.open
+                ));
             }
             print!("{out}");
         } else {
@@ -42,7 +67,7 @@ fn main() -> std::io::Result<()> {
 fn usage() -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::InvalidInput,
-        "usage: drbd_discover [--check-934 | --resources-934]",
+        "usage: drbd_discover [--check-934 | --resources-934 | --state-934]",
     )
 }
 

@@ -11,8 +11,9 @@
 mod profile;
 mod resources;
 
+pub use resources::{DeviceState, DiskState, Drbd934State, ResourceState, Role};
 #[cfg(target_os = "linux")]
-pub use resources::dump_drbd_934_resource_names;
+pub use resources::{dump_drbd_934_resource_names, dump_drbd_934_state};
 
 use std::io::{self, ErrorKind};
 
