@@ -15,10 +15,12 @@
 //!
 //! # Adapter contract
 //!
-//! Run [`check`] both before the `InitPlanned -> InitAttempted` CAS and again
-//! immediately after a confirmed CAS, before dispatch, with fresh evidence
-//! each time. Throughout, hold the stable per-replica execution lock, pin the
-//! same live block device, and separately revalidate store authority,
+//! [`super::first_use_handoff`] runs [`check`] both before the
+//! `InitPlanned -> InitAttempted` CAS and again immediately after a confirmed
+//! CAS, before dispatch, tied to the same original request and exact
+//! persisted bound. The caller supplies fresh evidence each time. Hold the
+//! stable per-replica execution lock throughout, pin the same live block
+//! device, and separately revalidate store authority,
 //! creation provenance and drainage of earlier effects. Any failure fails
 //! closed without dispatch.
 
@@ -43,6 +45,9 @@ pub enum Error {
     Incarnation,
     /// The LV size differs from the persisted backing size.
     Size,
+    /// The queued request differs from the original plan
+    /// of [`super::first_use_handoff`].
+    Plan,
 }
 
 /// Thin-LV evidence for one preflight, read under the execution lock.
@@ -325,5 +330,259 @@ mod tests {
         assert_eq!(canonical(LV), Some(EXPECTED.lv_uuid));
         assert_eq!(canonical("Lv0123456789abcdefghijklmnopqrst"), None);
         assert_eq!(canonical("Lv0123-4567-89ab-cdef-ghij-klmn-opqrstu"), None);
+    }
+
+    /// Public `first_use_handoff` path with both preflight stages.
+    mod handoff {
+        use super::*;
+        use crate::metadata::{
+            BlankProof, CasOutcome, Decision, Fresh, Handoff, IdentityRead, Intent as MIntent,
+            Observation as MObs, Plan, PriorWork, Reject, Snapshot, first_use_handoff,
+        };
+
+        fn snap(revision: u64, intent: MIntent) -> Snapshot<u64> {
+            Snapshot {
+                revision,
+                observation: MObs {
+                    expected: EXPECTED,
+                    device_lv_uuid: EXPECTED.lv_uuid,
+                    intent,
+                    prior: PriorWork::None,
+                    identity: IdentityRead::Absent,
+                    blank: BlankProof::Proven(EXPECTED),
+                    attach_failed: false,
+                },
+            }
+        }
+
+        fn ev<'a>(i: &'a lv::Intent<'a>, o: &'a lv::Observation<'a>, dm: &'a [u8]) -> Evidence<'a> {
+            Evidence {
+                intent: i,
+                request: i,
+                obs: o,
+                dm_uuid: dm,
+                size: SECTORS,
+            }
+        }
+
+        type Post<'a> = Option<(Snapshot<u64>, &'a Evidence<'a>, CapacityBound)>;
+
+        /// Returns the outcome, whether a CAS was sent, and dispatch count.
+        fn go(
+            planned: &Snapshot<u64>,
+            pre: &Evidence<'_>,
+            cas: CasOutcome<u64>,
+            post: Post<'_>,
+        ) -> (Handoff<()>, bool, u32) {
+            let i = intent();
+            let b = bound(SIZE);
+            let plan = Plan {
+                snapshot: planned,
+                request: &i,
+                bound: &b,
+                evidence: pre,
+            };
+            let (mut sent, mut writes) = (false, 0);
+            let r = first_use_handoff(
+                &plan,
+                |e: &u64, n| {
+                    assert_eq!((*e, n), (1, MIntent::InitAttempted(EXPECTED)));
+                    sent = true;
+                    cas
+                },
+                |f: Fresh<'_, u64>| {
+                    if let Some((s, e, bb)) = post {
+                        f.submit(&s, e, &bb);
+                    }
+                },
+                |b| {
+                    assert_eq!(b, EXPECTED);
+                    writes += 1;
+                },
+            );
+            (r, sent, writes)
+        }
+
+        fn planned() -> Snapshot<u64> {
+            snap(1, MIntent::InitPlanned(EXPECTED))
+        }
+
+        fn attempted() -> Snapshot<u64> {
+            snap(2, MIntent::InitAttempted(EXPECTED))
+        }
+
+        #[test]
+        fn good_evidence_dispatches_once() {
+            let i = intent();
+            let o = obs(&i);
+            let e = ev(&i, &o, DM);
+            let r = go(
+                &planned(),
+                &e,
+                CasOutcome::Confirmed(2),
+                Some((attempted(), &e, bound(SIZE))),
+            );
+            assert_eq!(r, (Handoff::Dispatched(()), true, 1));
+        }
+
+        #[test]
+        fn bad_pre_cas_evidence_sends_no_cas() {
+            let i = intent();
+            let good_o = obs(&i);
+            // Coherent evidence for another boot / another request.
+            let mut boot = intent();
+            boot.key.boot = drbd_csi_core::BootId(10);
+            let boot_o = obs(&boot);
+            let mut other = intent();
+            other.token = OpToken(8);
+            let mut other_rows = ROWS;
+            other_rows[0].tag.as_mut().unwrap().token = other.token;
+            let other_o = lv::Observation {
+                inventory: Some(&other_rows),
+                ..obs(&other)
+            };
+            assert_eq!(simple(&other, &other_o), Ok(()));
+            let busy = lv::Observation {
+                users: Users {
+                    detached: Some(false),
+                    ..CLEAR
+                },
+                ..obs(&i)
+            };
+            let open = lv::Observation {
+                users: Users {
+                    open: Some(1),
+                    ..CLEAR
+                },
+                ..obs(&i)
+            };
+            let mounted = lv::Observation {
+                users: Users {
+                    unmounted: Some(false),
+                    ..CLEAR
+                },
+                ..obs(&i)
+            };
+            let wrong_dm =
+                b"LVM-aBcDeFgHiJkLmNoPqRsTuVwXyZ012345Lv0123456789abcdefghijklmnopqrsT\n";
+            let cases = [
+                (ev(&boot, &boot_o, DM), Error::Plan),
+                (ev(&other, &other_o, DM), Error::Plan),
+                (
+                    ev(&i, &good_o, wrong_dm),
+                    Error::Mapping(mapping::MappingError::Uuid),
+                ),
+                (ev(&i, &busy, DM), Error::InUse),
+                (ev(&i, &open, DM), Error::InUse),
+                (ev(&i, &mounted, DM), Error::InUse),
+            ];
+            for (e, err) in cases {
+                let r = go(
+                    &planned(),
+                    &e,
+                    CasOutcome::Confirmed(2),
+                    Some((attempted(), &e, bound(SIZE))),
+                );
+                assert_eq!(r, (Handoff::PreflightFailed(err), false, 0), "{e:?}");
+            }
+        }
+
+        #[test]
+        fn stale_or_swapped_post_cas_evidence_stays_spent() {
+            let i = intent();
+            let o = obs(&i);
+            let good = ev(&i, &o, DM);
+            let mut boot = intent();
+            boot.key.boot = drbd_csi_core::BootId(10);
+            let boot_o = obs(&boot);
+            let mut other = intent();
+            other.token = OpToken(8);
+            let mut other_rows = ROWS;
+            other_rows[0].tag.as_mut().unwrap().token = other.token;
+            let other_o = lv::Observation {
+                inventory: Some(&other_rows),
+                ..obs(&other)
+            };
+            assert_eq!(simple(&other, &other_o), Ok(()));
+            let attached = lv::Observation {
+                users: Users {
+                    detached: Some(false),
+                    ..CLEAR
+                },
+                ..obs(&i)
+            };
+            let open = lv::Observation {
+                users: Users {
+                    open: Some(1),
+                    ..CLEAR
+                },
+                ..obs(&i)
+            };
+            let mounted = lv::Observation {
+                users: Users {
+                    unmounted: Some(false),
+                    ..CLEAR
+                },
+                ..obs(&i)
+            };
+            let wrong_dm =
+                b"LVM-aBcDeFgHiJkLmNoPqRsTuVwXyZ012345Lv0123456789abcdefghijklmnopqrsT\n";
+            let (e_boot, e_other, e_att, e_open, e_mnt, e_map) = (
+                ev(&boot, &boot_o, DM),
+                ev(&other, &other_o, DM),
+                ev(&i, &attached, DM),
+                ev(&i, &open, DM),
+                ev(&i, &mounted, DM),
+                ev(&i, &o, wrong_dm),
+            );
+            // Same backing bytes, different peer slots.
+            let swapped = capacity_bound(Profile::Drbd934FlexInternalV09, SIZE, 2).unwrap();
+            assert_eq!(swapped.backing_bytes(), bound(SIZE).backing_bytes());
+            let cases: [Post<'_>; 10] = [
+                None,
+                Some((attempted(), &e_boot, bound(SIZE))),
+                Some((attempted(), &e_other, bound(SIZE))),
+                Some((attempted(), &good, swapped)),
+                Some((attempted(), &e_map, bound(SIZE))),
+                Some((attempted(), &e_att, bound(SIZE))),
+                Some((attempted(), &e_open, bound(SIZE))),
+                Some((attempted(), &e_mnt, bound(SIZE))),
+                Some((
+                    snap(3, MIntent::InitAttempted(EXPECTED)),
+                    &good,
+                    bound(SIZE),
+                )),
+                Some((planned(), &good, bound(SIZE))),
+            ];
+            for post in cases {
+                let r = go(&planned(), &good, CasOutcome::Confirmed(2), post);
+                assert_eq!(r, (Handoff::RevalidationFailed, true, 0), "{post:?}");
+            }
+        }
+
+        #[test]
+        fn ambiguous_bad_revision_and_replay_never_dispatch() {
+            let i = intent();
+            let o = obs(&i);
+            let good = ev(&i, &o, DM);
+            let post = || Some((attempted(), &good, bound(SIZE)));
+            assert_eq!(
+                go(&planned(), &good, CasOutcome::Ambiguous, post()),
+                (Handoff::CasAmbiguous, true, 0)
+            );
+            assert_eq!(
+                go(&planned(), &good, CasOutcome::Confirmed(1), post()),
+                (Handoff::BadRevision, true, 0)
+            );
+            // Replaying with the spent record never reaches the CAS.
+            assert_eq!(
+                go(&attempted(), &good, CasOutcome::Confirmed(3), post()),
+                (
+                    Handoff::NotProposed(Decision::Reject(Reject::AttemptSpent)),
+                    false,
+                    0
+                )
+            );
+        }
     }
 }
