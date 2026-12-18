@@ -1,7 +1,9 @@
 //! Compare a read-back v09 flexible internal superblock with a
 //! [`CapacityBound`].
 //!
-//! Scope: a pure, portable comparison of the geometry fields only. The caller
+//! [`compare`] checks only the geometry fields. [`check_attached_structure`]
+//! also checks the assigned node, activity log clean bit and bitmap indices
+//! for a previously attached device. The caller
 //! performs the read and passes the expected bound, the backing size it
 //! observed separately, the absolute byte offset of the read and a borrowed
 //! 4 KiB block. Fields are big endian at the offsets of the packed
@@ -10,8 +12,8 @@
 //! Limits: agreement means only that the checked fields match the bound.
 //! It does not establish that the metadata is valid, blank, owned by this
 //! volume, synchronized or recoverable, and the effective size is not a
-//! negotiated capacity. UUIDs, flags, generation, node id, checksums and all
-//! unchecked fields are ignored. The block is neither copied nor retained,
+//! negotiated capacity. Neither check validates UUIDs, generation,
+//! checksums or the contents of the activity log or bitmaps. The block is neither copied nor retained,
 //! and errors carry no on-disk content.
 //!
 //! [drbd_meta_data.h]: https://github.com/LINBIT/drbd-headers/blob/8ab631bfa8eb606e53c86f50b9f2d6f51d0f9ca5/drbd_meta_data.h#L28-L64
@@ -166,6 +168,101 @@ pub fn compare(
     Ok(GeometryAgreement {
         effective_sectors: effective,
     })
+}
+
+// Previously attached structural subset. Offsets from drbd-headers
+// 778d527bdb01eb2d4fe86aea143b73c3294f119b drbd_meta_data.h.
+const OFF_FLAGS: usize = 56;
+const OFF_NODE_ID: usize = 92;
+const OFF_PEERS: usize = 112;
+const PEER_RECORD_BYTES: usize = 32;
+const PEER_OFF_BITMAP_INDEX: usize = 20;
+const PEER_RECORDS: usize = 32;
+/// `MDF_AL_CLEAN` from `uapi/linux/drbd.h` (bit 7). Addresses only the
+/// activity log; it says nothing about bitmap, data or peer state.
+const MDF_AL_CLEAN: u32 = 1 << 7;
+
+/// Why a block is outside the previously attached structural subset.
+/// Carries no on-disk content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StructureError {
+    /// [`compare`] rejected the geometry.
+    Geometry(ReadbackError),
+    /// Signed `node_id` is not the expected assigned node (includes -1).
+    NodeId,
+    /// `MDF_AL_CLEAN` is not set.
+    AlNotClean,
+    /// The local node's peer record has a bitmap index other than -1.
+    LocalBitmapIndex,
+    /// A bitmap index is neither -1 nor in `0..peer_slots`.
+    BitmapIndexRange,
+    /// Two peer records share a nonnegative bitmap index.
+    BitmapIndexDuplicate,
+}
+
+/// Geometry agreed and the block lies in the previously attached structural
+/// subset. This is a shape check only: it is not identity, blankness,
+/// membership, kernel validity, recovery permission or promotion authority.
+/// Never derive `IdentityRead::Present` from this result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttachedStructure {
+    geometry: GeometryAgreement,
+}
+
+impl AttachedStructure {
+    /// The geometry agreement from [`compare`].
+    pub fn geometry(&self) -> GeometryAgreement {
+        self.geometry
+    }
+}
+
+/// Check that `block` has the structure of previously attached v09
+/// flexible-internal metadata for `local`.
+///
+/// Calls [`compare`] on the same arguments first, then requires the full
+/// signed big-endian `node_id` to equal `local` (an unassigned -1 is refused,
+/// so a fresh initial attach is outside this subset), `MDF_AL_CLEAN` set, and
+/// all 32 peer `bitmap_index` fields to be -1 or in `0..peer_slots`, with -1
+/// for the local record and no repeated nonnegative index. Other peer record
+/// fields, including any UUID in an unused slot, are not examined. Pure: no
+/// I/O, copies or allocation.
+pub fn check_attached_structure(
+    expected: &CapacityBound,
+    local: drbd_csi_core::NodeId,
+    actual_backing_bytes: u64,
+    read_offset: u64,
+    block: &[u8],
+) -> Result<AttachedStructure, StructureError> {
+    use StructureError as S;
+    let geometry =
+        compare(expected, actual_backing_bytes, read_offset, block).map_err(S::Geometry)?;
+    if be_i32(block, OFF_NODE_ID).map_err(S::Geometry)? != i32::from(local.get()) {
+        return Err(S::NodeId);
+    }
+    if be_u32(block, OFF_FLAGS).map_err(S::Geometry)? & MDF_AL_CLEAN == 0 {
+        return Err(S::AlNotClean);
+    }
+    let slots = i32::from(expected.peer_slots());
+    let mut seen: u64 = 0;
+    for i in 0..PEER_RECORDS {
+        let off = OFF_PEERS + PEER_RECORD_BYTES * i + PEER_OFF_BITMAP_INDEX;
+        let idx = be_i32(block, off).map_err(S::Geometry)?;
+        if idx == -1 {
+            continue;
+        }
+        if !(0..slots).contains(&idx) || idx >= u64::BITS as i32 {
+            return Err(S::BitmapIndexRange);
+        }
+        if i == usize::from(local.get()) {
+            return Err(S::LocalBitmapIndex);
+        }
+        let bit = 1u64 << idx;
+        if seen & bit != 0 {
+            return Err(S::BitmapIndexDuplicate);
+        }
+        seen |= bit;
+    }
+    Ok(AttachedStructure { geometry })
 }
 
 #[cfg(test)]
@@ -342,5 +439,144 @@ mod tests {
         // Same size, different planned slots: metadata size differs first.
         let p3 = capacity_bound(PR, B, 3).unwrap();
         assert_eq!(compare(&p3, B, B - 4096, &v), Err(E::MetadataSize));
+    }
+
+    use StructureError as S;
+    use drbd_csi_core::NodeId;
+
+    fn node(n: u8) -> NodeId {
+        NodeId::new(n).unwrap()
+    }
+
+    fn bmi(v: &mut [u8], rec: usize, x: i32) {
+        put32(v, 112 + 32 * rec + 20, x.to_be_bytes());
+    }
+
+    /// Small vector with node id, AL clean (0x80) and every index -1.
+    fn attached(local: i32) -> Vec<u8> {
+        let (_, mut v) = small();
+        put32(&mut v, 56, [0, 0, 0, 0x80]);
+        put32(&mut v, 92, local.to_be_bytes());
+        for r in 0..32 {
+            bmi(&mut v, r, -1);
+        }
+        v
+    }
+
+    fn st(local: u8, v: &[u8]) -> Result<AttachedStructure, StructureError> {
+        check_attached_structure(
+            &capacity_bound(PR, B, 2).unwrap(),
+            node(local),
+            B,
+            B - 4096,
+            v,
+        )
+    }
+
+    #[test]
+    fn local_and_peer_nodes_0_and_31() {
+        let mut v = attached(0);
+        bmi(&mut v, 31, 0);
+        assert_eq!(st(0, &v).unwrap().geometry().effective_sectors(), 262_056);
+        let mut v = attached(31);
+        bmi(&mut v, 0, 1);
+        assert!(st(31, &v).is_ok());
+        assert_eq!(st(30, &v), Err(S::NodeId));
+    }
+
+    #[test]
+    fn node_id_full_signed_width() {
+        for x in [256, 0x0100_0000, -1, i32::MIN, i32::MAX, 32] {
+            assert_eq!(st(0, &attached(x)), Err(S::NodeId), "{x}");
+        }
+        assert_eq!(st(31, &attached(31 + 256)), Err(S::NodeId));
+        let mut v = attached(1);
+        v[92..96].reverse();
+        assert_eq!(st(1, &v), Err(S::NodeId));
+    }
+
+    #[test]
+    fn al_clean_required_and_endian() {
+        let mut v = attached(0);
+        put32(&mut v, 56, [0xff, 0xff, 0xff, 0x7f]);
+        assert_eq!(st(0, &v), Err(S::AlNotClean));
+        let mut v = attached(0);
+        v[56..60].reverse();
+        assert_eq!(st(0, &v), Err(S::AlNotClean));
+    }
+
+    #[test]
+    fn own_index_rejected() {
+        for (local, idx) in [(0u8, 0), (31, 1), (5, 0)] {
+            let mut v = attached(i32::from(local));
+            bmi(&mut v, usize::from(local), idx);
+            assert_eq!(st(local, &v), Err(S::LocalBitmapIndex), "{local}");
+        }
+    }
+
+    #[test]
+    fn sparse_assignments_and_unused_uuid() {
+        let mut v = attached(7);
+        bmi(&mut v, 3, 1);
+        bmi(&mut v, 30, 0);
+        // UUID in an unused slot is not examined.
+        v[112 + 32 * 12..112 + 32 * 12 + 8].copy_from_slice(&[0xab; 8]);
+        assert!(st(7, &v).is_ok());
+        // Zero effective size does not change the outcome.
+        v[0..8].copy_from_slice(&[0; 8]);
+        assert_eq!(st(7, &v).unwrap().geometry().effective_sectors(), 0);
+    }
+
+    #[test]
+    fn duplicate_and_out_of_range_rejected() {
+        let mut v = attached(0);
+        bmi(&mut v, 1, 1);
+        bmi(&mut v, 31, 1);
+        assert_eq!(st(0, &v), Err(S::BitmapIndexDuplicate));
+        for x in [2, 31, 63, 64, 256, -2, i32::MIN, i32::MAX] {
+            let mut v = attached(0);
+            bmi(&mut v, 4, x);
+            assert_eq!(st(0, &v), Err(S::BitmapIndexRange), "{x}");
+        }
+        let mut v = attached(0);
+        bmi(&mut v, 4, 1);
+        v[112 + 32 * 4 + 20..112 + 32 * 4 + 24].reverse();
+        assert_eq!(st(0, &v), Err(S::BitmapIndexRange));
+    }
+
+    #[test]
+    fn full_slots_unique_assignment() {
+        let c = capacity_bound(PR, B_MAX, 31).unwrap();
+        let ceiling = 1_124_834_754_916_352 / 512;
+        let mut v = block(ceiling, 2_080_374_856, -2_080_374_848, 31);
+        put32(&mut v, 56, [0, 0, 0, 0x80]);
+        put32(&mut v, 92, 31i32.to_be_bytes());
+        bmi(&mut v, 31, -1);
+        for r in 0..31 {
+            bmi(&mut v, r, 30 - r as i32);
+        }
+        let run = |v: &[u8]| check_attached_structure(&c, node(31), B_MAX, B_MAX - 4096, v);
+        assert!(run(&v).is_ok());
+        bmi(&mut v, 0, 31);
+        assert_eq!(run(&v), Err(S::BitmapIndexRange));
+    }
+
+    #[test]
+    fn geometry_errors_pass_through() {
+        let v = attached(0);
+        let c = capacity_bound(PR, B, 2).unwrap();
+        assert_eq!(
+            check_attached_structure(&c, node(0), B, B, &v),
+            Err(S::Geometry(E::OffsetMismatch))
+        );
+        assert_eq!(
+            check_attached_structure(&c, node(0), B, B - 4096, &v[..4095]),
+            Err(S::Geometry(E::LengthMismatch))
+        );
+        let mut w = v.clone();
+        put32(&mut w, 60, [0; 4]);
+        assert_eq!(st(0, &w), Err(S::Geometry(E::Magic)));
+        // Structural fields do not affect compare.
+        assert_eq!(compare(&c, B, B - 4096, &v), check(&small().1));
     }
 }
