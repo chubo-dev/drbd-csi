@@ -132,3 +132,24 @@ family or unsupported interface before attempting control. A query failure
 returns a nonzero exit status. Discard all results on failure. Never assume
 family IDs survive a module reload. See the [Linux controller
 specification](https://docs.kernel.org/networking/netlink_spec/nlctrl.html).
+
+### Compare the advertised operations
+
+Run `./target/release/examples/drbd_discover --check-934` to require the
+controller profile seen on Alpine 3.24.1, Linux 6.18.68-0-virt with DRBD
+9.3.4 and the usermode helper disabled. The check requires `drbd` version
+2, an 8-byte header, family max attribute 0, the exact 38 operations and
+their flags, and an absent `drbd2`. Query errors and differences exit
+nonzero. The dynamic family ID and operation order can vary.
+
+[DRBD 9.3.4](https://github.com/LINBIT/drbd/tree/e59b287b199f7224468af85b68a10e83c68213f5/drbd)
+pins [the command numbers](https://github.com/LINBIT/drbd-headers/blob/778d527bdb01eb2d4fe86aea143b73c3294f119b/uapi/linux/drbd_genl.h#L405-L446)
+and [the operation table](https://github.com/LINBIT/drbd-headers/blob/778d527bdb01eb2d4fe86aea143b73c3294f119b/linux/drbd_nl_gen.c#L377-L630).
+Commands 30–33, 38 and 50 advertise dump support (4). The remaining
+commands advertise admin permission, a do handler and a policy (11).
+The family uses per-operation policies. Its zero maximum does not imply
+empty payloads.
+
+A match only describes this controller observation. Different builds can
+advertise the same operations. The check neither verifies payloads nor
+sends DRBD commands. Never use a previous match to authorize a request.
