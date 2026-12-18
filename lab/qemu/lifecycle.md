@@ -36,7 +36,7 @@ fails or times out, discard the guest without retrying.
 
 The read-only observer simulates intent and reservation. Create and
 recovery use fixed replica IDs, with boot epochs 1 and 2 distinguished
-by the full Linux boot IDs. Recovery simulates a reservation for token 7.
+by the full Linux boot IDs. Recovery admits the full charge again for token 7.
 All modes assume exclusive ownership and settled effects. The mounted refusal comes
 from LVM's open flag.
 
@@ -69,17 +69,44 @@ records before admission. Rust creates the intent exclusively with mode
 0600, then syncs the file and its directory. It holds one canonical line
 naming the host, VG UUID, pool UUID, original boot ID and the fixed
 operation, name, size, token, incarnation, volume, node and generation.
+Version 2 of the line also records the exact outstanding create charge
+(`data=` and `meta=`), the extent and chunk sizes it was computed from and
+the `data_reserve=` and `meta_reserve=` admission constants. Create and
+recovery derive these from one shared sizing function, so a version 1
+file or any changed constant fails the byte match.
 An existing intent or binding refuses creation. A failed write or sync
 is final. Discard the guest and never retry.
 
 After the reboot, `recover-binding VG_UUID POOL_UUID HOSTNAME` repeats
 the guest identity checks and requires a changed boot ID. It requires a
 private, single-link intent of at most 512 bytes that byte-matches the
-canonical line for these arguments and the saved original boot. It reads
-a fresh inventory, requires an unbound `Record`, and repeats that decision
-with real user evidence. It also requires `Present` and `lv::mapping::check`
-for the candidate binding. Only then does it exclusively write and sync
-`/root/lifecycle/binding`. It refuses missing, malformed, stale or
+canonical line for these arguments and the saved original boot. It also
+requires that neither `/root/lifecycle/binding` nor
+`/root/lifecycle/delete-attempt` exist. It then reconstructs the one
+outstanding create charge: a fresh `CreateReservations` owner and pool
+monitor under the same lab policy must poll successfully and admit the
+unbound boot-epoch-2 plan with the full 128 MiB data and 1 MiB metadata
+charge. This is deliberately conservative. Whatever part of the LV is
+already allocated is counted twice: once in the sample and once in the
+charge. Recovery therefore refuses on a pool with enough space for the
+existing LV but not for a second full charge, and succeeds once capacity
+is restored. It never runs `lvcreate` and never releases the charge.
+
+With real user evidence and a fresh inventory, `check_record` must
+return the unbound `Record` UUID. It repeats the plan, clear-user,
+decision and capacity checks of `check_create`, but uses the admission
+it holds rather than any claimed reservation. Recovery then requires
+`Present` and `lv::mapping::check` for the candidate binding. It polls
+again if due, and repeats `check_record` with the same evidence. Only
+then does it exclusively write and sync `/root/lifecycle/binding` while
+the owner still holds the charge. A stale or failed sample, either
+dimension underfunded, a wrong size, boot or charge, a swapped candidate,
+a missing, duplicate or foreign mapping, users present, or a prior delete
+attempt each refuse without binding or touching the LV. The charge lives
+in memory only and dies with the process. Production persistence of
+charges, admission during resync and real ENOSPC handling remain open.
+
+Recovery refuses missing, malformed, stale or
 already recorded state and never reads `lifecycle/oracle`. The script
 compares the recovered UUID with the oracle. It also checks that a repeated
 create, same-boot recovery, wrong host or pool, tampered or missing intent
@@ -301,7 +328,7 @@ each prevented creation. The new mode also refused the untagged replacement
 with its UUID unchanged. These observations cover admission and recovery
 after adding space. Metadata exhaustion and resync remain untested.
 These observations used a 1 MiB metadata reserve and predate
-`create-pressure`, which has not yet been run.
+`create-pressure`, which was tested separately.
 
 The bound observer passed the same two-boot sequence. A separate open
 file descriptor caused the LVM inventory to refuse deletion. In private
