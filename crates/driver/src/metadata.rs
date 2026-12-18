@@ -228,22 +228,91 @@ pub enum Handoff<T> {
     /// The confirmed CAS returned an unusable revision; fail closed.
     BadRevision,
     /// Fresh revalidation failed or disagreed; fail closed, no dispatch.
+    /// The attempt stays spent.
     RevalidationFailed,
+    /// The pre-CAS [`preflight::check`] failed; no CAS was sent.
+    PreflightFailed(preflight::Error),
+}
+
+/// Everything fixed when first use is planned. Both preflight stages are
+/// tied to this exact queued `request` and persisted `bound`.
+#[derive(Clone, Copy, Debug)]
+pub struct Plan<'p, R> {
+    /// Authoritative snapshot deciding [`Decision::ProposeAttempt`].
+    pub snapshot: &'p Snapshot<R>,
+    /// The original queued LV request (compared in full, incl. generation,
+    /// boot and operation).
+    pub request: &'p crate::lv::Intent<'p>,
+    /// The capacity bound, including peer slots, read with `snapshot`
+    /// at the same authoritative revision.
+    pub bound: &'p sizing::CapacityBound,
+    /// Thin-LV evidence read under the lock just before the CAS.
+    pub evidence: &'p preflight::Evidence<'p>,
+}
+
+/// Handle for submitting fresh post-CAS evidence. It can only be created by
+/// [`first_use_handoff`], is consumed by [`Fresh::submit`] and grants nothing
+/// outside that call. Dropping it without submitting fails closed.
+pub struct Fresh<'h, R> {
+    ok: &'h mut bool,
+    rev: &'h R,
+    binding: DeviceBinding,
+    request: &'h crate::lv::Intent<'h>,
+    bound: &'h sizing::CapacityBound,
+}
+
+impl<R: Eq> Fresh<'_, R> {
+    /// Submit the store record and thin-LV evidence re-read immediately after
+    /// the confirmed CAS, plus the capacity bound persisted in that record.
+    pub fn submit(
+        self,
+        snapshot: &Snapshot<R>,
+        evidence: &preflight::Evidence<'_>,
+        bound: &sizing::CapacityBound,
+    ) {
+        *self.ok = snapshot.revision == *self.rev
+            && attempted_guards_hold(&snapshot.observation, self.binding)
+            && bound == self.bound
+            && stage(evidence, self.request, self.bound, self.binding).is_ok();
+    }
+}
+
+/// One preflight stage tied to the original plan.
+fn stage(
+    ev: &preflight::Evidence<'_>,
+    request: &crate::lv::Intent<'_>,
+    bound: &sizing::CapacityBound,
+    b: DeviceBinding,
+) -> Result<(), preflight::Error> {
+    if ev.request != request {
+        return Err(preflight::Error::Plan);
+    }
+    preflight::check(ev, &b, bound)
 }
 
 /// The one-shot first-use handoff. Call within one stable per-replica lock.
 ///
-/// 1. `planned` must decide [`Decision::ProposeAttempt`].
+/// 1. `plan.snapshot` must decide [`Decision::ProposeAttempt`] and
+///    `plan.evidence` must pass [`preflight::check`] for the planned
+///    request, binding and bound. Otherwise no CAS is sent.
 /// 2. `cas(expected, new_intent)` conditionally writes `InitAttempted` at the
 ///    planned revision. Only `Confirmed(rev)` with `rev != expected` proceeds.
-/// 3. `revalidate()` immediately reads the record again. It must be at exactly
+/// 3. `revalidate(fresh)` must immediately re-read the record and thin-LV
+///    evidence and call [`Fresh::submit`]. The record must be at exactly
 ///    `rev`, name `InitAttempted` for the pinned binding and still satisfy
-///    every first-use guard with no prior work.
+///    every first-use guard. The evidence must pass [`preflight::check`] for
+///    the same original request and exact persisted bound. Any failure leaves
+///    the attempt spent without dispatch.
 /// 4. `dispatch(binding)` runs once. Nothing here is reusable: every callback
 ///    is `FnOnce` and no permit escapes. A later snapshot carrying
 ///    `InitAttempted` never dispatches again.
+///
+/// The caller still holds the execution lock, pins the same device, supplies
+/// genuinely fresh evidence and rechecks provenance and store authority.
+/// Keep those protections through dispatch. Submit only as the final step
+/// of successful revalidation. On any failure return without submitting.
 pub fn first_use_handoff<R, C, V, D, T>(
-    planned: &Snapshot<R>,
+    plan: &Plan<'_, R>,
     cas: C,
     revalidate: V,
     dispatch: D,
@@ -251,7 +320,41 @@ pub fn first_use_handoff<R, C, V, D, T>(
 where
     R: Eq,
     C: FnOnce(&R, Intent) -> CasOutcome<R>,
-    V: FnOnce() -> Option<Snapshot<R>>,
+    V: FnOnce(Fresh<'_, R>),
+    D: FnOnce(DeviceBinding) -> T,
+{
+    handoff(
+        plan.snapshot,
+        |b| stage(plan.evidence, plan.request, plan.bound, b),
+        cas,
+        |rev: &R, binding| {
+            let mut ok = false;
+            revalidate(Fresh {
+                ok: &mut ok,
+                rev,
+                binding,
+                request: plan.request,
+                bound: plan.bound,
+            });
+            ok
+        },
+        dispatch,
+    )
+}
+
+/// Shared core: decision, pre-CAS check, CAS, post-CAS check, dispatch.
+fn handoff<R, P, C, V, D, T>(
+    planned: &Snapshot<R>,
+    pre: P,
+    cas: C,
+    revalidate: V,
+    dispatch: D,
+) -> Handoff<T>
+where
+    R: Eq,
+    P: FnOnce(DeviceBinding) -> Result<(), preflight::Error>,
+    C: FnOnce(&R, Intent) -> CasOutcome<R>,
+    V: FnOnce(&R, DeviceBinding) -> bool,
     D: FnOnce(DeviceBinding) -> T,
 {
     let b = match decide(&planned.observation) {
@@ -260,6 +363,9 @@ where
     };
     if planned.observation.intent != Intent::InitPlanned(b) {
         return Handoff::NotProposed(Decision::Reject(Reject::Conflict));
+    }
+    if let Err(e) = pre(b) {
+        return Handoff::PreflightFailed(e);
     }
     let new_rev = match cas(&planned.revision, Intent::InitAttempted(b)) {
         CasOutcome::Confirmed(r) => r,
@@ -270,10 +376,7 @@ where
     if new_rev == planned.revision {
         return Handoff::BadRevision;
     }
-    let Some(fresh) = revalidate() else {
-        return Handoff::RevalidationFailed;
-    };
-    if fresh.revision != new_rev || !attempted_guards_hold(&fresh.observation, b) {
+    if !revalidate(&new_rev, b) {
         return Handoff::RevalidationFailed;
     }
     Handoff::Dispatched(dispatch(b))
@@ -293,6 +396,31 @@ fn attempted_guards_hold(o: &Observation, b: DeviceBinding) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Core handoff with the preflight stages stubbed out, so the CAS and
+    /// store-revalidation guards can be exercised without LV fixtures.
+    fn legacy_handoff<C, V, D, T>(
+        planned: &Snapshot<u64>,
+        cas: C,
+        revalidate: V,
+        dispatch: D,
+    ) -> Handoff<T>
+    where
+        C: FnOnce(&u64, Intent) -> CasOutcome<u64>,
+        V: FnOnce() -> Option<Snapshot<u64>>,
+        D: FnOnce(DeviceBinding) -> T,
+    {
+        handoff(
+            planned,
+            |_| Ok(()),
+            cas,
+            |rev: &u64, b| {
+                revalidate()
+                    .is_some_and(|s| s.revision == *rev && attempted_guards_hold(&s.observation, b))
+            },
+            dispatch,
+        )
+    }
 
     const B: DeviceBinding = DeviceBinding {
         lv_uuid: [1; 32],
@@ -379,7 +507,7 @@ mod tests {
         let plan = store.snap();
         let mut writes = 0;
         let cas = |e: &u64, i| store.cas(e, i);
-        let r = first_use_handoff(
+        let r = legacy_handoff(
             &plan,
             cas,
             || Some(attempted(2)),
@@ -399,14 +527,14 @@ mod tests {
         let plan_a = store.snap();
         let plan_b = store.snap();
         let mut writes = 0;
-        let r = first_use_handoff(
+        let r = legacy_handoff(
             &plan_a,
             |e: &u64, i| store.cas(e, i),
             || Some(attempted(2)),
             |_| writes += 1,
         );
         assert_eq!(r, Handoff::Dispatched(()));
-        let r = first_use_handoff(
+        let r = legacy_handoff(
             &plan_b,
             |e: &u64, i| store.cas(e, i),
             || Some(attempted(2)),
@@ -429,7 +557,7 @@ mod tests {
             CasOutcome::Failed,
         ] {
             let mut revalidated = false;
-            let r = first_use_handoff(
+            let r = legacy_handoff(
                 &planned(1),
                 |_: &u64, _| out,
                 || {
@@ -445,7 +573,7 @@ mod tests {
 
     #[test]
     fn reused_revision_fails_closed() {
-        let r = first_use_handoff(
+        let r = legacy_handoff(
             &planned(1),
             |_: &u64, _| CasOutcome::Confirmed(1),
             || Some(attempted(1)),
@@ -513,7 +641,7 @@ mod tests {
             }),
         ];
         for fresh_snap in cases {
-            let r = first_use_handoff(
+            let r = legacy_handoff(
                 &planned(1),
                 |_: &u64, _| CasOutcome::Confirmed(2),
                 || fresh_snap,
@@ -549,7 +677,7 @@ mod tests {
             },
         ];
         for observation in cases {
-            let r: Handoff<()> = first_use_handoff(
+            let r: Handoff<()> = legacy_handoff(
                 &Snapshot {
                     revision: 1u64,
                     observation,
@@ -571,7 +699,7 @@ mod tests {
             decide(&s.observation),
             Decision::Reject(Reject::AttemptSpent)
         );
-        let r: Handoff<()> = first_use_handoff(
+        let r: Handoff<()> = legacy_handoff(
             &s,
             |_: &u64, _| panic!("cas"),
             || panic!("reval"),
