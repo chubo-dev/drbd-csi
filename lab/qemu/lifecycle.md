@@ -21,8 +21,11 @@ matching boot ID and no saved oracle. It polls once with `PoolMonitor`,
 requires only the pool in the visible inventory, then calls
 `CreateReservations::admit` and `check_create` for the same unbound
 intent. It charges the entire 128 MiB plus 1 MiB of metadata and reserves
-64 MiB of data and 1 MiB of metadata. These are test budgets based on
-LVM estimates. The reservation lasts only for this process.
+64 MiB of data and 3 MiB of metadata. These are test budgets based on
+LVM estimates. The reservation lasts only for this process. The 3 MiB
+metadata reserve is chosen so that a 4 MiB metadata LV with any observed
+metadata use cannot admit (used + 1 MiB + 3 MiB > 4 MiB). The normal
+fixture therefore provisions 8 MiB of metadata explicitly.
 
 The example invokes `/sbin/lvcreate` once with fixed arguments including
 `--devices /dev/vdb` and the token 7 tag, null stdio and a cleared
@@ -145,6 +148,44 @@ marker, `Deleted` from a retry with the marker restored and unchanged, and
 that a later untagged same-name replacement is refused with its UUID
 unchanged.
 
+## Admission pressure
+
+`lifecycle.sh create-pressure HOSTNAME` replaces `create` on the first
+boot and shares all of its checks and the later create and recovery
+sequence. It requires an initial pool-only `csilab` with 160 MiB of data,
+4 MiB of metadata, 4 MiB extents and 64 KiB chunks. After the identity,
+geometry and wrong-host checks it runs the real `apply-create`, which
+must exit nonzero with exactly
+`guest_inventory: apply-create refused: admit: Capacity(InsufficientData)`
+on stderr and nothing on stdout. The script then requires no intent,
+binding or oracle (dangling symlinks included), no `trial`, and the same
+VG and pool UUIDs and exact sizes from a successful `lvs`. Only then does
+it run `lvextend --devices /dev/vdb -L 768M csilab/pool`, recheck identity
+and sizes, require the exact `Capacity(InsufficientMeta)` refusal with
+the same unchanged state, and run
+`lvextend --devices /dev/vdb --poolmetadatasize 8M csilab/pool`. After a
+final identity and size check (768 MiB data, 8 MiB metadata) it continues
+with the normal successful create, reboot, recovery and deletion.
+
+Both refusals happen in `CreateReservations::admit`, before the intent is
+written and before any LVM effect, so re-running `apply-create` after an
+extension is safe. Any other error, output, record, LV, size or identity
+change aborts the script. All LVM effects are serialized by the script
+under the private single-guest assumptions above.
+
+This exercises exhaustion of the driver's admission budget only. The pool
+is never actually full: there are no raw device writes and no kernel
+ENOSPC. Real out-of-data or out-of-metadata behavior (thin pool switching
+to `out_of_data_space` or read-only, queued or errored I/O, `needs_check`
+metadata), sustained admission during DRBD resync, and Chubo integration
+remain untested here.
+
+The focused Rust test
+`pressure_sequence_refuses_data_then_meta_then_admits` in
+`crates/driver/examples/guest_inventory/create.rs` applies the real policy
+and `PoolModel::admit` to each of the three geometries with nonzero
+metadata use.
+
 ## Reproduce
 
 1. Build the example from the repository root with the pinned Rust
@@ -207,8 +248,17 @@ unchanged.
    existing=$(vgs --noheadings -o vg_name)
    test -z "$holders$mounts$signatures$existing"
    vgcreate csilab /dev/vdb
-   lvcreate --type thin-pool -L 768M --chunksize 64K -n pool csilab
+   lvcreate --type thin-pool -L 768M --poolmetadatasize 8M --chunksize 64K -n pool csilab
    ash /root/lifecycle.sh create "$serial"
+   reboot
+   ```
+
+   For the admission pressure variant use a separate blank guest and
+   replace the last three lines with the following.
+
+   ```sh
+   lvcreate --type thin-pool -L 160M --poolmetadatasize 4M --chunksize 64K -n pool csilab
+   ash /root/lifecycle.sh create-pressure "$serial"
    reboot
    ```
 
@@ -250,6 +300,8 @@ allowed the create. A stale saved boot ID and a dangling oracle symlink
 each prevented creation. The new mode also refused the untagged replacement
 with its UUID unchanged. These observations cover admission and recovery
 after adding space. Metadata exhaustion and resync remain untested.
+These observations used a 1 MiB metadata reserve and predate
+`create-pressure`, which has not yet been run.
 
 The bound observer passed the same two-boot sequence. A separate open
 file descriptor caused the LVM inventory to refuse deletion. In private
