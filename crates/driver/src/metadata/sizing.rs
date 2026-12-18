@@ -138,6 +138,64 @@ pub fn capacity_bound(
     })
 }
 
+/// Smallest supported backing size whose bound covers `requested_data_bytes`.
+///
+/// Treat any positive request as a lower bound. The result is the first
+/// supported 4 KiB aligned backing size whose [local data upper bound](capacity_bound)
+/// meets the request, even when two adjacent sizes give the same capacity.
+///
+/// Start with the smallest possible metadata reservation. If the bound
+/// falls short, add the current metadata size to the aligned request.
+/// Metadata never decreases, so each new candidate is a lower bound on
+/// every solution. The first candidate that fits is therefore minimal.
+///
+/// Each step of `d` backing blocks adds at most `d` bitmap words per slot.
+/// The next step is at most `ceil(31 * d / 512)` blocks, at most half
+/// (rounded up). With at most 2^38 backing blocks this reaches a one-block
+/// step within 38 halvings. Two consecutive one-block steps cannot both
+/// grow the bitmap since words cover 64 blocks. Thus 64 iterations suffice.
+///
+/// After rounding to allocator extents, recompute [`capacity_bound`] on
+/// the actual LV size with the same profile and peer slots. Peers and the
+/// kernel may further limit negotiated capacity.
+///
+/// Zero and unattainable requests yield [`SizingError::UnsupportedBackingSize`].
+/// Slot counts outside `1..=31` yield [`SizingError::UnsupportedPeerSlots`].
+pub fn min_backing_for_data(
+    profile: Profile,
+    requested_data_bytes: u64,
+    peer_slots: u8,
+) -> Result<CapacityBound, SizingError> {
+    if !(1..=MAX_PEER_SLOTS).contains(&peer_slots) {
+        return Err(SizingError::UnsupportedPeerSlots);
+    }
+    let unsupported = SizingError::UnsupportedBackingSize;
+    if requested_data_bytes == 0 || requested_data_bytes > MAX_BACKING_BYTES {
+        return Err(unsupported);
+    }
+    let target = requested_data_bytes
+        .checked_next_multiple_of(BLOCK)
+        .ok_or(unsupported)?;
+    // Smallest possible metadata: one bitmap block, AL and superblock.
+    let mut b = target
+        .checked_add(BLOCK + AL_BYTES + SUPERBLOCK_BYTES)
+        .ok_or(unsupported)?
+        .max(MIN_BACKING_BYTES);
+    for _ in 0..64 {
+        if b > MAX_BACKING_BYTES {
+            return Err(unsupported);
+        }
+        let r = capacity_bound(profile, b, peer_slots)?;
+        if r.data_upper_bound_bytes() >= requested_data_bytes {
+            return Ok(r);
+        }
+        let next = target.checked_add(r.metadata_bytes()).ok_or(unsupported)?;
+        debug_assert!(next > b);
+        b = next;
+    }
+    Err(SizingError::Overflow)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -228,6 +286,93 @@ mod tests {
             8192
         );
         assert_eq!(data(b + 4096, 3), data(b, 3));
+    }
+
+    /// Checks the bound meets `t` and the predecessor fails or is too small.
+    fn inverse_minimal(t: u64, p: u8) -> u64 {
+        let r = min_backing_for_data(PR, t, p).unwrap();
+        let b = r.backing_bytes();
+        assert_eq!(r, capacity_bound(PR, b, p).unwrap());
+        assert!(r.data_upper_bound_bytes() >= t, "{t} {p}");
+        let pred = b - BLOCK;
+        assert!(pred < MIN_BACKING_BYTES || data(pred, p) < t, "{t} {p}");
+        b
+    }
+
+    #[test]
+    fn inverse_rejects() {
+        for t in [0, MAX_BACKING_BYTES, u64::MAX - 1, u64::MAX] {
+            assert_eq!(
+                min_backing_for_data(PR, t, 1),
+                Err(SizingError::UnsupportedBackingSize),
+                "{t}"
+            );
+        }
+        for p in [0, 32, u8::MAX] {
+            assert_eq!(
+                min_backing_for_data(PR, 1, p),
+                Err(SizingError::UnsupportedPeerSlots)
+            );
+        }
+    }
+
+    #[test]
+    fn inverse_tiny_and_unaligned() {
+        for p in 1..=MAX_PEER_SLOTS {
+            for t in [1, 4095, 4096, 4097, 28_672] {
+                assert_eq!(inverse_minimal(t, p), MIN_BACKING_BYTES);
+            }
+            assert_eq!(inverse_minimal(28_673, p), 73_728);
+        }
+    }
+
+    #[test]
+    fn inverse_plateau_p31() {
+        assert_eq!(data(4_194_304, 31), 4_153_344);
+        assert_eq!(data(4_198_400, 31), 4_153_344);
+        assert_eq!(inverse_minimal(4_153_344, 31), 4_194_304);
+        assert_eq!(inverse_minimal(4_157_440, 31), 4_202_496);
+        assert_eq!(inverse_minimal(4_153_345, 31), 4_202_496);
+    }
+
+    #[test]
+    fn inverse_all_slots_sweep() {
+        for p in 1..=MAX_PEER_SLOTS {
+            let mut t = 1;
+            while t < 300 << 20 {
+                inverse_minimal(t, p);
+                inverse_minimal(t + 1, p);
+                t = t * 3 + 4093;
+            }
+            // Every attainable data value round-trips near a transition.
+            let mut b = 134_217_728 - 8 * BLOCK;
+            while b < 134_217_728 + 8 * BLOCK {
+                let d = data(b, p);
+                let m = inverse_minimal(d, p);
+                assert!(m <= b);
+                assert_eq!(data(m, p), d);
+                b += BLOCK;
+            }
+        }
+    }
+
+    #[test]
+    fn inverse_cap_and_huge() {
+        for p in 1..=MAX_PEER_SLOTS {
+            let top = data(MAX_BACKING_BYTES, p);
+            let b = inverse_minimal(top, p);
+            assert!(b <= MAX_BACKING_BYTES);
+            assert_eq!(
+                min_backing_for_data(PR, top + 1, p),
+                Err(SizingError::UnsupportedBackingSize)
+            );
+            inverse_minimal(top / 2 + 1, p);
+            inverse_minimal(top - 12_345, p);
+        }
+        assert_eq!(
+            inverse_minimal(1_124_834_754_916_352, 31),
+            MAX_BACKING_BYTES
+        );
     }
 
     #[test]
