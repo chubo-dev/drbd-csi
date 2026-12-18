@@ -16,12 +16,20 @@
 //! drbd_nl_gen.c:2353-2406). The two dumps are separate and not atomic with
 //! each other. Quorum and disk state are lab observations; they never grant
 //! writes or authorize any action.
+//!
+//! It then adds connections (DRBD_ADM_GET_CONNECTIONS 32) and peer devices
+//! (DRBD_ADM_GET_PEER_DEVICES 33); see `peers`. All four dumps are separate
+//! and non-atomic; no output is released until all four complete and join.
 
 use std::collections::HashSet;
 
 use std::io;
 
 use super::invalid;
+
+mod peers;
+
+pub use peers::{ConnectionState, PeerConnection, PeerDevice, ReplicationState};
 
 const GET_RESOURCES: u8 = 30;
 const GET_DEVICES: u8 = 31;
@@ -127,13 +135,17 @@ pub struct DeviceState {
     pub open: bool,
 }
 
-/// Two consecutive, non-atomic dumps joined by resource name.
+/// Four consecutive, non-atomic dumps joined by resource, peer and volume.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Drbd934State {
     /// Resources in dump order.
     pub resources: Vec<ResourceState>,
     /// Devices in dump order.
     pub devices: Vec<DeviceState>,
+    /// Connections in dump order.
+    pub connections: Vec<PeerConnection>,
+    /// Peer devices in dump order.
+    pub peer_devices: Vec<PeerDevice>,
 }
 
 fn request(family: u16, port: u32, cmd: u8) -> Vec<u8> {
@@ -367,7 +379,12 @@ fn join(resources: Vec<ResourceState>, devices: Vec<DeviceState>) -> io::Result<
             return Err(invalid());
         }
     }
-    Ok(Drbd934State { resources, devices })
+    Ok(Drbd934State {
+        resources,
+        devices,
+        connections: Vec::new(),
+        peer_devices: Vec::new(),
+    })
 }
 
 /// Incremental validator for one dump. Output is only released on DONE.
@@ -464,7 +481,8 @@ pub fn dump_drbd_934_resource_names() -> io::Result<Vec<String>> {
 }
 
 /// Lab-only: typed resource roles and local device state on the isolated
-/// 9.3.4 guest from two consecutive, non-atomic dumps on fresh sockets. The
+/// 9.3.4 guest, plus connections and peer devices, from four consecutive,
+/// non-atomic dumps on fresh sockets. Peer state never grants anything. The
 /// family ID is checked before, between and after. The result is an
 /// unauthoritative observation; quorum cannot grant writes. Never cache it.
 #[cfg(target_os = "linux")]
@@ -474,7 +492,11 @@ pub fn dump_drbd_934_state() -> io::Result<Drbd934State> {
     same_family(id)?;
     let devices = dump(id, GET_DEVICES, device_row)?;
     same_family(id)?;
-    join(resources, devices)
+    let connections = dump(id, peers::GET_CONNECTIONS, peers::connection_row)?;
+    same_family(id)?;
+    let peer_devices = dump(id, peers::GET_PEER_DEVICES, peers::peer_device_row)?;
+    same_family(id)?;
+    peers::join_peers(join(resources, devices)?, connections, peer_devices)
 }
 
 #[cfg(target_os = "linux")]
@@ -892,7 +914,9 @@ mod tests {
             state(&[], &[]).unwrap(),
             Drbd934State {
                 resources: vec![],
-                devices: vec![]
+                devices: vec![],
+                connections: vec![],
+                peer_devices: vec![],
             }
         );
         // A resource without devices is fine.
