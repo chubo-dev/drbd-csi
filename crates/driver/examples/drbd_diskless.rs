@@ -1,0 +1,46 @@
+//! Lab-only: one guarded diskless Secondary lifecycle in a disposable
+//! DRBD 9.3.4 guest. `drbd_diskless HOST` runs, exactly once per guest:
+//! new resource (7) -> new minor 100 (5) -> delete minor (6) -> delete
+//! resource (8) for resource `HOST`, volume 0. Single writer, dedicated
+//! guest only. No path, disk attach, role or backing operations. Not a
+//! production dispatch path.
+//!
+//! Before every effect the guest identity, the 9.3.4 controller profile and
+//! a full state dump are checked against the exact expected shape. The
+//! once-marker `/root/drbd-diskless-once` is created exclusively before the
+//! first effect and is never removed. An uncertain exchange takes one read-only
+//! recovery snapshot and stops: no adoption, retries or cleanup.
+//! Raw frames are never printed.
+
+#[cfg(target_os = "linux")]
+#[path = "drbd_diskless/plan.rs"]
+mod plan;
+
+#[cfg(target_os = "linux")]
+#[path = "drbd_diskless/live.rs"]
+mod live;
+
+#[cfg(target_os = "linux")]
+fn main() -> std::process::ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let [host] = args.as_slice() else {
+        eprintln!("drbd_diskless: usage: drbd_diskless HOST");
+        return std::process::ExitCode::FAILURE;
+    };
+    match plan::run(&mut live::Live, host) {
+        Ok(()) => {
+            println!("Diskless lifecycle completed");
+            std::process::ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("drbd_diskless: stopped: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn main() -> std::process::ExitCode {
+    eprintln!("drbd_diskless: Linux only");
+    std::process::ExitCode::FAILURE
+}

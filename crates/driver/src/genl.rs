@@ -267,10 +267,10 @@ pub fn check_drbd_934_profile() -> io::Result<()> {
     fresh_drbd_934_id().map(|_| ())
 }
 
-// Fresh lookup of both families, required to match the 9.3.4 profile.
-// Returns the current `drbd` ID for immediate use only; never cache it.
+/// Fresh lookup of both families, required to match the 9.3.4 profile.
+/// Returns the current `drbd` ID for immediate use only; never cache it.
 #[cfg(target_os = "linux")]
-fn fresh_drbd_934_id() -> io::Result<u16> {
+pub fn fresh_drbd_934_id() -> io::Result<u16> {
     let drbd = discover(Name::Drbd)?;
     let drbd2 = discover(Name::Drbd2)?;
     match drbd {
