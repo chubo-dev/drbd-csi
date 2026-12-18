@@ -213,6 +213,34 @@ The focused Rust test
 and `PoolModel::admit` to each of the three geometries with nonzero
 metadata use.
 
+## Periodic capacity probe
+
+`guest_inventory monitor-pool VG_UUID POOL_UUID HOSTNAME SAMPLES` is
+read-only and independent of create and delete. `SAMPLES` must be a
+canonical decimal from 1 to 60. Before each due poll it repeats the
+`check_guest` identity checks and requires the boot ID seen at start. One
+`PoolMonitor` under the create lab policy polls `csilab/pool` immediately,
+then every 1000 ms from poll completion (5000 ms poll timeout), sleeping
+to `next_due` on the same monotonic origin. After each successful poll it
+admits one hypothetical full create charge (`ReservationId(1)`, 128 MiB
+data, 1 MiB metadata) or, once held, revalidates that same charge. A
+refused first admission is retried only after the next successful poll.
+The charge is never released or charged twice, so headroom regained
+after pressure means room for one full copy again.
+
+Each sample prints one line:
+`sample N data_total=B data_used=B meta_total=B meta_used=B STATUS` with
+`Held`, `InsufficientData` or `InsufficientMeta`. A poll error, identity
+or boot drift, stale or other refusal, timer overflow or unexpected tick
+exits nonzero immediately without further polls. If any sample showed
+pressure, the final exit is nonzero even when later samples recovered.
+
+Limitations: the charge is hypothetical and in memory only. Other charges,
+including a create in another process, are neither adopted nor assumed.
+Nothing is written and no LVM change is made. As with recovery, space
+already allocated by an existing `trial` is counted in the sample and the
+hypothetical charge. Real ENOSPC remains untested.
+
 ## Reproduce
 
 1. Build the example from the repository root with the pinned Rust
