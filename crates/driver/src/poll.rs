@@ -14,6 +14,8 @@
 #[cfg(any(target_os = "linux", all(test, unix)))]
 pub mod process;
 
+pub mod monitor;
+
 use crate::lvs::{self, LvsError, MAX_REPORT_BYTES, PoolIdentity};
 use crate::pool::{Demand, Millis, PoolModel, PoolObservation, PoolPolicy, Refusal, ReservationId};
 
