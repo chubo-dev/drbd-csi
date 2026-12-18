@@ -3,7 +3,8 @@
 //!
 //! [`compare`] checks only the geometry fields. [`check_attached_structure`]
 //! also checks the assigned node, activity log clean bit and bitmap indices
-//! for a previously attached device. The caller
+//! for a previously attached device. [`check_fresh_structure`] requires the
+//! exact default fresh `create-md` superblock of drbd-utils v9.34.0. The caller
 //! performs the read and passes the expected bound, the backing size it
 //! observed separately, the absolute byte offset of the read and a borrowed
 //! 4 KiB block. Fields are big endian at the offsets of the packed
@@ -12,9 +13,10 @@
 //! Limits: agreement means only that the checked fields match the bound.
 //! It does not establish that the metadata is valid, blank, owned by this
 //! volume, synchronized or recoverable, and the effective size is not a
-//! negotiated capacity. Neither check validates UUIDs, generation,
-//! checksums or the contents of the activity log or bitmaps. The block is neither copied nor retained,
-//! and errors carry no on-disk content.
+//! negotiated capacity. The fresh UUID marker is shared across devices.
+//! No check establishes volume identity or validates generation, checksums,
+//! activity log contents or bitmaps. The block is neither copied nor
+//! retained, and errors carry no on-disk content.
 //!
 //! [drbd_meta_data.h]: https://github.com/LINBIT/drbd-headers/blob/8ab631bfa8eb606e53c86f50b9f2d6f51d0f9ca5/drbd_meta_data.h#L28-L64
 
@@ -263,6 +265,121 @@ pub fn check_attached_structure(
         seen |= bit;
     }
     Ok(AttachedStructure { geometry })
+}
+
+// Fresh create-md subset. Layout and values from drbd-utils v9.34.0
+// user/shared/drbdmeta.c, v09 initializer (2922-2947), common fields
+// (1531-1560), on-disk encoding (662-696) and option defaults and
+// overrides (79-87, 4941-4978).
+// https://github.com/LINBIT/drbd-utils/blob/v9.34.0/user/shared/drbdmeta.c
+const OFF_CURRENT_UUID: usize = 8;
+const FRESH_CURRENT_UUID: u64 = 4; // UUID_JUST_CREATED
+const FRESH_ZERO_1: core::ops::Range<usize> = 16..56;
+const FRESH_FLAGS: u32 = 128; // MDF_AL_CLEAN only
+const OFF_AL_EXTENTS: usize = 72;
+const FRESH_AL_EXTENTS: u32 = 257;
+const OFF_PEER_MAX_BIO: usize = 84;
+const FRESH_ZERO_2: core::ops::Range<usize> = 104..112;
+const FRESH_TRAILER: core::ops::Range<usize> = 1136..4096;
+
+/// Why a block is outside the fresh create-md subset. Carries no on-disk
+/// content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FreshError {
+    /// [`compare`] rejected the geometry.
+    Geometry(ReadbackError),
+    /// `effective_size` is not zero.
+    EffectiveSize,
+    /// `current_uuid` is not exactly 4.
+    CurrentUuid,
+    /// A byte in 16..56 (members, reserved fields, device UUID) is not zero.
+    Reserved,
+    /// `flags` is not exactly 128.
+    Flags,
+    /// `al_nr_extents` is not 257.
+    AlExtents,
+    /// `la_peer_max_bio_size` is not zero.
+    PeerMaxBio,
+    /// Signed `node_id` is not -1.
+    NodeId,
+    /// A reserved byte in 104..112 is nonzero.
+    Padding,
+    /// A peer record is not zero with `bitmap_index` -1.
+    PeerRecord,
+    /// A byte in 1136..4096 (history and padding) is not zero.
+    Trailer,
+}
+
+/// Geometry agreed and every byte of the superblock matches the default,
+/// unconverted fresh v09 `create-md` output of drbd-utils v9.34.0.
+///
+/// This is a shape check only. It proves no identity, safe blank state,
+/// durability, kernel validity, synchronization, provenance, nor any
+/// authority to attach, retry, overwrite or promote.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FreshStructure {
+    _private: (),
+}
+
+/// Check that `block` is byte-for-byte the conservative fresh subset: exact
+/// default unconverted v09 `create-md` output, before any follow-on edit or
+/// attach.
+///
+/// Calls [`compare`] first and requires zero effective sectors, then checks
+/// current UUID 4, zeros at 16..56, flags exactly 128, 257 AL extents, peer
+/// max bio 0, node id -1, zeros at 104..112, all 32 peer records zero except
+/// `bitmap_index` -1, and zeros at 1136..4096. Changed fields from
+/// overrides, conversions or later edits fail this check. Identical bytes
+/// cannot reveal how they were produced. Never infer first use or rearm
+/// a spent attempt from a match. No I/O, block copies or allocation.
+pub fn check_fresh_structure(
+    expected: &CapacityBound,
+    actual_backing_bytes: u64,
+    read_offset: u64,
+    block: &[u8],
+) -> Result<FreshStructure, FreshError> {
+    use FreshError as F;
+    let g = compare(expected, actual_backing_bytes, read_offset, block).map_err(F::Geometry)?;
+    if g.effective_sectors() != 0 {
+        return Err(F::EffectiveSize);
+    }
+    let zero = |r: core::ops::Range<usize>| block.get(r).is_some_and(|s| s.iter().all(|&b| b == 0));
+    let geo = F::Geometry;
+    if be_u64(block, OFF_CURRENT_UUID).map_err(geo)? != FRESH_CURRENT_UUID {
+        return Err(F::CurrentUuid);
+    }
+    if !zero(FRESH_ZERO_1) {
+        return Err(F::Reserved);
+    }
+    if be_u32(block, OFF_FLAGS).map_err(geo)? != FRESH_FLAGS {
+        return Err(F::Flags);
+    }
+    if be_u32(block, OFF_AL_EXTENTS).map_err(geo)? != FRESH_AL_EXTENTS {
+        return Err(F::AlExtents);
+    }
+    if be_u32(block, OFF_PEER_MAX_BIO).map_err(geo)? != 0 {
+        return Err(F::PeerMaxBio);
+    }
+    if be_i32(block, OFF_NODE_ID).map_err(geo)? != -1 {
+        return Err(F::NodeId);
+    }
+    if !zero(FRESH_ZERO_2) {
+        return Err(F::Padding);
+    }
+    for i in 0..PEER_RECORDS {
+        let rec = OFF_PEERS + PEER_RECORD_BYTES * i;
+        let idx = rec + PEER_OFF_BITMAP_INDEX;
+        if be_i32(block, idx).map_err(geo)? != -1
+            || !zero(rec..idx)
+            || !zero(idx + 4..rec + PEER_RECORD_BYTES)
+        {
+            return Err(F::PeerRecord);
+        }
+    }
+    if !zero(FRESH_TRAILER) {
+        return Err(F::Trailer);
+    }
+    Ok(FreshStructure { _private: () })
 }
 
 #[cfg(test)]
@@ -578,5 +695,128 @@ mod tests {
         assert_eq!(st(0, &w), Err(S::Geometry(E::Magic)));
         // Structural fields do not affect compare.
         assert_eq!(compare(&c, B, B - 4096, &v), check(&small().1));
+    }
+
+    use FreshError as F;
+
+    /// Literal fresh create-md vector for the small bound.
+    fn fresh() -> Vec<u8> {
+        let mut v = block(0, 88, -80, 2);
+        v[8..16].copy_from_slice(&[0, 0, 0, 0, 0, 0, 0, 4]);
+        put32(&mut v, 56, [0, 0, 0, 0x80]);
+        put32(&mut v, 72, [0, 0, 0x01, 0x01]);
+        put32(&mut v, 92, [0xff; 4]);
+        for r in 0..32 {
+            bmi(&mut v, r, -1);
+        }
+        v
+    }
+
+    fn fr(v: &[u8]) -> Result<FreshStructure, FreshError> {
+        check_fresh_structure(&capacity_bound(PR, B, 2).unwrap(), B, B - 4096, v)
+    }
+
+    #[test]
+    fn fresh_control_matches() {
+        assert!(fr(&fresh()).is_ok());
+    }
+
+    #[test]
+    fn fresh_rejects_attached() {
+        assert_eq!(fr(&attached(0)), Err(F::EffectiveSize));
+        let mut v = attached(0);
+        v[0..8].copy_from_slice(&[0; 8]);
+        assert_eq!(fr(&v), Err(F::CurrentUuid));
+        let mut v = fresh();
+        put32(&mut v, 92, 0i32.to_be_bytes());
+        assert_eq!(fr(&v), Err(F::NodeId));
+        // The attached check refuses the fresh vector too.
+        assert_eq!(st(0, &fresh()), Err(S::NodeId));
+    }
+
+    #[test]
+    fn fresh_geometry_errors_pass_through() {
+        let c = capacity_bound(PR, B, 2).unwrap();
+        let v = fresh();
+        assert_eq!(
+            check_fresh_structure(&c, B + 4096, B - 4096, &v),
+            Err(F::Geometry(E::BackingMismatch))
+        );
+        assert_eq!(
+            check_fresh_structure(&c, B, B, &v),
+            Err(F::Geometry(E::OffsetMismatch))
+        );
+        assert_eq!(
+            check_fresh_structure(&c, B, B - 4096, &v[..4095]),
+            Err(F::Geometry(E::LengthMismatch))
+        );
+        let mut w = v.clone();
+        w.push(0);
+        assert_eq!(
+            check_fresh_structure(&c, B, B - 4096, &w),
+            Err(F::Geometry(E::LengthMismatch))
+        );
+        let mut w = v.clone();
+        put32(&mut w, 60, [0; 4]);
+        assert_eq!(fr(&w), Err(F::Geometry(E::Magic)));
+        assert_eq!(fr(&[0u8; 4096]), Err(F::Geometry(E::Magic)));
+    }
+
+    #[test]
+    fn fresh_field_mutations() {
+        let cases: [(usize, u8, FreshError); 18] = [
+            (7, 1, F::EffectiveSize),
+            (0, 0x80, F::Geometry(E::EffectiveSize)),
+            (15, 5, F::CurrentUuid),
+            (8, 0x80, F::CurrentUuid),
+            (16, 1, F::Reserved),
+            (55, 1, F::Reserved),
+            (48, 1, F::Reserved), // device UUID
+            (59, 0x81, F::Flags),
+            (56, 0x01, F::Flags),
+            (75, 0x00, F::AlExtents),
+            (72, 0x01, F::AlExtents),
+            (87, 1, F::PeerMaxBio),
+            (92, 0x7f, F::NodeId),
+            (104, 1, F::Padding),
+            (111, 1, F::Padding),
+            (112, 1, F::PeerRecord),
+            (1136, 1, F::Trailer),
+            (4095, 1, F::Trailer),
+        ];
+        for (off, val, err) in cases {
+            let mut v = fresh();
+            v[off] = val;
+            assert_eq!(fr(&v), Err(err), "{off}");
+        }
+    }
+
+    #[test]
+    fn fresh_peer_records_every_byte() {
+        for r in [0usize, 1, 17, 31] {
+            for b in 0..32 {
+                let mut v = fresh();
+                let off = 112 + 32 * r + b;
+                v[off] ^= 0x01;
+                assert_eq!(fr(&v), Err(F::PeerRecord), "{r}/{b}");
+            }
+        }
+        let mut v = fresh();
+        bmi(&mut v, 31, 0);
+        assert_eq!(fr(&v), Err(F::PeerRecord));
+        // Last peer record ends at 1136; first trailer byte is separate.
+        let mut v = fresh();
+        v[1135] = 1;
+        assert_eq!(fr(&v), Err(F::PeerRecord));
+    }
+
+    #[test]
+    fn fresh_non_default_options_refused() {
+        let mut v = fresh();
+        put32(&mut v, 96, 2u32.to_be_bytes());
+        assert_eq!(fr(&v), Err(F::Geometry(E::AlStripes)));
+        let mut v = fresh();
+        put32(&mut v, 84, 1_048_576u32.to_be_bytes());
+        assert_eq!(fr(&v), Err(F::PeerMaxBio));
     }
 }
