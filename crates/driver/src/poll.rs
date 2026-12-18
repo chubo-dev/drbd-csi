@@ -14,6 +14,7 @@
 #[cfg(any(target_os = "linux", all(test, unix)))]
 pub mod process;
 
+pub mod inventory;
 pub mod monitor;
 
 use crate::lvs::{self, LvsError, MAX_REPORT_BYTES, PoolIdentity};
