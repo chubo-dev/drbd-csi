@@ -1,7 +1,8 @@
-//! Unix process runner for the fixed `lvs` pool poll.
+//! Unix process runner for the fixed `lvs` pool poll and VG inventory.
 //!
 //! [`LvsRunner`] accepts only the poller's exact invocation with a
-//! validated `vg/lv` target. It executes the trusted absolute [`LVS`] path
+//! validated `vg/lv` target, or the fixed read-only inventory report from
+//! [`super::inventory`] for a validated bare VG name. It runs the absolute [`LVS`] path
 //! without a shell, with a cleared environment, `LC_ALL=C` and a fixed private
 //! [`LVM_SYSTEM_DIR`], working directory `/`, null stdin and null stderr.
 //! Output is never logged.
@@ -29,7 +30,9 @@ use std::process::{Child, Command, Stdio};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+use super::inventory::{self, InventoryRunner};
 use super::{ENV, ReportBuf, RunError, Runner, argv};
+use crate::lvs::inventory::MAX_INVENTORY_BYTES;
 use crate::lvs::{valid_lv_name, valid_name};
 use crate::pool::Millis;
 
@@ -42,7 +45,7 @@ pub const LVM_SYSTEM_DIR: &str = "/run/drbd-csi/lvm";
 /// Poll interval while waiting for output or exit.
 const TICK: Duration = Duration::from_millis(2);
 
-/// Runner that only executes the fixed `lvs` pool report.
+/// Runner restricted to the fixed `lvs` pool and VG inventory reports.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LvsRunner;
 
@@ -61,6 +64,36 @@ impl Runner for LvsRunner {
         }
         exec(Path::new(LVS), args, stdout, deadline)
     }
+}
+
+impl InventoryRunner for LvsRunner {
+    /// Accept only the fixed full-visible inventory for a bare valid VG name
+    /// and a buffer of exactly `MAX_INVENTORY_BYTES + 1` bytes.
+    fn run(
+        &mut self,
+        argv: &[&str],
+        env: &[(&str, &str)],
+        stdout: &mut [u8],
+        timeout: Millis,
+    ) -> Result<usize, RunError> {
+        if timeout == 0 || stdout.len() != MAX_INVENTORY_BYTES + 1 {
+            return Err(RunError::Spawn);
+        }
+        let deadline = deadline(timeout)?;
+        let args = checked_inventory(argv, env).ok_or(RunError::Spawn)?;
+        if !private_config(Path::new(LVM_SYSTEM_DIR), 0) {
+            return Err(RunError::Spawn);
+        }
+        exec(Path::new(LVS), args, stdout, deadline)
+    }
+}
+
+/// Return the arguments after the program name if the invocation is exactly
+/// the fixed inventory report for a valid bare VG name.
+fn checked_inventory<'a, 'b>(given: &'b [&'a str], env: &[(&str, &str)]) -> Option<&'b [&'a str]> {
+    let vg = *given.last()?;
+    (vg.len() <= 127 && valid_name(vg) && given == inventory::argv(vg) && env == ENV)
+        .then(|| &given[1..])
 }
 
 // Check each component below the trusted runtime root. Reject symlinks,
@@ -99,7 +132,7 @@ fn checked<'a, 'b>(given: &'b [&'a str], env: &[(&str, &str)]) -> Option<&'b [&'
 fn exec(
     program: &Path,
     args: &[&str],
-    out: &mut ReportBuf,
+    out: &mut [u8],
     deadline: Instant,
 ) -> Result<usize, RunError> {
     let (mut reader, writer) = UnixStream::pair().map_err(|_| RunError::Spawn)?;
@@ -131,7 +164,7 @@ fn exec(
 fn collect(
     child: &mut Child,
     reader: &mut UnixStream,
-    out: &mut ReportBuf,
+    out: &mut [u8],
     deadline: Instant,
 ) -> Result<usize, RunError> {
     let mut len = 0;
@@ -142,7 +175,7 @@ fn collect(
             if Instant::now() >= deadline {
                 return Err(RunError::Timeout);
             }
-            // A full buffer means more than MAX_REPORT_BYTES: overflow.
+            // Both reports reserve one extra byte to detect overflow.
             let Some(rest) = out.get_mut(len..).filter(|r| !r.is_empty()) else {
                 return Err(RunError::Incomplete);
             };
@@ -181,7 +214,7 @@ mod tests {
 
     fn run(program: &str, args: &[&str], timeout: Millis) -> (Result<usize, RunError>, Vec<u8>) {
         let mut b = buf();
-        let r = deadline(timeout).and_then(|end| exec(Path::new(program), args, &mut b, end));
+        let r = deadline(timeout).and_then(|end| exec(Path::new(program), args, &mut b[..], end));
         let n = r.unwrap_or(0);
         (r, b[..n].to_vec())
     }
@@ -238,7 +271,7 @@ mod tests {
         let expired = Instant::now();
         assert!(child.wait().unwrap().success());
         assert_eq!(
-            collect(&mut child, &mut reader, &mut buf(), expired),
+            collect(&mut child, &mut reader, &mut buf()[..], expired),
             Err(RunError::Timeout)
         );
     }
@@ -328,9 +361,55 @@ mod tests {
         // Rejected before spawn: never reaches the real binary.
         let mut b = buf();
         assert_eq!(
-            LvsRunner.run(&argv("vg0/pool_tdata"), &ENV, &mut b, 100),
+            Runner::run(&mut LvsRunner, &argv("vg0/pool_tdata"), &ENV, &mut b, 100),
             Err(RunError::Spawn)
         );
-        assert_eq!(LvsRunner.run(&good, &[], &mut b, 100), Err(RunError::Spawn));
+        assert_eq!(
+            Runner::run(&mut LvsRunner, &good, &[], &mut b, 100),
+            Err(RunError::Spawn)
+        );
+    }
+
+    #[test]
+    fn only_fixed_inventory_accepted() {
+        let good = inventory::argv("vg0");
+        assert_eq!(good[1], "--config");
+        assert_eq!(good[2], "report/list_item_separator=\",\"");
+        assert!(!good.contains(&"-a") && !good.iter().any(|a| a.starts_with("--select")));
+        assert_eq!(checked_inventory(&good, &ENV), Some(&good[1..]));
+        let long = "v".repeat(128);
+        let mut cases: Vec<Vec<&str>> = Vec::new();
+        for vg in ["vg0/pool", "-vg", "", "vg 0", "vg0;x", long.as_str()] {
+            cases.push(inventory::argv(vg).to_vec());
+        }
+        let mut extra = good.to_vec();
+        extra.insert(1, "-a");
+        cases.push(extra);
+        let mut opt = good.to_vec();
+        opt[2] = "report/list_item_separator=,";
+        cases.push(opt);
+        cases.push(good[..10].to_vec());
+        cases.push(argv("vg0/pool").to_vec());
+        cases.push(vec![]);
+        for c in &cases {
+            assert_eq!(checked_inventory(c, &ENV), None, "{c:?}");
+        }
+        assert_eq!(checked_inventory(&good, &[]), None);
+        assert_eq!(checked_inventory(&good, &[("LANG", "C")]), None);
+        // Rejected before spawn: never reaches the real binary.
+        let mut b = vec![0; MAX_INVENTORY_BYTES + 1];
+        fn run(a: &[&str], e: &[(&str, &str)], b: &mut [u8], t: Millis) -> Result<usize, RunError> {
+            InventoryRunner::run(&mut LvsRunner, a, e, b, t)
+        }
+        assert_eq!(
+            run(&inventory::argv("vg0/x"), &ENV, &mut b, 100),
+            Err(RunError::Spawn)
+        );
+        assert_eq!(run(&good, &[], &mut b, 100), Err(RunError::Spawn));
+        assert_eq!(run(&good, &ENV, &mut b, 0), Err(RunError::Spawn));
+        assert_eq!(
+            run(&good, &ENV, &mut b[..MAX_INVENTORY_BYTES], 100),
+            Err(RunError::Spawn)
+        );
     }
 }
