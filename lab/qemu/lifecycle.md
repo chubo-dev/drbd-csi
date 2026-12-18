@@ -1,17 +1,43 @@
 # Thin volume lifecycle in one isolated QEMU guest
 
-This destructive test uses the driver's real pool poll, VG inventory and
-retry decisions. A guest shell applies the LVM and filesystem changes.
-The Rust example simulates a single writer, settled effects, a reservation,
-clear user evidence and an intent store. The mounted refusal comes from
-LVM's open flag. The independent user and mount checks are simulated.
-Each invocation starts a new process with a fixed test
-replica key. This does not exercise production fencing, durable CAS, DRBD
-attachment, admission, CSI, or a crash during an LVM command.
+This destructive test uses the driver's pool poll, VG inventory, admission
+and retry decisions. The Rust example creates the tagged LV. The guest
+shell provisions the pool, exercises ext4, removes the LV by UUID and
+creates an untagged replacement. Use only a fresh single-user fixture
+with no concurrent storage operations.
+
+The observer commands are read-only and use a simulated reservation.
+Only `guest_inventory apply-create VG_UUID POOL_UUID HOSTNAME` can write.
+Run it through the script, which verifies the PV, 4 MiB extents, 64 KiB
+chunks and a pool-only VG. Before allowing the create, the script tests
+that a wrong hostname fails and leaves the VG unchanged.
+
+The Rust create path checks root, QEMU DMI, a `csi` plus digits hostname
+matching the virtio serial, and a 4,194,304-sector `/dev/vdb` at 253:16.
+It requires matching VG and pool UUIDs in `/root/lifecycle/identity`, a
+matching boot ID and no saved oracle. It polls once with `PoolMonitor`,
+requires only the pool in the visible inventory, then calls
+`CreateReservations::admit` and `check_create` for the same unbound
+intent. It charges the entire 128 MiB plus 1 MiB of metadata and reserves
+64 MiB of data and 1 MiB of metadata. These are test budgets based on
+LVM estimates. The reservation lasts only for this process.
+
+The example invokes `/sbin/lvcreate` once with fixed arguments including
+`--devices /dev/vdb` and the token 7 tag, null stdio and a cleared
+environment with fixed PATH, locale and private LVM configuration.
+It rejects late results and attempts to kill and reap a child still
+running at 60 seconds. Blocking OS calls can take longer. If the command
+fails or times out, discard the guest without retrying.
+
+Every invocation uses a fixed replica key. Intent storage, exclusive
+ownership, settled effects and independent user checks are simulated.
+The mounted refusal comes from LVM's open flag. This fixture does not test
+production fencing, durable CAS, DRBD attachment, CSI, sustained admission
+during resync or a crash during an LVM command.
 
 ## Reproduce
 
-1. Build the observer from the repository root with the pinned Rust
+1. Build the example from the repository root with the pinned Rust
    toolchain and a Linux linker. For example, on x86-64 Linux with the
    musl target installed, run the following command.
 
@@ -30,7 +56,7 @@ attachment, admission, CSI, or a crash during an LVM command.
    Alpine ships `/sbin/lvs`. Provide the driver's trusted `/usr/sbin/lvs`
    path with a symlink to it inside this guest if absent.
 3. In the guest verify the unique hostname and serial, that the second disk
-   is `/dev/vdb` with 4,194,304 sectors, and that it has no partitions,
+   is `/dev/vdb` at 253:16 with 4,194,304 sectors, and that it has no partitions,
    holders, signatures or mounts. Require no existing VG. Stop on any
    uncertainty. Run as root inside this guest only. Use this setup on
    **both** boots before executing commands below.
@@ -105,3 +131,12 @@ read-only remount. UUID-selected removal succeeded, another delete
 reported absence, and the old binding could not recreate the missing LV.
 An untagged same-name replacement survived both attempted operations.
 The VG was deactivated, no device mappings remained and QEMU exited.
+
+The Rust create path also passed the two-boot sequence after a low-space
+test in a separate guest. A 160 MiB pool with 64 KiB chunks refused the
+128 MiB request with `Capacity(InsufficientData)` and only the pool
+remained. Extending that empty pool to 768 MiB preserved its UUID and
+allowed the create. A stale saved boot ID and a dangling oracle symlink
+each prevented creation. The new mode also refused the untagged replacement
+with its UUID unchanged. These observations cover admission and recovery
+after adding space. Actual exhaustion and resync remain untested.

@@ -45,7 +45,18 @@ create)
     printf '%s\n' "$boot" > lifecycle/boot
     expect delete - 'Refuse Unbound'
     expect create - Create
-    lvcreate --thinpool csilab/pool --virtualsize 128M --name trial --addtag "$tag"
+    # Geometry assumed by apply-create: 4 MiB extents, 64 KiB chunks, pool only.
+    [ "$(vgs --noheadings --units b --nosuffix -o vg_extent_size csilab | tr -d ' ')" = 4194304 ]
+    [ "$(lvs --noheadings --units b --nosuffix -o chunk_size csilab/pool | tr -d ' ')" = 65536 ]
+    [ "$(lvs --noheadings -o lv_name csilab | tr -d ' ')" = pool ]
+    [ ! -e lifecycle/oracle ]
+    # Adverse check: a wrong hostname must be refused before any mutation.
+    if ./guest_inventory apply-create "$vg" "$pool" "${2}0" >/dev/null 2>&1; then exit 1; fi
+    [ "$(lvs --noheadings -o lv_name csilab | tr -d ' ')" = pool ]
+    # The only Rust effect: one fixed tagged lvcreate after admit and check_create.
+    result=$(./guest_inventory apply-create "$vg" "$pool" "$2")
+    [ "$result" = Created ]
+    [ "$(lvs --noheadings -o lv_tags csilab/trial | tr -d ' ')" = "$tag" ]
     # Test oracle only. Deliberately leave the simulated store unbound.
     lvs --noheadings -o lv_uuid csilab/trial > lifecycle/oracle
     read -r uuid < lifecycle/oracle
