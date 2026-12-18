@@ -1,0 +1,217 @@
+//! One-shot persisted create intent and post-reboot binding recovery for the
+//! single-writer disposable QEMU fixture. See `lab/qemu/lifecycle.md`.
+//!
+//! `apply-create` writes `/root/lifecycle/intent` once, after admission and
+//! before the final `check_create` and `lvcreate`. The file is created
+//! exclusively (mode 0600), synced, and its directory synced. It is never
+//! overwritten or retried; any write or sync failure leaves the outcome
+//! unknown and the guest must be discarded.
+//!
+//! `recover-binding VG_UUID POOL_UUID HOSTNAME` re-verifies the guest, requires
+//! a changed boot, the exact canonical intent naming this host, VG, pool and
+//! the original boot, a fresh unbound `Record` decision, and real mapping and
+//! user evidence for that UUID, then exclusively writes
+//! `/root/lifecycle/binding`. It never reads the shell's test oracle.
+
+use drbd_csi::lv::{self, Binding, Decision, Intent, Observation, Users};
+use drbd_csi::lvs::PoolIdentity;
+use drbd_csi::poll::inventory::InventoryReader;
+use drbd_csi::poll::process::LvsRunner;
+use drbd_csi::poll::{Clock, PoolPoller};
+use drbd_csi::pool::Millis;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::time::Instant;
+
+const DIR: &str = "/root/lifecycle";
+pub const INTENT: &str = "/root/lifecycle/intent";
+pub const BINDING: &str = "/root/lifecycle/binding";
+/// Upper bound on any persisted file; the canonical intent is under 320 bytes.
+const MAX: u64 = 512;
+
+struct Mono(Instant);
+impl Clock for Mono {
+    fn now(&mut self) -> Millis {
+        Millis::try_from(self.0.elapsed().as_millis()).unwrap_or(Millis::MAX)
+    }
+}
+
+/// Linux `boot_id`: lowercase 8-4-4-4-12 hex.
+pub fn valid_boot(b: &str) -> bool {
+    b.len() == 36
+        && b.bytes().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => c == b'-',
+            _ => matches!(c, b'0'..=b'9' | b'a'..=b'f'),
+        })
+}
+
+fn field(f: &str) -> bool {
+    !f.is_empty() && f.len() <= 64 && f.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// The only accepted intent encoding. Every fixed field is spelled out so a
+/// change to the fixture constants invalidates older files.
+fn canonical(host: &str, vg: &str, pool: &str, boot: &str) -> Result<String, String> {
+    if !field(host) || !field(vg) || !field(pool) || !valid_boot(boot) {
+        return Err("invalid intent field".into());
+    }
+    let i = crate::create::fixed_intent(vg, pool);
+    Ok(format!(
+        "drbd-csi-intent v1 host={host} vg={vg} pool={pool} boot={boot} op=create \
+         name={} size={} token={} incarnation={} volume={} node={} generation={}\n",
+        i.name,
+        i.size,
+        i.token.0,
+        i.key.incarnation.0,
+        i.key.volume.get(),
+        i.key.node.get(),
+        i.key.generation.get()
+    ))
+}
+
+fn check_dir() -> Result<(), String> {
+    let m = std::fs::symlink_metadata(DIR).map_err(|_| "missing lifecycle directory")?;
+    if !m.file_type().is_dir() || m.uid() != 0 || m.mode() & 0o7777 != 0o700 {
+        return Err("unsafe lifecycle directory".into());
+    }
+    Ok(())
+}
+
+pub fn absent(path: &str) -> Result<(), String> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        _ => Err(format!("{path} already exists")),
+    }
+}
+
+/// Exclusive create, write, file sync, directory sync. Never retried.
+fn create_once(path: &str, body: &str) -> Result<(), String> {
+    check_dir()?;
+    if body.len() as u64 > MAX {
+        return Err("record too large".into());
+    }
+    // O_CREAT|O_EXCL also refuses a dangling symlink.
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|_| format!("cannot exclusively create {path}"))?;
+    f.write_all(body.as_bytes())
+        .and_then(|()| f.sync_all())
+        .map_err(|_| format!("{path} write failed; outcome unknown, do not retry"))?;
+    drop(f);
+    File::open(DIR)
+        .and_then(|d| d.sync_all())
+        .map_err(|_| "directory sync failed; outcome unknown, do not retry".into())
+}
+
+/// Bounded read of one private regular file with a single link.
+pub fn read_private(path: &str) -> Result<String, String> {
+    check_dir()?;
+    let before = std::fs::symlink_metadata(path).map_err(|_| format!("missing {path}"))?;
+    if !before.file_type().is_file()
+        || before.uid() != 0
+        || before.mode() & 0o7777 != 0o600
+        || before.nlink() != 1
+        || before.len() > MAX
+    {
+        return Err(format!("unsafe {path}"));
+    }
+    let f = File::open(path).map_err(|_| format!("cannot read {path}"))?;
+    let m = f.metadata().map_err(|_| format!("cannot read {path}"))?;
+    if m.dev() != before.dev() || m.ino() != before.ino() {
+        return Err(format!("{path} changed during read"));
+    }
+    let mut s = String::new();
+    f.take(MAX + 1)
+        .read_to_string(&mut s)
+        .map_err(|_| format!("malformed {path}"))?;
+    if s.len() as u64 != before.len() {
+        return Err(format!("{path} changed during read"));
+    }
+    Ok(s)
+}
+
+/// Called by `apply-create` after admission, before `check_create`.
+pub fn persist(host: &str, vg: &str, pool: &str, boot: &str) -> Result<(), String> {
+    create_once(INTENT, &canonical(host, vg, pool, boot)?)
+}
+
+pub fn recover(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<String, String> {
+    let id = PoolIdentity {
+        vg_name: "csilab",
+        vg_uuid,
+        lv_name: "pool",
+        lv_uuid: pool_uuid,
+    };
+    id.validate().map_err(|_| "invalid identity")?;
+    let boot = crate::create::check_guest(vg_uuid, pool_uuid, host)?;
+    let original = crate::create::saved_line("/root/lifecycle/boot")?;
+    if !valid_boot(&original) {
+        return Err("malformed boot id".into());
+    }
+    if boot == original {
+        return Err("boot unchanged; recovery requires a reboot".into());
+    }
+    absent(BINDING)?;
+    if read_private(INTENT)? != canonical(host, vg_uuid, pool_uuid, &original)? {
+        return Err("persisted intent mismatch".into());
+    }
+
+    let start = Instant::now();
+    let mut poller = PoolPoller::new(id, LvsRunner, Mono(start), 5_000).map_err(|_| "poller")?;
+    poller.poll().map_err(|e| format!("poll failed: {e:?}"))?;
+    let mut reader =
+        InventoryReader::new(id, LvsRunner, Mono(start), 5_000).map_err(|_| "reader")?;
+    let rows = reader.read().map_err(|e| format!("read failed: {e:?}"))?;
+
+    let mut unbound = crate::create::fixed_intent(vg_uuid, pool_uuid);
+    // Two fixture epochs, distinguished above by the full Linux boot IDs.
+    unbound.key.boot = drbd_csi_core::BootId(2);
+    // Simulated single-writer reservation for token 7; users replaced below.
+    let obs = Observation {
+        key: unbound.key,
+        settled: true,
+        vg_uuid,
+        pool_uuid,
+        inventory: Some(&rows),
+        reservation: Some(unbound.token),
+        users: Users {
+            detached: Some(true),
+            unmounted: Some(true),
+            open: Some(0),
+        },
+    };
+    let uuid = match lv::decide(&unbound, &unbound, &obs) {
+        Decision::Record(u) => u,
+        d => return Err(format!("expected Record, got {d:?}")),
+    };
+    let ev = crate::users::collect().map_err(|e| format!("user evidence: {e}"))?;
+    let real = Observation {
+        users: Users {
+            detached: Some(true),
+            unmounted: Some(ev.unmounted),
+            open: Some(ev.open),
+        },
+        ..obs
+    };
+    if !real.users.clear() {
+        return Err("device is in use".into());
+    }
+    if lv::decide(&unbound, &unbound, &real) != Decision::Record(uuid) {
+        return Err("decision changed with real users".into());
+    }
+    let bound = Intent {
+        binding: Binding::Bound(uuid),
+        ..unbound
+    };
+    if lv::decide(&bound, &bound, &real) != Decision::Present {
+        return Err("candidate binding not present".into());
+    }
+    lv::mapping::check(&bound, &bound, &real, &ev.dm_uuid, &ev.size)
+        .map_err(|e| format!("mapping evidence: {e:?}"))?;
+    create_once(BINDING, &format!("{uuid}\n"))?;
+    Ok(uuid.to_owned())
+}

@@ -43,6 +43,8 @@ create)
     lvs --noheadings -o vg_uuid,lv_uuid csilab/pool > lifecycle/identity
     read -r vg pool < lifecycle/identity
     printf '%s\n' "$boot" > lifecycle/boot
+    # Flush the new directory, boot and identity before admitting a create.
+    sync
     expect delete - 'Refuse Unbound'
     expect create - Create
     # Geometry assumed by apply-create: 4 MiB extents, 64 KiB chunks, pool only.
@@ -50,14 +52,26 @@ create)
     [ "$(lvs --noheadings --units b --nosuffix -o chunk_size csilab/pool | tr -d ' ')" = 65536 ]
     [ "$(lvs --noheadings -o lv_name csilab | tr -d ' ')" = pool ]
     [ ! -e lifecycle/oracle ]
+    [ ! -e lifecycle/intent ]
+    [ ! -e lifecycle/binding ]
     # Adverse check: a wrong hostname must be refused before any mutation.
     if ./guest_inventory apply-create "$vg" "$pool" "${2}0" >/dev/null 2>&1; then exit 1; fi
     [ "$(lvs --noheadings -o lv_name csilab | tr -d ' ')" = pool ]
-    # The only Rust effect: one fixed tagged lvcreate after admit and check_create.
+    [ ! -e lifecycle/intent ]
+    # Rust effects: one exclusive synced intent, then one fixed tagged lvcreate.
     result=$(./guest_inventory apply-create "$vg" "$pool" "$2")
     [ "$result" = Created ]
+    [ -f lifecycle/intent ]
+    [ ! -L lifecycle/intent ]
     [ "$(lvs --noheadings -o lv_tags csilab/trial | tr -d ' ')" = "$tag" ]
-    # Test oracle only. Deliberately leave the simulated store unbound.
+    # Adverse: the one-shot intent is never overwritten or retried.
+    cp lifecycle/intent lifecycle/intent.copy
+    if ./guest_inventory apply-create "$vg" "$pool" "$2" >/dev/null 2>&1; then exit 1; fi
+    cmp lifecycle/intent lifecycle/intent.copy
+    # Adverse: recovery on the same boot is refused and records nothing.
+    if ./guest_inventory recover-binding "$vg" "$pool" "$2" >/dev/null 2>&1; then exit 1; fi
+    [ ! -e lifecycle/binding ]
+    # Test oracle only. Leave the intent unbound until recovery.
     lvs --noheadings -o lv_uuid csilab/trial > lifecycle/oracle
     read -r uuid < lifecycle/oracle
     check_trial
@@ -73,7 +87,27 @@ recover)
     read -r uuid < lifecycle/oracle
     check_trial
     expect create - "Record $uuid"
-    expect create "$uuid" Present
+    # Adverse: a wrong host or pool, or a tampered intent, records nothing.
+    if ./guest_inventory recover-binding "$vg" "$pool" "${2}0" >/dev/null 2>&1; then exit 1; fi
+    if ./guest_inventory recover-binding "$vg" "$vg" "$2" >/dev/null 2>&1; then exit 1; fi
+    mv lifecycle/intent lifecycle/intent.good
+    sed 's/ size=134217728 / size=134217729 /' lifecycle/intent.good > lifecycle/intent
+    if ./guest_inventory recover-binding "$vg" "$pool" "$2" >/dev/null 2>&1; then exit 1; fi
+    rm lifecycle/intent
+    if ./guest_inventory recover-binding "$vg" "$pool" "$2" >/dev/null 2>&1; then exit 1; fi
+    mv lifecycle/intent.good lifecycle/intent
+    cmp lifecycle/intent lifecycle/intent.copy
+    [ ! -e lifecycle/binding ]
+    # Rust recovers the binding without the oracle; the shell compares.
+    result=$(./guest_inventory recover-binding "$vg" "$pool" "$2")
+    [ "$result" = "Recovered $uuid" ]
+    read -r bound < lifecycle/binding
+    [ "$bound" = "$uuid" ]
+    # Adverse: an existing binding is never overwritten.
+    if ./guest_inventory recover-binding "$vg" "$pool" "$2" >/dev/null 2>&1; then exit 1; fi
+    read -r bound < lifecycle/binding
+    [ "$bound" = "$uuid" ]
+    expect create "$bound" Present
     expect create "$uuid" Present
     # Fresh fixture only. Never format twice, even if a later assertion fails.
     signatures=$(wipefs -n --noheadings --output TYPE "$lv")

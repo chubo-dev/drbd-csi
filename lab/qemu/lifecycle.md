@@ -7,7 +7,8 @@ creates an untagged replacement. Use only a fresh single-user fixture
 with no concurrent storage operations.
 
 The observer commands are read-only and use a simulated reservation.
-Only `guest_inventory apply-create VG_UUID POOL_UUID HOSTNAME` can write.
+Only `guest_inventory apply-create VG_UUID POOL_UUID HOSTNAME` can create an LV.
+The recovery mode writes a private binding file.
 Run it through the script, which verifies the PV, 4 MiB extents, 64 KiB
 chunks and a pool-only VG. Before allowing the create, the script tests
 that a wrong hostname fails and leaves the VG unchanged.
@@ -29,8 +30,10 @@ It rejects late results and attempts to kill and reap a child still
 running at 60 seconds. Blocking OS calls can take longer. If the command
 fails or times out, discard the guest without retrying.
 
-Every invocation uses a fixed replica key. Intent storage, exclusive
-ownership and settled effects are simulated. The mounted refusal comes
+The read-only observer simulates intent and reservation. Create and
+recovery use fixed replica IDs, with boot epochs 1 and 2 distinguished
+by the full Linux boot IDs. Recovery simulates a reservation for token 7.
+All modes assume exclusive ownership and settled effects. The mounted refusal comes
 from LVM's open flag.
 
 A bound `Present` or `Delete` is printed only with real read-only
@@ -51,6 +54,33 @@ and the shell's effect are fixture assumptions. These observations do
 not pin the device. This fixture does not test production fencing, durable
 CAS, DRBD attachment, CSI, sustained admission during resync or a crash
 during an LVM command.
+
+## Persisted intent and binding recovery
+
+After admission and before `check_create`, `apply-create` writes
+`/root/lifecycle/intent` once. The directory must be a root-owned,
+mode 0700 real directory. The saved identity and boot files must also be
+private, single-link regular files owned by root. The script syncs those
+records before admission. Rust creates the intent exclusively with mode
+0600, then syncs the file and its directory. It holds one canonical line
+naming the host, VG UUID, pool UUID, original boot ID and the fixed
+operation, name, size, token, incarnation, volume, node and generation.
+An existing intent or binding refuses creation. A failed write or sync
+is final. Discard the guest and never retry.
+
+After the reboot, `recover-binding VG_UUID POOL_UUID HOSTNAME` repeats
+the guest identity checks and requires a changed boot ID. It requires a
+private, single-link intent of at most 512 bytes that byte-matches the
+canonical line for these arguments and the saved original boot. It reads
+a fresh inventory, requires an unbound `Record`, and repeats that decision
+with real user evidence. It also requires `Present` and `lv::mapping::check`
+for the candidate binding. Only then does it exclusively write and sync
+`/root/lifecycle/binding`. It refuses missing, malformed, stale or
+already recorded state and never reads `lifecycle/oracle`. The script
+compares the recovered UUID with the oracle. It also checks that a repeated
+create, same-boot recovery, wrong host or pool, tampered or missing intent
+and repeated recovery each fail without changing the records. Deletion
+still runs from the shell. The guest remains a single-writer fixture.
 
 ## Reproduce
 
