@@ -241,6 +241,33 @@ Nothing is written and no LVM change is made. As with recovery, space
 already allocated by an existing `trial` is counted in the sample and the
 hypothetical charge. Real ENOSPC remains untested.
 
+## Next-volume admission after reboot
+
+`guest_inventory check-next VG_UUID POOL_UUID HOSTNAME` is read-only and
+runs after the reboot, before `recover-binding`. It repeats the
+`check_guest` identity checks and requires a changed boot, the exact
+canonical v2 intent and no `delete-attempt` or `binding` file. Even if the
+create is ambiguous, it counts one full outstanding demand (128 MiB data
+charge, 1 MiB metadata) as `ReservationId(7)` regardless of inventory or
+allocation, so space already allocated by `trial` is double counted. One
+`PoolMonitor` under the create lab policy takes one fresh poll, admits and
+revalidates 7, admits a distinct `ReservationId(8)` with the same demand
+for the next volume and revalidates both. It then repeats the guest, boot
+and persisted-file checks and prints `NextAdmissible`.
+
+Refusals name the failing charge and resource, for example
+`outstanding create: insufficient data` or
+`next volume: insufficient metadata`. A failed or non-fresh poll, a stale
+sample, a mismatched private file, a deleted or bound intent, an unknown
+or unchanged boot or a wrong host also exit nonzero. One charge fitting is
+not enough: it refuses even when no LV is visible.
+
+Limitations: this is a single-intent reboot fixture. Both charges exist
+only in this process and are never released early, adopted or used to
+authorize a create. Nothing is written and no LVM command other than the
+`lvs` poll runs. Durable multi-owner accounting, real resync, production
+use and Chubo remain open.
+
 ## Reproduce
 
 1. Build the example from the repository root with the pinned Rust

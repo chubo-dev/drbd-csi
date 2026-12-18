@@ -19,7 +19,10 @@
 //! mutations. `recover-binding VG_UUID POOL_UUID HOSTNAME` writes only
 //! the private binding record after a reboot. The read-only
 //! `monitor-pool VG_UUID POOL_UUID HOSTNAME SAMPLES` mode probes capacity
-//! periodically (`guest_inventory/monitor.rs`). See `guest_inventory/create.rs`,
+//! periodically (`guest_inventory/monitor.rs`). The read-only
+//! `check-next VG_UUID POOL_UUID HOSTNAME` mode checks after a reboot that
+//! the outstanding create plus one more volume fit (`guest_inventory/next.rs`).
+//! See `guest_inventory/create.rs`,
 //! `guest_inventory/delete.rs`, `guest_inventory/intent.rs` and
 //! `lab/qemu/lifecycle.md`.
 
@@ -35,6 +38,9 @@ mod intent;
 #[cfg(target_os = "linux")]
 #[path = "guest_inventory/monitor.rs"]
 mod monitor;
+#[cfg(target_os = "linux")]
+#[path = "guest_inventory/next.rs"]
+mod next;
 #[cfg(target_os = "linux")]
 #[path = "guest_inventory/users.rs"]
 mod users;
@@ -55,6 +61,23 @@ fn main() -> std::process::ExitCode {
             }
             Err(e) => {
                 eprintln!("guest_inventory: monitor-pool failed: {e}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
+    if std::env::args().nth(1).as_deref() == Some("check-next") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        let [vg, pool, host] = args.as_slice() else {
+            eprintln!("guest_inventory: usage: check-next VG_UUID POOL_UUID HOSTNAME");
+            return std::process::ExitCode::FAILURE;
+        };
+        return match next::check_next(vg, pool, host) {
+            Ok(()) => {
+                println!("NextAdmissible");
+                std::process::ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("guest_inventory: check-next refused: {e}");
                 std::process::ExitCode::FAILURE
             }
         };
