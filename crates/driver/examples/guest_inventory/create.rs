@@ -43,7 +43,7 @@ const POLICY: PoolPolicy = PoolPolicy {
 const TAG: &str = "drbdcsi.00000000000000000000000000000007.0000000000000000000000000000002a";
 const LVCREATE_TIMEOUT: Duration = Duration::from_secs(60);
 
-struct Mono(Instant);
+pub struct Mono(pub Instant);
 impl Clock for Mono {
     fn now(&mut self) -> Millis {
         Millis::try_from(self.0.elapsed().as_millis()).unwrap_or(Millis::MAX)
@@ -149,9 +149,9 @@ fn check_fixture(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<String, S
 
 /// One fixed `lvcreate`. No retry.
 fn lvcreate() -> Result<(), String> {
-    let deadline = Instant::now() + LVCREATE_TIMEOUT;
-    let mut child = Command::new("/sbin/lvcreate")
-        .args([
+    run_lvm(
+        "lvcreate",
+        &[
             "--devices",
             "/dev/vdb",
             "--thinpool",
@@ -162,7 +162,18 @@ fn lvcreate() -> Result<(), String> {
             "trial",
             "--addtag",
             TAG,
-        ])
+        ],
+    )
+}
+
+/// One fixed `/sbin/CMD` run as argv (no shell) with a cleared environment,
+/// fixed PATH, locale and private LVM configuration, cwd `/`, null stdio and
+/// a 60-second bound. A timeout kills and reaps the child; a late or failed
+/// result is an unknown outcome. Shared by `lvcreate` and `lvremove`.
+pub fn run_lvm(cmd: &str, args: &[&str]) -> Result<(), String> {
+    let deadline = Instant::now() + LVCREATE_TIMEOUT;
+    let mut child = Command::new(format!("/sbin/{cmd}"))
+        .args(args)
         .env_clear()
         .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
         .env("LC_ALL", "C")
@@ -172,16 +183,16 @@ fn lvcreate() -> Result<(), String> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .map_err(|_| "lvcreate spawn failed")?;
+        .map_err(|_| format!("{cmd} spawn failed"))?;
     loop {
         match child.try_wait() {
             Ok(Some(st)) if st.success() && Instant::now() < deadline => return Ok(()),
-            Ok(Some(_)) => return Err("lvcreate failed; outcome unknown, do not retry".into()),
+            Ok(Some(_)) => return Err(format!("{cmd} failed; outcome unknown, do not retry")),
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err("lvcreate timed out; outcome unknown, do not retry".into());
+                return Err(format!("{cmd} timed out; outcome unknown, do not retry"));
             }
         }
     }

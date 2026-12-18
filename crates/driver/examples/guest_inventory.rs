@@ -14,14 +14,19 @@
 //! `lv::mapping::check`; any evidence error exits nonzero. Other proposals,
 //! including `Deleted` after absence, still use simulated clear users.
 //!
-//! The separate `apply-create VG_UUID POOL_UUID HOSTNAME` mode is the only
-//! LVM mutation. `recover-binding VG_UUID POOL_UUID HOSTNAME` writes only
+//! The separate `apply-create VG_UUID POOL_UUID HOSTNAME` and
+//! `apply-delete VG_UUID POOL_UUID HOSTNAME` modes are the only LVM
+//! mutations. `recover-binding VG_UUID POOL_UUID HOSTNAME` writes only
 //! the private binding record after a reboot. See `guest_inventory/create.rs`,
-//! `guest_inventory/intent.rs` and `lab/qemu/lifecycle.md`.
+//! `guest_inventory/delete.rs`, `guest_inventory/intent.rs` and
+//! `lab/qemu/lifecycle.md`.
 
 #[cfg(target_os = "linux")]
 #[path = "guest_inventory/create.rs"]
 mod create;
+#[cfg(target_os = "linux")]
+#[path = "guest_inventory/delete.rs"]
+mod delete;
 #[cfg(target_os = "linux")]
 #[path = "guest_inventory/intent.rs"]
 mod intent;
@@ -44,6 +49,23 @@ fn main() -> std::process::ExitCode {
             }
             Err(e) => {
                 eprintln!("guest_inventory: apply-create refused: {e}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
+    if std::env::args().nth(1).as_deref() == Some("apply-delete") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        let [vg, pool, host] = args.as_slice() else {
+            eprintln!("guest_inventory: usage: apply-delete VG_UUID POOL_UUID HOSTNAME");
+            return std::process::ExitCode::FAILURE;
+        };
+        return match delete::apply_delete(vg, pool, host) {
+            Ok(()) => {
+                println!("Deleted");
+                std::process::ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("guest_inventory: apply-delete refused: {e}");
                 std::process::ExitCode::FAILURE
             }
         };

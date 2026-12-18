@@ -139,6 +139,22 @@ pub fn persist(host: &str, vg: &str, pool: &str, boot: &str) -> Result<(), Strin
     create_once(INTENT, &canonical(host, vg, pool, boot)?)
 }
 
+/// Shared by recovery and delete: a changed boot and the exact canonical
+/// intent for these arguments and the saved original boot.
+pub fn check_persisted(host: &str, vg: &str, pool: &str, boot: &str) -> Result<(), String> {
+    let original = crate::create::saved_line("/root/lifecycle/boot")?;
+    if !valid_boot(&original) {
+        return Err("malformed boot id".into());
+    }
+    if boot == original {
+        return Err("boot unchanged; a reboot is required".into());
+    }
+    if read_private(INTENT)? != canonical(host, vg, pool, &original)? {
+        return Err("persisted intent mismatch".into());
+    }
+    Ok(())
+}
+
 pub fn recover(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<String, String> {
     let id = PoolIdentity {
         vg_name: "csilab",
@@ -148,17 +164,8 @@ pub fn recover(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<String, Str
     };
     id.validate().map_err(|_| "invalid identity")?;
     let boot = crate::create::check_guest(vg_uuid, pool_uuid, host)?;
-    let original = crate::create::saved_line("/root/lifecycle/boot")?;
-    if !valid_boot(&original) {
-        return Err("malformed boot id".into());
-    }
-    if boot == original {
-        return Err("boot unchanged; recovery requires a reboot".into());
-    }
+    check_persisted(host, vg_uuid, pool_uuid, &boot)?;
     absent(BINDING)?;
-    if read_private(INTENT)? != canonical(host, vg_uuid, pool_uuid, &original)? {
-        return Err("persisted intent mismatch".into());
-    }
 
     let start = Instant::now();
     let mut poller = PoolPoller::new(id, LvsRunner, Mono(start), 5_000).map_err(|_| "poller")?;
