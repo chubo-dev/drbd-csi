@@ -27,6 +27,11 @@ expect() {
     [ "$decision" = "$3" ] || { echo "unexpected decision: $decision" >&2; exit 1; }
     printf '%s -> %s\n' "$1" "${decision%% *}"
 }
+# Sets found to the current csilab/trial UUID; fails if lvs fails.
+trial_uuid() {
+    found=$(lvs --noheadings -o lv_uuid csilab/trial | tr -d ' ')
+    case "$found" in ''|*[!a-zA-Z0-9-]*) exit 1 ;; esac
+}
 check_trial() {
     [ "$(lvs --noheadings -o lv_uuid csilab/trial | tr -d ' ')" = "$uuid" ]
     expected_dm="LVM-$(printf '%s%s' "$vg" "$uuid" | tr -d '-')"
@@ -119,6 +124,10 @@ recover)
     sha256sum lifecycle/mnt/record > lifecycle/expected
     sync
     expect delete "$uuid" 'Refuse Foreign'
+    # Adverse: a mounted LV is never removed and keeps its UUID.
+    if ./guest_inventory apply-delete "$vg" "$pool" "$2" >/dev/null 2>&1; then exit 1; fi
+    trial_uuid
+    [ "$found" = "$uuid" ]
     umount lifecycle/mnt
     mount -o ro "$lv" lifecycle/mnt
     sha256sum -c lifecycle/expected
@@ -127,14 +136,40 @@ recover)
     # The observer prints Delete only after real alias, sysfs, holder,
     # mountinfo and dmsetup open-count evidence. Require that exact decision.
     expect delete "$uuid" "Delete $uuid"
-    lvremove --yes --select "vg_uuid=$vg && lv_uuid=$uuid"
+    # Adverse: a wrong host, or a malformed or missing binding, removes nothing.
+    if ./guest_inventory apply-delete "$vg" "$pool" "${2}0" >/dev/null 2>&1; then exit 1; fi
+    mv lifecycle/binding lifecycle/binding.good
+    printf '%s\n%s\n' "$uuid" "$uuid" > lifecycle/binding
+    if ./guest_inventory apply-delete "$vg" "$pool" "$2" >/dev/null 2>&1; then exit 1; fi
+    rm lifecycle/binding
+    if ./guest_inventory apply-delete "$vg" "$pool" "$2" >/dev/null 2>&1; then exit 1; fi
+    mv lifecycle/binding.good lifecycle/binding
+    trial_uuid
+    [ "$found" = "$uuid" ]
+    check_trial
+    # Rust effect: one fixed UUID-selected lvremove, then a verified absence.
+    result=$(./guest_inventory apply-delete "$vg" "$pool" "$2")
+    [ "$result" = Deleted ]
+    # A retry observes Deleted without any effect.
+    result=$(./guest_inventory apply-delete "$vg" "$pool" "$2")
+    [ "$result" = Deleted ]
+    read -r bound < lifecycle/binding
+    [ "$bound" = "$uuid" ]
+    cmp lifecycle/intent lifecycle/intent.copy
     expect delete "$uuid" Deleted
     expect create "$uuid" 'Refuse BoundMissing'
-    [ "$(lvs --noheadings -o lv_name csilab | tr -d ' ')" = pool ]
+    names=$(lvs --noheadings -o lv_name csilab | tr -d ' ')
+    [ "$names" = pool ]
     # Same name, same size, no ownership tag. Keep the decoy until VM disposal.
     lvcreate --thinpool csilab/pool --virtualsize 128M --name trial
+    trial_uuid
+    replacement=$found
+    [ -n "$replacement" ] && [ "$replacement" != "$uuid" ]
     expect create - 'Refuse Foreign'
     expect delete "$uuid" 'Refuse Foreign'
+    if ./guest_inventory apply-delete "$vg" "$pool" "$2" >/dev/null 2>&1; then exit 1; fi
+    trial_uuid
+    [ "$found" = "$replacement" ]
     echo 'PASS'
     ;;
 *) exit 1 ;;

@@ -1,13 +1,14 @@
 # Thin volume lifecycle in one isolated QEMU guest
 
 This destructive test uses the driver's pool poll, VG inventory, admission
-and retry decisions. The Rust example creates the tagged LV. The guest
-shell provisions the pool, exercises ext4, removes the LV by UUID and
-creates an untagged replacement. Use only a fresh single-user fixture
+and retry decisions. The Rust example creates and removes the tagged LV.
+The guest shell provisions the pool, exercises ext4 and creates an
+untagged replacement. Use only a fresh single-user fixture
 with no concurrent storage operations.
 
 The observer commands are read-only and use a simulated reservation.
-Only `guest_inventory apply-create VG_UUID POOL_UUID HOSTNAME` can create an LV.
+Only `guest_inventory apply-create VG_UUID POOL_UUID HOSTNAME` can create an LV
+and only `guest_inventory apply-delete VG_UUID POOL_UUID HOSTNAME` can remove it.
 The recovery mode writes a private binding file.
 Run it through the script, which verifies the PV, 4 MiB extents, 64 KiB
 chunks and a pool-only VG. Before allowing the create, the script tests
@@ -37,7 +38,7 @@ All modes assume exclusive ownership and settled effects. The mounted refusal co
 from LVM's open flag.
 
 A bound `Present` or `Delete` is printed only with real read-only
-evidence, including before the shell's `lvremove`. Both
+evidence. `apply-delete` collects the same evidence itself. Both
 `/dev/csilab/trial` and `/dev/mapper/csilab-trial` must be block devices
 with the same rdev before and after the reads. The sysfs `dm/uuid` and
 `size` for that rdev must pass `lv::mapping::check`. The sysfs `holders`
@@ -50,7 +51,7 @@ at the deadline and manages only the direct child. Blocking OS calls can
 take longer. Other decisions, including `Deleted` after absence, still use
 simulated clear users. A single mount namespace, no DRBD (treated as
 detached) and no concurrent openers, writers or remaps between the reads
-and the shell's effect are fixture assumptions. These observations do
+and the Rust effect are fixture assumptions. These observations do
 not pin the device. This fixture does not test production fencing, durable
 CAS, DRBD attachment, CSI, sustained admission during resync or a crash
 during an LVM command.
@@ -79,8 +80,38 @@ for the candidate binding. Only then does it exclusively write and sync
 already recorded state and never reads `lifecycle/oracle`. The script
 compares the recovered UUID with the oracle. It also checks that a repeated
 create, same-boot recovery, wrong host or pool, tampered or missing intent
-and repeated recovery each fail without changing the records. Deletion
-still runs from the shell. The guest remains a single-writer fixture.
+and repeated recovery each fail without changing the records. The guest
+remains a single-writer fixture.
+
+## Guarded delete
+
+`apply-delete VG_UUID POOL_UUID HOSTNAME` repeats the guest identity
+checks, requires a changed boot ID and the same canonical intent as
+recovery, and reads the LV UUID only from the private one-line
+`/root/lifecycle/binding`. It never reads `lifecycle/oracle` and accepts
+no LV UUID argument. The request is the fixed intent with boot epoch 2,
+the delete operation and that binding. A fresh poll and inventory must
+show exactly the pool plus at most `trial`.
+
+If `lv::decide` proposes `Delete` for the bound UUID, the example collects
+the real user and mapping evidence above, requires clear users, repeats
+the decision and runs `lv::mapping::check` immediately before the effect.
+It then invokes `/sbin/lvremove --devices /dev/vdb --yes --select
+"vg_uuid=VG && lv_uuid=UUID"` once as argv, with only validated LVM IDs
+and the same environment, null stdio, 60-second limit, kill and reap
+handling as `lvcreate`. It reports `Deleted` only after a fresh poll and
+inventory show only the pool, neither alias exists (checked with
+`symlink_metadata`, so a dangling link fails) and no `/sys/block/*/dm/uuid`
+starts with the LV's `LVM-` UUID. If the first observation is already
+`Deleted`, it requires the same absence proof and makes no change. Any
+other decision, evidence error or uncertain report fails nonzero. A failed
+or ambiguous removal is final: discard the guest and never retry. Records
+are never modified.
+
+The script checks that a mounted LV, a wrong host, a malformed binding
+and a missing binding are refused with the LV UUID unchanged. It then
+requires `Deleted` from the real removal and from a retry, and that a
+later untagged same-name replacement is refused with its UUID unchanged.
 
 ## Reproduce
 
@@ -204,3 +235,6 @@ We also stacked a real read-only linear DM mapping on the blank LV.
 The LVM open flag caused `Refuse Foreign` while that mapping existed.
 After removing only the test mapping and verifying the holders directory
 was empty, the observer again proposed deletion of the bound UUID.
+
+The observations above predate `apply-delete`; in them the shell ran
+`lvremove`. Use the procedure above to test the Rust delete path.
