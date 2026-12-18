@@ -46,7 +46,7 @@ pub const MAX_STATUS_LEN: usize = 256;
 
 // Linux v6.18 drivers/md/persistent-data/dm-space-map-metadata.h
 // (DM_SM_METADATA_MAX_BLOCKS) and dm-thin.c (calc_metadata_threshold).
-const MAX_META_BLOCKS: u64 = 255 * ((1 << 14) - 64);
+pub(super) const MAX_META_BLOCKS: u64 = 255 * ((1 << 14) - 64);
 const MAX_LOW_WATER_BLOCKS: u64 = 1024;
 const SECTOR_BYTES: u64 = 512;
 const FIELDS: usize = 9;
