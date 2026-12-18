@@ -4,7 +4,8 @@ This destructive test uses the driver's real pool poll, VG inventory and
 retry decisions. A guest shell applies the LVM and filesystem changes.
 The Rust example simulates a single writer, settled effects, a reservation,
 clear user evidence and an intent store. The mounted refusal comes from
-LVM's open flag. Each invocation starts a new process with a fixed test
+LVM's open flag. The independent user and mount checks are simulated.
+Each invocation starts a new process with a fixed test
 replica key. This does not exercise production fencing, durable CAS, DRBD
 attachment, admission, CSI, or a crash during an LVM command.
 
@@ -56,8 +57,19 @@ attachment, admission, CSI, or a crash during an LVM command.
    serial. Provision the blank fixture and simulate an unrecorded create.
 
    ```sh
+   test "$(id -u)" = 0
+   test "$(cat /sys/class/dmi/id/sys_vendor)" = QEMU
    test "$(hostname)" = "$serial"
    test "$(cat /sys/block/vdb/serial)" = "$serial"
+   test -b /dev/vdb
+   test ! -L /dev/vdb
+   test "$(cat /sys/block/vdb/size)" = 4194304
+   test "$(lsblk -nro NAME /dev/vdb)" = vdb
+   holders=$(ls -A /sys/block/vdb/holders)
+   mounts=$(lsblk -dnro MOUNTPOINTS /dev/vdb)
+   signatures=$(wipefs -n --noheadings --output TYPE /dev/vdb)
+   existing=$(vgs --noheadings -o vg_name)
+   test -z "$holders$mounts$signatures$existing"
    vgcreate csilab /dev/vdb
    lvcreate --type thin-pool -L 768M --chunksize 64K -n pool csilab
    ash /root/lifecycle.sh create "$serial"

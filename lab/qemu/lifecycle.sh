@@ -12,7 +12,8 @@ case "$2" in csi[0-9]*) ;; *) exit 1 ;; esac
 case "${2#csi}" in *[!0-9]*) exit 1 ;; esac
 [ "$(cat /sys/block/vdb/serial)" = "$2" ]
 [ "$(cat /sys/block/vdb/size)" = 4194304 ]
-[ "$(lsblk -dnro MAJ:MIN /dev/vdb)" = "$(cat /sys/block/vdb/dev)" ]
+[ -b /dev/vdb ]
+[ ! -L /dev/vdb ]
 [ -x ./guest_inventory ]
 [ -s "$LVM_SYSTEM_DIR/lvm.conf" ]
 [ "$(pvs --noheadings -o pv_name,vg_name --separator : | tr -d ' ')" = /dev/vdb:csilab ]
@@ -54,7 +55,9 @@ create)
     echo 'Reboot the guest before recover.'
     ;;
 recover)
-    [ "$boot" != "$(cat lifecycle/boot)" ]
+    read -r previous < lifecycle/boot
+    [ -n "$previous" ] && [ -n "$boot" ] || exit 1
+    [ "$boot" != "$previous" ]
     read -r vg pool < lifecycle/identity
     read -r uuid < lifecycle/oracle
     check_trial
