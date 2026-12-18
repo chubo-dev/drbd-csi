@@ -13,3 +13,6 @@ pub mod linux;
 
 pub mod poll;
 pub mod pool;
+
+#[cfg(any(target_os = "linux", test))]
+pub mod genl;

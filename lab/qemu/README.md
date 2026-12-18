@@ -109,3 +109,26 @@ See the [measured baseline](baseline.md) for the observed failure sequences.
 
 For a real thin LV create, reboot, mount and delete test using the Rust
 observer, see the [single-guest lifecycle](lifecycle.md).
+
+## Native DRBD family discovery
+
+After loading the intended module, run the Linux Rust example inside the
+guest. Build with the pinned Rust toolchain from the repository root.
+
+```sh
+cargo build --locked --release -p drbd-csi --example drbd_discover
+./target/release/examples/drbd_discover
+```
+
+For cross builds, add the Linux target and copy the matching executable to
+the guest. The example queries the Generic Netlink controller for both
+`drbd` and `drbd2`. It prints the family ID, version, header length, maximum
+attribute and pairs of command ID and flags. No DRBD operations are sent.
+Linux can try to autoload a missing family during lookup. Use a disposable
+guest with the intended module already loaded.
+
+An explicit absence is a successful observation. Reject a missing required
+family or unsupported interface before attempting control. A query failure
+returns a nonzero exit status. Discard all results on failure. Never assume
+family IDs survive a module reload. See the [Linux controller
+specification](https://docs.kernel.org/networking/netlink_spec/nlctrl.html).
