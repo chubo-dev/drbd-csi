@@ -24,6 +24,7 @@
 //! live admission, verify report parsing and usable capacity in a guest.
 
 use super::{Clock, PollError, PoolPoller, Runner};
+use crate::lvs::PoolIdentity;
 use crate::pool::{Demand, Millis, PoolObservation, PoolPolicy, Refusal, ReservationId};
 
 /// Construction error.
@@ -76,6 +77,11 @@ impl<'a, R: Runner, C: Clock> PoolMonitor<'a, R, C> {
     /// Time at which the next tick will poll, or `None` if halted.
     pub fn next_due(&self) -> Option<Millis> {
         self.due
+    }
+
+    /// Pool identity bound by the owned poller.
+    pub fn identity(&self) -> PoolIdentity<'a> {
+        self.poller.identity()
     }
 
     /// Fixed admission policy.
@@ -140,7 +146,6 @@ impl<'a, R: Runner, C: Clock> PoolMonitor<'a, R, C> {
 mod tests {
     use super::super::{ReportBuf, RunError};
     use super::*;
-    use crate::lvs::PoolIdentity;
     use std::collections::VecDeque;
 
     const VU: &str = "aaaaaa-bbbb-cccc-dddd-eeee-ffff-gggggg";
