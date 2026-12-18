@@ -1,17 +1,46 @@
-//! Read-only lab observer for one disposable Linux guest.
+//! Lab observer and explicit tagged create for one disposable Linux guest.
 //!
 //! `guest_inventory VG_UUID POOL_UUID create|delete UUID_OR_DASH` polls the
 //! fixed pool `csilab/pool`, reads the complete VG inventory through the
 //! fixed `LvsRunner` and prints the `lv::decide` proposal for LV `trial`
 //! (128 MiB, token 7, incarnation 42). `-` means unbound. Nothing is applied.
 //!
-//! This fixture runs without concurrent effects. The report is
+//! The read-only modes run without concurrent effects. The report is
 //! settled. The store, reservation and user facts are simulated as clear and
 //! reserved for token 7. Open or non-thin LVs are still rejected because the
 //! real inventory omits their pool UUID.
+//!
+//! The separate `apply-create VG_UUID POOL_UUID HOSTNAME` mode is the only
+//! mutating mode. See `guest_inventory/create.rs` and `lab/qemu/lifecycle.md`.
+
+#[cfg(target_os = "linux")]
+#[path = "guest_inventory/create.rs"]
+mod create;
 
 #[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
+    if std::env::args().nth(1).as_deref() == Some("apply-create") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        let [vg, pool, host] = args.as_slice() else {
+            eprintln!("guest_inventory: usage: apply-create VG_UUID POOL_UUID HOSTNAME");
+            return std::process::ExitCode::FAILURE;
+        };
+        return match create::apply_create(vg, pool, host) {
+            Ok(()) => {
+                println!("Created");
+                std::process::ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("guest_inventory: apply-create refused: {e}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
+    observe()
+}
+
+#[cfg(target_os = "linux")]
+fn observe() -> std::process::ExitCode {
     use drbd_csi::lv::{
         self, Binding, Decision, Intent, Observation, Op, OpToken, ReplicaKey, Users,
     };
