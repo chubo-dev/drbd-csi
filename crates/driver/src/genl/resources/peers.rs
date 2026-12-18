@@ -5,8 +5,8 @@
 //! drbd-headers 778d527 (drbd_nl_gen.c:2410). Native endian, exact widths.
 //!
 //! Limits: these are two more separate, non-atomic dumps after the resource
-//! and device dumps; the join only detects inconsistencies it can see. Network
-//! config, connection/peer-device stats, peer-device config and path payloads
+//! and device dumps; the join only detects inconsistencies it can see. Apart
+//! from the two profile fields, network config, stats and peer-device config
 //! are checked for TLV framing only and discarded. The connection name and
 //! addresses are never kept or printed. An unknown peer role or peer disk is
 //! `None` and never grants anything. The whole result authorizes nothing.
@@ -31,6 +31,9 @@ const MAX_ADDR: usize = 128;
 const MAX_CONN_NAME: usize = 128; // including the NUL
 const MAX_PEER_NODE: u32 = 31;
 const NET_CONF: u16 = 5 | NESTED;
+const NET_PROTOCOL: u16 = 6; // wire_protocol, u32
+const NET_TWO_PRIMARIES: u16 = 24; // two_primaries, u8 flag
+const PROTOCOL_C: u32 = 3;
 const CONNECTION_INFO: u16 = 17 | NESTED;
 const CONNECTION_STATS: u16 = 21 | NESTED;
 const PEER_DEVICE_INFO: u16 = 18 | NESTED;
@@ -108,6 +111,10 @@ pub struct PeerConnection {
     pub state: ConnectionState,
     /// Peer role; `None` is unknown and never permission.
     pub peer_role: Option<Role>,
+    /// True only if the connection has no paths and its net_conf reports
+    /// exactly protocol C (u32 3) and two_primaries disabled (u8 0). Missing
+    /// evidence is `false`. The rest of net_conf is never kept.
+    pub standalone_profile: bool,
 }
 
 /// One peer device row. Lab observation only; authorizes nothing.
@@ -257,6 +264,33 @@ fn peer_disk(value: u32) -> io::Result<Option<DiskState>> {
     disk_state(value).map(Some)
 }
 
+/// Checks net_conf framing; rejects duplicate, wrong-width or invalid-bool
+/// protocol/two_primaries fields; discards every other field. True only for
+/// exactly protocol C with two primaries disabled.
+fn protocol_c_single_primary(net: &[u8]) -> io::Result<bool> {
+    let mut protocol = None;
+    let mut two_primaries = None;
+    let mut flagged = false;
+    tlvs(net, |kind, value| {
+        let dup = match kind {
+            NET_PROTOCOL => protocol.replace(u32_field(value)?).is_some(),
+            NET_TWO_PRIMARIES => two_primaries.replace(flag(value)?).is_some(),
+            // Neither profile field carries NLA flags in the pinned ABI.
+            // Ignore no alias, even alongside an otherwise valid field.
+            _ if matches!(kind & 0x3fff, NET_PROTOCOL | NET_TWO_PRIMARIES) => {
+                flagged = true;
+                false
+            }
+            _ => false,
+        };
+        if dup {
+            return Err(invalid());
+        }
+        Ok(())
+    })?;
+    Ok(!flagged && protocol == Some(PROTOCOL_C) && two_primaries == Some(false))
+}
+
 pub(super) fn connection_row(payload: &[u8]) -> io::Result<PeerConnection> {
     let (minor, attrs) = header(payload, GET_CONNECTIONS)?;
     if minor != MINOR_ANY {
@@ -273,10 +307,12 @@ pub(super) fn connection_row(payload: &[u8]) -> io::Result<PeerConnection> {
         ],
     )?;
     let (resource, peer_node_id, _) = context(req(ctx)?, false)?;
-    check_paths(req(paths)?)?;
-    if let Some(n) = net {
-        framed(n)?;
-    }
+    let paths = req(paths)?;
+    check_paths(paths)?;
+    let net_ok = match net {
+        Some(n) => protocol_c_single_primary(n)?,
+        None => false,
+    };
     framed(req(stats)?)?;
     let [state, role] = fields(req(info)?, [1, 2])?;
     Ok(PeerConnection {
@@ -284,6 +320,7 @@ pub(super) fn connection_row(payload: &[u8]) -> io::Result<PeerConnection> {
         peer_node_id,
         state: connection_state(u32_field(req(state)?)?)?,
         peer_role: peer_role(u32_field(req(role)?)?)?,
+        standalone_profile: paths.is_empty() && net_ok,
     })
 }
 
@@ -532,6 +569,7 @@ mod tests {
             peer_node_id: peer,
             state: ConnectionState::Connected,
             peer_role: None,
+            standalone_profile: false,
         }
     }
 
@@ -561,6 +599,7 @@ mod tests {
                 peer_node_id: 1,
                 state: ConnectionState::Connecting,
                 peer_role: None,
+                standalone_profile: false,
             }]
         );
         // Empty connection name, no net_conf.
@@ -872,6 +911,94 @@ mod tests {
         ];
         for (i, (cs, ps)) in cases.into_iter().enumerate() {
             assert!(join_peers(s.clone(), cs, ps).is_err(), "case {i}");
+        }
+    }
+
+    fn profile_row(paths: &[u8], net: Option<&[u8]>) -> io::Result<PeerConnection> {
+        let mut a = [
+            attr(CFG_CONTEXT, &ctx(b"r0\0", 1, None)),
+            attr(PATHS, paths),
+        ]
+        .concat();
+        if let Some(n) = net {
+            a.extend(attr(NET_CONF, n));
+        }
+        a.extend(attr(CONNECTION_INFO, &cinfo(0, 0)));
+        a.extend(attr(CONNECTION_STATS, &[]));
+        conn(&a).map(|mut r| r.remove(0))
+    }
+
+    fn net(protocol: Vec<u8>, two: Vec<u8>) -> Vec<u8> {
+        [
+            attr(31, b"secret-name\0"),
+            protocol,
+            attr(1, b"secret-key\0"),
+            two,
+            u32a(0x4000 | 9, 7),
+        ]
+        .concat()
+    }
+
+    #[test]
+    fn standalone_profile_decoding() {
+        let good = net(u32a(NET_PROTOCOL, 3), attr(NET_TWO_PRIMARIES, &[0]));
+        let row = profile_row(&[], Some(&good)).unwrap();
+        assert!(row.standalone_profile);
+        assert_eq!(row.state, ConnectionState::StandAlone);
+        assert!(!format!("{row:?}").contains("secret"));
+        // Missing or different evidence: false.
+        for n in [
+            None,
+            Some(vec![]),
+            Some(net(vec![], attr(NET_TWO_PRIMARIES, &[0]))),
+            Some(net(u32a(NET_PROTOCOL, 3), vec![])),
+            Some(net(u32a(NET_PROTOCOL, 2), attr(NET_TWO_PRIMARIES, &[0]))),
+            Some(net(u32a(NET_PROTOCOL, 1), attr(NET_TWO_PRIMARIES, &[0]))),
+            Some(net(u32a(NET_PROTOCOL, 3), attr(NET_TWO_PRIMARIES, &[1]))),
+            Some(net(
+                u32a(NET_PROTOCOL | 0x4000, 3),
+                attr(NET_TWO_PRIMARIES, &[0]),
+            )),
+        ] {
+            assert!(!profile_row(&[], n.as_deref()).unwrap().standalone_profile);
+        }
+        // A flagged alias must not hide contradictory profile evidence.
+        for flags in [0x4000, 0x8000, 0xc000] {
+            for alias in [
+                u32a(NET_PROTOCOL | flags, 1),
+                attr(NET_TWO_PRIMARIES | flags, &[1]),
+            ] {
+                let mixed = [good.clone(), alias].concat();
+                assert!(!profile_row(&[], Some(&mixed)).unwrap().standalone_profile);
+            }
+        }
+        // Path present: false.
+        assert!(
+            !profile_row(&real_paths(), Some(&good))
+                .unwrap()
+                .standalone_profile
+        );
+        // Malformed, wrong width, invalid bool or duplicate: rejected.
+        for n in [
+            net(attr(NET_PROTOCOL, &[3, 0]), attr(NET_TWO_PRIMARIES, &[0])),
+            net(
+                attr(NET_PROTOCOL, &[3, 0, 0, 0, 0, 0, 0, 0]),
+                attr(NET_TWO_PRIMARIES, &[0]),
+            ),
+            net(u32a(NET_PROTOCOL, 3), attr(NET_TWO_PRIMARIES, &[2])),
+            net(u32a(NET_PROTOCOL, 3), u32a(NET_TWO_PRIMARIES, 0)),
+            net(u32a(NET_PROTOCOL, 3), attr(NET_TWO_PRIMARIES, &[])),
+            net(
+                [u32a(NET_PROTOCOL, 3), u32a(NET_PROTOCOL, 3)].concat(),
+                attr(NET_TWO_PRIMARIES, &[0]),
+            ),
+            net(
+                u32a(NET_PROTOCOL, 3),
+                [attr(NET_TWO_PRIMARIES, &[0]), attr(NET_TWO_PRIMARIES, &[0])].concat(),
+            ),
+            [good.clone(), vec![8, 0, 1, 0]].concat(), // truncated framing
+        ] {
+            assert!(profile_row(&[], Some(&n)).is_err());
         }
     }
 

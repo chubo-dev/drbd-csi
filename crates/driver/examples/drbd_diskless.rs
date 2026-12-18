@@ -1,9 +1,11 @@
 //! Lab-only: one guarded diskless Secondary lifecycle in a disposable
 //! DRBD 9.3.4 guest. `drbd_diskless HOST` runs, exactly once per guest:
-//! new resource (7) -> new minor 100 (5) -> delete minor (6) -> delete
+//! new resource (7) -> new minor 100 (5) -> new peer 1 (44, protocol C, two
+//! primaries disabled) -> delete peer (46) -> delete minor (6) -> delete
 //! resource (8) for resource `HOST`, volume 0. Single writer, dedicated
-//! guest only. No path, disk attach, role or backing operations. Not a
-//! production dispatch path.
+//! guest only. No path, connect, disk attach, role or backing operations.
+//! The peer stays StandAlone; replication and quorum are not exercised.
+//! Not a production dispatch path.
 //!
 //! Before every effect the guest identity, the 9.3.4 controller profile and
 //! a full state dump are checked against the exact expected shape. The
