@@ -13,6 +13,7 @@ pub mod linux;
 
 pub mod poll;
 pub mod pool;
+pub mod wonton;
 
 #[cfg(any(target_os = "linux", test))]
 pub mod genl;
