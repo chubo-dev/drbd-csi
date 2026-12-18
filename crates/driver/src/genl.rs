@@ -8,6 +8,8 @@
 //! Wire format follows Linux v6.18 include/uapi/linux/{netlink,genetlink}.h
 //! and net/netlink/genetlink.c (ctrl_fill_info). Integers are native endian.
 
+mod profile;
+
 use std::io::{self, ErrorKind};
 
 const CONTROLLER: u16 = 16;
@@ -173,6 +175,23 @@ fn decode(data: &[u8], sent: &[u8], name: &[u8]) -> io::Result<Option<Family>> {
         return Err(invalid());
     }
     Ok(Some(family))
+}
+
+/// Compare both live controller reports with the observed DRBD 9.3.4 profile.
+/// This checks advertised operations only. It cannot identify a module build,
+/// validate payload layouts or authorize any DRBD request. No ID is retained.
+#[cfg(target_os = "linux")]
+pub fn check_drbd_934_profile() -> io::Result<()> {
+    let drbd = discover(Name::Drbd)?;
+    let drbd2 = discover(Name::Drbd2)?;
+    if profile::matches(drbd.as_ref(), drbd2.as_ref()) {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            ErrorKind::Unsupported,
+            "unrecognized DRBD controller profile",
+        ))
+    }
 }
 
 /// Look up one family. Only a matching controller ENOENT is absence.
