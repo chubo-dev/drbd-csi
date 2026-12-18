@@ -2,14 +2,17 @@
 //!
 //! [`PoolPoller`] binds one validated [`PoolIdentity`] to one owned
 //! [`PoolModel`] for its lifetime. Polling takes `&mut self`, so at most one
-//! poll runs at a time. The process runner and monotonic clock are injected;
-//! nothing here spawns processes or touches storage.
+//! poll runs at a time. The caller supplies the monotonic clock and runner.
+//! Only the Linux process adapter spawns a command.
 //!
 //! Any failed poll, including a stale or invalid observation, invalidates the
 //! previous capacity through the failed poll. Reservations are kept. Report
 //! estimates are conservative but not yet reconciled with usable capacity
 //! (see [`crate::lvs`]); do not use them for live admission until usable
 //! capacity is verified.
+
+#[cfg(any(target_os = "linux", all(test, unix)))]
+pub mod process;
 
 use crate::lvs::{self, LvsError, MAX_REPORT_BYTES, PoolIdentity};
 use crate::pool::{Demand, Millis, PoolModel, PoolObservation, PoolPolicy, Refusal, ReservationId};
@@ -40,9 +43,9 @@ fn argv(target: &str) -> [&str; 9] {
 /// Sanitized runner failure. Carries no output or OS detail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunError {
-    /// The process could not be started.
+    /// The invocation was refused or the process could not be started.
     Spawn,
-    /// The process did not finish within the timeout and was killed.
+    /// The deadline expired before successful collection and exit.
     Timeout,
     /// The process exited unsuccessfully or was terminated by a signal.
     NonZero,

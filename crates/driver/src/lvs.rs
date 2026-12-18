@@ -163,7 +163,7 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
 }
 
 /// LVM VG/LV name: `[A-Za-z0-9+_.-]{1,127}`, not starting with `-`, not `.`/`..`.
-fn valid_name(s: &str) -> bool {
+pub(crate) fn valid_name(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 127
         && !s.starts_with('-')
@@ -175,7 +175,7 @@ fn valid_name(s: &str) -> bool {
 
 // Reject reserved LV names, including internal components. See LVM 2.03.35
 // lib/misc/lvm-string.c, apply_lvname_restrictions.
-fn valid_lv_name(s: &str) -> bool {
+pub(crate) fn valid_lv_name(s: &str) -> bool {
     valid_name(s)
         && !s.starts_with("pvmove")
         && !s.starts_with("snapshot")
