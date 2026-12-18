@@ -16,7 +16,9 @@
 //! - Call [`CreateReservations::check_create`] under the volume lock
 //!   immediately before every create effect. It only proposes; it is not
 //!   live capacity authority, and reported estimates are not yet reconciled
-//!   with usable capacity (see [`crate::lvs`]).
+//!   with usable capacity (see [`crate::lvs`]). Call
+//!   [`CreateReservations::check_record`] likewise immediately before
+//!   recording the binding of an LV an earlier create may have made.
 //! - Nothing is released automatically, including on errors, refusals or
 //!   timeouts. Drain earlier effects and reconcile the outcome. Keep the
 //!   charge through resync until a fresh sample accounts for the allocation,
@@ -204,6 +206,55 @@ impl<'a, R: Runner, C: Clock> CreateReservations<'a, R, C> {
         size: &LvSize,
         meta: u64,
     ) -> Result<(), ReservationError> {
+        let (decision, id, demand) = self.recheck(intent, request, obs, size, meta)?;
+        match decision {
+            Decision::Create => {}
+            Decision::Refuse(r) => return Err(E::Refused(r)),
+            _ => return Err(E::NotCreate),
+        }
+        self.monitor.revalidate(id, demand).map_err(E::Capacity)
+    }
+
+    /// Recheck immediately before recording the binding of an LV that an
+    /// earlier create may have made. Takes the same inputs and performs the
+    /// same plan, user and capacity checks as
+    /// [`CreateReservations::check_create`], but requires
+    /// [`Decision::Record`] and returns the candidate LV UUID from `obs`.
+    /// Any other decision reports [`ReservationError::NotCreate`] or
+    /// [`ReservationError::Refused`]. Any reservation claimed in `obs` is
+    /// ignored; only a held admission counts. Never releases.
+    ///
+    /// The held charge is the full create demand even when part of it is
+    /// already allocated and visible in the sample, so the pool is
+    /// conservatively double counted until the caller reconciles it.
+    pub fn check_record<'b>(
+        &mut self,
+        intent: &Intent<'b>,
+        request: &Intent<'_>,
+        obs: &Observation<'b>,
+        size: &LvSize,
+        meta: u64,
+    ) -> Result<&'b str, ReservationError> {
+        let (decision, id, demand) = self.recheck(intent, request, obs, size, meta)?;
+        let uuid = match decision {
+            Decision::Record(u) => u,
+            Decision::Refuse(r) => return Err(E::Refused(r)),
+            _ => return Err(E::NotCreate),
+        };
+        self.monitor.revalidate(id, demand).map_err(E::Capacity)?;
+        Ok(uuid)
+    }
+
+    /// Shared plan, user and decision checks for an active admission. The
+    /// caller must still revalidate capacity.
+    fn recheck<'b>(
+        &self,
+        intent: &Intent<'b>,
+        request: &Intent<'_>,
+        obs: &Observation<'b>,
+        size: &LvSize,
+        meta: u64,
+    ) -> Result<(Decision<'b>, ReservationId, Demand), ReservationError> {
         let i = self.find(intent.token).ok_or(E::Unknown)?;
         let a = &self.active[i];
         if !a.plan.matches(intent, size, meta) {
@@ -217,12 +268,7 @@ impl<'a, R: Runner, C: Clock> CreateReservations<'a, R, C> {
             reservation: Some(intent.token),
             ..*obs
         };
-        match decide(intent, request, &held) {
-            Decision::Create => {}
-            Decision::Refuse(r) => return Err(E::Refused(r)),
-            _ => return Err(E::NotCreate),
-        }
-        self.monitor.revalidate(id, demand).map_err(E::Capacity)
+        Ok((decide(intent, request, &held), id, demand))
     }
 
     /// Release the exact plan after draining and reconciling. A repeated
@@ -611,6 +657,101 @@ mod tests {
             h.r.admit(&intent(2), &size(), META),
             Err(E::Capacity(_))
         ));
+        assert_eq!(h.r.active(), 1);
+    }
+
+    fn row(token: u128) -> [ObservedLv<'static>; 1] {
+        [ObservedLv {
+            name: "pvc-1",
+            uuid: U,
+            vg_uuid: VG,
+            pool_uuid: Some(POOL),
+            size: size().lv_bytes(),
+            tag: Some(Tag {
+                token: OpToken(token),
+                incarnation: Incarnation(42),
+            }),
+        }]
+    }
+
+    fn record<'b>(h: &mut H, i: &Intent<'b>, o: &Observation<'b>) -> Result<&'b str, E> {
+        h.r.check_record(i, i, o, &size(), META)
+    }
+
+    #[test]
+    fn record_requires_held_admission_and_record_decision() {
+        let mut h = H::new();
+        let i = intent(1);
+        let rows = row(1);
+        // Missing admission, even with a claimed reservation.
+        let claimed = Observation {
+            reservation: Some(OpToken(1)),
+            ..obs(&rows)
+        };
+        assert_eq!(record(&mut h, &i, &claimed), Err(E::Unknown));
+        h.r.admit(&i, &size(), META).unwrap();
+        assert_eq!(record(&mut h, &i, &obs(&rows)), Ok(U));
+        // Create (absent LV) is not a Record, and vice versa.
+        assert_eq!(record(&mut h, &i, &obs(&[])), Err(E::NotCreate));
+        assert_eq!(check(&mut h, &i, &obs(&rows)), Err(E::NotCreate));
+        // A bound (Present) intent never matches the unbound plan.
+        let bound = Intent {
+            binding: Binding::Bound(U),
+            ..i
+        };
+        assert_eq!(record(&mut h, &bound, &obs(&rows)), Err(E::PlanMismatch));
+        // A foreign token tag is refused by the decision.
+        assert!(matches!(
+            record(&mut h, &i, &obs(&row(2))),
+            Err(E::Refused(_) | E::NotCreate)
+        ));
+        assert_eq!(h.r.active(), 1);
+    }
+
+    #[test]
+    fn record_checks_users_plan_and_capacity() {
+        let mut h = H::new();
+        let i = intent(1);
+        let rows = row(1);
+        h.r.admit(&i, &size(), META).unwrap();
+        let mut o = obs(&rows);
+        o.users.open = Some(1);
+        assert_eq!(record(&mut h, &i, &o), Err(E::UsersNotClear));
+        o.users = Users::default();
+        assert_eq!(record(&mut h, &i, &o), Err(E::UsersNotClear));
+        let o = obs(&rows);
+        let mut moved = i;
+        moved.key.boot = BootId(10);
+        assert_eq!(record(&mut h, &moved, &o), Err(E::PlanMismatch));
+        assert_eq!(
+            h.r.check_record(&i, &i, &o, &size(), META + 1),
+            Err(E::PlanMismatch)
+        );
+        assert_eq!(
+            h.r.check_record(&i, &moved, &o, &size(), META),
+            Err(E::Refused(Reason::StaleRequest))
+        );
+        // Stale sample.
+        h.time.set(2_001);
+        assert_eq!(record(&mut h, &i, &o), Err(E::Capacity(Refusal::Stale)));
+        // Failed poll.
+        assert!(matches!(
+            h.poll(2_001, Err(RunError::NonZero)),
+            Tick::Polled(Err(_))
+        ));
+        assert_eq!(record(&mut h, &i, &o), Err(E::Capacity(Refusal::Missing)));
+        // Underfunded after a fresh sample.
+        assert!(matches!(
+            h.poll(3_001, Ok(report("97.00"))),
+            Tick::Polled(Ok(_))
+        ));
+        assert!(matches!(record(&mut h, &i, &o), Err(E::Capacity(_))));
+        // Restored capacity succeeds; nothing was released.
+        assert!(matches!(
+            h.poll(4_001, Ok(report("10.00"))),
+            Tick::Polled(Ok(_))
+        ));
+        assert_eq!(record(&mut h, &i, &o), Ok(U));
         assert_eq!(h.r.active(), 1);
     }
 

@@ -21,8 +21,11 @@ matching boot ID and no saved oracle. It polls once with `PoolMonitor`,
 requires only the pool in the visible inventory, then calls
 `CreateReservations::admit` and `check_create` for the same unbound
 intent. It charges the entire 128 MiB plus 1 MiB of metadata and reserves
-64 MiB of data and 1 MiB of metadata. These are test budgets based on
-LVM estimates. The reservation lasts only for this process.
+64 MiB of data and 3 MiB of metadata. These are test budgets based on
+LVM estimates. The reservation lasts only for this process. The 3 MiB
+metadata reserve is chosen so that a 4 MiB metadata LV with any observed
+metadata use cannot admit (used + 1 MiB + 3 MiB > 4 MiB). The normal
+fixture therefore provisions 8 MiB of metadata explicitly.
 
 The example invokes `/sbin/lvcreate` once with fixed arguments including
 `--devices /dev/vdb` and the token 7 tag, null stdio and a cleared
@@ -33,7 +36,7 @@ fails or times out, discard the guest without retrying.
 
 The read-only observer simulates intent and reservation. Create and
 recovery use fixed replica IDs, with boot epochs 1 and 2 distinguished
-by the full Linux boot IDs. Recovery simulates a reservation for token 7.
+by the full Linux boot IDs. Recovery admits the full charge again for token 7.
 All modes assume exclusive ownership and settled effects. The mounted refusal comes
 from LVM's open flag.
 
@@ -66,17 +69,44 @@ records before admission. Rust creates the intent exclusively with mode
 0600, then syncs the file and its directory. It holds one canonical line
 naming the host, VG UUID, pool UUID, original boot ID and the fixed
 operation, name, size, token, incarnation, volume, node and generation.
+Version 2 of the line also records the exact outstanding create charge
+(`data=` and `meta=`), the extent and chunk sizes it was computed from and
+the `data_reserve=` and `meta_reserve=` admission constants. Create and
+recovery derive these from one shared sizing function, so a version 1
+file or any changed constant fails the byte match.
 An existing intent or binding refuses creation. A failed write or sync
 is final. Discard the guest and never retry.
 
 After the reboot, `recover-binding VG_UUID POOL_UUID HOSTNAME` repeats
 the guest identity checks and requires a changed boot ID. It requires a
 private, single-link intent of at most 512 bytes that byte-matches the
-canonical line for these arguments and the saved original boot. It reads
-a fresh inventory, requires an unbound `Record`, and repeats that decision
-with real user evidence. It also requires `Present` and `lv::mapping::check`
-for the candidate binding. Only then does it exclusively write and sync
-`/root/lifecycle/binding`. It refuses missing, malformed, stale or
+canonical line for these arguments and the saved original boot. It also
+requires that neither `/root/lifecycle/binding` nor
+`/root/lifecycle/delete-attempt` exist. It then reconstructs the one
+outstanding create charge: a fresh `CreateReservations` owner and pool
+monitor under the same lab policy must poll successfully and admit the
+unbound boot-epoch-2 plan with the full 128 MiB data and 1 MiB metadata
+charge. This is deliberately conservative. Whatever part of the LV is
+already allocated is counted twice: once in the sample and once in the
+charge. Recovery therefore refuses on a pool with enough space for the
+existing LV but not for a second full charge, and succeeds once capacity
+is restored. It never runs `lvcreate` and never releases the charge.
+
+With real user evidence and a fresh inventory, `check_record` must
+return the unbound `Record` UUID. It repeats the plan, clear-user,
+decision and capacity checks of `check_create`, but uses the admission
+it holds rather than any claimed reservation. Recovery then requires
+`Present` and `lv::mapping::check` for the candidate binding. It polls
+again if due, and repeats `check_record` with the same evidence. Only
+then does it exclusively write and sync `/root/lifecycle/binding` while
+the owner still holds the charge. A stale or failed sample, either
+dimension underfunded, a wrong size, boot or charge, a swapped candidate,
+a missing, duplicate or foreign mapping, users present, or a prior delete
+attempt each refuse without binding or touching the LV. The charge lives
+in memory only and dies with the process. Production persistence of
+charges, admission during resync and real ENOSPC handling remain open.
+
+Recovery refuses missing, malformed, stale or
 already recorded state and never reads `lifecycle/oracle`. The script
 compares the recovered UUID with the oracle. It also checks that a repeated
 create, same-boot recovery, wrong host or pool, tampered or missing intent
@@ -145,6 +175,99 @@ marker, `Deleted` from a retry with the marker restored and unchanged, and
 that a later untagged same-name replacement is refused with its UUID
 unchanged.
 
+## Admission pressure
+
+`lifecycle.sh create-pressure HOSTNAME` replaces `create` on the first
+boot and shares all of its checks and the later create and recovery
+sequence. It requires an initial pool-only `csilab` with 160 MiB of data,
+4 MiB of metadata, 4 MiB extents and 64 KiB chunks. After the identity,
+geometry and wrong-host checks it runs the real `apply-create`, which
+must exit nonzero with exactly
+`guest_inventory: apply-create refused: admit: Capacity(InsufficientData)`
+on stderr and nothing on stdout. The script then requires no intent,
+binding or oracle (dangling symlinks included), no `trial`, and the same
+VG and pool UUIDs and exact sizes from a successful `lvs`. Only then does
+it run `lvextend --devices /dev/vdb -L 768M csilab/pool`, recheck identity
+and sizes, require the exact `Capacity(InsufficientMeta)` refusal with
+the same unchanged state, and run
+`lvextend --devices /dev/vdb --poolmetadatasize 8M csilab/pool`. After a
+final identity and size check (768 MiB data, 8 MiB metadata) it continues
+with the normal successful create, reboot, recovery and deletion.
+
+Both refusals happen in `CreateReservations::admit`, before the intent is
+written and before any LVM effect, so re-running `apply-create` after an
+extension is safe. Any other error, output, record, LV, size or identity
+change aborts the script. All LVM effects are serialized by the script
+under the private single-guest assumptions above.
+
+This exercises exhaustion of the driver's admission budget only. The pool
+is never actually full: there are no raw device writes and no kernel
+ENOSPC. Real out-of-data or out-of-metadata behavior (thin pool switching
+to `out_of_data_space` or read-only, queued or errored I/O, `needs_check`
+metadata), sustained admission during DRBD resync, and Chubo integration
+remain untested here.
+
+The focused Rust test
+`pressure_sequence_refuses_data_then_meta_then_admits` in
+`crates/driver/examples/guest_inventory/create.rs` applies the real policy
+and `PoolModel::admit` to each of the three geometries with nonzero
+metadata use.
+
+## Periodic capacity probe
+
+`guest_inventory monitor-pool VG_UUID POOL_UUID HOSTNAME SAMPLES` is
+read-only and independent of create and delete. `SAMPLES` must be a
+canonical decimal from 1 to 60. Before each due poll it repeats the
+`check_guest` identity checks and requires the boot ID seen at start. One
+`PoolMonitor` under the create lab policy polls `csilab/pool` immediately,
+then every 1000 ms from poll completion (5000 ms poll timeout), sleeping
+to `next_due` on the same monotonic origin. After each successful poll it
+admits one hypothetical full create charge (`ReservationId(1)`, 128 MiB
+data, 1 MiB metadata) or, once held, revalidates that same charge. A
+refused first admission is retried only after the next successful poll.
+The charge is never released or charged twice, so headroom regained
+after pressure means room for one full copy again.
+
+Each sample prints one line:
+`sample N data_total=B data_used=B meta_total=B meta_used=B STATUS` with
+`Held`, `InsufficientData` or `InsufficientMeta`. A poll error, identity
+or boot drift, stale or other refusal, timer overflow or unexpected tick
+exits nonzero immediately without further polls. If any sample showed
+pressure, the final exit is nonzero even when later samples recovered.
+
+Limitations: the charge is hypothetical and in memory only. Other charges,
+including a create in another process, are neither adopted nor assumed.
+Nothing is written and no LVM change is made. As with recovery, space
+already allocated by an existing `trial` is counted in the sample and the
+hypothetical charge. Real ENOSPC remains untested.
+
+## Next-volume admission after reboot
+
+`guest_inventory check-next VG_UUID POOL_UUID HOSTNAME` is read-only and
+runs after the reboot, before `recover-binding`. It repeats the
+`check_guest` identity checks and requires a changed boot, the exact
+canonical v2 intent and no `delete-attempt` or `binding` file. Even if the
+create is ambiguous, it counts one full outstanding demand (128 MiB data
+charge, 1 MiB metadata) as `ReservationId(7)` regardless of inventory or
+allocation, so space already allocated by `trial` is double counted. One
+`PoolMonitor` under the create lab policy takes one fresh poll, admits and
+revalidates 7, admits a distinct `ReservationId(8)` with the same demand
+for the next volume and revalidates both. It then repeats the guest, boot
+and persisted-file checks and prints `NextAdmissible`.
+
+Refusals name the failing charge and resource, for example
+`outstanding create: insufficient data` or
+`next volume: insufficient metadata`. A failed or non-fresh poll, a stale
+sample, a mismatched private file, a deleted or bound intent, an unknown
+or unchanged boot or a wrong host also exit nonzero. One charge fitting is
+not enough: it refuses even when no LV is visible.
+
+Limitations: this is a single-intent reboot fixture. Both charges exist
+only in this process and are never released early, adopted or used to
+authorize a create. Nothing is written and no LVM command other than the
+`lvs` poll runs. Durable multi-owner accounting, real resync, production
+use and Chubo remain open.
+
 ## Reproduce
 
 1. Build the example from the repository root with the pinned Rust
@@ -207,8 +330,17 @@ unchanged.
    existing=$(vgs --noheadings -o vg_name)
    test -z "$holders$mounts$signatures$existing"
    vgcreate csilab /dev/vdb
-   lvcreate --type thin-pool -L 768M --chunksize 64K -n pool csilab
+   lvcreate --type thin-pool -L 768M --poolmetadatasize 8M --chunksize 64K -n pool csilab
    ash /root/lifecycle.sh create "$serial"
+   reboot
+   ```
+
+   For the admission pressure variant use a separate blank guest and
+   replace the last three lines with the following.
+
+   ```sh
+   lvcreate --type thin-pool -L 160M --poolmetadatasize 4M --chunksize 64K -n pool csilab
+   ash /root/lifecycle.sh create-pressure "$serial"
    reboot
    ```
 
@@ -250,6 +382,8 @@ allowed the create. A stale saved boot ID and a dangling oracle symlink
 each prevented creation. The new mode also refused the untagged replacement
 with its UUID unchanged. These observations cover admission and recovery
 after adding space. Metadata exhaustion and resync remain untested.
+These observations used a 1 MiB metadata reserve and predate
+`create-pressure`, which was tested separately.
 
 The bound observer passed the same two-boot sequence. A separate open
 file descriptor caused the LVM inventory to refuse deletion. In private

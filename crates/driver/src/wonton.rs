@@ -2,8 +2,10 @@
 //!
 //! One read, a checked create and a conditional update against a fixed
 //! drbd-csi scratch prefix, through an injected [`Transport`]. This is a probe,
-//! not a [`drbd_csi_store::StateStore`] backend: it lists nothing, watches
-//! nothing and grants no live authority. A 404 is reported as an unverified
+//! not a [`drbd_csi_store::StateStore`] backend: it offers only
+//! non-authoritative watch hints, for a single key ([`Variables::watch_key`])
+//! and for prefix metadata ([`Variables::watch_prefix`]), and grants no live
+//! authority. A 404 is reported as an unverified
 //! missing observation, because the never-created guarantee needs prefix and
 //! ACL invariants this probe does not establish.
 //!
@@ -63,7 +65,9 @@ impl Request {
         self.method
     }
 
-    /// Absolute URL path, starting with `/v1/var/`.
+    /// Absolute URL path: `/v1/var/<path>`, or `/v1/vars` for the prefix
+    /// list. A list reply with any nonempty `X-Nomad-NextToken` header must
+    /// be returned as a [`TransportFailure`], never as a partial page.
     pub fn path(&self) -> &str {
         &self.path
     }
@@ -93,12 +97,29 @@ impl fmt::Debug for Request {
 pub struct Reply {
     status: u16,
     body: Vec<u8>,
+    index: Option<u64>,
 }
 
 impl Reply {
     /// Wraps a reply. Bodies over [`MAX_REPLY_BYTES`] are treated as malformed.
     pub fn new(status: u16, body: Vec<u8>) -> Self {
-        Self { status, body }
+        Self {
+            status,
+            body,
+            index: None,
+        }
+    }
+
+    /// Wraps a reply that carried exactly one well-formed `X-Nomad-Index`
+    /// header. Transports must reject duplicate, empty or non-decimal headers
+    /// as a [`TransportFailure`] rather than pick one, and must bound both
+    /// time and body size.
+    pub fn indexed(status: u16, body: Vec<u8>, index: u64) -> Self {
+        Self {
+            status,
+            body,
+            index: Some(index),
+        }
     }
 }
 
@@ -107,6 +128,7 @@ impl fmt::Debug for Reply {
         f.debug_struct("Reply")
             .field("status", &self.status)
             .field("body_len", &self.body.len())
+            .field("index", &self.index)
             .finish()
     }
 }
@@ -469,6 +491,12 @@ fn hex_decode(text: &str) -> Option<Vec<u8>> {
         .map(|pair| Some((nibble(pair[0])? << 4) | nibble(pair[1])?))
         .collect()
 }
+
+mod prefix;
+mod watch;
+
+pub use prefix::{MAX_PREFIX_ROWS, PrefixCursor, PrefixSession, PrefixStep};
+pub use watch::{Gap, WatchCursor, WatchStep};
 
 #[cfg(test)]
 mod tests;
