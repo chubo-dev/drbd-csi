@@ -11,7 +11,10 @@
 mod profile;
 mod resources;
 
-pub use resources::{DeviceState, DiskState, Drbd934State, ResourceState, Role};
+pub use resources::{
+    ConnectionState, DeviceState, DiskState, Drbd934State, PeerConnection, PeerDevice,
+    ReplicationState, ResourceState, Role,
+};
 #[cfg(target_os = "linux")]
 pub use resources::{dump_drbd_934_resource_names, dump_drbd_934_state};
 
