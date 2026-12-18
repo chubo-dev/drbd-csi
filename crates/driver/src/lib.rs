@@ -10,4 +10,5 @@ pub mod metadata;
 #[cfg(target_os = "linux")]
 pub mod linux;
 
+pub mod poll;
 pub mod pool;
