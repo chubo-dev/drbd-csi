@@ -30,10 +30,27 @@ running at 60 seconds. Blocking OS calls can take longer. If the command
 fails or times out, discard the guest without retrying.
 
 Every invocation uses a fixed replica key. Intent storage, exclusive
-ownership, settled effects and independent user checks are simulated.
-The mounted refusal comes from LVM's open flag. This fixture does not test
-production fencing, durable CAS, DRBD attachment, CSI, sustained admission
-during resync or a crash during an LVM command.
+ownership and settled effects are simulated. The mounted refusal comes
+from LVM's open flag.
+
+A bound `Present` or `Delete` is printed only with real read-only
+evidence, including before the shell's `lvremove`. Both
+`/dev/csilab/trial` and `/dev/mapper/csilab-trial` must be block devices
+with the same rdev before and after the reads. The sysfs `dm/uuid` and
+`size` for that rdev must pass `lv::mapping::check`. The sysfs `holders`
+directory must be empty, and no `/proc/self/mountinfo` line may name the
+same major:minor. One `/sbin/dmsetup info -c --noheadings -o open -j MAJ -m MIN`
+run uses fixed arguments, a cleared environment, a 10-second limit and
+a 256-byte output limit. The open count must be zero even for `Present`.
+An evidence failure exits nonzero. The observer stops waiting for stdout
+at the deadline and manages only the direct child. Blocking OS calls can
+take longer. Other decisions, including `Deleted` after absence, still use
+simulated clear users. A single mount namespace, no DRBD (treated as
+detached) and no concurrent openers, writers or remaps between the reads
+and the shell's effect are fixture assumptions. These observations do
+not pin the device. This fixture does not test production fencing, durable
+CAS, DRBD attachment, CSI, sustained admission during resync or a crash
+during an LVM command.
 
 ## Reproduce
 
@@ -139,4 +156,21 @@ remained. Extending that empty pool to 768 MiB preserved its UUID and
 allowed the create. A stale saved boot ID and a dangling oracle symlink
 each prevented creation. The new mode also refused the untagged replacement
 with its UUID unchanged. These observations cover admission and recovery
-after adding space. Actual exhaustion and resync remain untested.
+after adding space. Metadata exhaustion and resync remain untested.
+
+The bound observer passed the same two-boot sequence. A separate open
+file descriptor caused the LVM inventory to refuse deletion. In private
+mount namespaces we overlaid individual sysfs attributes with a wrong
+UUID or a size one sector too large. Both bound operations failed with
+the corresponding mapping error. Substituting a test command for
+`dmsetup` in those namespaces tested a nonzero open count, two lines
+of output and oversized output. Both operations refused each case.
+When the command exited successfully but a descendant kept stdout open
+for 22 seconds, the observer rejected the result after 10 seconds.
+
+A second guest refused both proposals when one alias pointed to the
+pool and when a private mount supplied a nonempty holders directory.
+We also stacked a real read-only linear DM mapping on the blank LV.
+The LVM open flag caused `Refuse Foreign` while that mapping existed.
+After removing only the test mapping and verifying the holders directory
+was empty, the observer again proposed deletion of the bound UUID.
