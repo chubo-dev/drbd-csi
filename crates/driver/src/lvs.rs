@@ -118,6 +118,9 @@ pub fn parse(
 #[serde(deny_unknown_fields)]
 struct Report {
     report: [Object<Lvs>; 1],
+    // LVM 2.03.35 emits this even on success. Never ignore diagnostics.
+    #[serde(default, rename = "log")]
+    _empty_log: [(); 0],
 }
 
 #[derive(Deserialize)]
@@ -266,6 +269,23 @@ mod tests {
 
     fn p(s: &str) -> Result<PoolObservation, LvsError> {
         parse(s.as_bytes(), &ID, 42)
+    }
+
+    #[test]
+    fn only_empty_command_log_is_accepted() {
+        let raw = doc(&row_with(&[]));
+        let with_log = |value: &str| format!(r#"{{"log":{value},{}"#, &raw[1..]);
+        assert_eq!(p(&with_log("[]")).unwrap(), p(&raw).unwrap());
+        for value in [
+            "null",
+            "{}",
+            "0",
+            "[null]",
+            r#"[{"log_type":"error"}]"#,
+            r#"[],"log":[]"#,
+        ] {
+            assert_eq!(p(&with_log(value)), Err(LvsError::Malformed));
+        }
     }
 
     #[test]
