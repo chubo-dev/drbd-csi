@@ -180,6 +180,16 @@ impl<'a, R: Runner, C: Clock> PoolPoller<'a, R, C> {
         Ok(obs)
     }
 
+    fn capacity_time(&mut self) -> Result<Millis, Refusal> {
+        let now = self.clock.now();
+        if now < self.last {
+            self.model.invalidate(self.last);
+            return Err(Refusal::Future);
+        }
+        self.last = now;
+        Ok(now)
+    }
+
     /// Admit a reservation against the current observation.
     pub fn admit(
         &mut self,
@@ -187,13 +197,21 @@ impl<'a, R: Runner, C: Clock> PoolPoller<'a, R, C> {
         id: ReservationId,
         demand: Demand,
     ) -> Result<(), Refusal> {
-        let now = self.clock.now();
-        if now < self.last {
-            self.model.invalidate(self.last);
-            return Err(Refusal::Future);
-        }
-        self.last = now;
+        let now = self.capacity_time()?;
         self.model.admit(now, policy, id, demand)
+    }
+
+    /// Recheck a held reservation before a delayed create or resync, without
+    /// polling. Clock rollback is handled as in [`Self::admit`]. Charges are
+    /// never changed; see [`PoolModel::revalidate`] for the fail-closed scope.
+    pub fn revalidate(
+        &mut self,
+        policy: &PoolPolicy,
+        id: ReservationId,
+        expected: Demand,
+    ) -> Result<(), Refusal> {
+        let now = self.capacity_time()?;
+        self.model.revalidate(now, policy, id, expected)
     }
 
     /// Release only after observing the allocation or abandoning the work.
@@ -458,5 +476,37 @@ mod tests {
         // Regression at admission is refused and invalidates.
         assert_eq!(h.admit(100, 2), Err(Refusal::Future));
         assert_eq!(h.p.observation(), None);
+    }
+
+    #[test]
+    fn revalidate_without_polling_and_rollback_invalidates() {
+        let mut h = Harness::new();
+        h.poll(Ok(report(LU)), [100, 110]).unwrap();
+        h.admit(111, 1).unwrap();
+        let calls = h.p.runner.calls;
+        let rv = |h: &mut Harness, at: Millis, id: u64, d: Demand| {
+            h.p.clock.0.push_back(at);
+            h.p.revalidate(&POLICY, ReservationId(id), d)
+        };
+        assert_eq!(rv(&mut h, 112, 1, DEMAND), Ok(()));
+        assert_eq!(rv(&mut h, 113, 2, DEMAND), Err(Refusal::UnknownReservation));
+        let other = Demand {
+            data: DEMAND.data + 1,
+            ..DEMAND
+        };
+        assert_eq!(rv(&mut h, 114, 1, other), Err(Refusal::ReservationMismatch));
+        assert_eq!(rv(&mut h, 1_101, 1, DEMAND), Err(Refusal::Stale));
+        assert_eq!(rv(&mut h, 1_000, 1, DEMAND), Err(Refusal::Future));
+        assert_eq!(h.p.observation(), None);
+        assert_eq!(h.p.runner.calls, calls);
+        // Failed poll keeps the charge; recovery restores revalidation.
+        assert_eq!(
+            h.poll(Err(RunError::NonZero), [1_200, 1_201]),
+            Err(PollError::Run(RunError::NonZero))
+        );
+        assert_eq!(rv(&mut h, 1_202, 1, DEMAND), Err(Refusal::Missing));
+        h.poll(Ok(report(LU)), [1_300, 1_301]).unwrap();
+        assert_eq!(rv(&mut h, 1_302, 1, DEMAND), Ok(()));
+        assert_eq!(h.admit(1_303, 1), Err(Refusal::DuplicateReservation));
     }
 }
