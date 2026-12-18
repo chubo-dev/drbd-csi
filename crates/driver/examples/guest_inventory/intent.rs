@@ -27,8 +27,10 @@ use std::time::Instant;
 const DIR: &str = "/root/lifecycle";
 pub const INTENT: &str = "/root/lifecycle/intent";
 pub const BINDING: &str = "/root/lifecycle/binding";
+/// One-shot delete attempt marker written by `apply-delete`.
+pub const DELETE_ATTEMPT: &str = "/root/lifecycle/delete-attempt";
 /// Upper bound on any persisted file; the canonical intent is under 320 bytes.
-const MAX: u64 = 512;
+pub const MAX: u64 = 512;
 
 struct Mono(Instant);
 impl Clock for Mono {
@@ -52,7 +54,7 @@ fn field(f: &str) -> bool {
 
 /// The only accepted intent encoding. Every fixed field is spelled out so a
 /// change to the fixture constants invalidates older files.
-fn canonical(host: &str, vg: &str, pool: &str, boot: &str) -> Result<String, String> {
+pub fn canonical(host: &str, vg: &str, pool: &str, boot: &str) -> Result<String, String> {
     if !field(host) || !field(vg) || !field(pool) || !valid_boot(boot) {
         return Err("invalid intent field".into());
     }
@@ -86,7 +88,7 @@ pub fn absent(path: &str) -> Result<(), String> {
 }
 
 /// Exclusive create, write, file sync, directory sync. Never retried.
-fn create_once(path: &str, body: &str) -> Result<(), String> {
+pub fn create_once(path: &str, body: &str) -> Result<(), String> {
     check_dir()?;
     if body.len() as u64 > MAX {
         return Err("record too large".into());
