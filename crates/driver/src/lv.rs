@@ -19,6 +19,7 @@
 //! After every outcome, drain and observe again before retrying.
 
 pub mod mapping;
+pub mod sizing;
 
 use crate::lvs::{valid_lv_name, valid_name, valid_uuid};
 use drbd_csi_core::{BootId, Generation, Incarnation, NodeId, VolumeId};
