@@ -19,8 +19,19 @@
 //!   UUID. Afterwards a fresh poll, inventory and the same absence proof are
 //!   required before reporting `Deleted`.
 //!
-//! Anything else refuses. A failed or ambiguous removal is final: discard the
-//! guest and never retry. Records are never modified. Settled single writer,
+//! Before the removal, after the first `Delete` observation, a canonical
+//! one-line attempt (`drbd-csi-delete v1 lv=UUID ` + the exact persisted
+//! intent line) is exclusively created and synced at
+//! `/root/lifecycle/delete-attempt`, then the full observation repeats. A
+//! later invocation that finds a byte-identical attempt accepts only a fresh
+//! `Deleted` plus the absence proof; an LV still present is refused and never
+//! redispatched. Any other existing attempt (truncated, wrong identity,
+//! unsafe, symlink) refuses even if the LV is absent. The attempt is never
+//! cleared or replaced. Reconciliation assumes the prior invocation is known
+//! drained (reboot, or its wrapper exited with no children).
+//!
+//! Never repeat an uncertain effect. Discard the guest if drain or the
+//! attempt record is uncertain. Records are immutable. Settled single writer,
 //! no DRBD (detached) and no concurrent changes are fixture assumptions.
 
 use crate::create::Mono;
@@ -179,6 +190,65 @@ fn absence(vg: &str, uuid: &str) -> Result<(), String> {
     no_dm_mapping(&dm_prefix(vg, uuid))
 }
 
+const ATTEMPT_TAG: &str = "drbd-csi-delete v1 lv=";
+const INTENT_TAG: &str = "drbd-csi-intent v1 ";
+
+/// Canonical v1 delete attempt: marker, bound LV UUID, then the exact
+/// validated persisted create intent line (host, VG, pool, original boot and
+/// fixed operation fields).
+fn attempt_line(uuid: &str, intent_line: &str) -> Result<String, String> {
+    if !valid_uuid(uuid) {
+        return Err("invalid attempt LV UUID".into());
+    }
+    let body = intent_line
+        .strip_prefix(INTENT_TAG)
+        .and_then(|s| s.strip_suffix('\n'))
+        .ok_or("invalid attempt intent")?;
+    if body.is_empty() || !body.bytes().all(|b| b == b' ' || b.is_ascii_graphic()) {
+        return Err("invalid attempt intent".into());
+    }
+    let line = format!("{ATTEMPT_TAG}{uuid} {intent_line}");
+    if line.len() as u64 > crate::intent::MAX {
+        return Err("attempt record too large".into());
+    }
+    Ok(line)
+}
+
+/// Whether a prior attempt exists. Only a true `NotFound` means none; a
+/// present record must equal `expected` byte for byte (and pass the private
+/// file checks), else fail even if the LV is absent.
+fn prior_attempt(expected: &str) -> Result<bool, String> {
+    match std::fs::symlink_metadata(crate::intent::DELETE_ATTEMPT) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err("cannot inspect delete attempt".into()),
+        Ok(_) => {}
+    }
+    if crate::intent::read_private(crate::intent::DELETE_ATTEMPT)? != expected {
+        return Err("delete attempt mismatch".into());
+    }
+    Ok(true)
+}
+
+#[derive(Debug, PartialEq)]
+enum Step {
+    /// Prove absence; no effect.
+    ProveAbsent,
+    /// No prior attempt and the LV is removable: persist the attempt first.
+    Persist,
+}
+
+/// After a recorded attempt only absence is acceptable: a present LV may
+/// mean a crash before dispatch or a lost result, and is never redispatched.
+fn gate(prior: bool, seen: &Seen) -> Result<Step, String> {
+    match (prior, seen) {
+        (_, Seen::Absent) => Ok(Step::ProveAbsent),
+        (false, Seen::Delete) => Ok(Step::Persist),
+        (true, Seen::Delete) => {
+            Err("delete already attempted and LV present; outcome unknown, do not retry".into())
+        }
+    }
+}
+
 /// Returns `Ok(())` only for verified absence of the bound LV.
 pub fn apply_delete(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<(), String> {
     let id = PoolIdentity {
@@ -203,9 +273,24 @@ pub fn apply_delete(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<(), St
         ..intent
     };
 
+    // Exact bytes already validated by `check_persisted`.
+    let intent_line = crate::intent::read_private(crate::intent::INTENT)?;
+    let attempt = attempt_line(&uuid, &intent_line)?;
+    let prior = prior_attempt(&attempt)?;
+
+    match gate(prior, &observe(id, &intent)?)? {
+        Step::ProveAbsent => return absence(vg_uuid, &uuid),
+        Step::Persist => {}
+    }
+    // One attempt only: exclusive create, file and directory sync. Never
+    // cleared or replaced. A failure here leaves the guest to be discarded.
+    crate::intent::create_once(crate::intent::DELETE_ATTEMPT, &attempt)?;
+    // Repeat the full observation, including users and mapping evidence.
     match observe(id, &intent)? {
-        Seen::Absent => return absence(vg_uuid, &uuid),
         Seen::Delete => {}
+        Seen::Absent => {
+            return Err("LV vanished after attempt was recorded; do not retry".into());
+        }
     }
     // Only validated LVM IDs reach the selection. No name fallback.
     let select = format!("vg_uuid={vg_uuid} && lv_uuid={uuid}");
@@ -251,6 +336,56 @@ mod tests {
         ] {
             assert!(!valid_uuid(bad), "{bad:?}");
         }
+    }
+
+    const BOOT: &str = "01234567-89ab-cdef-0123-456789abcdef";
+
+    fn intent_line(host: &str) -> String {
+        crate::intent::canonical(host, VG, POOL, BOOT).unwrap()
+    }
+
+    #[test]
+    fn existing_attempt_refuses_present_lv() {
+        assert!(gate(true, &Seen::Delete).is_err());
+        assert_eq!(gate(true, &Seen::Absent), Ok(Step::ProveAbsent));
+        assert_eq!(gate(false, &Seen::Absent), Ok(Step::ProveAbsent));
+        assert_eq!(gate(false, &Seen::Delete), Ok(Step::Persist));
+    }
+
+    #[test]
+    fn attempt_is_canonical_and_bounded() {
+        let host = "a".repeat(64);
+        let line = attempt_line(LV, &intent_line(&host)).unwrap();
+        assert!(line.len() as u64 <= crate::intent::MAX, "{}", line.len());
+        assert_eq!(
+            line,
+            format!("drbd-csi-delete v1 lv={LV} {}", intent_line(&host))
+        );
+        assert_eq!(line.matches('\n').count(), 1);
+        assert!(line.ends_with('\n'));
+        let long = format!("drbd-csi-intent v1 {}\n", "x".repeat(512));
+        assert!(attempt_line(LV, &long).is_err());
+    }
+
+    #[test]
+    fn attempt_identity_mismatch_differs() {
+        let base = attempt_line(LV, &intent_line("host")).unwrap();
+        assert_ne!(base, attempt_line(LV, &intent_line("host0")).unwrap());
+        assert_ne!(base, attempt_line(VG, &intent_line("host")).unwrap());
+        let other_boot = crate::intent::canonical("host", VG, POOL, &BOOT.replace('0', "1"));
+        assert_ne!(base, attempt_line(LV, &other_boot.unwrap()).unwrap());
+        // Truncated forms never match the canonical record.
+        assert_ne!(base, base[..base.len() - 1]);
+    }
+
+    #[test]
+    fn attempt_rejects_malformed_inputs() {
+        let good = intent_line("host");
+        assert!(attempt_line("bad", &good).is_err());
+        assert!(attempt_line(LV, good.trim_end()).is_err());
+        assert!(attempt_line(LV, &format!("{good}\n")).is_err());
+        assert!(attempt_line(LV, &good.replace("drbd-csi-intent", "drbd-csi-other")).is_err());
+        assert!(attempt_line(LV, "drbd-csi-intent v1 \n").is_err());
     }
 
     #[test]

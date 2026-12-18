@@ -104,14 +104,46 @@ inventory show only the pool, neither alias exists (checked with
 `symlink_metadata`, so a dangling link fails) and no `/sys/block/*/dm/uuid`
 starts with the LV's `LVM-` UUID. If the first observation is already
 `Deleted`, it requires the same absence proof and makes no change. Any
-other decision, evidence error or uncertain report fails nonzero. A failed
-or ambiguous removal is final: discard the guest and never retry. Records
-are never modified.
+other decision, evidence error or uncertain report fails nonzero. Never
+repeat an uncertain removal. Discard the guest if the attempt record or
+drain is uncertain. Only the read-only reconciliation below is safe after
+a lost result.
+
+### One delete attempt
+
+After the first `Delete` observation and before `lvremove`, the example
+exclusively creates `/root/lifecycle/delete-attempt` (mode 0600, file and
+directory synced). Its one line is `drbd-csi-delete v1 lv=UUID ` followed
+by the exact persisted intent line, so it binds host, VG, pool, LV UUID,
+original boot and the fixed operation fields. It is bounded to 512 bytes,
+never read from `lifecycle/oracle`, and never cleared or replaced. After
+writing it, the full observation (users and mapping evidence included)
+repeats and must still be `Delete` immediately before the single
+UUID-selected argv. A command failure is not retried.
+
+A later invocation that finds a byte-identical attempt accepts only a fresh
+`Deleted` observation plus the absence proof, and then reports `Deleted`
+without any effect. This reconciles a lost `lvremove` result (timeout after
+success). If the LV is still present it refuses: the attempt may have
+crashed before dispatch or the outcome is unknown, and the guest must be
+discarded. A truncated, wrong-identity, unsafe, hard-linked or symlinked
+attempt refuses even when the LV is absent. Only a true `NotFound`
+counts as no attempt; with no attempt and the LV already absent the full
+absence proof is still required. Refusals before the effect (mounted LV,
+wrong identity, bad binding) do not create the attempt.
+
+Recovery precondition: the earlier invocation is known drained, by a guest
+reboot or because the lab wrapper that ran it exited with no remaining
+children. There is no concurrency, no fault injection in the binary and no
+production authorization.
 
 The script checks that a mounted LV, a wrong host, a malformed binding
-and a missing binding are refused with the LV UUID unchanged. It then
-requires `Deleted` from the real removal and from a retry, and that a
-later untagged same-name replacement is refused with its UUID unchanged.
+and a missing binding are refused with the LV UUID unchanged and no
+attempt marker. It then requires `Deleted` from the real removal, the
+exact marker afterwards, refusals with a tampered, truncated or dangling
+marker, `Deleted` from a retry with the marker restored and unchanged, and
+that a later untagged same-name replacement is refused with its UUID
+unchanged.
 
 ## Reproduce
 

@@ -146,13 +146,35 @@ recover)
     mv lifecycle/binding.good lifecycle/binding
     trial_uuid
     [ "$found" = "$uuid" ]
+    # Refusals before the effect never consume the one delete attempt.
+    [ ! -e lifecycle/delete-attempt ]
+    [ ! -L lifecycle/delete-attempt ]
     check_trial
     # Rust effect: one fixed UUID-selected lvremove, then a verified absence.
     result=$(./guest_inventory apply-delete "$vg" "$pool" "$2")
     [ "$result" = Deleted ]
-    # A retry observes Deleted without any effect.
+    # The marker persisted before removal still names this LV.
+    [ -f lifecycle/delete-attempt ]
+    [ ! -L lifecycle/delete-attempt ]
+    cp -p lifecycle/delete-attempt lifecycle/attempt.copy
+    expected_attempt="drbd-csi-delete v1 lv=$uuid $(cat lifecycle/intent)"
+    [ "$(cat lifecycle/delete-attempt)" = "$expected_attempt" ]
+    # Adverse: a tampered, truncated or dangling marker refuses even if absent.
+    mv lifecycle/delete-attempt lifecycle/attempt.good
+    sed 's/lv=/lv=0/' lifecycle/attempt.good > lifecycle/delete-attempt
+    chmod 600 lifecycle/delete-attempt
+    if ./guest_inventory apply-delete "$vg" "$pool" "$2" >/dev/null 2>&1; then exit 1; fi
+    head -c 20 lifecycle/attempt.good > lifecycle/delete-attempt
+    if ./guest_inventory apply-delete "$vg" "$pool" "$2" >/dev/null 2>&1; then exit 1; fi
+    rm lifecycle/delete-attempt
+    ln -s /nonexistent lifecycle/delete-attempt
+    if ./guest_inventory apply-delete "$vg" "$pool" "$2" >/dev/null 2>&1; then exit 1; fi
+    rm lifecycle/delete-attempt
+    mv lifecycle/attempt.good lifecycle/delete-attempt
+    # A retry reconciles absence without any effect and keeps the marker intact.
     result=$(./guest_inventory apply-delete "$vg" "$pool" "$2")
     [ "$result" = Deleted ]
+    cmp lifecycle/delete-attempt lifecycle/attempt.copy
     read -r bound < lifecycle/binding
     [ "$bound" = "$uuid" ]
     cmp lifecycle/intent lifecycle/intent.copy
