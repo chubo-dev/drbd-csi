@@ -5,6 +5,8 @@
 //! become fully allocated (lab/qemu/baseline.md), every admitted replica is
 //! charged its full-copy data and metadata size until sparse resync is proven.
 
+pub mod status;
+
 use std::collections::BTreeMap;
 
 /// Monotonic caller-supplied time in milliseconds.
