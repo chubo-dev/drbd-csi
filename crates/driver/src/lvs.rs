@@ -39,6 +39,22 @@ pub struct PoolIdentity<'a> {
     pub lv_uuid: &'a str,
 }
 
+impl PoolIdentity<'_> {
+    /// Check names and UUIDs are valid LVM names and canonical UUIDs, so
+    /// `VG/LV` is safe to pass as a single command argument.
+    pub fn validate(&self) -> Result<(), LvsError> {
+        if valid_name(self.vg_name)
+            && valid_lv_name(self.lv_name)
+            && valid_uuid(self.vg_uuid)
+            && valid_uuid(self.lv_uuid)
+        {
+            Ok(())
+        } else {
+            Err(LvsError::InvalidExpected)
+        }
+    }
+}
+
 /// Reason a report is unusable. Carries no input content.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LvsError {
@@ -70,13 +86,7 @@ pub fn parse(
     if raw.len() > MAX_REPORT_BYTES {
         return Err(LvsError::TooLarge);
     }
-    if !valid_name(expected.vg_name)
-        || !valid_lv_name(expected.lv_name)
-        || !valid_uuid(expected.vg_uuid)
-        || !valid_uuid(expected.lv_uuid)
-    {
-        return Err(LvsError::InvalidExpected);
-    }
+    expected.validate()?;
     let Object(doc): Object<Report> =
         serde_json::from_slice(raw).map_err(|_| LvsError::Malformed)?;
     let [Object(report)] = doc.report;
