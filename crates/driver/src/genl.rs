@@ -1,6 +1,6 @@
 //! Generic Netlink discovery for the two DRBD family names.
 //!
-//! Only the Linux controller is queried. An advertised operation does not
+//! Only the explicit lab resource dump sends a DRBD command. An advertised operation does not
 //! establish DRBD ABI compatibility or authorize a state change. IDs can
 //! change after a module reload. Never persist them or use a stale result.
 //! A lookup by name can trigger the kernel's module autoload mechanism.
@@ -9,6 +9,10 @@
 //! and net/netlink/genetlink.c (ctrl_fill_info). Integers are native endian.
 
 mod profile;
+mod resources;
+
+#[cfg(target_os = "linux")]
+pub use resources::dump_drbd_934_resource_names;
 
 use std::io::{self, ErrorKind};
 
@@ -182,15 +186,21 @@ fn decode(data: &[u8], sent: &[u8], name: &[u8]) -> io::Result<Option<Family>> {
 /// validate payload layouts or authorize any DRBD request. No ID is retained.
 #[cfg(target_os = "linux")]
 pub fn check_drbd_934_profile() -> io::Result<()> {
+    fresh_drbd_934_id().map(|_| ())
+}
+
+// Fresh lookup of both families, required to match the 9.3.4 profile.
+// Returns the current `drbd` ID for immediate use only; never cache it.
+#[cfg(target_os = "linux")]
+fn fresh_drbd_934_id() -> io::Result<u16> {
     let drbd = discover(Name::Drbd)?;
     let drbd2 = discover(Name::Drbd2)?;
-    if profile::matches(drbd.as_ref(), drbd2.as_ref()) {
-        Ok(())
-    } else {
-        Err(io::Error::new(
+    match drbd {
+        Some(f) if profile::matches(Some(&f), drbd2.as_ref()) => Ok(f.id),
+        _ => Err(io::Error::new(
             ErrorKind::Unsupported,
             "unrecognized DRBD controller profile",
-        ))
+        )),
     }
 }
 
