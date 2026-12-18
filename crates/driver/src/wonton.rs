@@ -27,7 +27,8 @@ pub const SCRATCH_PREFIX: &str = "drbd-csi-scratch";
 /// Longest accepted namespace, in bytes.
 pub const MAX_NAMESPACE_BYTES: usize = 63;
 /// Longest accepted relative key, in bytes.
-pub const MAX_KEY_BYTES: usize = 128;
+/// OpenWonton limits the full variable path, including the prefix and slash.
+pub const MAX_KEY_BYTES: usize = 128 - SCRATCH_PREFIX.len() - 1;
 /// Most `/`-separated segments in a relative key.
 pub const MAX_KEY_SEGMENTS: usize = 8;
 /// Largest request body sent, in bytes.

@@ -249,6 +249,28 @@ fn foreign_and_malformed_revisions_send_nothing() {
 }
 
 #[test]
+fn variable_path_limit_includes_scratch_prefix() {
+    let fake = Fake::new();
+    let vars = Variables::new(NS, &fake).unwrap();
+    let key = "a".repeat(111);
+    let revision = vars.create(&key, b"a").unwrap();
+    assert_eq!(
+        fake.last().path().strip_prefix("/v1/var/").unwrap().len(),
+        128
+    );
+    assert_eq!(found(vars.get(&key).unwrap()).1, revision);
+    vars.update(&key, b"b", &revision).unwrap();
+    let long = format!("{key}a");
+    assert_eq!(vars.get(&long), Err(ReadError::Invalid));
+    assert_eq!(vars.create(&long, b"a"), Err(WriteError::Invalid));
+    assert_eq!(
+        vars.update(&long, b"b", &revision),
+        Err(WriteError::Invalid)
+    );
+    assert_eq!(fake.count(), 3);
+}
+
+#[test]
 fn oversized_and_bad_input_send_nothing() {
     let fake = Fake::new();
     let vars = Variables::new(NS, &fake).expect("namespace");
