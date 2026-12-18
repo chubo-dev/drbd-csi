@@ -15,7 +15,7 @@
 //! exits and the one-shot in-memory reservation dies with it.
 
 use drbd_csi::lv::reservation::CreateReservations;
-use drbd_csi::lv::sizing::lv_size;
+use drbd_csi::lv::sizing::{LvSize, lv_size};
 use drbd_csi::lv::{Binding, Intent, Observation, Op, OpToken, ReplicaKey, Users};
 use drbd_csi::lvs::PoolIdentity;
 use drbd_csi::metadata::sizing::Profile;
@@ -30,17 +30,17 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const MIB: u64 = 1 << 20;
-const LV_BYTES: u64 = 128 * MIB;
-const EXTENT_BYTES: u64 = 4 * MIB;
-const CHUNK_BYTES: u64 = 64 * 1024;
+pub const LV_BYTES: u64 = 128 * MIB;
+pub const EXTENT_BYTES: u64 = 4 * MIB;
+pub const CHUNK_BYTES: u64 = 64 * 1024;
 /// Conservative fixed lab metadata charge.
-const META_CHARGE: u64 = MIB;
+pub const META_CHARGE: u64 = MIB;
 /// Fixed lab admission budget, not a production policy. With the 1 MiB
 /// charge, the 3 MiB metadata reserve makes a 4 MiB metadata LV with any
 /// observed metadata use refuse `InsufficientMeta`, so `create-pressure`
 /// can reach metadata exhaustion of the admission budget without filling
 /// the real device. The normal fixture provisions 8 MiB of metadata.
-const POLICY: PoolPolicy = PoolPolicy {
+pub const POLICY: PoolPolicy = PoolPolicy {
     max_age: 5_000,
     data_reserve: 64 * MIB,
     meta_reserve: 3 * MIB,
@@ -203,16 +203,8 @@ pub fn run_lvm(cmd: &str, args: &[&str]) -> Result<(), String> {
     }
 }
 
-pub fn apply_create(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<(), String> {
-    let id = PoolIdentity {
-        vg_name: "csilab",
-        vg_uuid,
-        lv_name: "pool",
-        lv_uuid: pool_uuid,
-    };
-    id.validate().map_err(|_| "invalid identity")?;
-    let boot = check_fixture(vg_uuid, pool_uuid, host)?;
-
+/// The fixed sizing shared by create, the persisted intent and recovery.
+pub fn fixed_size() -> Result<LvSize, String> {
     let size = lv_size(
         Profile::Drbd934FlexInternalV09,
         LV_BYTES,
@@ -223,15 +215,37 @@ pub fn apply_create(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<(), St
     if size.lv_bytes() != LV_BYTES {
         return Err("unexpected rounded size".into());
     }
+    Ok(size)
+}
 
-    let start = Instant::now();
+/// A fresh single owner of the pool monitor under [`POLICY`], after one
+/// successful tick. Shared by create and recovery.
+pub fn fresh_reservations(
+    id: PoolIdentity<'_>,
+    start: Instant,
+) -> Result<CreateReservations<'_, LvsRunner, Mono>, String> {
     let poller = PoolPoller::new(id, LvsRunner, Mono(start), 5_000).map_err(|_| "poller")?;
     let monitor = PoolMonitor::new(poller, POLICY, 1_000).map_err(|_| "monitor")?;
     let mut reservations = CreateReservations::new(monitor);
     match reservations.tick() {
-        Tick::Polled(Ok(_)) => {}
-        t => return Err(format!("tick: {t:?}")),
+        Tick::Polled(Ok(_)) => Ok(reservations),
+        t => Err(format!("tick: {t:?}")),
     }
+}
+
+pub fn apply_create(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<(), String> {
+    let id = PoolIdentity {
+        vg_name: "csilab",
+        vg_uuid,
+        lv_name: "pool",
+        lv_uuid: pool_uuid,
+    };
+    id.validate().map_err(|_| "invalid identity")?;
+    let boot = check_fixture(vg_uuid, pool_uuid, host)?;
+
+    let size = fixed_size()?;
+    let start = Instant::now();
+    let mut reservations = fresh_reservations(id, start)?;
     let mut reader =
         InventoryReader::new(id, LvsRunner, Mono(start), 5_000).map_err(|_| "reader")?;
     let rows = reader.read().map_err(|e| format!("read failed: {e:?}"))?;
