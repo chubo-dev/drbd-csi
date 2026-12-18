@@ -167,7 +167,22 @@ pub fn decide(o: &Observation) -> Decision {
     }
     match o.identity {
         IdentityRead::Unreadable => Decision::Reject(Reject::Unreadable),
-        IdentityRead::Present(x) if x == b => Decision::Recover(b),
+        IdentityRead::Present(x) if x == b => {
+            // Recovery reuses metadata only if an authorized write could have
+            // produced it. `InitPlanned` means no attempt was ever recorded,
+            // so a matching header contradicts the store regardless of a
+            // prior ACK (which itself contradicts the plan) or an attach
+            // error. Provenance naming another binding contradicts the
+            // expected life. Same-binding provenance is neutral here: it
+            // neither blocks recovery nor authorizes another initialization.
+            if matches!(o.intent, Intent::InitPlanned(_)) {
+                return Decision::Reject(Reject::Conflict);
+            }
+            match o.blank {
+                BlankProof::Proven(y) if y != b => Decision::Reject(Reject::Conflict),
+                _ => Decision::Recover(b),
+            }
+        }
         IdentityRead::Present(x) if x.lv_uuid == b.lv_uuid => Decision::Reject(Reject::Restored),
         IdentityRead::Present(_) => Decision::Reject(Reject::Foreign),
         IdentityRead::Absent => {
@@ -995,6 +1010,137 @@ mod tests {
             Decision::ProposeAttempt(B)
         );
     }
+    #[test]
+    fn recovery_cross_product_requires_spent_or_initialized_and_consistent_proof() {
+        let other_inc = OTHER;
+        let other_lv = DeviceBinding {
+            lv_uuid: [2; 32],
+            ..B
+        };
+        let intents = [
+            Intent::None,
+            Intent::InitPlanned(B),
+            Intent::InitAttempted(B),
+            Intent::Initialized(B),
+            Intent::InitPlanned(other_inc),
+            Intent::Initialized(other_lv),
+        ];
+        let priors = [
+            PriorWork::None,
+            PriorWork::Acked(B),
+            PriorWork::UnknownAck(B),
+            PriorWork::Acked(other_inc),
+        ];
+        let ids = [
+            IdentityRead::Absent,
+            IdentityRead::Present(B),
+            IdentityRead::Present(other_inc),
+            IdentityRead::Present(other_lv),
+            IdentityRead::Unreadable,
+        ];
+        let blanks = [
+            BlankProof::NotProven,
+            BlankProof::Proven(B),
+            BlankProof::Proven(other_inc),
+            BlankProof::Proven(other_lv),
+        ];
+        for intent in intents {
+            for prior in priors {
+                for identity in ids {
+                    for blank in blanks {
+                        for attach_failed in [false, true] {
+                            let o = Observation {
+                                intent,
+                                prior,
+                                identity,
+                                blank,
+                                attach_failed,
+                                ..fresh()
+                            };
+                            let d = decide(&o);
+                            let recover =
+                                matches!(intent, Intent::InitAttempted(B) | Intent::Initialized(B))
+                                    && matches!(prior, PriorWork::None | PriorWork::Acked(B))
+                                    && identity == IdentityRead::Present(B)
+                                    && matches!(
+                                        blank,
+                                        BlankProof::NotProven | BlankProof::Proven(B)
+                                    );
+                            assert_eq!(d == Decision::Recover(B), recover, "{o:?}");
+                            assert!(!matches!(d, Decision::Recover(x) if x != B), "{o:?}");
+                            if matches!(identity, IdentityRead::Present(_)) {
+                                assert!(!matches!(d, Decision::ProposeAttempt(_)), "{o:?}");
+                                let r: Handoff<()> = legacy_handoff(
+                                    &Snapshot {
+                                        revision: 1,
+                                        observation: o,
+                                    },
+                                    |_: &u64, _| panic!("cas sent for {o:?}"),
+                                    || panic!("revalidated {o:?}"),
+                                    |_| panic!("dispatched {o:?}"),
+                                );
+                                assert_eq!(r, Handoff::NotProposed(d), "{o:?}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn planned_with_matching_identity_is_conflict_not_recovery() {
+        for prior in [PriorWork::None, PriorWork::Acked(B)] {
+            for attach_failed in [false, true] {
+                for blank in [BlankProof::NotProven, BlankProof::Proven(B)] {
+                    let o = Observation {
+                        identity: IdentityRead::Present(B),
+                        prior,
+                        attach_failed,
+                        blank,
+                        ..fresh()
+                    };
+                    assert_eq!(decide(&o), Decision::Reject(Reject::Conflict), "{o:?}");
+                }
+            }
+        }
+        // Prior-work drainage still takes precedence.
+        let o = Observation {
+            identity: IdentityRead::Present(B),
+            prior: PriorWork::UnknownAck(B),
+            ..fresh()
+        };
+        assert_eq!(decide(&o), Decision::DrainThenReread);
+    }
+
+    #[test]
+    fn foreign_provenance_blocks_recovery_same_binding_does_not() {
+        for intent in [Intent::InitAttempted(B), Intent::Initialized(B)] {
+            for attach_failed in [false, true] {
+                let o = Observation {
+                    intent,
+                    identity: IdentityRead::Present(B),
+                    attach_failed,
+                    ..fresh()
+                };
+                assert_eq!(decide(&o), Decision::Recover(B));
+                for other in [
+                    OTHER,
+                    DeviceBinding {
+                        lv_uuid: [2; 32],
+                        ..B
+                    },
+                ] {
+                    let bad = Observation {
+                        blank: BlankProof::Proven(other),
+                        ..o
+                    };
+                    assert_eq!(decide(&bad), Decision::Reject(Reject::Conflict));
+                }
+            }
+        }
+    }
+
     #[test]
     fn matching_disk_without_authority_does_not_grant_recovery() {
         let o = Observation {
