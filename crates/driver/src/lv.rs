@@ -18,6 +18,8 @@
 //! the unbound revision. Delete only by the bound UUID in the verified VG.
 //! After every outcome, drain and observe again before retrying.
 
+pub mod mapping;
+
 use crate::lvs::{valid_lv_name, valid_name, valid_uuid};
 use drbd_csi_core::{BootId, Generation, Incarnation, NodeId, VolumeId};
 
