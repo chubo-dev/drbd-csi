@@ -106,3 +106,6 @@ dd if=/dev/drbd100 bs=4096 count=1 iflag=direct | sha256sum
    is needed.
 
 See the [measured baseline](baseline.md) for the observed failure sequences.
+
+For a real thin LV create, reboot, mount and delete test using the Rust
+observer, see the [single-guest lifecycle](lifecycle.md).

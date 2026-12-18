@@ -1,0 +1,121 @@
+//! Read-only lab observer for one disposable Linux guest.
+//!
+//! `guest_inventory VG_UUID POOL_UUID create|delete UUID_OR_DASH` polls the
+//! fixed pool `csilab/pool`, reads the complete VG inventory through the
+//! fixed `LvsRunner` and prints the `lv::decide` proposal for LV `trial`
+//! (128 MiB, token 7, incarnation 42). `-` means unbound. Nothing is applied.
+//!
+//! This fixture runs without concurrent effects. The report is
+//! settled. The store, reservation and user facts are simulated as clear and
+//! reserved for token 7. Open or non-thin LVs are still rejected because the
+//! real inventory omits their pool UUID.
+
+#[cfg(target_os = "linux")]
+fn main() -> std::process::ExitCode {
+    use drbd_csi::lv::{
+        self, Binding, Decision, Intent, Observation, Op, OpToken, ReplicaKey, Users,
+    };
+    use drbd_csi::lvs::PoolIdentity;
+    use drbd_csi::poll::inventory::InventoryReader;
+    use drbd_csi::poll::process::LvsRunner;
+    use drbd_csi::poll::{Clock, PoolPoller};
+    use drbd_csi::pool::Millis;
+    use drbd_csi_core::{BootId, Generation, Incarnation, NodeId, VolumeId};
+    use std::process::ExitCode;
+    use std::time::Instant;
+
+    struct Mono(Instant);
+    impl Clock for Mono {
+        fn now(&mut self) -> Millis {
+            Millis::try_from(self.0.elapsed().as_millis()).unwrap_or(Millis::MAX)
+        }
+    }
+    let fail = |what: &str| {
+        eprintln!("guest_inventory: {what}");
+        ExitCode::FAILURE
+    };
+
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let [vg_uuid, pool_uuid, op, bound] = args.as_slice() else {
+        return fail("usage: guest_inventory VG_UUID POOL_UUID create|delete UUID_OR_DASH");
+    };
+    let op = match op.as_str() {
+        "create" => Op::Create,
+        "delete" => Op::Delete,
+        _ => return fail("invalid operation"),
+    };
+    let binding = match bound.as_str() {
+        "-" => Binding::Unbound,
+        u => Binding::Bound(u),
+    };
+    let id = PoolIdentity {
+        vg_name: "csilab",
+        vg_uuid,
+        lv_name: "pool",
+        lv_uuid: pool_uuid,
+    };
+    if id.validate().is_err() {
+        return fail("invalid identity");
+    }
+    let start = Instant::now();
+    let Ok(mut poller) = PoolPoller::new(id, LvsRunner, Mono(start), 5_000) else {
+        return fail("invalid identity");
+    };
+    if let Err(e) = poller.poll() {
+        return fail(&format!("poll failed: {e:?}"));
+    }
+    let Ok(mut reader) = InventoryReader::new(id, LvsRunner, Mono(start), 5_000) else {
+        return fail("invalid identity");
+    };
+    let rows = match reader.read() {
+        Ok(rows) => rows,
+        Err(e) => return fail(&format!("read failed: {e:?}")),
+    };
+
+    let key = ReplicaKey {
+        volume: VolumeId::new(1).unwrap(),
+        incarnation: Incarnation(42),
+        node: NodeId::new(1).unwrap(),
+        generation: Generation::FIRST,
+        boot: BootId(1),
+    };
+    let intent = Intent {
+        op,
+        key,
+        vg_uuid,
+        pool_uuid,
+        name: "trial",
+        size: 128 << 20,
+        token: OpToken(7),
+        binding,
+    };
+    // Successful poll and read both verified the exact pool identity.
+    let obs = Observation {
+        key,
+        settled: true,
+        vg_uuid,
+        pool_uuid,
+        inventory: Some(&rows),
+        reservation: Some(OpToken(7)),
+        users: Users {
+            detached: Some(true),
+            unmounted: Some(true),
+            open: Some(0),
+        },
+    };
+    match lv::decide(&intent, &intent, &obs) {
+        Decision::Create => println!("Create"),
+        Decision::Record(u) => println!("Record {u}"),
+        Decision::Present => println!("Present"),
+        Decision::Delete(u) => println!("Delete {u}"),
+        Decision::Deleted => println!("Deleted"),
+        Decision::Refuse(r) => println!("Refuse {r:?}"),
+    }
+    ExitCode::SUCCESS
+}
+
+#[cfg(not(target_os = "linux"))]
+fn main() -> std::process::ExitCode {
+    eprintln!("guest_inventory: Linux only");
+    std::process::ExitCode::FAILURE
+}
