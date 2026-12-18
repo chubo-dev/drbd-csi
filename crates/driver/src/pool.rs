@@ -6,6 +6,7 @@
 //! charged its full-copy data and metadata size until sparse resync is proven.
 
 pub mod status;
+pub mod table;
 
 use std::collections::BTreeMap;
 
