@@ -10,15 +10,19 @@
 //!
 //! The result feeds [`crate::lv::Observation::inventory`]. Keep every row,
 //! including foreign LVs, snapshots and the pool, so [`crate::lv::decide`]
-//! sees renames and conflicts. Only ordinary active writable thin LVs
-//! in the provisioned pool with no reported origin get a `pool_uuid`.
+//! sees renames and conflicts. Only ordinary active writable closed thin
+//! LVs in the provisioned pool with no reported origin get a `pool_uuid`.
+//! If the target is open, drain prior effects and collect a fresh, complete
+//! report under continuous exclusion through execution. Never subtract a
+//! presumed self-open. A closed flag alone cannot establish exclusive access.
+//! Check [`crate::lv::Users`] separately before any effect.
 //! A reference to a hidden or missing LV makes this inventory unusable.
 //!
 //! The caller must collect complete, bounded stdout after prior effects
 //! drain and check command success. Report `inventory: None` on any error.
 //! Establish tag provenance separately, including atomic creation and
 //! protection against copying or forgery. The report cannot establish
-//! snapshot history, blank storage or whether a device has users.
+//! snapshot history, blank storage or the absence of users.
 //!
 //! No I/O happens here. String values borrow from the input, so escaped
 //! values are rejected. Errors never carry raw input.
@@ -34,8 +38,13 @@ pub const MAX_INVENTORY_BYTES: usize = 1024 * 1024;
 /// Largest accepted number of rows.
 pub const MAX_ROWS: usize = 4096;
 
-/// Active writable ordinary thin LV attributes (closed or open).
-const THIN_ATTRS: [&str; 2] = ["Vwi-a-tz--", "Vwi-aotz--"];
+/// Active writable ordinary thin LV attributes, closed only. Column 6 is the
+/// open flag (LVM 2.03.35 `lib/metadata/lv.c`); `o` reports a nonzero open
+/// count. An open thin LV keeps its row and conflict evidence but never gets
+/// a `pool_uuid`, so it cannot be recorded, reported ready, deleted or pass
+/// a first-use or recovery preflight, whatever [`crate::lv::Users`] says.
+/// The provisioned pool may itself be open and is checked separately.
+const THIN_ATTRS: [&str; 1] = ["Vwi-a-tz--"];
 /// Reserved ownership tag prefix, matched case-insensitively.
 const PREFIX: &str = "drbdcsi";
 
@@ -331,6 +340,7 @@ mod tests {
             "Vwi---tz--",
             "-wi-a-----",
             "Vwi-aotzp-",
+            "Vwi-aotz--",
         ] {
             let raw = doc(&[pool_row(), thin(&[("lv_attr", attr)])]);
             assert_eq!(p(&raw).unwrap()[1].pool_uuid, None, "{attr}");
@@ -574,6 +584,83 @@ mod tests {
         ]);
         check(&other_pool, Op::Create, Unbound, Refuse(Reason::Foreign));
         check(&other_pool, Op::Delete, Bound(U), Refuse(Reason::Foreign));
+    }
+
+    #[test]
+    fn open_target_never_qualifies() {
+        use Binding::*;
+        use Decision::*;
+        const OPEN: (&str, &str) = ("lv_attr", "Vwi-aotz--");
+        // `check` reports Users.open == Some(0); the LVM open flag still wins.
+        let open = doc(&[pool_row(), thin(&[OPEN])]);
+        let rows = p(&open).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1].pool_uuid, None);
+        assert_eq!(rows[1].tag, Some(TAG));
+        assert_eq!(rows[1].uuid, U);
+        check(&open, Op::Create, Unbound, Refuse(Reason::Foreign));
+        check(&open, Op::Create, Bound(U), Refuse(Reason::Foreign));
+        check(&open, Op::Delete, Bound(U), Refuse(Reason::Foreign));
+
+        // Renamed open target still conflicts by bound UUID or by token.
+        let moved = doc(&[pool_row(), thin(&[OPEN, ("lv_name", "moved")])]);
+        check(&moved, Op::Create, Unbound, Refuse(Reason::Foreign));
+        check(&moved, Op::Create, Bound(U), Refuse(Reason::Foreign));
+        check(&moved, Op::Delete, Bound(U), Refuse(Reason::Foreign));
+        let untagged = doc(&[
+            pool_row(),
+            thin(&[OPEN, ("lv_name", "moved"), ("lv_tags", "")]),
+        ]);
+        check(&untagged, Op::Create, Bound(U), Refuse(Reason::Foreign));
+        check(&untagged, Op::Delete, Bound(U), Refuse(Reason::Foreign));
+
+        // An older delayed request cannot slip past the open target either.
+        let intent = Intent {
+            op: Op::Delete,
+            key: key(),
+            vg_uuid: VG,
+            pool_uuid: POOL,
+            name: "pvc-1",
+            size: 1 << 30,
+            token: TAG.token,
+            binding: Bound(U),
+        };
+        let old = Intent {
+            op: Op::Create,
+            binding: Unbound,
+            ..intent
+        };
+        let obs = Observation {
+            key: key(),
+            settled: true,
+            vg_uuid: VG,
+            pool_uuid: POOL,
+            inventory: Some(&rows),
+            reservation: Some(TAG.token),
+            users: Users {
+                detached: Some(true),
+                unmounted: Some(true),
+                open: Some(0),
+            },
+        };
+        assert_eq!(decide(&intent, &old, &obs), Refuse(Reason::StaleRequest));
+        assert_eq!(decide(&intent, &intent, &obs), Refuse(Reason::Foreign));
+
+        // Unrelated busy LVs and the open pool do not block the target.
+        let busy = thin(&[OPEN, ("lv_name", "other"), ("lv_uuid", U2), ("lv_tags", "")]);
+        let rows = doc(&[pool_row(), busy.clone()]);
+        assert_eq!(p(&rows).unwrap()[1].pool_uuid, None);
+        check(&rows, Op::Create, Unbound, Create);
+        check(&rows, Op::Delete, Bound(U), Deleted);
+        let closed = doc(&[pool_row(), thin(&[]), busy]);
+        check(&closed, Op::Create, Unbound, Record(U));
+        check(&closed, Op::Create, Bound(U), Present);
+        check(&closed, Op::Delete, Bound(U), Delete(U));
+
+        // Re-poll: a fresh report showing the target closed proceeds.
+        let fresh = doc(&[pool_row(), thin(&[])]);
+        check(&fresh, Op::Create, Unbound, Record(U));
+        check(&fresh, Op::Delete, Bound(U), Delete(U));
     }
 
     #[test]

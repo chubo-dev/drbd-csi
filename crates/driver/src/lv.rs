@@ -101,7 +101,11 @@ pub struct ObservedLv<'a> {
     pub uuid: &'a str,
     /// VG UUID.
     pub vg_uuid: &'a str,
-    /// Pool UUID only for a verified ordinary thin LV. Exclude snapshots.
+    /// Pool UUID only for a verified ordinary thin LV that LVM reports
+    /// closed. Exclude snapshots and open LVs: a reported open count makes
+    /// the row ineligible even if [`Users::open`] reads zero. Keep the row so
+    /// it still conflicts by name, UUID or tag. A closed report alone does
+    /// not prove the absence of users.
     pub pool_uuid: Option<&'a str>,
     /// Size in bytes.
     pub size: u64,
