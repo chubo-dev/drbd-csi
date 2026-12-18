@@ -15,6 +15,8 @@
 //! Accept only the requested columns, one report and one row. Errors never
 //! carry raw input.
 
+pub mod inventory;
+
 use crate::pool::{Millis, PoolObservation};
 use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
 use serde::{Deserialize, Deserializer};
