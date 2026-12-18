@@ -74,6 +74,10 @@ pub enum Refusal {
     DuplicateReservation,
     /// Per-node bound on concurrent operations reached.
     ReservationLimit,
+    /// No reservation is held under this ID.
+    UnknownReservation,
+    /// The held reservation differs from the expected demand.
+    ReservationMismatch,
 }
 
 #[derive(Debug, Default)]
@@ -187,6 +191,14 @@ impl PoolModel {
         if demand.data == 0 || demand.meta == 0 {
             return Err(Refusal::Invalid);
         }
+        self.fits(now, policy, demand)?;
+        self.reservations.insert(id, demand);
+        Ok(())
+    }
+
+    /// Shared admission arithmetic: a fresh sample's usage, every held
+    /// reservation, `extra` and the policy reserves must fit both totals.
+    fn fits(&self, now: Millis, policy: &PoolPolicy, extra: Demand) -> Result<(), Refusal> {
         let obs = self.fresh(now, policy)?;
         let held = self.reserved()?;
         let need = |used: u64, held: u64, want: u64, reserve: u64| -> Option<u64> {
@@ -194,9 +206,9 @@ impl PoolModel {
                 .checked_add(want)?
                 .checked_add(reserve)
         };
-        let data = need(obs.data_used, held.data, demand.data, policy.data_reserve)
+        let data = need(obs.data_used, held.data, extra.data, policy.data_reserve)
             .ok_or(Refusal::Overflow)?;
-        let meta = need(obs.meta_used, held.meta, demand.meta, policy.meta_reserve)
+        let meta = need(obs.meta_used, held.meta, extra.meta, policy.meta_reserve)
             .ok_or(Refusal::Overflow)?;
         if data > obs.data_total {
             return Err(Refusal::InsufficientData);
@@ -204,8 +216,36 @@ impl PoolModel {
         if meta > obs.meta_total {
             return Err(Refusal::InsufficientMeta);
         }
-        self.reservations.insert(id, demand);
         Ok(())
+    }
+
+    /// Recheck a held full-copy reservation immediately before a delayed
+    /// create or resync. Never adds, changes, drops or re-admits a charge.
+    ///
+    /// The ID must be held with exactly `expected` data and metadata. A
+    /// fresh sample must cover all held reservations and policy reserves
+    /// after accounting for observed usage. This counts the expected charge
+    /// once. Any portion already visible in usage is conservatively counted
+    /// again.
+    ///
+    /// The caller must bind each unique ID to one operation on this pool
+    /// and never reuse it. On refusal, stop and retain the charge until safe
+    /// to release. Success only checks the model. Live capacity can change.
+    pub fn revalidate(
+        &self,
+        now: Millis,
+        policy: &PoolPolicy,
+        id: ReservationId,
+        expected: Demand,
+    ) -> Result<(), Refusal> {
+        let held = self
+            .reservations
+            .get(&id)
+            .ok_or(Refusal::UnknownReservation)?;
+        if *held != expected {
+            return Err(Refusal::ReservationMismatch);
+        }
+        self.fits(now, policy, Demand { data: 0, meta: 0 })
     }
 
     /// Release a reservation once its allocation is reflected in observations
@@ -392,6 +432,126 @@ mod tests {
             ),
             Err(Refusal::Overflow)
         );
+    }
+
+    // 703 MiB data and 6 MiB metadata are available; A + B fill both exactly.
+    const A: Demand = Demand {
+        data: 351 * MIB,
+        meta: 3 * MIB,
+    };
+    const B: Demand = Demand {
+        data: 352 * MIB,
+        meta: 3 * MIB,
+    };
+
+    fn full_model() -> PoolModel {
+        let mut m = model();
+        m.admit(100, &POLICY, ReservationId(1), A).unwrap();
+        m.admit(100, &POLICY, ReservationId(2), B).unwrap();
+        m
+    }
+
+    fn snapshot(m: &PoolModel) -> Vec<(ReservationId, Demand)> {
+        m.reservations.iter().map(|(k, v)| (*k, *v)).collect()
+    }
+
+    #[test]
+    fn revalidate_exact_fit_counts_each_charge_once() {
+        let m = full_model();
+        assert_eq!(m.revalidate(100, &POLICY, ReservationId(1), A), Ok(()));
+        assert_eq!(m.revalidate(1_100, &POLICY, ReservationId(2), B), Ok(()));
+        let mut m2 = full_model();
+        assert_eq!(
+            m2.admit(100, &POLICY, ReservationId(3), Demand { data: 1, meta: 1 }),
+            Err(Refusal::InsufficientData)
+        );
+    }
+
+    #[test]
+    fn revalidate_refuses_growth_shrink_policy_and_overflow() {
+        type Case = (fn(&mut PoolObservation), PoolPolicy, Refusal);
+        let cases: [Case; 7] = [
+            (|o| o.data_used += 1, POLICY, Refusal::InsufficientData),
+            (|o| o.meta_used += 1, POLICY, Refusal::InsufficientMeta),
+            (|o| o.data_total -= 1, POLICY, Refusal::InsufficientData),
+            (|o| o.meta_total -= 1, POLICY, Refusal::InsufficientMeta),
+            (
+                |_| {},
+                PoolPolicy {
+                    meta_reserve: MIB + 1,
+                    ..POLICY
+                },
+                Refusal::InsufficientMeta,
+            ),
+            (
+                |_| {},
+                PoolPolicy {
+                    data_reserve: u64::MAX,
+                    ..POLICY
+                },
+                Refusal::Overflow,
+            ),
+            (
+                |o| {
+                    o.data_total = u64::MAX;
+                    o.data_used = u64::MAX - 1;
+                },
+                POLICY,
+                Refusal::Overflow,
+            ),
+        ];
+        for (change, policy, err) in cases {
+            let mut m = full_model();
+            let before = snapshot(&m);
+            let mut o = obs(200);
+            change(&mut o);
+            m.observe(200, o).unwrap();
+            assert_eq!(m.revalidate(200, &policy, ReservationId(1), A), Err(err));
+            assert_eq!(snapshot(&m), before);
+            // Recovery with a newer, unchanged sample.
+            m.observe(300, obs(300)).unwrap();
+            assert_eq!(m.revalidate(300, &POLICY, ReservationId(1), A), Ok(()));
+            assert_eq!(snapshot(&m), before);
+        }
+    }
+
+    #[test]
+    fn revalidate_requires_exact_held_charge() {
+        let mut m = full_model();
+        let before = snapshot(&m);
+        let r = |m: &PoolModel, id, d| m.revalidate(100, &POLICY, ReservationId(id), d);
+        assert_eq!(r(&m, 9, A), Err(Refusal::UnknownReservation));
+        assert_eq!(r(&m, 1, B), Err(Refusal::ReservationMismatch));
+        let more = Demand {
+            data: A.data,
+            meta: A.meta + 1,
+        };
+        let less = Demand {
+            data: A.data - 1,
+            meta: A.meta,
+        };
+        assert_eq!(r(&m, 1, more), Err(Refusal::ReservationMismatch));
+        assert_eq!(r(&m, 1, less), Err(Refusal::ReservationMismatch));
+        assert_eq!(snapshot(&m), before);
+        assert!(m.release(ReservationId(1)));
+        assert_eq!(r(&m, 1, A), Err(Refusal::UnknownReservation));
+        assert_eq!(r(&m, 2, B), Ok(()));
+    }
+
+    #[test]
+    fn revalidate_requires_fresh_sample() {
+        let mut m = full_model();
+        let before = snapshot(&m);
+        let r = |m: &PoolModel, now| m.revalidate(now, &POLICY, ReservationId(1), A);
+        assert_eq!(r(&m, 1_101), Err(Refusal::Stale));
+        assert_eq!(r(&m, 99), Err(Refusal::Future));
+        m.invalidate(150);
+        assert_eq!(r(&m, 150), Err(Refusal::Missing));
+        assert!(m.observe(160, obs(150)).is_err());
+        assert_eq!(r(&m, 160), Err(Refusal::Missing));
+        assert_eq!(snapshot(&m), before);
+        m.observe(160, obs(160)).unwrap();
+        assert_eq!(r(&m, 160), Ok(()));
     }
 
     #[test]

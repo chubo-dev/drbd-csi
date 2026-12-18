@@ -124,6 +124,12 @@ impl<'a, R: Runner, C: Clock> PoolMonitor<'a, R, C> {
         self.poller.admit(&self.policy, id, demand)
     }
 
+    /// Recheck a held reservation under the fixed policy without polling.
+    /// See [`PoolPoller::revalidate`]; charges are never changed.
+    pub fn revalidate(&mut self, id: ReservationId, expected: Demand) -> Result<(), Refusal> {
+        self.poller.revalidate(&self.policy, id, expected)
+    }
+
     /// Release a reservation. Returns whether it existed.
     pub fn release(&mut self, id: ReservationId) -> bool {
         self.poller.release(id)
@@ -297,6 +303,46 @@ mod tests {
         assert_eq!(tick(&mut m, &[16], None), Tick::Idle);
         polled_ok(tick(&mut m, &[17, 17, 18], Some(Ok(report()))));
         assert_eq!(admit(&mut m, 18, 1), Err(Refusal::DuplicateReservation));
+        assert_eq!(m.poller.runner.calls, 2);
+    }
+
+    fn revalidate(m: &mut M, at: Millis, id: u64) -> Result<(), Refusal> {
+        m.poller.clock.0.push_back(at);
+        m.revalidate(ReservationId(id), D)
+    }
+
+    #[test]
+    fn revalidate_uses_fixed_policy_without_polling() {
+        let mut m = monitor(1_000).unwrap();
+        polled_ok(tick(&mut m, &[0, 1, 2], Some(Ok(report()))));
+        assert_eq!(admit(&mut m, 3, 1), Ok(()));
+        assert_eq!(revalidate(&mut m, 4, 1), Ok(()));
+        assert_eq!(revalidate(&mut m, 5, 2), Err(Refusal::UnknownReservation));
+        assert_eq!(revalidate(&mut m, 2_002, 1), Err(Refusal::Stale));
+        assert_eq!(revalidate(&mut m, 10, 1), Err(Refusal::Future));
+        assert_eq!(m.observation(), None);
+        assert_eq!(m.poller.runner.calls, 1);
+        polled_ok(tick(&mut m, &[2_003, 2_004, 2_005], Some(Ok(report()))));
+        assert_eq!(revalidate(&mut m, 2_006, 1), Ok(()));
+        assert_eq!(admit(&mut m, 2_007, 1), Err(Refusal::DuplicateReservation));
+    }
+
+    #[test]
+    fn revalidate_refused_after_halt() {
+        let mut m = monitor(Millis::MAX - 10).unwrap();
+        polled_ok(tick(&mut m, &[0, 1, 2], Some(Ok(report()))));
+        assert_eq!(admit(&mut m, 3, 1), Ok(()));
+        assert_eq!(revalidate(&mut m, 4, 1), Ok(()));
+        let t = [Millis::MAX - 8, Millis::MAX - 7, Millis::MAX - 6];
+        assert_eq!(tick(&mut m, &t, Some(Ok(report()))), Tick::Halted);
+        assert_eq!(
+            revalidate(&mut m, Millis::MAX - 5, 1),
+            Err(Refusal::Missing)
+        );
+        assert_eq!(
+            admit(&mut m, Millis::MAX - 4, 1),
+            Err(Refusal::DuplicateReservation)
+        );
         assert_eq!(m.poller.runner.calls, 2);
     }
 
