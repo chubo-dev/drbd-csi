@@ -74,7 +74,76 @@ fn audit_steps<S>(
     finish(s)
 }
 
+/// `diagnose-pair` sequencing after the audit gate established identity:
+/// full gate, read, full gate, then the pure check, and only then `ready`.
+/// The read result is dropped on every refusal and never printed.
+fn diagnose_steps<S, B>(
+    s: &mut S,
+    mut gate: impl FnMut(&mut S) -> Result<(), String>,
+    read: impl FnOnce(&mut S) -> Result<B, String>,
+    check: impl FnOnce(&B) -> Result<&'static str, String>,
+    ready: impl FnOnce(&mut S, &str) -> Result<(), String>,
+) -> Result<(), String> {
+    gate(s)?;
+    let data = read(s).map_err(|e| format!("diagnose read: {e}"))?;
+    gate(s)?;
+    let line = check(&data)?;
+    drop(data);
+    ready(s, line)
+}
+
+impl super::Pair {
+    /// Local DRBD node of the checked pair: left 0, right 1.
+    pub fn local_node(&self) -> drbd_csi_core::NodeId {
+        let n = match self.side {
+            super::plan::Side::Left => 0,
+            super::plan::Side::Right => 1,
+        };
+        drbd_csi_core::NodeId::new(n).expect("node 0 and 1 are valid")
+    }
+}
+
 impl super::Live<'_, '_> {
+    /// `diagnose-pair`: the audit gate from no held identity, then gate,
+    /// one read-only tail read under the same held identity, gate, and the
+    /// pure initialized-log check. Emits only the `InitializedLog` line; no
+    /// allocation line, writes or authority.
+    pub fn diagnose_log(&mut self, local: drbd_csi_core::NodeId) -> Result<(), String> {
+        use drbd_csi::metadata::readback::{LOG_TAIL_BYTES, check_initialized_log};
+        audit_steps(
+            self,
+            |l| l.held.is_some(),
+            |l| {
+                let host = l.host;
+                gate(l, host)
+            },
+            |l| {
+                let held = l.held.clone().ok_or("no held identity")?;
+                let bound = l.bound;
+                diagnose_steps(
+                    l,
+                    |l| {
+                        let host = l.host;
+                        gate(l, host)?;
+                        if l.held.as_ref() != Some(&held) {
+                            return Err("backing identity changed".into());
+                        }
+                        Ok(())
+                    },
+                    |_| crate::initialize::read_log_tail(held.0, &held.2),
+                    |tail| {
+                        let backing = crate::create::LV_BYTES;
+                        let offset = backing.checked_sub(LOG_TAIL_BYTES).ok_or("tail offset")?;
+                        check_initialized_log(bound, local, backing, offset, tail)
+                            .map(|r| r.line())
+                            .map_err(|e| format!("diagnose: {e:?}"))
+                    },
+                    |l, line| l.ready(line),
+                )
+            },
+        )
+    }
+
     /// `audit-pair`: a fresh process re-establishes the held identity with
     /// one full detached gate, then the ordinary bracketed measurement.
     /// Read-only; emits only the diagnostic `AfterDetach` line.
@@ -155,5 +224,68 @@ mod audit_tests {
         let (r, s) = run(false, Ok(()), false);
         assert_eq!(r, Err("no held identity".into()));
         assert_eq!(s.log, ["gate"]);
+    }
+
+    use super::diagnose_steps;
+
+    /// `fail` names the step that fails: "gate1", "read", "gate2", "check".
+    fn diag(fail: &'static str) -> (Result<(), String>, Vec<&'static str>) {
+        let mut log: Vec<&'static str> = Vec::new();
+        let mut gates = 0;
+        let r = diagnose_steps(
+            &mut log,
+            |l| {
+                gates += 1;
+                let name = if gates == 1 { "gate1" } else { "gate2" };
+                l.push(name);
+                if fail == name {
+                    Err("guard".into())
+                } else {
+                    Ok(())
+                }
+            },
+            |l| {
+                l.push("read");
+                if fail == "read" {
+                    Err("io".into())
+                } else {
+                    Ok(7u8)
+                }
+            },
+            |_| {
+                if fail == "check" {
+                    Err("diagnose: Flags".into())
+                } else {
+                    Ok("InitializedLog blocks=8 clean=false\n")
+                }
+            },
+            |l, line| {
+                assert_eq!(line, "InitializedLog blocks=8 clean=false\n");
+                l.push("ready");
+                Ok(())
+            },
+        );
+        (r, log)
+    }
+
+    #[test]
+    fn diagnosis_reads_between_gates_and_reports_last() {
+        let (r, log) = diag("");
+        assert_eq!(r, Ok(()));
+        assert_eq!(log, ["gate1", "read", "gate2", "ready"]);
+    }
+
+    #[test]
+    fn diagnosis_failures_never_report() {
+        for (fail, want) in [
+            ("gate1", &["gate1"][..]),
+            ("read", &["gate1", "read"][..]),
+            ("gate2", &["gate1", "read", "gate2"][..]),
+            ("check", &["gate1", "read", "gate2"][..]),
+        ] {
+            let (r, log) = diag(fail);
+            assert!(r.is_err(), "{fail}");
+            assert_eq!(log, want, "{fail}");
+        }
     }
 }

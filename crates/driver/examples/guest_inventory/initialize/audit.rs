@@ -72,6 +72,43 @@ pub fn audit_pair(
     lv: &str,
     init_boot: &str,
 ) -> Result<(), String> {
+    with_live(vg, pool, host, left, right, lv, init_boot, |live, _| {
+        live.audit_allocation()
+    })
+}
+
+/// `diagnose-pair`: the same arguments, setup and admission as
+/// `audit-pair`, then a read-only initialized-log diagnostic. Emits only
+/// `InitializedLog blocks=8 clean=false`; never the allocation line. It
+/// claims nothing about write history, bitmap content or reattach safety.
+pub fn diagnose_pair(
+    vg: &str,
+    pool: &str,
+    host: &str,
+    left: &str,
+    right: &str,
+    lv: &str,
+    init_boot: &str,
+) -> Result<(), String> {
+    with_live(vg, pool, host, left, right, lv, init_boot, |live, pair| {
+        live.diagnose_log(pair.local_node())
+    })
+}
+
+/// Shared audit setup: checked pair, placement, plan and attempt, proof,
+/// boot, binding and a fresh full outer admission, then `f` on a `Live`
+/// with no held identity.
+#[allow(clippy::too_many_arguments)]
+fn with_live(
+    vg: &str,
+    pool: &str,
+    host: &str,
+    left: &str,
+    right: &str,
+    lv: &str,
+    init_boot: &str,
+    f: impl FnOnce(&mut crate::attach::Live<'_, '_>, &Pair) -> Result<(), String>,
+) -> Result<(), String> {
     let pair = Pair::new_connect(host, left, right)?;
     pair_matches(crate::placement::installed(), host, Some(&pair))?;
     let id = PoolIdentity {
@@ -127,7 +164,7 @@ pub fn audit_pair(
         size,
         held: None,
     };
-    live.audit_allocation()
+    f(&mut live, &pair)
 }
 
 #[cfg(test)]
