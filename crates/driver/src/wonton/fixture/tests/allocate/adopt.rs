@@ -37,7 +37,7 @@ impl<'a> FakeClock<'a> {
         }
     }
 
-    fn during(self, f: impl FnOnce() + 'a) -> Self {
+    pub(super) fn during(self, f: impl FnOnce() + 'a) -> Self {
         *self.on_sleep.borrow_mut() = Some(Box::new(f));
         self
     }
