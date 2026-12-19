@@ -108,16 +108,71 @@ where
 
 /// Records of exactly 8 KiB round-trip; larger ones write nothing.
 pub fn record_size_limit<S: StateStore + ?Sized>(s: &S, prefix: &str) {
+    let result = size_probe(
+        prefix,
+        |key, record| s.create(key, record),
+        |key, record, expected| s.update(key, record, expected),
+        |key| match s.get(key) {
+            Ok(Lookup::Found { record, revision }) => Some((record, revision)),
+            _ => None,
+        },
+        // A StateStore has authoritative absence: require exactly Absent.
+        |key| match s.get(key) {
+            Ok(Lookup::Absent) => Ok(()),
+            _ => Err(SlotProbeFailed),
+        },
+    );
+    assert_eq!(result, Ok(()), "record_size_limit");
+}
+
+/// Fallible body of [`record_size_limit`].
+///
+/// In order: `create({prefix}over, 8193 bytes)` must be exactly
+/// [`WriteError::TooLarge`]; then `after_rejection({prefix}over)` runs and
+/// must succeed; then `create({prefix}big, 8192 bytes)` must succeed, `get`
+/// must return exactly those bytes at that revision, `update` of `big` to
+/// the oversized record from that revision must be exactly
+/// [`WriteError::TooLarge`], and `get` must still return the 8192 bytes at
+/// the same revision. `None` from `get` fails and is never read as absence.
+///
+/// `after_rejection` is how the caller checks the rejected create wrote
+/// nothing. A `StateStore` requires exactly `Lookup::Absent`; a caller
+/// without authoritative absence (Variables) instead requires a checked
+/// create of a sentinel on the same key. Fails at the first error with no
+/// further calls, retries or cleanup. The error carries no data.
+pub fn size_probe<C, U, G, A>(
+    prefix: &str,
+    create: C,
+    update: U,
+    get: G,
+    after_rejection: A,
+) -> Result<(), SlotProbeFailed>
+where
+    C: Fn(&str, &[u8]) -> Result<Revision, WriteError>,
+    U: Fn(&str, &[u8], &Revision) -> Result<Revision, WriteError>,
+    G: Fn(&str) -> Option<(Vec<u8>, Revision)>,
+    A: FnOnce(&str) -> Result<(), SlotProbeFailed>,
+{
     let key = format!("{prefix}big");
     let max: Vec<u8> = (0..MAX_RECORD_BYTES).map(|i| (i % 251) as u8).collect();
     let over = vec![7u8; MAX_RECORD_BYTES + 1];
     let other = format!("{prefix}over");
-    assert_eq!(s.create(&other, &over), Err(WriteError::TooLarge));
-    assert_eq!(s.get(&other), Ok(Lookup::Absent));
-    let rev = s.create(&key, &max).expect("8 KiB create");
-    assert_eq!(found(s, &key), (max.clone(), rev.clone()));
-    assert_eq!(s.update(&key, &over, &rev), Err(WriteError::TooLarge));
-    assert_eq!(found(s, &key), (max, rev));
+    if create(&other, &over) != Err(WriteError::TooLarge) {
+        return Err(SlotProbeFailed);
+    }
+    after_rejection(&other)?;
+    let rev = create(&key, &max).map_err(|_| SlotProbeFailed)?;
+    match get(&key) {
+        Some((record, revision)) if record == max && revision == rev => {}
+        _ => return Err(SlotProbeFailed),
+    }
+    if update(&key, &over, &rev) != Err(WriteError::TooLarge) {
+        return Err(SlotProbeFailed);
+    }
+    match get(&key) {
+        Some((record, revision)) if record == max && revision == rev => Ok(()),
+        _ => Err(SlotProbeFailed),
+    }
 }
 
 /// Paging returns every key under the prefix exactly once, in order, in
@@ -1001,7 +1056,7 @@ mod takeover_tests {
 
 #[cfg(test)]
 mod probe_tests {
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
 
     use super::*;
     use crate::memory::MemoryStore;
@@ -1132,6 +1187,162 @@ mod probe_tests {
             |_| panic!("no get"),
         );
         assert_eq!(r, Err(SlotProbeFailed));
+    }
+
+    #[test]
+    fn size_probe_passes_on_memory_store() {
+        record_size_limit(&MemoryStore::default(), P);
+    }
+
+    /// Scripted size probe: `over_create`, `max_create`, `over_update` and
+    /// the two `get` replies in order. Returns result and the call log.
+    fn size_with(
+        over_create: Result<Revision, WriteError>,
+        max_create: Result<Revision, WriteError>,
+        over_update: Result<Revision, WriteError>,
+        gets: [Option<(Vec<u8>, Revision)>; 2],
+        after: Result<(), SlotProbeFailed>,
+    ) -> (Result<(), SlotProbeFailed>, Vec<String>) {
+        let log = RefCell::new(Vec::new());
+        let gets = RefCell::new(gets.into_iter());
+        let result = size_probe(
+            P,
+            |key, record| {
+                log.borrow_mut()
+                    .push(format!("create {key} {}", record.len()));
+                if record.len() > MAX_RECORD_BYTES {
+                    over_create.clone()
+                } else {
+                    max_create.clone()
+                }
+            },
+            |key, record, _| {
+                log.borrow_mut()
+                    .push(format!("update {key} {}", record.len()));
+                over_update.clone()
+            },
+            |key| {
+                log.borrow_mut().push(format!("get {key}"));
+                gets.borrow_mut().next().flatten()
+            },
+            |key| {
+                log.borrow_mut().push(format!("after {key}"));
+                after
+            },
+        );
+        (result, log.into_inner())
+    }
+
+    fn max_bytes() -> Vec<u8> {
+        (0..MAX_RECORD_BYTES).map(|i| (i % 251) as u8).collect()
+    }
+
+    fn max_at(n: u8) -> Option<(Vec<u8>, Revision)> {
+        Some((max_bytes(), rev(n)))
+    }
+
+    #[test]
+    fn size_probe_scripted_sequence() {
+        let (r, log) = size_with(
+            Err(WriteError::TooLarge),
+            Ok(rev(1)),
+            Err(WriteError::TooLarge),
+            [max_at(1), max_at(1)],
+            Ok(()),
+        );
+        assert_eq!(r, Ok(()));
+        assert_eq!(
+            log,
+            [
+                "create probe/over 8193",
+                "after probe/over",
+                "create probe/big 8192",
+                "get probe/big",
+                "update probe/big 8193",
+                "get probe/big",
+            ]
+        );
+    }
+
+    #[test]
+    fn size_probe_fails_closed() {
+        let too = || Err(WriteError::TooLarge);
+        let cases = vec![
+            (
+                Ok(rev(1)),
+                Ok(rev(1)),
+                too(),
+                [max_at(1), max_at(1)],
+                Ok(()),
+                1,
+            ),
+            (
+                Err(WriteError::Ambiguous),
+                Ok(rev(1)),
+                too(),
+                [max_at(1), max_at(1)],
+                Ok(()),
+                1,
+            ),
+            (
+                too(),
+                Ok(rev(1)),
+                too(),
+                [max_at(1), max_at(1)],
+                Err(SlotProbeFailed),
+                2,
+            ),
+            (
+                too(),
+                Err(WriteError::Ambiguous),
+                too(),
+                [max_at(1), max_at(1)],
+                Ok(()),
+                3,
+            ),
+            (too(), Ok(rev(1)), too(), [None, max_at(1)], Ok(()), 4),
+            (too(), Ok(rev(1)), too(), [max_at(2), max_at(1)], Ok(()), 4),
+            (
+                too(),
+                Ok(rev(1)),
+                Ok(rev(2)),
+                [max_at(1), max_at(1)],
+                Ok(()),
+                5,
+            ),
+            (
+                too(),
+                Ok(rev(1)),
+                Err(WriteError::Conflict),
+                [max_at(1), max_at(1)],
+                Ok(()),
+                5,
+            ),
+            (too(), Ok(rev(1)), too(), [max_at(1), None], Ok(()), 6),
+            (too(), Ok(rev(1)), too(), [max_at(1), max_at(2)], Ok(()), 6),
+            (
+                too(),
+                Ok(rev(1)),
+                too(),
+                [max_at(1), Some((vec![7; 8], rev(1)))],
+                Ok(()),
+                6,
+            ),
+        ];
+        for (oc, mc, ou, gets, after, calls) in cases {
+            let (r, log) = size_with(oc, mc, ou, gets, after);
+            assert_eq!((r, log.len()), (Err(SlotProbeFailed), calls));
+        }
+    }
+
+    /// The StateStore wrapper still requires exactly `Lookup::Absent` after
+    /// the oversized create.
+    #[test]
+    fn record_size_limit_requires_absent() {
+        let s = MemoryStore::default();
+        s.create(&format!("{P}over"), b"x").expect("seed");
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| record_size_limit(&s, P)));
+        assert!(r.is_err());
     }
 
     fn pages_with(s: &MemoryStore, edit: impl Fn(usize, &mut Page)) -> Result<(), SlotProbeFailed> {

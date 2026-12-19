@@ -30,7 +30,7 @@ use std::cell::RefCell;
 
 use drbd_csi_store::WriteError as StoreWriteError;
 use drbd_csi_store::conformance::{
-    SlotProbeFailed, handoff_probe, pages_probe, positions_probe, revisions_probe,
+    SlotProbeFailed, handoff_probe, pages_probe, positions_probe, revisions_probe, size_probe,
 };
 use drbd_csi_store::{Changes, Cursor, Item, ListError, Page, Revision, WatchError, WatchToken};
 
@@ -44,6 +44,10 @@ pub const PROBE_HANDOFF_PREFIX: &str = "probe-handoff/";
 pub const PROBE_REVISIONS_PREFIX: &str = "probe-revisions/";
 /// Relative prefix used by [`Variables::probe_positions`].
 pub const PROBE_POSITIONS_PREFIX: &str = "probe-positions/";
+/// Relative prefix used by [`Variables::probe_size`].
+pub const PROBE_SIZE_PREFIX: &str = "probe-size/";
+/// Sentinel created on the rejected key by [`Variables::probe_size`].
+const SIZE_SENTINEL: &[u8] = b"control";
 
 /// Stream built once, at the first `list(None)`, from the preflight session.
 struct Lazy<'a, T> {
@@ -148,6 +152,59 @@ impl<T: Transport> Variables<T> {
                 _ => None,
             },
         )?;
+        session.poll_dirty().map_err(|_| SlotProbeFailed)?;
+        Ok(())
+    }
+
+    /// Runs [`size_probe`] under [`PROBE_SIZE_PREFIX`] with the real
+    /// [`Variables::create`], [`Variables::update`] and [`Variables::get`].
+    ///
+    /// Same zero-epoch refusal, preflight scan session and closing pinned
+    /// [`ScanSession::poll_dirty`] as [`Variables::probe_revisions`]. Only an
+    /// adapter `TooLarge` maps to `TooLarge`; every other failure is
+    /// ambiguous. Oversized writes are refused by the adapter, so the only
+    /// `PUT`s are the sentinel and the 8192 byte create.
+    ///
+    /// Unlike the `StateStore` wrapper, this does not check absence after the
+    /// oversized create (a 404 is never authoritative here). Instead
+    /// `after_rejection` requires a successful checked create of the sentinel
+    /// `control` on that same `over` key, retains its revision and, after
+    /// the shared probe, requires an exact `Found` readback of `control` at
+    /// that revision. Nothing is retried, deleted or cleaned up; a failure
+    /// can leave scratch rows behind. Synthetic evidence only.
+    pub fn probe_size(&self, epoch: [u8; 16]) -> Result<(), SlotProbeFailed> {
+        if epoch == [0; 16] {
+            return Err(SlotProbeFailed);
+        }
+        let mut session = self.scan_session(epoch).map_err(|_| SlotProbeFailed)?;
+        let map = |r: Result<Revision, WriteError>| match r {
+            Ok(revision) => Ok(revision),
+            Err(WriteError::TooLarge) => Err(StoreWriteError::TooLarge),
+            Err(_) => Err(StoreWriteError::Ambiguous),
+        };
+        let found = |key: &str| match self.get(key) {
+            Ok(Observation::Found { record, revision }) => Some((record, revision)),
+            _ => None,
+        };
+        let mut sentinel = None;
+        size_probe(
+            PROBE_SIZE_PREFIX,
+            |key, record| map(self.create(key, record)),
+            |key, record, expected| map(self.update(key, record, expected)),
+            found,
+            |key| {
+                let revision = self
+                    .create(key, SIZE_SENTINEL)
+                    .map_err(|_| SlotProbeFailed)?;
+                sentinel = Some((key.to_owned(), revision));
+                Ok(())
+            },
+        )?;
+        let (key, revision) = sentinel.ok_or(SlotProbeFailed)?;
+        match found(&key) {
+            Some((record, seen)) if record == SIZE_SENTINEL && seen == revision => {}
+            _ => return Err(SlotProbeFailed),
+        }
         session.poll_dirty().map_err(|_| SlotProbeFailed)?;
         Ok(())
     }
@@ -569,6 +626,193 @@ mod tests {
             s.push(make());
             let (result, puts, _) = run(s);
             assert_eq!((result, puts), (Err(SlotProbeFailed), 17));
+        }
+    }
+
+    const OVER_KEY: &str = "probe-size/over";
+    const BIG_KEY: &str = "probe-size/big";
+
+    fn size_var(key: &str, record: &[u8], index: u64) -> R {
+        Ok(Reply::new(
+            200,
+            format!(
+                r#"{{"Namespace":"{NS}","Path":"drbd-csi-scratch/{key}","CreateIndex":{index},"ModifyIndex":{index},"CreateTime":1,"ModifyTime":2,"Items":{{"record":"{}"}}}}"#,
+                hex_encode(record)
+            )
+            .into_bytes(),
+        ))
+    }
+
+    fn max_bytes() -> Vec<u8> {
+        (0..drbd_csi_store::MAX_RECORD_BYTES)
+            .map(|i| (i % 251) as u8)
+            .collect()
+    }
+
+    /// Nonblocking relist page holding the epoch row and both probe rows.
+    fn page_with_size() -> R {
+        Ok(Reply::paged(
+            200,
+            format!(
+                r#"[{{"Namespace":"{NS}","Path":"{EPOCH_PATH}","CreateIndex":5,"ModifyIndex":5}},{{"Namespace":"{NS}","Path":"drbd-csi-scratch/{BIG_KEY}","CreateIndex":11,"ModifyIndex":11}},{{"Namespace":"{NS}","Path":"drbd-csi-scratch/{OVER_KEY}","CreateIndex":10,"ModifyIndex":10}}]"#
+            )
+            .into_bytes(),
+            11,
+            None,
+        ))
+    }
+
+    /// Preflight, sentinel PUT at 10, max PUT at 11, two max readbacks.
+    fn size_writes() -> Vec<R> {
+        let mut s = preflight();
+        s.push(size_var(OVER_KEY, b"control", 10));
+        s.push(size_var(BIG_KEY, &max_bytes(), 11));
+        s.push(size_var(BIG_KEY, &max_bytes(), 11));
+        s.push(size_var(BIG_KEY, &max_bytes(), 11));
+        s
+    }
+
+    fn size_full(final_relist: Vec<R>) -> Vec<R> {
+        let mut s = size_writes();
+        s.push(size_var(OVER_KEY, b"control", 10));
+        s.extend(final_relist);
+        s
+    }
+
+    fn run_size(script: Vec<R>) -> (Result<(), SlotProbeFailed>, Vec<(Method, String)>) {
+        let n = script.len();
+        let v = Variables::new(NS, Script::with(script)).expect("ns");
+        let result = v.probe_size(EPOCH);
+        let sent = v.transport().sent.borrow().clone();
+        assert_eq!(
+            sent.len(),
+            n,
+            "every scripted reply consumed, nothing extra"
+        );
+        (result, sent)
+    }
+
+    #[test]
+    fn size_passes_with_exact_sequence() {
+        let (result, sent) = run_size(size_full(vec![epoch(), page_with_size(), epoch()]));
+        assert_eq!(result, Ok(()));
+        let over = format!("/v1/var/drbd-csi-scratch/{OVER_KEY}");
+        let big = format!("/v1/var/drbd-csi-scratch/{BIG_KEY}");
+        let body: Vec<(Method, &str)> = sent[3..7].iter().map(|(m, p)| (*m, p.as_str())).collect();
+        assert_eq!(
+            body,
+            [
+                (Method::Put, over.as_str()),
+                (Method::Put, big.as_str()),
+                (Method::Get, big.as_str()),
+                (Method::Get, big.as_str()),
+            ]
+        );
+        assert_eq!(
+            (sent[7].0, sent[7].1.as_str()),
+            (Method::Get, over.as_str())
+        );
+        assert_eq!(sent.iter().filter(|(m, _)| *m == Method::Put).count(), 2);
+        assert!(
+            sent.iter()
+                .all(|(m, _)| matches!(m, Method::Put | Method::Get))
+        );
+    }
+
+    #[test]
+    fn size_zero_epoch_and_failed_preflight_send_no_put() {
+        let v = Variables::new(NS, Script::default()).expect("ns");
+        assert_eq!(v.probe_size([0; 16]), Err(SlotProbeFailed));
+        assert!(v.transport().sent.borrow().is_empty());
+        let cases: Vec<fn() -> Vec<R>> = vec![
+            || vec![epoch_bytes_at(&WRONG, 5, 5)],
+            || vec![Ok(Reply::new(403, Vec::new()))],
+            || vec![Ok(Reply::new(404, Vec::new()))],
+            || vec![epoch(), Err(TransportFailure)],
+            || vec![epoch(), page(), epoch_bytes_at(&EPOCH, 9, 9)],
+        ];
+        for case in cases {
+            let (result, sent) = run_size(case());
+            assert_eq!(result, Err(SlotProbeFailed));
+            assert!(sent.iter().all(|(m, _)| *m != Method::Put));
+        }
+    }
+
+    /// Ambiguous or conflicting sentinel or max create stops immediately.
+    #[test]
+    fn size_ambiguous_writes_fail_closed() {
+        let bad: Vec<fn() -> R> = vec![
+            conflict,
+            || Ok(Reply::new(500, Vec::new())),
+            || Ok(Reply::new(404, Vec::new())),
+            || Err(TransportFailure),
+        ];
+        for make in &bad {
+            let mut s = preflight();
+            s.push(make());
+            let (result, sent) = run_size(s);
+            assert_eq!((result, sent.len()), (Err(SlotProbeFailed), 4));
+        }
+        for make in &bad {
+            let mut s = preflight();
+            s.push(size_var(OVER_KEY, b"control", 10));
+            s.push(make());
+            let (result, sent) = run_size(s);
+            assert_eq!((result, sent.len()), (Err(SlotProbeFailed), 5));
+        }
+    }
+
+    /// Missing, changed bytes or changed revision at either max readback,
+    /// or at the sentinel readback, fails with no final relist.
+    #[test]
+    fn size_readbacks_must_be_exact() {
+        let bad: Vec<fn() -> R> = vec![
+            || Ok(Reply::new(404, Vec::new())),
+            || Err(TransportFailure),
+            || size_var(BIG_KEY, &max_bytes(), 12),
+            || size_var(BIG_KEY, &[7; 16], 11),
+        ];
+        for make in &bad {
+            for at in [5, 6] {
+                let mut s = size_writes();
+                s.truncate(at);
+                if at == 6 {
+                    s.push(make());
+                    let (result, sent) = run_size(s);
+                    assert_eq!((result, sent.len()), (Err(SlotProbeFailed), 7));
+                } else {
+                    s.push(make());
+                    let (result, sent) = run_size(s);
+                    assert_eq!((result, sent.len()), (Err(SlotProbeFailed), 6));
+                }
+            }
+        }
+        let sentinel: Vec<fn() -> R> = vec![
+            || Ok(Reply::new(404, Vec::new())),
+            || size_var(OVER_KEY, b"control", 12),
+            || size_var(OVER_KEY, b"other", 10),
+        ];
+        for make in sentinel {
+            let mut s = size_writes();
+            s.push(make());
+            let (result, sent) = run_size(s);
+            assert_eq!((result, sent.len()), (Err(SlotProbeFailed), 8));
+        }
+    }
+
+    /// Epoch replaced with identical bytes, masked or unlistable after the
+    /// writes fails at the final relist with no retry or cleanup.
+    #[test]
+    fn size_final_epoch_drift_fails() {
+        let cases: Vec<fn() -> Vec<R>> = vec![
+            || vec![epoch_bytes_at(&EPOCH, 12, 12)],
+            || vec![Ok(Reply::new(404, Vec::new()))],
+            || vec![epoch(), Err(TransportFailure)],
+        ];
+        for case in cases {
+            let (result, sent) = run_size(size_full(case()));
+            assert_eq!(result, Err(SlotProbeFailed));
+            assert_eq!(sent.iter().filter(|(m, _)| *m == Method::Put).count(), 2);
         }
     }
 
