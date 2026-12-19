@@ -106,6 +106,23 @@ spent intent and the guest must be discarded. Recovery also refuses an
 existing `metadata-plan`, which can only follow a binding.
 Every fresh gate also requires `/root/lifecycle/create-observed` absent.
 
+`apply-create` and `apply-create-pair` also run the read-only kernel
+thin-pool veto used by `monitor-next` (`monitor::kernel::check_next`) five
+times: after the exclusion immediately before admission, before persisting
+the intent and before `final_check`, then after the post-dispatch guards
+before verification and again immediately before the witness (which still
+requires a fresh sample). Each call independently resolves the pool by its
+exact `-tpool` DM UUID for the given VG and pool UUIDs, reads status by
+device number and refuses an absent, foreign, ambiguous or drifting
+mapping, a non-`rw` or failed pool, or data/metadata pressure; the
+inactive `csilab-pool` to active `csilab-pool-tpool` name change across
+`lvcreate` is allowed. A veto before persistence leaves no intent, at the
+third position keeps the spent intent with no dispatch, and after dispatch
+is uncertain with no witness and no cleanup. It is never retried and adds
+no effect. With a healthy kernel the existing `admit` and `check_create`
+pressure messages are unchanged. A wrong pool UUID refuses at the first
+veto, before any record or LVM effect.
+
 ### Verified create result
 
 Only after `lvcreate` succeeds, `apply-create` verifies its own result
