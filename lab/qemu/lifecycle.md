@@ -579,6 +579,27 @@ allocated space is double counted, and the output grants no authority to
 create. Pool pressure here is accounting headroom; physical exhaustion
 (ENOSPC) and resync are distinct and untested.
 
+On either real paired guest, after its `apply-create-pair` reboot and
+before `recover-binding-pair`, run (read-only, as root in the guest):
+
+```
+guest_inventory monitor-next-pair VG_UUID POOL_UUID HOST LEFT RIGHT LV_UUID SAMPLES
+```
+
+It installs the pair placement first, then behaves exactly like
+`monitor-next` (same timing, output, charges 7 and 8 and sticky pressure
+exit), always charging the full existing intent regardless of sparse
+allocation. `LV_UUID` is an independently supplied expected UUID; the
+mandatory `create-observed` witness is pinned at start and must byte-match
+`observed-v1 LV_UUID` plus the exact canonical v3 intent before any poll.
+Before and after every poll the boot, guest, persisted intent and marker
+guards rerun and the witness must be unchanged, including its inode and
+metadata. A missing, replaced, changed or mismatched witness, a wrong or
+swapped placement, a v2 intent, boot drift or a `binding` marker stops
+before any sample line for that poll. It performs no inventory, adoption,
+binding or storage write and grants no authority. `monitor-next` itself is
+unchanged and refuses inside a paired process.
+
 ## Reproduce
 
 1. Build the example from the repository root with the pinned Rust
