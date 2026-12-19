@@ -271,6 +271,25 @@ impl<'a, R: Runner, C: Clock> CreateReservations<'a, R, C> {
         Ok((decide(intent, request, &held), id, demand))
     }
 
+    /// Revalidate only the capacity held for the exact active plan. This
+    /// grants no permission to modify any device and makes no retry
+    /// decision; it neither inspects users nor consumes the admission.
+    /// Never releases.
+    pub fn revalidate_capacity(
+        &mut self,
+        intent: &Intent<'_>,
+        size: &LvSize,
+        meta: u64,
+    ) -> Result<(), ReservationError> {
+        let i = self.find(intent.token).ok_or(E::Unknown)?;
+        let a = &self.active[i];
+        if !a.plan.matches(intent, size, meta) {
+            return Err(E::PlanMismatch);
+        }
+        let (id, demand) = (a.id, a.plan.demand());
+        self.monitor.revalidate(id, demand).map_err(E::Capacity)
+    }
+
     /// Release the exact plan after draining and reconciling. A repeated
     /// release reports [`ReservationError::Unknown`].
     pub fn release(
@@ -658,6 +677,78 @@ mod tests {
             Err(E::Capacity(_))
         ));
         assert_eq!(h.r.active(), 1);
+    }
+
+    #[test]
+    fn revalidate_capacity_is_exact_and_capacity_only() {
+        let mut h = H::new();
+        let i = intent(1);
+        assert_eq!(h.r.revalidate_capacity(&i, &size(), META), Err(E::Unknown));
+        h.r.admit(&i, &size(), META).unwrap();
+        assert_eq!(h.r.revalidate_capacity(&i, &size(), META), Ok(()));
+        // Plan mismatches: meta, boot, name, token and equal-charge sizing.
+        assert_eq!(
+            h.r.revalidate_capacity(&i, &size(), META + 1),
+            Err(E::PlanMismatch)
+        );
+        let mut moved = i;
+        moved.key.boot = BootId(10);
+        assert_eq!(
+            h.r.revalidate_capacity(&moved, &size(), META),
+            Err(E::PlanMismatch)
+        );
+        let renamed = Intent { name: "pvc-2", ..i };
+        assert_eq!(
+            h.r.revalidate_capacity(&renamed, &size(), META),
+            Err(E::PlanMismatch)
+        );
+        assert_eq!(
+            h.r.revalidate_capacity(&intent(ALIAS), &size(), META),
+            Err(E::Unknown)
+        );
+        let alt = lv_size(
+            Profile::Drbd934FlexInternalV09,
+            132 * MIB,
+            4 * MIB,
+            64 * 1024,
+        )
+        .unwrap();
+        assert_eq!(
+            h.r.revalidate_capacity(&i, &alt, META),
+            Err(E::PlanMismatch)
+        );
+        // Stale, failed and pressured samples refuse; nothing is released.
+        h.time.set(2_001);
+        assert_eq!(
+            h.r.revalidate_capacity(&i, &size(), META),
+            Err(E::Capacity(Refusal::Stale))
+        );
+        assert!(matches!(
+            h.poll(2_001, Err(RunError::NonZero)),
+            Tick::Polled(Err(_))
+        ));
+        assert_eq!(
+            h.r.revalidate_capacity(&i, &size(), META),
+            Err(E::Capacity(Refusal::Missing))
+        );
+        assert!(matches!(
+            h.poll(3_001, Ok(report("97.00"))),
+            Tick::Polled(Ok(_))
+        ));
+        assert!(matches!(
+            h.r.revalidate_capacity(&i, &size(), META),
+            Err(E::Capacity(_))
+        ));
+        assert_eq!(h.r.active(), 1);
+        assert!(matches!(
+            h.poll(4_001, Ok(report("10.00"))),
+            Tick::Polled(Ok(_))
+        ));
+        assert_eq!(h.r.revalidate_capacity(&i, &size(), META), Ok(()));
+        // Released plans are unknown.
+        h.r.release(&i, &size(), META).unwrap();
+        assert_eq!(h.r.revalidate_capacity(&i, &size(), META), Err(E::Unknown));
+        assert_eq!(h.r.active(), 0);
     }
 
     fn row(token: u128) -> [ObservedLv<'static>; 1] {

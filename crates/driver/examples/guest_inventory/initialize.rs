@@ -348,6 +348,7 @@ fn continue_attach(
         held: None,
     };
     match pair {
+        Some(p) if p.holds() => crate::attach::run_hold(&mut live, c.host, p),
         Some(p) => crate::attach::run_pair(&mut live, c.host, p),
         None => crate::attach::run(&mut live, c.host),
     }
@@ -361,6 +362,20 @@ pub fn init_pair(
     right: &str,
 ) -> Result<FreshStructure, String> {
     let pair = crate::attach::Pair::new(host, left, right)?;
+    init(vg, pool, host, true, Some(&pair))
+}
+
+/// `init-pair-hold`: `init-pair-path` with the `hold1` plan, stopping after
+/// the checked NewPath until the exact out-of-band release, then ordinary
+/// teardown on the same stack, context and outer admission.
+pub fn init_pair_hold(
+    vg: &str,
+    pool: &str,
+    host: &str,
+    left: &str,
+    right: &str,
+) -> Result<FreshStructure, String> {
+    let pair = crate::attach::Pair::new_hold(host, left, right)?;
     init(vg, pool, host, true, Some(&pair))
 }
 
@@ -380,6 +395,9 @@ fn init(
     id.validate().map_err(|_| "invalid identity")?;
     let boot = crate::create::check_guest(vg, pool, host)?;
     intent::absent(ATTEMPT)?;
+    if pair.is_some_and(|p| p.holds()) {
+        intent::absent(crate::attach::RELEASE)?;
+    }
     let uuid = crate::create::saved_line(BINDING)?;
     let b = DeviceBinding {
         lv_uuid: binding_uuid(&uuid)?,

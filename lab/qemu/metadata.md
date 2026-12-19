@@ -131,3 +131,34 @@ halts the trial. Leave the attempt spent and discard the isolated guest
 after shutdown. Expect `PairPathDetached` only after complete teardown.
 This exercises local configuration only. It establishes nothing about the
 remote host, synchronization, quorum, fencing or recovery.
+
+### Coordinated hold (no Connect)
+
+Use two further fresh disposable guests prepared as for the pair path, with
+the prefix `hold1 LEFT RIGHT NODE ` instead of `pair1`, and run
+`guest_inventory init-pair-hold VG_UUID POOL_UUID HOST LEFT RIGHT` on
+each. Never run it on an LV used by any other mode. `/root/lifecycle/pair-release`
+must be absent before starting; the run refuses otherwise and checks it is
+still absent before every forward request and before signalling.
+
+After the checked path creation each side verifies the exact state, the
+attached holder and the held capacity, prints exactly one flushed line
+`Ready LEFT RIGHT NODE` and then samples every 250 ms for at most 60 s.
+Only the exclusive fixture harness may release, and only after it has read
+Ready from both sides. On each guest it writes a fully written private
+regular file (root, mode 0600, one link) containing `release-v1 ` followed
+by that guest's complete `hold1` line including its final newline, syncs
+it, installs it at `/root/lifecycle/pair-release` with one atomic
+no-replace operation and syncs the directory. Do not edit it afterwards.
+The release does not prove the identity of the peer.
+
+A missing release means keep waiting. A different, malformed, linked,
+symlinked or replaced release, any sample failure, changed state or holder,
+low or stale capacity, clock regression or the deadline halts with a
+nonzero exit and no further request. Do not retry. After two identical
+complete good samples with the release present the normal reverse
+operations run from path deletion, rechecking the release and capacity
+before each. Expect `PairHoldReleased` only after complete teardown.
+Leave the attempt spent and discard both guests after shutdown. This
+grants no storage authority or recovery and does not cover Connect,
+connected states, role changes or partitions.
