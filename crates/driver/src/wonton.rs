@@ -576,7 +576,7 @@ mod watch;
 
 pub use fixture::{
     EPOCH_KEY, FixtureError, FixtureStore, HoldError, MAX_FIXTURE_SLOTS, PairProgress,
-    SCRATCH_PAIR, allocate_pair, hold_pair, inspect_pair,
+    SCRATCH_PAIR, adopt_pair, allocate_pair, hold_pair, inspect_pair,
 };
 pub use race::RACE_KEY;
 

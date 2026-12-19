@@ -9,9 +9,9 @@
 //! addition, `volumes/<name>`, `slots/minor/1003` and `slots/port/7003` are
 //! in the preprovisioned manifest; every caller [`Id`] is globally fresh;
 //! there is exactly one writer per attempt; and nothing outside this module
-//! releases or reuses the scratch slots. A later takeover (not implemented)
-//! must change the volume revision before touching the slots, so the final
-//! ready CAS from the paired revision fails once a takeover has begun.
+//! releases or reuses the scratch slots. A takeover ([`adopt_pair`]) changes
+//! the volume revision before touching the slots, so the final ready CAS
+//! from the paired revision fails once a takeover has begun.
 //!
 //! # API
 //!
@@ -50,6 +50,9 @@ use super::super::Transport;
 use super::FixtureStore;
 use super::holds::{decode, dns_label, encode, key};
 use super::{HoldError, SCRATCH_PAIR, hold_pair};
+
+pub(super) mod adopt;
+pub use adopt::adopt_pair;
 
 /// How far one attempt's publication got, as seen by [`inspect_pair`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
