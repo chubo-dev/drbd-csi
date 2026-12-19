@@ -305,6 +305,28 @@ namespace, so the fixture's own `/root/lifecycle` is unchanged.
 This shows refusal only. Drift between pin and recheck is covered by unit
 tests, not by the guest procedure.
 
+### Metadata initialization after binding
+
+Every metadata initialization mode pins the original boot, canonical
+intent, binding UUID and optional `create-observed` file at entry. The
+witness must name that UUID and contain exactly the canonical intent.
+The caller checks the records again on both sides of the metadata
+attempt, after blocking observations, before dispatch, around readback
+and throughout native attachment and teardown. A changed witness inode,
+metadata or content, appearance or disappearance stops the run. Without
+a witness, recovery still relies on an exclusive fixture. Consistent
+replacement of the original boot and intent before entry can go undetected.
+
+To test refusal in a fresh disposable guest after binding, prepare the
+[metadata fixture](metadata.md). Keep the original witness. In a private
+mount namespace as above, substitute a different valid binding UUID in
+the copy and run `guest_inventory init-metadata VG_UUID POOL_UUID HOSTNAME`.
+Expect `create witness does not bind` before any attempt. Confirm that
+there is no metadata attempt inside or outside the namespace and that
+the original record hashes and file metadata match. Stop and discard
+the guest on any unexpected result. Once an attempt exists, never retry
+initialization or remove the marker.
+
 ### Thin allocation check
 
 `guest_inventory check-allocation VG_UUID POOL_UUID HOSTNAME` is

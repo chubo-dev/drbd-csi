@@ -156,6 +156,10 @@ fn check_drbd_idle() -> Result<(), String> {
     Ok(())
 }
 
+#[path = "initialize/proof.rs"]
+mod proof;
+pub use proof::CreateProof;
+
 struct Ctx<'a> {
     vg: &'a str,
     pool: &'a str,
@@ -163,6 +167,16 @@ struct Ctx<'a> {
     boot: &'a str,
     uuid: &'a str,
     line: &'a str,
+    proof: &'a CreateProof,
+}
+
+impl Ctx<'_> {
+    fn check_proof(&self) -> Result<(), String> {
+        if self.proof.binding() != self.uuid {
+            return Err("binding changed".into());
+        }
+        self.proof.check(self.host, self.vg, self.pool, self.boot)
+    }
 }
 
 /// Every persisted and kernel guard shared by both stages.
@@ -172,6 +186,7 @@ fn check_fixture(c: &Ctx<'_>) -> Result<(), String> {
         return Err("boot changed".into());
     }
     intent::check_persisted(c.host, c.vg, c.pool, &boot)?;
+    c.check_proof()?;
     if crate::create::saved_line(BINDING)? != c.uuid {
         return Err("binding changed".into());
     }
@@ -268,6 +283,8 @@ fn stage<T>(
         dm_uuid: &ev.dm_uuid,
         size: &ev.size,
     };
+    // After every blocking observation, immediately before `f`.
+    c.check_proof()?;
     let out = f(&evidence);
     drop(reservations);
     Ok(out)
@@ -340,6 +357,7 @@ fn continue_attach(
         boot: c.boot,
         uuid: c.uuid,
         line: c.line,
+        proof: c.proof,
         request,
         bound,
         start,
@@ -394,11 +412,16 @@ fn init(
     };
     id.validate().map_err(|_| "invalid identity")?;
     let boot = crate::create::check_guest(vg, pool, host)?;
+    // Pinned once, before anything can spend the attempt.
+    let proof = CreateProof::pin(host, vg, pool, &boot)?;
     intent::absent(ATTEMPT)?;
     if pair.is_some_and(|p| p.holds()) {
         intent::absent(crate::attach::RELEASE)?;
     }
     let uuid = crate::create::saved_line(BINDING)?;
+    if uuid != proof.binding() {
+        return Err("binding changed".into());
+    }
     let b = DeviceBinding {
         lv_uuid: binding_uuid(&uuid)?,
         incarnation: Incarnation(42),
@@ -415,6 +438,7 @@ fn init(
         boot: &boot,
         uuid: &uuid,
         line: &line,
+        proof: &proof,
     };
     let mut request = crate::create::fixed_intent(vg, pool);
     request.key.boot = BootId(2);
@@ -466,12 +490,19 @@ fn init(
                     post_err = Some(e);
                 }
             },
-            |_| crate::create::run_tool(DRBDMETA, &DRBDMETA_ARGS),
+            |_| {
+                proof::gate_live(&proof, host, vg, pool, &boot, || {
+                    crate::create::run_tool(DRBDMETA, &DRBDMETA_ARGS)
+                })
+            },
         )
     })?;
     match handoff {
         Handoff::Dispatched(Ok(())) => {
-            let fresh = readback(&bound)?;
+            let spent = |e: String| format!("{e}; attempt spent, discard guest");
+            c.check_proof().map_err(spent)?;
+            let fresh = readback(&bound).map_err(spent)?;
+            c.check_proof().map_err(spent)?;
             if let Some(r) = outer.as_mut() {
                 continue_attach(pair, &c, &request, &bound, start, r)
                     .map_err(|e| format!("attach: {e}; attempt spent, discard guest"))?;

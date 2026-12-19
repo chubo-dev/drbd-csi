@@ -481,6 +481,8 @@ pub struct Live<'a, 'r> {
     pub boot: &'a str,
     pub uuid: &'a str,
     pub line: &'a str,
+    /// Create proof pinned at init entry; rechecked before every dispatch.
+    pub proof: &'a crate::initialize::CreateProof,
     pub request: &'a drbd_csi::lv::Intent<'a>,
     pub bound: &'a drbd_csi::metadata::sizing::CapacityBound,
     pub start: std::time::Instant,
@@ -586,6 +588,10 @@ impl Effects for Live<'_, '_> {
             return Err("boot changed".into());
         }
         crate::intent::check_persisted(self.host, self.vg, self.pool, &boot)?;
+        if self.proof.binding() != self.uuid {
+            return Err("binding changed".into());
+        }
+        self.proof.check(self.host, self.vg, self.pool, self.boot)?;
         if crate::create::saved_line(crate::intent::BINDING)? != self.uuid {
             return Err("binding changed".into());
         }
@@ -672,6 +678,8 @@ impl Effects for Live<'_, '_> {
     }
 
     fn send(&mut self, step: Step, host: &str, side: Option<plan::Side>) -> Result<(), String> {
+        // Immediately before each dispatch; any drift refuses (spent).
+        self.proof.check(self.host, self.vg, self.pool, self.boot)?;
         let r = match step {
             Step::Admin(cmd) => live::exchange_with(
                 |family, port| plan::request_for(cmd, family, port, host, side),
