@@ -162,3 +162,47 @@ before each. Expect `PairHoldReleased` only after complete teardown.
 Leave the attempt spent and discard both guests after shutdown. This
 grants no storage authority or recovery and does not cover Connect,
 connected states, role changes or partitions.
+
+### Coordinated connect (`init-pair-connect`)
+
+Plan prefix `connect1 LEFT RIGHT NODE `. Before initialization
+`/root/lifecycle/pair-release`, `pair-arm`, `pair-disconnect` and
+`pair-drain` must all be absent on each guest. Every approval is a private
+regular file (root, mode 0600, one link) written and installed by the
+exclusive harness exactly as for the hold release, containing the given
+prefix followed by that guest's complete `connect1` line including its
+final newline. The harness proceeds strictly in this order:
+
+1. Each side prints `Ready LEFT RIGHT NODE`. Harness writes
+   `connect-v1 ` to `pair-release` on both. Each sends one Connect and,
+   after two exact joined samples, prints `Joined LEFT RIGHT NODE`.
+2. After both Joined, harness writes `arm-v1 ` to `pair-arm` on the right
+   only. The right requires two exact joined gates with the same marker
+   and prints `Armed LEFT RIGHT NODE`. It sends nothing until step 4.
+3. After Armed, harness writes `disconnect-v1 ` to `pair-disconnect` on
+   the left. The left sends one ordinary Disconnect. Meanwhile the right
+   accepts only joined, then a monotonic subset of TearDown, Unconnected,
+   Connecting with the exact stage 6 profile, unknown peer role,
+   replication Off and peer disk Inconsistent, and after two stable
+   Connecting gates prints `Waiting LEFT RIGHT NODE`.
+4. Only after the left printed `Disconnected LEFT RIGHT NODE` and the
+   right printed Waiting, harness writes `disconnect-v1 ` on the right.
+   The right requires the retained Connecting state through approval and
+   preflight, sends one ordinary Disconnect and prints Disconnected.
+5. After both Disconnected, harness writes `drain-v1 ` to `pair-drain` on
+   both. Each runs the ordinary reverse stages from path deletion.
+
+Real DRBD 9.3.4 keeps the peer disk Inconsistent after Established, so
+stage 7 (with only its Disconnecting transient) and stage 8 require that
+retained peer disk; this comparison is local to the connect mode and the
+general decoding is unchanged. `pair-arm` must stay absent on the left
+throughout. Every gate takes a full sample, the attached holder where
+applicable, capacity, and checks every marker: accepted ones unchanged in
+body and inode, the rest absent. One 60 s deadline runs from Ready through
+the final `pair-drain` acceptance; the clock is checked after blocking
+approval reads and before Connect and Disconnect. Reverse removal after
+that approval uses fresh guards outside this deadline. An early, foreign or replaced marker, a
+backwards or unknown transition, an unexpected peer disk, lost capacity,
+an uncertain send, the deadline or a lost harness halts with a nonzero exit
+and no further request. Do not retry or recover; leave the attempt spent
+and discard both guests.

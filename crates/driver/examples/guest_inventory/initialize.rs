@@ -366,6 +366,7 @@ fn continue_attach(
         held: None,
     };
     match pair {
+        Some(p) if p.connects() => crate::attach::run_connect(&mut live, c.host, p),
         Some(p) if p.holds() => crate::attach::run_hold(&mut live, c.host, p),
         Some(p) => crate::attach::run_pair(&mut live, c.host, p),
         None => crate::attach::run(&mut live, c.host),
@@ -398,6 +399,20 @@ pub fn init_pair_hold(
     init(vg, pool, host, true, Some(&pair))
 }
 
+/// `init-pair-connect`: the hold stages with the `connect1` plan, then one
+/// coordinated native Connect, Joined, ordinary Disconnect and teardown on
+/// the same stack, context and outer admission.
+pub fn init_pair_connect(
+    vg: &str,
+    pool: &str,
+    host: &str,
+    left: &str,
+    right: &str,
+) -> Result<FreshStructure, String> {
+    let pair = crate::attach::Pair::new_connect(host, left, right)?;
+    init(vg, pool, host, true, Some(&pair))
+}
+
 fn init(
     vg: &str,
     pool: &str,
@@ -418,6 +433,12 @@ fn init(
     intent::absent(ATTEMPT)?;
     if pair.is_some_and(|p| p.holds()) {
         intent::absent(crate::attach::RELEASE)?;
+    }
+    if pair.is_some_and(|p| p.connects()) {
+        intent::absent(crate::attach::RELEASE)?;
+        intent::absent(crate::attach::ARM)?;
+        intent::absent(crate::attach::DISCONNECT)?;
+        intent::absent(crate::attach::DRAIN)?;
     }
     let uuid = crate::create::saved_line(BINDING)?;
     if uuid != proof.binding() {

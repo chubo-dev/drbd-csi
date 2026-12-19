@@ -80,6 +80,25 @@ fn main() -> std::process::ExitCode {
             }
         };
     }
+    if std::env::args().nth(1).as_deref() == Some("init-pair-connect") {
+        let args: Vec<_> = std::env::args().skip(2).collect();
+        let [vg, pool, host, left, right] = args.as_slice() else {
+            eprintln!(
+                "guest_inventory: usage: init-pair-connect VG_UUID POOL_UUID HOST LEFT RIGHT"
+            );
+            return std::process::ExitCode::FAILURE;
+        };
+        return match initialize::init_pair_connect(vg, pool, host, left, right) {
+            Ok(_) => {
+                println!("PairConnectedThenDisconnected");
+                std::process::ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("guest_inventory: init-pair-connect refused: {e}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
     if std::env::args().nth(1).as_deref() == Some("init-pair-path") {
         let args: Vec<_> = std::env::args().skip(2).collect();
         let [vg, pool, host, left, right] = args.as_slice() else {
