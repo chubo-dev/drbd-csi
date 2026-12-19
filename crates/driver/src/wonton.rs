@@ -528,7 +528,10 @@ fn hex_decode(text: &str) -> Option<Vec<u8>> {
 }
 
 mod prefix;
+mod race;
 mod watch;
+
+pub use race::RACE_KEY;
 
 pub use prefix::{
     MAX_PREFIX_ROWS, MAX_SCAN_PAGES, MAX_SCAN_ROWS, PrefixCursor, PrefixSession, PrefixStep,
