@@ -52,8 +52,8 @@ a 256-byte output limit. The open count must be zero even for `Present`.
 An evidence failure exits nonzero. The observer stops waiting for stdout
 at the deadline and manages only the direct child. Blocking OS calls can
 take longer. Other decisions, including `Deleted` after absence, still use
-simulated clear users. A single mount namespace, no DRBD (treated as
-detached) and no concurrent openers, writers or remaps between the reads
+simulated clear users. `apply-delete` takes DRBD detachment from the
+kernel evidence under Guarded delete. A single mount namespace and no concurrent openers, writers or remaps between the reads
 and the Rust effect are fixture assumptions. These observations do
 not pin the device. This fixture does not test production fencing, durable
 CAS, DRBD attachment, CSI, sustained admission during resync or a crash
@@ -122,6 +122,31 @@ recovery, and reads the LV UUID only from the private one-line
 no LV UUID argument. The request is the fixed intent with boot epoch 2,
 the delete operation and that binding. A fresh poll and inventory must
 show exactly the pool plus at most `trial`.
+
+Every `apply-delete` observation (before and after the attempt marker,
+after removal and on replay) first requires
+`/root/lifecycle/metadata-attempt` to be absent by `symlink_metadata`, so
+a symlink also refuses. A recorded metadata handoff therefore strands the
+LV and the guest is discarded. Each observation then requires positive
+DRBD detachment evidence, which alone feeds `Users::detached`:
+
+- module absent: `/sys/module` is an inspectable directory and
+  `/sys/module/drbd` is `NotFound`. Nothing loads or probes the module.
+- or module loaded: `/sys/module/drbd/version` is exactly `9.3.4` and
+  `parameters/usermode_helper` exactly `disabled` (one optional trailing
+  LF), and `dump_drbd_934_state` succeeds with no resources, devices,
+  connections or peer devices.
+
+In both cases a complete `/sys/block` enumeration must show no `drbd*`
+entry (rechecked after the dump), and the module state is re-read at the
+end and must be unchanged. Any other version or helper, a partial or
+nonempty dump, an orphan device or an unreadable entry refuses before any
+effect, and on the first observation before the attempt record exists.
+Any configured resource refuses, even an unrelated or diskless one; the
+check does not guess from backing paths. sysfs is trusted as the kernel's
+view and the single-writer fixture serializes DRBD configuration; a
+concurrent change between this check and `lvremove` is not excluded.
+Real DRBD attachment, racing operations, resync and Chubo remain untested.
 
 If `lv::decide` proposes `Delete` for the bound UUID, the example collects
 the real user and mapping evidence above, requires clear users, repeats
