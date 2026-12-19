@@ -7,6 +7,13 @@
 //! The peer stays StandAlone; replication and quorum are not exercised.
 //! Not a production dispatch path.
 //!
+//! New resource sets the lab0.res resource options: on-no-data io-error,
+//! auto-promote no, node-id 0, quorum majority, on-no-quorum io-error and
+//! quorum-minimum-redundancy 1. Every resource-bearing stage requires the
+//! dump to read back exactly that policy (`lab_policy`); drift stops before
+//! the next effect with no cleanup. The readback does not prove quorum
+//! behavior and authorizes nothing outside this lab.
+//!
 //! Before every effect the guest identity, the 9.3.4 controller profile and
 //! a full state dump are checked against the exact expected shape. The
 //! once-marker `/root/drbd-diskless-once` is created exclusively before the

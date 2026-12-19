@@ -113,6 +113,12 @@ pub struct ResourceState {
     pub suspended_quorum: bool,
     /// res_fail_io
     pub fail_io: bool,
+    /// True only if RESOURCE_OPTS carries exactly the lab0.res policy as
+    /// plain unique fields: on-no-data (2) u32 0 io-error, auto-promote (3)
+    /// u8 0, node-id (4) u32 0, quorum (11) s32 1024 majority, on-no-quorum
+    /// (12) u32 0 io-error, quorum-minimum-redundancy (13) s32 1. A readback
+    /// only; it does not prove quorum behavior or authorize anything.
+    pub lab_policy: bool,
 }
 
 /// One local device row. The backing path is validated and discarded.
@@ -251,7 +257,29 @@ fn header(payload: &[u8], cmd: u8) -> io::Result<(u32, &[u8])> {
     Ok((u32_at(payload, 4), &payload[12..]))
 }
 
-fn resource_row(payload: &[u8]) -> io::Result<(String, &[u8])> {
+/// Parses nested RESOURCE_OPTS (drbd-headers 778d527, res_opts_to_skb).
+/// Known kinds 1..=16 may each appear once, unflagged; anything else is an
+/// error. The six policy fields need exact widths and a valid boolean.
+/// Returns true only if all six are present with the lab0.res values.
+fn lab_policy(opts: &[u8]) -> io::Result<bool> {
+    let kinds: [u16; 16] = std::array::from_fn(|i| i as u16 + 1);
+    let f = fields(opts, kinds)?;
+    let u32_opt = |v: Option<&[u8]>| v.map(u32_field).transpose();
+    let on_no_data = u32_opt(f[1])?;
+    let auto_promote = f[2].map(flag).transpose()?;
+    let node_id = u32_opt(f[3])?;
+    let quorum = u32_opt(f[10])?.map(|v| v as i32);
+    let on_no_quorum = u32_opt(f[11])?;
+    let min_redundancy = u32_opt(f[12])?.map(|v| v as i32);
+    Ok(on_no_data == Some(0)
+        && auto_promote == Some(false)
+        && node_id == Some(0)
+        && quorum == Some(1024)
+        && on_no_quorum == Some(0)
+        && min_redundancy == Some(1))
+}
+
+fn resource_row(payload: &[u8]) -> io::Result<(String, &[u8], &[u8])> {
     let (minor, attrs) = header(payload, GET_RESOURCES)?;
     if minor != MINOR_ANY {
         return Err(invalid());
@@ -262,11 +290,12 @@ fn resource_row(payload: &[u8]) -> io::Result<(String, &[u8])> {
     )?;
     let [name] = fields(req(ctx)?, [RESOURCE_NAME])?;
     let name = safe_name(req(name)?)?;
-    framed(req(opts)?)?;
+    let opts = req(opts)?;
+    framed(opts)?;
     framed(req(stats)?)?;
     let info = req(info)?;
     framed(info)?;
-    Ok((name, info))
+    Ok((name, opts, info))
 }
 
 fn name_row(payload: &[u8]) -> io::Result<String> {
@@ -274,7 +303,8 @@ fn name_row(payload: &[u8]) -> io::Result<String> {
 }
 
 fn state_row(payload: &[u8]) -> io::Result<ResourceState> {
-    let (name, info) = resource_row(payload)?;
+    let (name, opts, info) = resource_row(payload)?;
+    let lab_policy = lab_policy(opts)?;
     let [role, susp, nod, fen, quorum, fail_io] = fields(info, [1, 2, 3, 4, 5, 6])?;
     let role = match u32_field(req(role)?)? {
         1 => Role::Primary,
@@ -289,6 +319,7 @@ fn state_row(payload: &[u8]) -> io::Result<ResourceState> {
         suspended_fencing: flag(req(fen)?)?,
         suspended_quorum: flag(req(quorum)?)?,
         fail_io: flag(req(fail_io)?)?,
+        lab_policy,
     })
 }
 
@@ -892,6 +923,7 @@ mod tests {
                 suspended_fencing: false,
                 suspended_quorum: false,
                 fail_io: false,
+                lab_policy: false,
             }]
         );
         assert_eq!(
@@ -1031,6 +1063,114 @@ mod tests {
         let r = [res_msg(b"r0\0", &rinfo(2, [0; 5])), done()].concat();
         assert!(run_with(state_row, &[r]).is_ok());
         assert!(run_with(device_row, &[dev_msg(&observed(1, 0, b"r0\0"))]).is_err());
+    }
+
+    fn policy_opts() -> Vec<u8> {
+        [
+            attr(2, &0u32.to_ne_bytes()),
+            attr(3, &[0]),
+            attr(4, &0u32.to_ne_bytes()),
+            attr(11, &1024i32.to_ne_bytes()),
+            attr(12, &0u32.to_ne_bytes()),
+            attr(13, &1i32.to_ne_bytes()),
+        ]
+        .concat()
+    }
+
+    fn policy_of(opts: &[u8]) -> io::Result<bool> {
+        let attrs = [
+            attr(CFG_CONTEXT, &attr(RESOURCE_NAME, b"r0\0")),
+            attr(RESOURCE_OPTS, opts),
+            attr(RESOURCE_INFO, &rinfo(2, [0; 5])),
+            attr(RESOURCE_STATS, &attr(1, &[0; 8])),
+        ]
+        .concat();
+        let m = nlmsg(FAM, NLM_F_MULTI, &row_body(&attrs));
+        Ok(run_with(state_row, &[[m, done()].concat()])?[0].lab_policy)
+    }
+
+    #[test]
+    fn lab_policy_readback() {
+        let good = policy_opts();
+        assert!(policy_of(&good).unwrap());
+        // Unrelated known fields are optional and do not change the result.
+        let extra = [
+            attr(1, b"\0"),
+            good.clone(),
+            attr(5, &2u32.to_ne_bytes()),
+            attr(16, &[0]),
+        ]
+        .concat();
+        assert!(policy_of(&extra).unwrap());
+        // Each of the six missing gives false.
+        let parts: Vec<Vec<u8>> = good.chunks(8).map(<[u8]>::to_vec).collect();
+        assert_eq!(parts.len(), 6);
+        for skip in 0..6 {
+            let opts: Vec<u8> = parts
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != skip)
+                .flat_map(|(_, p)| p.clone())
+                .collect();
+            assert!(!policy_of(&opts).unwrap(), "missing {skip}");
+        }
+        assert!(!policy_of(&[]).unwrap());
+        // Different values give false.
+        let set = |i: usize, value: &[u8]| {
+            let mut p = parts.clone();
+            p[i] = attr([2, 3, 4, 11, 12, 13][i], value);
+            p.concat()
+        };
+        for (i, v) in [
+            (0, 1u32.to_ne_bytes().to_vec()),    // on-no-data suspend-io
+            (1, vec![1]),                        // auto-promote yes
+            (2, 1u32.to_ne_bytes().to_vec()),    // node-id 1
+            (3, 0i32.to_ne_bytes().to_vec()),    // quorum off
+            (3, 1025i32.to_ne_bytes().to_vec()), // quorum all
+            (3, 2i32.to_ne_bytes().to_vec()),    // numeric quorum
+            (4, 1u32.to_ne_bytes().to_vec()),    // on-no-quorum suspend-io
+            (5, 0i32.to_ne_bytes().to_vec()),
+            (5, (-1i32).to_ne_bytes().to_vec()),
+        ] {
+            assert!(!policy_of(&set(i, &v)).unwrap(), "value {i} {v:?}");
+        }
+        // Malformed: bad widths, invalid boolean, duplicates, flagged
+        // aliases (alone or beside a valid field), unknown kinds, framing.
+        let bad = [
+            set(0, &[0; 2]),
+            set(1, &[2]),
+            set(1, &0u32.to_ne_bytes()),
+            set(1, &[]),
+            set(2, &[0; 8]),
+            set(3, &1024i64.to_ne_bytes()),
+            set(3, &[0, 4]),
+            set(5, &[1]),
+            [good.clone(), attr(13, &1i32.to_ne_bytes())].concat(),
+            [good.clone(), attr(2, &0u32.to_ne_bytes())].concat(),
+            [good.clone(), attr(11 | 0x4000, &1024i32.to_ne_bytes())].concat(),
+            [good.clone(), attr(3 | 0x4000, &[0])].concat(),
+            [good.clone(), attr(5 | NESTED, &[])].concat(),
+            [good.clone(), attr(17, &[0; 4])].concat(),
+            [good.clone(), attr(0, &[0; 4])].concat(),
+            [good.clone(), vec![9, 0]].concat(),
+            [good.clone(), attr(1, b"\0"), attr(1, b"\0")].concat(),
+        ];
+        for (i, opts) in bad.iter().enumerate() {
+            assert!(policy_of(opts).is_err(), "bad {i}");
+        }
+        let mut alias_only = parts.clone();
+        alias_only[3] = attr(11 | 0x4000, &1024i32.to_ne_bytes());
+        assert!(policy_of(&alias_only.concat()).is_err());
+        // The names-only path keeps treating options as framing only.
+        let attrs = [
+            attr(CFG_CONTEXT, &attr(RESOURCE_NAME, b"r0\0")),
+            attr(RESOURCE_OPTS, &[good, attr(17, &[0; 4])].concat()),
+            attr(RESOURCE_INFO, &rinfo(2, [0; 5])),
+            attr(RESOURCE_STATS, &attr(1, &[0; 8])),
+        ]
+        .concat();
+        let m = nlmsg(FAM, NLM_F_MULTI, &row_body(&attrs));
+        assert_eq!(run(&[[m, done()].concat()]).unwrap(), ["r0"]);
     }
 
     #[test]

@@ -62,6 +62,9 @@ pub fn expected(done: usize, host: &str) -> Drbd934State {
         suspended_fencing: false,
         suspended_quorum: false,
         fail_io: false,
+        // Required at every resource-bearing stage, so policy drift stops
+        // the next effect. A readback; it does not prove quorum behavior.
+        lab_policy: true,
     };
     let device = DeviceState {
         resource: host.into(),
@@ -176,7 +179,18 @@ pub fn request(cmd: Cmd, family: u16, port: u32, host: &str) -> Vec<u8> {
     }
     let mut body = attr(0x8002, &ctx);
     if cmd == Cmd::NewResource {
-        let opts = [attr(3, &[0]), attr(4, &0u32.to_ne_bytes())].concat();
+        // res_opts as in lab/qemu/lab0.res: on-no-data io-error, auto-promote
+        // no, node-id 0, quorum majority (1024), on-no-quorum io-error,
+        // quorum-minimum-redundancy 1.
+        let opts = [
+            attr(2, &0u32.to_ne_bytes()),
+            attr(3, &[0]),
+            attr(4, &0u32.to_ne_bytes()),
+            attr(11, &1024i32.to_ne_bytes()),
+            attr(12, &0u32.to_ne_bytes()),
+            attr(13, &1i32.to_ne_bytes()),
+        ]
+        .concat();
         body.extend(attr(0x8004, &opts));
     }
     if cmd == Cmd::NewPeer {
@@ -239,6 +253,9 @@ mod tests {
         claim_fails: bool,
         minor_present: bool,
         at_stage3: Option<fn(&mut Drbd934State)>,
+        policy_off_at: Option<usize>,
+        policy_off_after_reads: Option<usize>,
+        reads: (usize, usize),
     }
 
     impl Guest for Fake {
@@ -265,6 +282,19 @@ mod tests {
                 && let Some(m) = self.at_stage3
             {
                 m(&mut s);
+            }
+            // (stage, reads at that stage before this one)
+            if self.reads.0 != self.done {
+                self.reads = (self.done, 0);
+            }
+            let prior = self.reads.1;
+            self.reads.1 += 1;
+            if self.policy_off_at == Some(self.done)
+                && prior >= self.policy_off_after_reads.unwrap_or(0)
+            {
+                for r in &mut s.resources {
+                    r.lab_policy = false;
+                }
             }
             Ok(s)
         }
@@ -552,7 +582,7 @@ mod tests {
     fn encodes_new_resource() {
         let m = request(Cmd::NewResource, 30, 77, HOST);
         let mut want = Vec::new();
-        want.extend(ne32(64));
+        want.extend(ne32(96));
         want.extend(30u16.to_ne_bytes());
         want.extend(1u16.to_ne_bytes());
         want.extend(ne32(1));
@@ -566,16 +596,73 @@ mod tests {
         want.extend(10u16.to_ne_bytes());
         want.extend(2u16.to_ne_bytes());
         want.extend(b"csi42\0\0\0");
-        // options: 4 + 8 + 8
-        want.extend(20u16.to_ne_bytes());
+        // options: 4 + 6 * 8, in field order 2, 3, 4, 11, 12, 13
+        want.extend(52u16.to_ne_bytes());
         want.extend(0x8004u16.to_ne_bytes());
-        want.extend(5u16.to_ne_bytes());
+        want.extend(8u16.to_ne_bytes()); // on-no-data
+        want.extend(2u16.to_ne_bytes());
+        want.extend(ne32(0));
+        want.extend(5u16.to_ne_bytes()); // auto-promote u8
         want.extend(3u16.to_ne_bytes());
         want.extend([0, 0, 0, 0]);
-        want.extend(8u16.to_ne_bytes());
+        want.extend(8u16.to_ne_bytes()); // node-id
         want.extend(4u16.to_ne_bytes());
         want.extend(ne32(0));
+        want.extend(8u16.to_ne_bytes()); // quorum s32 majority
+        want.extend(11u16.to_ne_bytes());
+        want.extend(1024i32.to_ne_bytes());
+        want.extend(8u16.to_ne_bytes()); // on-no-quorum
+        want.extend(12u16.to_ne_bytes());
+        want.extend(ne32(0));
+        want.extend(8u16.to_ne_bytes()); // quorum-minimum-redundancy s32
+        want.extend(13u16.to_ne_bytes());
+        want.extend(1i32.to_ne_bytes());
         assert_eq!(m, want);
+        // Other commands carry no resource options.
+        for cmd in [Cmd::NewMinor, Cmd::NewPeer, Cmd::DelResource] {
+            let r = request(cmd, 30, 77, HOST);
+            assert!(!r.windows(2).any(|w| w == 0x8004u16.to_ne_bytes()));
+        }
+    }
+
+    #[test]
+    fn policy_drift_stops_without_cleanup() {
+        // Drift before the first effect: nothing is claimed or sent.
+        let mut drift = expected(0, HOST);
+        drift.resources.push(ResourceState {
+            lab_policy: false,
+            ..expected(1, HOST).resources[0].clone()
+        });
+        let mut f = Fake {
+            initial: Some(drift),
+            ..Fake::default()
+        };
+        assert!(run(&mut f, HOST).is_err());
+        assert!(sends(&f).is_empty());
+        // Drift right after creation, or at any later resource-bearing
+        // stage, stops before the next effect with no recovery or cleanup.
+        for stage in 1..=5 {
+            let mut f = Fake {
+                policy_off_at: Some(stage),
+                ..Fake::default()
+            };
+            assert!(run(&mut f, HOST).is_err(), "stage {stage}");
+            assert_eq!(f.done, stage, "stage {stage}");
+            assert_eq!(sends(&f).len(), stage + 1, "stage {stage}");
+            assert!(!f.calls.iter().any(|c| c == "recover"));
+        }
+        // Drift between postcheck and the next preflight also stops.
+        let mut f = Fake {
+            policy_off_at: Some(2),
+            policy_off_after_reads: Some(1),
+            ..Fake::default()
+        };
+        assert!(run(&mut f, HOST).is_err());
+        assert_eq!(f.done, 2);
+        assert_eq!(sends(&f).len(), 3);
+        for done in 1..=5 {
+            assert!(expected(done, HOST).resources[0].lab_policy);
+        }
     }
 
     #[test]
