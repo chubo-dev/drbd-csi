@@ -30,6 +30,12 @@
 //! cleared or replaced. Reconciliation assumes the prior invocation is known
 //! drained (reboot, or its wrapper exited with no children).
 //!
+//! The boot, saved boot, binding and canonical intent bytes are pinned once;
+//! a read-only recheck (also requiring `metadata-plan` absent) must
+//! reproduce them with the expected attempt presence before and after every
+//! observation, after the marker sync, immediately before dispatch and after
+//! every absence proof. After dispatch any failure is an uncertain outcome.
+//!
 //! Never repeat an uncertain effect. Discard the guest if drain or the
 //! attempt record is uncertain. Records are immutable. Settled single writer
 //! and no concurrent changes are fixture assumptions.
@@ -394,6 +400,151 @@ fn gate(prior: bool, seen: &Seen) -> Result<Step, String> {
     }
 }
 
+const SAVED_BOOT: &str = "/root/lifecycle/boot";
+
+/// Authority pinned once per invocation. Every recheck must reproduce it.
+struct Pinned {
+    boot: String,
+    original: String,
+    intent_line: String,
+    uuid: String,
+}
+
+/// One read-only snapshot of the persisted authority.
+struct Snapshot {
+    boot: String,
+    original: String,
+    intent_line: String,
+    binding: String,
+    prior: bool,
+}
+
+/// Pure comparison: the snapshot must equal the pinned authority exactly
+/// and the attempt presence must equal `expected`.
+fn same_authority(p: &Pinned, s: &Snapshot, expected: bool) -> Result<(), String> {
+    if s.boot != p.boot {
+        return Err("boot changed".into());
+    }
+    if s.original != p.original {
+        return Err("saved boot changed".into());
+    }
+    if s.intent_line != p.intent_line {
+        return Err("persisted intent changed".into());
+    }
+    if s.binding != p.uuid {
+        return Err("binding changed".into());
+    }
+    if s.prior != expected {
+        return Err(if expected {
+            "delete attempt missing".into()
+        } else {
+            "delete attempt appeared".into()
+        });
+    }
+    Ok(())
+}
+
+/// Effects of one invocation; live in `Live`, scripted in tests.
+trait Effects {
+    /// Read-only authority recheck; `expected` is the attempt presence.
+    fn recheck(&mut self, expected: bool) -> Result<(), String>;
+    fn observe(&mut self) -> Result<Seen, String>;
+    fn absence(&mut self) -> Result<(), String>;
+    fn persist(&mut self) -> Result<(), String>;
+    fn remove(&mut self) -> Result<(), String>;
+}
+
+fn uncertain(e: String) -> String {
+    format!("post-check: {e}; outcome unknown, do not retry")
+}
+
+/// The orchestration. `prior` is the attempt presence found at pin time.
+/// Any error stops with no further effect; nothing is retried.
+fn run(e: &mut impl Effects, prior: bool) -> Result<(), String> {
+    e.recheck(prior)?;
+    let seen = e.observe()?;
+    e.recheck(prior)?;
+    match gate(prior, &seen)? {
+        Step::ProveAbsent => {
+            e.absence()?;
+            return e.recheck(prior);
+        }
+        Step::Persist => {}
+    }
+    // One attempt only: exclusive create, file and directory sync. Never
+    // cleared or replaced. A failure here leaves the guest to be discarded.
+    e.persist()?;
+    e.recheck(true)?;
+    // Repeat the full observation, including users and mapping evidence.
+    match e.observe()? {
+        Seen::Delete => {}
+        Seen::Absent => {
+            return Err("LV vanished after attempt was recorded; do not retry".into());
+        }
+    }
+    e.recheck(true)?;
+    e.remove()?;
+    e.recheck(true).map_err(uncertain)?;
+    match e.observe().map_err(uncertain)? {
+        Seen::Absent => {}
+        Seen::Delete => return Err("LV still present after lvremove; do not retry".into()),
+    }
+    e.recheck(true).map_err(uncertain)?;
+    e.absence().map_err(uncertain)?;
+    e.recheck(true).map_err(uncertain)
+}
+
+struct Live<'a> {
+    id: PoolIdentity<'a>,
+    intent: Intent<'a>,
+    host: &'a str,
+    pinned: &'a Pinned,
+    attempt: &'a str,
+}
+
+impl Live<'_> {
+    fn snapshot(&self) -> Result<Snapshot, String> {
+        let (vg, pool) = (self.id.vg_uuid, self.id.lv_uuid);
+        let boot = crate::create::check_guest(vg, pool, self.host)?;
+        crate::intent::check_persisted(self.host, vg, pool, &boot)?;
+        Ok(Snapshot {
+            boot,
+            original: crate::create::saved_line(SAVED_BOOT)?,
+            intent_line: crate::intent::read_private(crate::intent::INTENT)?,
+            binding: crate::create::saved_line(crate::intent::BINDING)?,
+            prior: prior_attempt(self.attempt)?,
+        })
+    }
+}
+
+impl Effects for Live<'_> {
+    fn recheck(&mut self, expected: bool) -> Result<(), String> {
+        crate::intent::absent(crate::intent::METADATA_PLAN)?;
+        crate::intent::absent(METADATA_ATTEMPT)?;
+        same_authority(self.pinned, &self.snapshot()?, expected)
+    }
+    fn observe(&mut self) -> Result<Seen, String> {
+        observe(self.id, &self.intent)
+    }
+    fn absence(&mut self) -> Result<(), String> {
+        absence(self.id.vg_uuid, &self.pinned.uuid)
+    }
+    fn persist(&mut self) -> Result<(), String> {
+        crate::intent::create_once(crate::intent::DELETE_ATTEMPT, self.attempt)
+    }
+    fn remove(&mut self) -> Result<(), String> {
+        // Only validated LVM IDs reach the selection. No name fallback.
+        let select = format!(
+            "vg_uuid={} && lv_uuid={}",
+            self.id.vg_uuid, self.pinned.uuid
+        );
+        crate::create::run_lvm(
+            "lvremove",
+            &["--devices", "/dev/vdb", "--yes", "--select", &select],
+        )
+    }
+}
+
 /// Returns `Ok(())` only for verified absence of the bound LV.
 pub fn apply_delete(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<(), String> {
     let id = PoolIdentity {
@@ -404,51 +555,42 @@ pub fn apply_delete(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<(), St
     };
     id.validate().map_err(|_| "invalid identity")?;
     let boot = crate::create::check_guest(vg_uuid, pool_uuid, host)?;
+    let original = crate::create::saved_line(SAVED_BOOT)?;
+    if !crate::intent::valid_boot(&original) {
+        return Err("malformed boot id".into());
+    }
+    // The attempt derives from the canonical line for the pinned original
+    // boot; the persisted file must be exactly these bytes.
+    let intent_line = crate::intent::canonical(host, vg_uuid, pool_uuid, &original)?;
     crate::intent::check_persisted(host, vg_uuid, pool_uuid, &boot)?;
     let uuid = crate::create::saved_line(crate::intent::BINDING)?;
     if !valid_uuid(&uuid) || uuid == pool_uuid || uuid == vg_uuid {
         return Err("malformed binding".into());
     }
+    let attempt = attempt_line(&uuid, &intent_line)?;
+    let prior = prior_attempt(&attempt)?;
+    let pinned = Pinned {
+        boot,
+        original,
+        intent_line,
+        uuid,
+    };
 
     let mut intent = crate::create::fixed_intent(vg_uuid, pool_uuid);
     intent.key.boot = BootId(2);
     let intent = Intent {
         op: Op::Delete,
-        binding: Binding::Bound(&uuid),
+        binding: Binding::Bound(&pinned.uuid),
         ..intent
     };
-
-    // Exact bytes already validated by `check_persisted`.
-    let intent_line = crate::intent::read_private(crate::intent::INTENT)?;
-    let attempt = attempt_line(&uuid, &intent_line)?;
-    let prior = prior_attempt(&attempt)?;
-
-    match gate(prior, &observe(id, &intent)?)? {
-        Step::ProveAbsent => return absence(vg_uuid, &uuid),
-        Step::Persist => {}
-    }
-    // One attempt only: exclusive create, file and directory sync. Never
-    // cleared or replaced. A failure here leaves the guest to be discarded.
-    crate::intent::create_once(crate::intent::DELETE_ATTEMPT, &attempt)?;
-    // Repeat the full observation, including users and mapping evidence.
-    match observe(id, &intent)? {
-        Seen::Delete => {}
-        Seen::Absent => {
-            return Err("LV vanished after attempt was recorded; do not retry".into());
-        }
-    }
-    // Only validated LVM IDs reach the selection. No name fallback.
-    let select = format!("vg_uuid={vg_uuid} && lv_uuid={uuid}");
-    crate::create::run_lvm(
-        "lvremove",
-        &["--devices", "/dev/vdb", "--yes", "--select", &select],
-    )?;
-    match observe(id, &intent) {
-        Ok(Seen::Absent) => absence(vg_uuid, &uuid)
-            .map_err(|e| format!("post-check: {e}; outcome unknown, do not retry")),
-        Ok(Seen::Delete) => Err("LV still present after lvremove; do not retry".into()),
-        Err(e) => Err(format!("post-check: {e}; outcome unknown, do not retry")),
-    }
+    let mut live = Live {
+        id,
+        intent,
+        host,
+        pinned: &pinned,
+        attempt: &attempt,
+    };
+    run(&mut live, prior)
 }
 
 #[cfg(test)]
@@ -673,6 +815,231 @@ mod tests {
                 Ok([0; 4]),
             );
             assert!(drbd_detached(&k).is_err());
+        }
+    }
+
+    /// Scripted effects. Rechecks fail at `fail_recheck` (0-based index);
+    /// observations pop in order (exhaustion fails the test).
+    #[derive(Default)]
+    struct Script {
+        log: Vec<String>,
+        rechecks: Vec<bool>,
+        fail_recheck: Option<usize>,
+        observes: VecDeque<Result<bool, String>>,
+        fail_absence: Option<usize>,
+        absences: usize,
+        persists: usize,
+        removes: usize,
+        fail_remove: bool,
+    }
+
+    impl Effects for Script {
+        fn recheck(&mut self, expected: bool) -> Result<(), String> {
+            let i = self.rechecks.len();
+            self.rechecks.push(expected);
+            self.log.push("recheck".into());
+            if self.fail_recheck == Some(i) {
+                return Err("binding changed".into());
+            }
+            Ok(())
+        }
+        fn observe(&mut self) -> Result<Seen, String> {
+            self.log.push("observe".into());
+            let present = self.observes.pop_front().expect("observe call")?;
+            Ok(if present { Seen::Delete } else { Seen::Absent })
+        }
+        fn absence(&mut self) -> Result<(), String> {
+            let i = self.absences;
+            self.absences += 1;
+            self.log.push("absence".into());
+            if self.fail_absence == Some(i) {
+                return Err("alias still exists".into());
+            }
+            Ok(())
+        }
+        fn persist(&mut self) -> Result<(), String> {
+            self.persists += 1;
+            self.log.push("persist".into());
+            Ok(())
+        }
+        fn remove(&mut self) -> Result<(), String> {
+            self.removes += 1;
+            self.log.push("remove".into());
+            if self.fail_remove {
+                return Err("lvremove failed".into());
+            }
+            Ok(())
+        }
+    }
+
+    fn script(observes: Vec<Result<bool, String>>) -> Script {
+        Script {
+            observes: observes.into(),
+            ..Script::default()
+        }
+    }
+
+    const CLEAN: [&str; 11] = [
+        "recheck", "observe", "recheck", "persist", "recheck", "observe", "recheck", "remove",
+        "recheck", "observe", "recheck",
+    ];
+
+    #[test]
+    fn clean_deletion_order_and_counts() {
+        let mut s = script(vec![Ok(true), Ok(true), Ok(false)]);
+        assert_eq!(run(&mut s, false), Ok(()));
+        let mut want: Vec<&str> = CLEAN.to_vec();
+        want.extend(["absence", "recheck"]);
+        assert_eq!(s.log, want);
+        assert_eq!((s.persists, s.removes, s.absences), (1, 1, 1));
+        assert_eq!(s.rechecks, [false, false, true, true, true, true, true]);
+    }
+
+    #[test]
+    fn already_absent_without_attempt() {
+        let mut s = script(vec![Ok(false)]);
+        assert_eq!(run(&mut s, false), Ok(()));
+        assert_eq!(
+            s.log,
+            ["recheck", "observe", "recheck", "absence", "recheck"]
+        );
+        assert_eq!(s.rechecks, [false, false, false]);
+        assert_eq!((s.persists, s.removes), (0, 0));
+    }
+
+    #[test]
+    fn lost_reply_then_absence_is_accepted_once() {
+        let mut s = script(vec![Ok(false)]);
+        assert_eq!(run(&mut s, true), Ok(()));
+        assert_eq!(s.rechecks, [true, true, true]);
+        assert_eq!((s.persists, s.removes, s.absences), (0, 0, 1));
+    }
+
+    #[test]
+    fn spent_attempt_with_present_lv_is_never_redispatched() {
+        let mut s = script(vec![Ok(true)]);
+        let e = run(&mut s, true).unwrap_err();
+        assert!(e.contains("do not retry"), "{e}");
+        assert_eq!((s.persists, s.removes, s.absences), (0, 0, 0));
+        assert_eq!(s.log, ["recheck", "observe", "recheck"]);
+    }
+
+    #[test]
+    fn absence_paths_refuse_on_late_change() {
+        for prior in [false, true] {
+            for fail in 0..3 {
+                let mut s = script(vec![Ok(false)]);
+                s.fail_recheck = Some(fail);
+                assert!(run(&mut s, prior).is_err(), "{prior} {fail}");
+                assert_eq!((s.persists, s.removes), (0, 0));
+                assert_eq!(s.rechecks.len(), fail + 1);
+            }
+            let mut s = script(vec![Ok(false)]);
+            s.fail_absence = Some(0);
+            assert!(run(&mut s, prior).is_err());
+            assert_eq!(s.log, ["recheck", "observe", "recheck", "absence"]);
+        }
+    }
+
+    #[test]
+    fn change_before_dispatch_prevents_removal() {
+        // Rechecks 0..=3 precede `remove`: before observation, before
+        // persist, after marker sync and immediately before dispatch.
+        for fail in 0..4 {
+            let mut s = script(vec![Ok(true), Ok(true)]);
+            s.fail_recheck = Some(fail);
+            let e = run(&mut s, false).unwrap_err();
+            assert!(!e.contains("outcome unknown"), "{e}");
+            assert_eq!(s.removes, 0, "{fail}");
+            assert_eq!(s.persists, usize::from(fail >= 2), "{fail}");
+            assert_eq!(s.rechecks.len(), fail + 1);
+            assert_eq!(s.log.last().map(String::as_str), Some("recheck"));
+        }
+    }
+
+    #[test]
+    fn failed_or_vanished_second_observation_prevents_removal() {
+        for second in [Err("users busy".to_string()), Ok(false)] {
+            let mut s = script(vec![Ok(true), second]);
+            let e = run(&mut s, false).unwrap_err();
+            assert!(e.contains("do not retry") || e.contains("busy"), "{e}");
+            assert_eq!((s.persists, s.removes), (1, 0));
+        }
+    }
+
+    #[test]
+    fn post_dispatch_failures_are_uncertain_without_retry() {
+        // Rechecks 4..=6 follow `remove`.
+        for fail in 4..7 {
+            let mut s = script(vec![Ok(true), Ok(true), Ok(false)]);
+            s.fail_recheck = Some(fail);
+            let e = run(&mut s, false).unwrap_err();
+            assert!(e.contains("outcome unknown, do not retry"), "{e}");
+            assert_eq!((s.persists, s.removes), (1, 1));
+            assert_eq!(s.rechecks.len(), fail + 1);
+        }
+        let mut s = script(vec![Ok(true), Ok(true), Ok(false)]);
+        s.fail_absence = Some(0);
+        let e = run(&mut s, false).unwrap_err();
+        assert!(e.contains("outcome unknown, do not retry"), "{e}");
+        assert_eq!((s.persists, s.removes), (1, 1));
+        assert_eq!(s.rechecks.len(), 6);
+
+        let mut s = script(vec![Ok(true), Ok(true), Err("poll".into())]);
+        assert!(run(&mut s, false).unwrap_err().contains("outcome unknown"));
+        assert_eq!((s.removes, s.rechecks.len()), (1, 5));
+
+        let mut s = script(vec![Ok(true), Ok(true), Ok(true)]);
+        assert!(run(&mut s, false).unwrap_err().contains("do not retry"));
+        assert_eq!((s.removes, s.rechecks.len()), (1, 5));
+
+        let mut s = script(vec![Ok(true), Ok(true)]);
+        s.fail_remove = true;
+        assert!(run(&mut s, false).is_err());
+        assert_eq!((s.removes, s.rechecks.len()), (1, 4));
+        assert_eq!(s.log.last().map(String::as_str), Some("remove"));
+    }
+
+    fn pinned() -> Pinned {
+        Pinned {
+            boot: BOOT.replace('0', "2"),
+            original: BOOT.into(),
+            intent_line: intent_line("host"),
+            uuid: LV.into(),
+        }
+    }
+
+    fn snap(p: &Pinned, prior: bool) -> Snapshot {
+        Snapshot {
+            boot: p.boot.clone(),
+            original: p.original.clone(),
+            intent_line: p.intent_line.clone(),
+            binding: p.uuid.clone(),
+            prior,
+        }
+    }
+
+    #[test]
+    fn recheck_compares_every_pinned_field() {
+        let p = pinned();
+        for prior in [false, true] {
+            assert_eq!(same_authority(&p, &snap(&p, prior), prior), Ok(()));
+            assert!(same_authority(&p, &snap(&p, prior), !prior).is_err());
+        }
+        let edits: [fn(&mut Snapshot); 5] = [
+            |s| s.boot = BOOT.replace('0', "3"),
+            |s| s.original = BOOT.replace('0', "4"),
+            // Another valid intent line (different host).
+            |s| s.intent_line = crate::intent::canonical("host0", VG, POOL, BOOT).unwrap(),
+            |s| s.binding = VG.into(),
+            |s| {
+                s.intent_line.pop();
+            },
+        ];
+        for edit in edits {
+            let mut s = snap(&p, true);
+            edit(&mut s);
+            assert!(same_authority(&p, &s, true).is_err());
         }
     }
 
