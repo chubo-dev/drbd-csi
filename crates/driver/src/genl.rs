@@ -17,8 +17,9 @@ pub use resources::{
     BackingEvidence, ConnectionState, DeviceState, DiskState, Drbd934State, PeerConnection,
     PeerDevice, ReplicationState, ResourceState, Role,
 };
+pub use resources::{Lineage934, UuidClass};
 #[cfg(target_os = "linux")]
-pub use resources::{dump_drbd_934_resource_names, dump_drbd_934_state};
+pub use resources::{dump_drbd_934_lineage, dump_drbd_934_resource_names, dump_drbd_934_state};
 
 use std::io::{self, ErrorKind};
 

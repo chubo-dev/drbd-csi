@@ -1,0 +1,735 @@
+//! Redacted DRBD 9.3.4 generation and peer out-of-sync evidence for the
+//! joined two-node diskful lab trial. Observation only: it grants no
+//! authority, never dispatches and never retries.
+//!
+//! Reuses the four `dump_drbd_934_state` dumps, but decodes the nested
+//! DEVICE_STATS (20) and PEER_DEVICE_STATS (22) strictly: native TLVs in the
+//! generated order, every field present at its exact width, no NLA flags,
+//! no pad (type 0) TLV and zero alignment bytes. Pinned x86_64 emits no u64
+//! pad, so a pad TLV is rejected like any other unknown kind.
+//!
+//! Two complete samples must be equal, including the raw exposed, current
+//! and history UUIDs, device, peer and UUID flags, the bitmap UUID, the out-of-sync
+//! sectors and the resync-failed count. Volatile rate fields are checked for
+//! width only and discarded. Raw values are never printed or Debug-formatted;
+//! only the classification below leaves this module. A zero out-of-sync
+//! count never proves the peers are in sync.
+
+use std::fmt;
+use std::io;
+
+use super::peers::{self, ConnectionState, PeerConnection, PeerDevice, ReplicationState};
+use super::{
+    BackingEvidence, CFG_CONTEXT, DEVICE_CONF, DEVICE_INFO, DEVICE_STATS, DISK_CONF, DeviceState,
+    DiskState, Drbd934State, GET_DEVICES, NESTED, ResourceState, Role, device_row, fields, flag,
+    header, invalid, join, req, u16_at, u32_field,
+};
+
+const PEER_DEVICE_INFO: u16 = 18 | NESTED;
+const PEER_DEVICE_STATS: u16 = 22 | NESTED;
+const PEER_DEVICE_CONF: u16 = 27 | NESTED;
+/// The joined trial minor and volume.
+const TRIAL_MINOR: u32 = 100;
+const TRIAL_VOLUME: u32 = 0;
+const UUID_JUST_CREATED: u64 = 4;
+const HISTORY: usize = 256;
+
+/// device_statistics: 1..5 u64, 6..7 u32, 8..10 u8 bool, 11 exposed u64,
+/// 12 current u64, 13 flags u32, 14 history.
+const DEVICE_LAYOUT: [(u16, usize); 14] = [
+    (1, 8),
+    (2, 8),
+    (3, 8),
+    (4, 8),
+    (5, 8),
+    (6, 4),
+    (7, 4),
+    (8, 1),
+    (9, 1),
+    (10, 1),
+    (11, 8),
+    (12, 8),
+    (13, 4),
+    (14, HISTORY),
+];
+
+/// peer_device_statistics: 1,2 u64; 3,4 u32; 5 out-of-sync; 6 resync
+/// failed; 7 bitmap UUID (u64); 8 absent; 9 flags u32; 10..22 u64; 23 u32;
+/// 24 u64.
+const PEER_LAYOUT: [(u16, usize); 23] = [
+    (1, 8),
+    (2, 8),
+    (3, 4),
+    (4, 4),
+    (5, 8),
+    (6, 8),
+    (7, 8),
+    (9, 4),
+    (10, 8),
+    (11, 8),
+    (12, 8),
+    (13, 8),
+    (14, 8),
+    (15, 8),
+    (16, 8),
+    (17, 8),
+    (18, 8),
+    (19, 8),
+    (20, 8),
+    (21, 8),
+    (22, 8),
+    (23, 4),
+    (24, 8),
+];
+
+/// Redacted UUID classification.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UuidClass {
+    /// Exactly 4 (UUID_JUST_CREATED).
+    JustCreated,
+    /// Exactly 0.
+    Unknown,
+    /// Any other value; never printed.
+    Other,
+}
+
+impl UuidClass {
+    fn of(uuid: u64) -> Self {
+        match uuid {
+            UUID_JUST_CREATED => Self::JustCreated,
+            0 => Self::Unknown,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Redacted lineage summary of the one joined peer device. Holds no raw
+/// UUID or history. Lab observation only; zero out-of-sync never proves sync.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Lineage934 {
+    /// Resource name.
+    pub resource: String,
+    /// Volume number.
+    pub volume: u32,
+    /// Local minor.
+    pub minor: u32,
+    /// Peer node ID.
+    pub peer_node_id: u32,
+    /// Classified current UUID.
+    pub current: UuidClass,
+    /// Classified exposed UUID.
+    pub exposed: UuidClass,
+    /// All 256 history bytes are zero.
+    pub history_zero: bool,
+    /// The peer bitmap UUID is zero.
+    pub bitmap_zero: bool,
+    /// Peer out-of-sync sectors, equal in both samples.
+    pub out_of_sync_sectors: u64,
+    /// Peer resync-failed count, equal in both samples.
+    pub resync_failed: u64,
+}
+
+impl fmt::Display for Lineage934 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "lineage {}/{} minor={} peer={} current={:?} exposed={:?} history_zero={} \
+             bitmap_zero={} out_of_sync_sectors={} failed={}",
+            self.resource,
+            self.volume,
+            self.minor,
+            self.peer_node_id,
+            self.current,
+            self.exposed,
+            self.history_zero,
+            self.bitmap_zero,
+            self.out_of_sync_sectors,
+            self.resync_failed
+        )
+    }
+}
+
+/// Raw device lineage. Deliberately not Debug.
+#[derive(Clone, Eq, PartialEq)]
+struct DeviceRaw {
+    exposed: u64,
+    current: u64,
+    flags: u32,
+    history: [u8; HISTORY],
+}
+
+/// Raw peer lineage. Deliberately not Debug.
+#[derive(Clone, Eq, PartialEq)]
+struct PeerRaw {
+    out_of_sync: u64,
+    failed: u64,
+    bitmap: u64,
+    flags: u32,
+    uuid_flags: u64,
+}
+
+/// One complete sample. Deliberately not Debug.
+#[derive(Clone, Eq, PartialEq)]
+struct Sample {
+    state: Drbd934State,
+    device: DeviceRaw,
+    peer: PeerRaw,
+}
+
+/// Exactly `layout`, in order: kind (no flags), exact width, zero padding,
+/// nothing else. Rejects duplicates, missing, unknown and pad TLVs.
+fn strict<'a>(mut data: &'a [u8], layout: &[(u16, usize)]) -> io::Result<Vec<&'a [u8]>> {
+    let mut out = Vec::with_capacity(layout.len());
+    for &(kind, width) in layout {
+        if data.len() < 4 {
+            return Err(invalid());
+        }
+        let len = usize::from(u16_at(data, 0));
+        if u16_at(data, 2) != kind || len != 4 + width {
+            return Err(invalid());
+        }
+        let aligned = len.next_multiple_of(4);
+        let padding = data.get(len..aligned).ok_or_else(invalid)?;
+        if padding.iter().any(|&b| b != 0) {
+            return Err(invalid());
+        }
+        out.push(&data[4..len]);
+        data = &data[aligned..];
+    }
+    if !data.is_empty() {
+        return Err(invalid());
+    }
+    Ok(out)
+}
+
+fn u64_of(value: &[u8]) -> io::Result<u64> {
+    let bytes: [u8; 8] = value.try_into().map_err(|_| invalid())?;
+    Ok(u64::from_ne_bytes(bytes))
+}
+
+fn device_stats(stats: &[u8]) -> io::Result<DeviceRaw> {
+    let v = strict(stats, &DEVICE_LAYOUT)?;
+    for b in &v[7..10] {
+        flag(b)?;
+    }
+    Ok(DeviceRaw {
+        exposed: u64_of(v[10])?,
+        current: u64_of(v[11])?,
+        flags: u32_field(v[12])?,
+        history: v[13].try_into().map_err(|_| invalid())?,
+    })
+}
+
+fn peer_stats(stats: &[u8]) -> io::Result<PeerRaw> {
+    let v = strict(stats, &PEER_LAYOUT)?;
+    Ok(PeerRaw {
+        out_of_sync: u64_of(v[4])?,
+        failed: u64_of(v[5])?,
+        bitmap: u64_of(v[6])?,
+        flags: u32_field(v[7])?,
+        uuid_flags: u64_of(v[22])?,
+    })
+}
+
+fn device_lineage(payload: &[u8]) -> io::Result<(DeviceState, DeviceRaw)> {
+    let state = device_row(payload)?;
+    let (_, attrs) = header(payload, GET_DEVICES)?;
+    let [_, _, _, stats, _] = fields(
+        attrs,
+        [
+            CFG_CONTEXT,
+            DEVICE_CONF,
+            DEVICE_INFO,
+            DEVICE_STATS,
+            DISK_CONF,
+        ],
+    )?;
+    Ok((state, device_stats(req(stats)?)?))
+}
+
+fn peer_lineage(payload: &[u8]) -> io::Result<(PeerDevice, PeerRaw)> {
+    let state = peers::peer_device_row(payload)?;
+    let (_, attrs) = header(payload, peers::GET_PEER_DEVICES)?;
+    let [_, _, _, stats] = fields(
+        attrs,
+        [
+            CFG_CONTEXT,
+            PEER_DEVICE_CONF,
+            PEER_DEVICE_INFO,
+            PEER_DEVICE_STATS,
+        ],
+    )?;
+    Ok((state, peer_stats(req(stats)?)?))
+}
+
+fn valid_host(name: &str) -> bool {
+    name.strip_prefix("csi")
+        .is_some_and(|d| (1..=16).contains(&d.len()) && d.bytes().all(|c| c.is_ascii_digit()))
+}
+
+/// Exactly one of each row, matching the joined pair trial (attach/join.rs
+/// `joined_state`) for either profile direction. Returns the peer node ID.
+fn joined(s: &Drbd934State) -> io::Result<u32> {
+    let ([r], [d], [c], [p]) = (
+        &s.resources[..],
+        &s.devices[..],
+        &s.connections[..],
+        &s.peer_devices[..],
+    ) else {
+        return Err(invalid());
+    };
+    // Left: local node 0, peer 1. Right: local node 1, peer 0.
+    let (left, peer) = match (r.lab_policy, r.lab_policy_node1) {
+        (true, false) => (true, 1),
+        (false, true) => (false, 0),
+        _ => return Err(invalid()),
+    };
+    let resource = ResourceState {
+        name: r.name.clone(),
+        role: Role::Secondary,
+        suspended: false,
+        suspended_no_data: false,
+        suspended_fencing: false,
+        suspended_quorum: false,
+        fail_io: false,
+        lab_policy: left,
+        lab_policy_node1: !left,
+    };
+    let device = DeviceState {
+        resource: r.name.clone(),
+        volume: TRIAL_VOLUME,
+        minor: TRIAL_MINOR,
+        disk: DiskState::Inconsistent,
+        intentional_diskless: false,
+        quorum: false,
+        open: false,
+        backing: BackingEvidence::TrialFlexInternal,
+    };
+    let connection = PeerConnection {
+        resource: r.name.clone(),
+        peer_node_id: peer,
+        state: ConnectionState::Connected,
+        peer_role: Some(Role::Secondary),
+        standalone_profile: false,
+        loopback_profile: false,
+        pair_left_profile: left,
+        pair_right_profile: !left,
+    };
+    let peer_device = PeerDevice {
+        resource: r.name.clone(),
+        peer_node_id: peer,
+        volume: TRIAL_VOLUME,
+        minor: TRIAL_MINOR,
+        replication: ReplicationState::Established,
+        peer_disk: Some(DiskState::Inconsistent),
+        resync_susp_user: false,
+        resync_susp_peer: false,
+        resync_susp_dependency: false,
+        peer_intentional_diskless: false,
+        resync_susp_max_parallel: false,
+    };
+    if !valid_host(&r.name)
+        || *r != resource
+        || *d != device
+        || *c != connection
+        || *p != peer_device
+    {
+        return Err(invalid());
+    }
+    Ok(peer)
+}
+
+fn assemble(
+    resources: Vec<ResourceState>,
+    devices: Vec<(DeviceState, DeviceRaw)>,
+    connections: Vec<PeerConnection>,
+    peer_devices: Vec<(PeerDevice, PeerRaw)>,
+) -> io::Result<Sample> {
+    let (devices, device_raw): (Vec<_>, Vec<_>) = devices.into_iter().unzip();
+    let (peer_devices, peer_raw): (Vec<_>, Vec<_>) = peer_devices.into_iter().unzip();
+    let state = peers::join_peers(join(resources, devices)?, connections, peer_devices)?;
+    joined(&state)?;
+    let [device] = <[DeviceRaw; 1]>::try_from(device_raw).map_err(|_| invalid())?;
+    let [peer] = <[PeerRaw; 1]>::try_from(peer_raw).map_err(|_| invalid())?;
+    Ok(Sample {
+        state,
+        device,
+        peer,
+    })
+}
+
+/// Both samples must be identical, raw lineage included, even when the
+/// redacted classification would agree.
+fn summary(a: &Sample, b: &Sample) -> io::Result<Lineage934> {
+    if a != b {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "DRBD lineage changed between samples",
+        ));
+    }
+    let peer = joined(&a.state)?;
+    let d = &a.state.devices[0];
+    Ok(Lineage934 {
+        resource: d.resource.clone(),
+        volume: d.volume,
+        minor: d.minor,
+        peer_node_id: peer,
+        current: UuidClass::of(a.device.current),
+        exposed: UuidClass::of(a.device.exposed),
+        history_zero: a.device.history.iter().all(|&b| b == 0),
+        bitmap_zero: a.peer.bitmap == 0,
+        out_of_sync_sectors: a.peer.out_of_sync,
+        resync_failed: a.peer.failed,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn sample(id: u16) -> io::Result<Sample> {
+    use super::{GET_RESOURCES, dump, same_family, state_row};
+    let resources = dump(id, GET_RESOURCES, state_row)?;
+    same_family(id)?;
+    let devices = dump(id, GET_DEVICES, device_lineage)?;
+    same_family(id)?;
+    let connections = dump(id, peers::GET_CONNECTIONS, peers::connection_row)?;
+    same_family(id)?;
+    let peer_devices = dump(id, peers::GET_PEER_DEVICES, peer_lineage)?;
+    same_family(id)?;
+    assemble(resources, devices, connections, peer_devices)
+}
+
+/// Lab-only: redacted lineage of the joined diskful pair trial from two
+/// complete, equal samples of four non-atomic dumps each. No partial
+/// output, no mutation and no retry. Authorizes nothing; never cache it.
+#[cfg(target_os = "linux")]
+pub fn dump_drbd_934_lineage() -> io::Result<Lineage934> {
+    let id = super::super::fresh_drbd_934_id()?;
+    let first = sample(id)?;
+    let second = sample(id)?;
+    summary(&first, &second)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::genl::resources::{CTX_VOLUME, RESOURCE_NAME};
+
+    type E = Vec<(u16, Vec<u8>)>;
+
+    fn attr(kind: u16, value: &[u8]) -> Vec<u8> {
+        let len = 4 + value.len();
+        let mut v = Vec::new();
+        v.extend((len as u16).to_ne_bytes());
+        v.extend(kind.to_ne_bytes());
+        v.extend(value);
+        v.resize(len.next_multiple_of(4), 0);
+        v
+    }
+
+    fn enc(entries: &[(u16, Vec<u8>)]) -> Vec<u8> {
+        entries.iter().flat_map(|(k, v)| attr(*k, v)).collect()
+    }
+
+    fn dev_entries(exposed: u64, current: u64, history: u8) -> Vec<(u16, Vec<u8>)> {
+        DEVICE_LAYOUT
+            .iter()
+            .map(|&(k, w)| {
+                let v = match k {
+                    11 => exposed.to_ne_bytes().to_vec(),
+                    12 => current.to_ne_bytes().to_vec(),
+                    14 => vec![history; HISTORY],
+                    _ => vec![0; w],
+                };
+                (k, v)
+            })
+            .collect()
+    }
+
+    fn peer_entries(oos: u64, bitmap: u64) -> Vec<(u16, Vec<u8>)> {
+        PEER_LAYOUT
+            .iter()
+            .map(|&(k, w)| {
+                let v = match k {
+                    5 => oos.to_ne_bytes().to_vec(),
+                    7 => bitmap.to_ne_bytes().to_vec(),
+                    _ => vec![0; w],
+                };
+                (k, v)
+            })
+            .collect()
+    }
+
+    fn row(cmd: u8, attrs: Vec<u8>) -> Vec<u8> {
+        let mut p = vec![cmd, 2, 0, 0];
+        p.extend(TRIAL_MINOR.to_ne_bytes());
+        p.extend(101i32.to_ne_bytes());
+        p.extend(attrs);
+        p
+    }
+
+    const PATH: &[u8] = b"/dev/csilab/trial\0";
+
+    fn device_payload(stats: Vec<u8>) -> Vec<u8> {
+        let ctx = [
+            attr(CTX_VOLUME, &0u32.to_ne_bytes()),
+            attr(RESOURCE_NAME, b"csi1\0"),
+        ]
+        .concat();
+        let info = [
+            attr(1, &5u32.to_ne_bytes()),
+            attr(2, &[0]),
+            attr(3, &[0]),
+            attr(4, PATH),
+            attr(5, &[0]),
+        ]
+        .concat();
+        let disk = [
+            attr(1, PATH),
+            attr(2, PATH),
+            attr(3, &(-3i32).to_ne_bytes()),
+        ]
+        .concat();
+        row(
+            GET_DEVICES,
+            [
+                attr(CFG_CONTEXT, &ctx),
+                attr(DEVICE_CONF, &[]),
+                attr(DEVICE_INFO, &info),
+                attr(DEVICE_STATS, &stats),
+                attr(DISK_CONF, &disk),
+            ]
+            .concat(),
+        )
+    }
+
+    fn peer_payload(stats: Vec<u8>) -> Vec<u8> {
+        let ctx = [
+            attr(RESOURCE_NAME, b"csi1\0"),
+            attr(6, &1u32.to_ne_bytes()),
+            attr(CTX_VOLUME, &0u32.to_ne_bytes()),
+        ]
+        .concat();
+        let mut info = vec![attr(1, &10u32.to_ne_bytes()), attr(2, &5u32.to_ne_bytes())];
+        for k in [3, 4, 5] {
+            info.push(attr(k, &0u32.to_ne_bytes()));
+        }
+        info.push(attr(6, &[0]));
+        info.push(attr(7, &0u32.to_ne_bytes()));
+        row(
+            peers::GET_PEER_DEVICES,
+            [
+                attr(CFG_CONTEXT, &ctx),
+                attr(PEER_DEVICE_INFO, &info.concat()),
+                attr(PEER_DEVICE_STATS, &stats),
+            ]
+            .concat(),
+        )
+    }
+
+    fn resource() -> ResourceState {
+        ResourceState {
+            name: "csi1".into(),
+            role: Role::Secondary,
+            suspended: false,
+            suspended_no_data: false,
+            suspended_fencing: false,
+            suspended_quorum: false,
+            fail_io: false,
+            lab_policy: true,
+            lab_policy_node1: false,
+        }
+    }
+
+    fn connection() -> PeerConnection {
+        PeerConnection {
+            resource: "csi1".into(),
+            peer_node_id: 1,
+            state: ConnectionState::Connected,
+            peer_role: Some(Role::Secondary),
+            standalone_profile: false,
+            loopback_profile: false,
+            pair_left_profile: true,
+            pair_right_profile: false,
+        }
+    }
+
+    fn sample_with(current: u64, oos: u64) -> io::Result<Sample> {
+        let d = device_lineage(&device_payload(enc(&dev_entries(0, current, 0))))?;
+        let p = peer_lineage(&peer_payload(enc(&peer_entries(oos, 0))))?;
+        assemble(vec![resource()], vec![d], vec![connection()], vec![p])
+    }
+
+    #[test]
+    fn decodes_joined_rows_and_classifies() {
+        let s = sample_with(UUID_JUST_CREATED, 8).unwrap();
+        let l = summary(&s, &s.clone()).unwrap();
+        assert_eq!(l.current, UuidClass::JustCreated);
+        assert_eq!(l.exposed, UuidClass::Unknown);
+        assert!(l.history_zero && l.bitmap_zero);
+        assert_eq!((l.out_of_sync_sectors, l.resync_failed), (8, 0));
+        assert_eq!(
+            l.to_string(),
+            "lineage csi1/0 minor=100 peer=1 current=JustCreated exposed=Unknown \
+             history_zero=true bitmap_zero=true out_of_sync_sectors=8 failed=0"
+        );
+    }
+
+    #[test]
+    fn redacts_raw_uuids() {
+        let raw = 0x1234_5678_9abc_def0u64;
+        let s = sample_with(raw, 0).unwrap();
+        let line = summary(&s, &s.clone()).unwrap();
+        let text = format!("{line} {line:?}");
+        assert!(text.contains("current=Other"));
+        for needle in [format!("{raw}"), format!("{raw:x}"), format!("{raw:X}")] {
+            assert!(!text.contains(&needle));
+        }
+        assert!(!text.contains("123456"));
+    }
+
+    #[test]
+    fn unstable_raw_rejected_even_with_same_class() {
+        let a = sample_with(0x1111_0000, 0).unwrap();
+        let b = sample_with(0x2222_0000, 0).unwrap();
+        assert_eq!(UuidClass::of(0x1111_0000), UuidClass::of(0x2222_0000));
+        assert!(summary(&a, &b).is_err());
+        let c = sample_with(0x1111_0000, 1).unwrap();
+        assert!(summary(&a, &c).is_err());
+        let mut changed = a.clone();
+        changed.peer.uuid_flags ^= 1;
+        assert!(summary(&a, &changed).is_err());
+        let mut changed = a.clone();
+        changed.device.history[HISTORY - 1] = 1;
+        assert!(summary(&a, &changed).is_err());
+    }
+
+    #[test]
+    fn volatile_peer_rates_are_ignored() {
+        let mut e = peer_entries(0, 0);
+        e[8].1 = 77u64.to_ne_bytes().to_vec(); // field 10
+        let a = peer_stats(&enc(&peer_entries(0, 0))).unwrap();
+        let b = peer_stats(&enc(&e)).unwrap();
+        assert!(a == b);
+    }
+
+    #[test]
+    fn device_stats_adversarial() {
+        assert!(device_stats(&enc(&dev_entries(0, 4, 0))).is_ok());
+        let cases: Vec<fn(&mut E)> = vec![
+            |e: &mut E| {
+                let d = e[4].clone();
+                e.insert(5, d);
+            },
+            |e: &mut E| {
+                e.pop();
+            },
+            |e: &mut E| e[10].1.truncate(4),
+            |e: &mut E| e.push((15, vec![0; 8])),
+            |e: &mut E| e.insert(10, (0, vec![])),
+            |e: &mut E| e[0].0 |= NESTED,
+            |e: &mut E| e.swap(0, 1),
+            |e: &mut E| e[8].1 = vec![2],
+            |e: &mut E| e[13].1.push(0),
+        ];
+        for (i, mutate) in cases.iter().enumerate() {
+            let mut e = dev_entries(0, 4, 0);
+            mutate(&mut e);
+            assert!(device_stats(&enc(&e)).is_err(), "case {i}");
+        }
+        // Nonzero alignment after the first u8 bool (field 8 at offset 76).
+        let mut b = enc(&dev_entries(0, 4, 0));
+        assert_eq!(u16_at(&b, 78), 8);
+        b[81] = 1;
+        assert!(device_stats(&b).is_err());
+        // Trailing bytes.
+        let mut b = enc(&dev_entries(0, 4, 0));
+        b.extend([0; 4]);
+        assert!(device_stats(&b).is_err());
+    }
+
+    #[test]
+    fn peer_stats_adversarial() {
+        assert!(peer_stats(&enc(&peer_entries(0, 0))).is_ok());
+        let cases: Vec<fn(&mut E)> = vec![
+            |e: &mut E| e.insert(7, (8, vec![0; 8])),
+            |e: &mut E| e.insert(8, (0, vec![])),
+            |e: &mut E| e[4].1.truncate(4),
+            |e: &mut E| e[7].1 = vec![0; 8],
+            |e: &mut E| {
+                e.remove(6);
+            },
+            |e: &mut E| e.push((25, vec![0; 8])),
+            |e: &mut E| e[22].0 |= NESTED,
+        ];
+        for (i, mutate) in cases.iter().enumerate() {
+            let mut e = peer_entries(0, 0);
+            mutate(&mut e);
+            assert!(peer_stats(&enc(&e)).is_err(), "case {i}");
+        }
+    }
+
+    #[test]
+    fn missing_stats_rejected() {
+        let p = device_payload(Vec::new());
+        assert!(device_lineage(&p).is_err());
+        assert!(peer_lineage(&peer_payload(Vec::new())).is_err());
+    }
+
+    #[test]
+    fn joined_profile_drift_rejected() {
+        let base = sample_with(4, 0).unwrap().state;
+        assert_eq!(joined(&base).unwrap(), 1);
+        let drifts: Vec<fn(&mut Drbd934State)> = vec![
+            |s: &mut Drbd934State| s.devices[0].disk = DiskState::Diskless,
+            |s: &mut Drbd934State| s.devices[0].intentional_diskless = true,
+            |s: &mut Drbd934State| s.devices[0].quorum = true,
+            |s: &mut Drbd934State| s.devices[0].backing = BackingEvidence::NoBacking,
+            |s: &mut Drbd934State| s.resources[0].suspended = true,
+            |s: &mut Drbd934State| s.resources[0].role = Role::Primary,
+            |s: &mut Drbd934State| s.resources[0].lab_policy_node1 = true,
+            |s: &mut Drbd934State| s.connections[0].pair_left_profile = false,
+            |s: &mut Drbd934State| s.connections[0].pair_right_profile = true,
+            |s: &mut Drbd934State| s.connections[0].state = ConnectionState::Connecting,
+            |s: &mut Drbd934State| s.peer_devices[0].replication = ReplicationState::SyncSource,
+            |s: &mut Drbd934State| s.peer_devices[0].peer_disk = Some(DiskState::UpToDate),
+            |s: &mut Drbd934State| s.peer_devices[0].peer_node_id = 0,
+            |s: &mut Drbd934State| {
+                let p = s.peer_devices[0].clone();
+                s.peer_devices.push(p);
+            },
+            |s: &mut Drbd934State| s.resources[0].name = "lab0".into(),
+        ];
+        for (i, drift) in drifts.iter().enumerate() {
+            let mut s = base.clone();
+            drift(&mut s);
+            assert!(joined(&s).is_err(), "drift {i}");
+        }
+    }
+
+    #[test]
+    fn right_direction_accepted() {
+        let mut s = sample_with(4, 0).unwrap().state;
+        s.resources[0].lab_policy = false;
+        s.resources[0].lab_policy_node1 = true;
+        s.connections[0].peer_node_id = 0;
+        s.connections[0].pair_left_profile = false;
+        s.connections[0].pair_right_profile = true;
+        s.peer_devices[0].peer_node_id = 0;
+        assert_eq!(joined(&s).unwrap(), 0);
+    }
+
+    #[test]
+    fn duplicate_rows_rejected_by_assemble() {
+        let d = device_lineage(&device_payload(enc(&dev_entries(0, 4, 0)))).unwrap();
+        let p = peer_lineage(&peer_payload(enc(&peer_entries(0, 0)))).unwrap();
+        assert!(
+            assemble(
+                vec![resource()],
+                vec![d.clone()],
+                vec![connection()],
+                vec![p.clone(), p]
+            )
+            .is_err()
+        );
+        assert!(assemble(vec![resource()], vec![d], vec![connection()], vec![]).is_err());
+    }
+}

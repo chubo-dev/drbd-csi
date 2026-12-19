@@ -1,4 +1,4 @@
-//! Print controller observations. Only `--resources-934`, `--state-934` and
+//! Print controller observations. Only `--resources-934`, `--state-934`, `--lineage-934` and
 //! `--watch-934` issue DRBD commands: read-only dumps for the isolated lab guest.
 
 #[cfg(target_os = "linux")]
@@ -26,6 +26,9 @@ fn main() -> std::io::Result<()> {
             // Lab observation only; backing paths and metadata index are
             // never printed, only the redacted backing classification.
             print_state(drbd_csi::genl::dump_drbd_934_state()?);
+        } else if arg == "--lineage-934" {
+            let lineage = drbd_csi::genl::dump_drbd_934_lineage()?;
+            println!("{lineage}");
         } else if arg == "--watch-934" {
             // One bounded wait, then a full fresh resnapshot. Event bytes are
             // never printed; the reason goes to stderr only after success.
@@ -113,7 +116,7 @@ fn print_state(state: drbd_csi::genl::Drbd934State) {
 fn usage() -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::InvalidInput,
-        "usage: drbd_discover [--check-934 | --resources-934 | --state-934 | --watch-934]",
+        "usage: drbd_discover [--check-934 | --resources-934 | --state-934 | --lineage-934 | --watch-934]",
     )
 }
 
