@@ -23,6 +23,9 @@
 //! `check-next VG_UUID POOL_UUID HOSTNAME` mode checks after a reboot that
 //! the outstanding create plus one more volume fit (`guest_inventory/next.rs`);
 //! `monitor-next VG_UUID POOL_UUID HOSTNAME SAMPLES` repeats it periodically.
+//! The read-only `check-allocation VG_UUID POOL_UUID HOSTNAME` mode prints
+//! `mapped_bytes=N budget_bytes=B` for the bound trial LV under the delete
+//! pinning (`guest_inventory/delete.rs`).
 //! `init-attach` adds a single native attach and detach after successful initialization.
 //! `init-metadata` writes DRBD metadata once in the separate
 //! [first-use fixture](../../../lab/qemu/metadata.md).
@@ -173,6 +176,23 @@ fn main() -> std::process::ExitCode {
             }
             Err(e) => {
                 eprintln!("guest_inventory: apply-delete refused: {e}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
+    if std::env::args().nth(1).as_deref() == Some("check-allocation") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        let [vg, pool, host] = args.as_slice() else {
+            eprintln!("guest_inventory: usage: check-allocation VG_UUID POOL_UUID HOSTNAME");
+            return std::process::ExitCode::FAILURE;
+        };
+        return match delete::check_allocation(vg, pool, host) {
+            Ok((mapped, budget)) => {
+                println!("mapped_bytes={mapped} budget_bytes={budget}");
+                std::process::ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("guest_inventory: check-allocation refused: {e}");
                 std::process::ExitCode::FAILURE
             }
         };

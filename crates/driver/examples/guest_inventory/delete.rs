@@ -52,6 +52,16 @@
 //! resource refuses, even unrelated or diskless. sysfs is trusted as the
 //! kernel's view; the module state is re-read at the end of each check and
 //! must be unchanged. Only that result feeds `Users::detached`.
+//!
+//! `check-allocation VG_UUID POOL_UUID HOSTNAME` shares the same pinning
+//! and is read-only: it refuses any existing delete attempt, then requires
+//! recheck, an observation classified `Delete` (evidence only, never
+//! dispatched), recheck, one thin status measurement
+//! (`users::thin_mapped_sectors`), and the same three checks again before
+//! returning mapped bytes bounded by `fixed_size()?.data_charge_bytes()`.
+//! It never persists, removes or proves absence. The result is a point in
+//! time for a detached idle LV, releases no charge, and excludes pool
+//! metadata and other users.
 
 use crate::create::Mono;
 use drbd_csi::lv::{self, Binding, Decision, Intent, Observation, Op, Users};
@@ -545,8 +555,81 @@ impl Effects for Live<'_> {
     }
 }
 
+/// Read-only thin allocation measurement; live in `Live`, scripted in tests.
+trait Measure {
+    /// Validated mapped sectors of the bound trial LV.
+    fn measure(&mut self) -> Result<u64, String>;
+}
+
+impl Measure for Live<'_> {
+    fn measure(&mut self) -> Result<u64, String> {
+        crate::users::thin_mapped_sectors()
+    }
+}
+
+/// Mapped sectors as bytes, bounded by the fixed data charge.
+fn mapped_bytes(sectors: u64, budget: u64) -> Result<u64, String> {
+    let bytes = sectors.checked_mul(512).ok_or("mapped size overflow")?;
+    if bytes > budget {
+        return Err("mapped bytes exceed data charge".into());
+    }
+    Ok(bytes)
+}
+
+/// The three guards around a measurement: recheck, a removable `Delete`
+/// observation (evidence only, never dispatched), recheck.
+fn guard(e: &mut impl Effects) -> Result<(), String> {
+    e.recheck(false)?;
+    match e.observe()? {
+        Seen::Delete => {}
+        Seen::Absent => return Err("trial LV absent".into()),
+    }
+    e.recheck(false)
+}
+
+/// `check-allocation` orchestration. Never calls `persist`, `remove` or
+/// `absence`. Any prior delete attempt refuses before any observation.
+fn allocation(e: &mut (impl Effects + Measure), prior: bool, budget: u64) -> Result<u64, String> {
+    if prior {
+        return Err("delete attempt recorded; allocation not measured".into());
+    }
+    guard(e)?;
+    let sectors = e.measure()?;
+    guard(e)?;
+    mapped_bytes(sectors, budget)
+}
+
+enum Mode {
+    Delete,
+    CheckAllocation,
+}
+
+enum Done {
+    Deleted,
+    Allocation { mapped: u64, budget: u64 },
+}
+
 /// Returns `Ok(())` only for verified absence of the bound LV.
 pub fn apply_delete(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<(), String> {
+    match pin_and_run(vg_uuid, pool_uuid, host, Mode::Delete)? {
+        Done::Deleted => Ok(()),
+        Done::Allocation { .. } => Err("unexpected mode result".into()),
+    }
+}
+
+/// `check-allocation VG_UUID POOL_UUID HOSTNAME`: read-only. Returns
+/// `(mapped_bytes, budget_bytes)` for the detached, idle bound trial LV at
+/// one point in time. Excludes pool metadata and other users; releases no
+/// charge.
+pub fn check_allocation(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<(u64, u64), String> {
+    match pin_and_run(vg_uuid, pool_uuid, host, Mode::CheckAllocation)? {
+        Done::Allocation { mapped, budget } => Ok((mapped, budget)),
+        Done::Deleted => Err("unexpected mode result".into()),
+    }
+}
+
+/// Shared pinning for both modes; see the module documentation.
+fn pin_and_run(vg_uuid: &str, pool_uuid: &str, host: &str, mode: Mode) -> Result<Done, String> {
     let id = PoolIdentity {
         vg_name: "csilab",
         vg_uuid,
@@ -590,7 +673,14 @@ pub fn apply_delete(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<(), St
         pinned: &pinned,
         attempt: &attempt,
     };
-    run(&mut live, prior)
+    match mode {
+        Mode::Delete => run(&mut live, prior).map(|()| Done::Deleted),
+        Mode::CheckAllocation => {
+            let budget = crate::create::fixed_size()?.data_charge_bytes();
+            let mapped = allocation(&mut live, prior, budget)?;
+            Ok(Done::Allocation { mapped, budget })
+        }
+    }
 }
 
 #[cfg(test)]
@@ -998,6 +1088,117 @@ mod tests {
         assert!(run(&mut s, false).is_err());
         assert_eq!((s.removes, s.rechecks.len()), (1, 4));
         assert_eq!(s.log.last().map(String::as_str), Some("remove"));
+    }
+
+    /// Allocation script: delegates guards to `Script`, pops measurements.
+    struct Alloc {
+        s: Script,
+        measures: VecDeque<Result<u64, String>>,
+        measured: usize,
+    }
+
+    impl Effects for Alloc {
+        fn recheck(&mut self, expected: bool) -> Result<(), String> {
+            self.s.recheck(expected)
+        }
+        fn observe(&mut self) -> Result<Seen, String> {
+            self.s.observe()
+        }
+        fn absence(&mut self) -> Result<(), String> {
+            self.s.absence()
+        }
+        fn persist(&mut self) -> Result<(), String> {
+            self.s.persist()
+        }
+        fn remove(&mut self) -> Result<(), String> {
+            self.s.remove()
+        }
+    }
+
+    impl Measure for Alloc {
+        fn measure(&mut self) -> Result<u64, String> {
+            self.measured += 1;
+            self.s.log.push("measure".into());
+            self.measures.pop_front().expect("measure call")
+        }
+    }
+
+    const BUDGET: u64 = 132 << 20;
+
+    fn alloc(observes: Vec<Result<bool, String>>, sectors: Result<u64, String>) -> Alloc {
+        Alloc {
+            s: script(observes),
+            measures: vec![sectors].into(),
+            measured: 0,
+        }
+    }
+
+    fn no_mutation(a: &Alloc) {
+        assert_eq!((a.s.persists, a.s.removes, a.s.absences), (0, 0, 0));
+        assert!(a.s.rechecks.iter().all(|&x| !x));
+    }
+
+    #[test]
+    fn allocation_order_and_results() {
+        for (sectors, bytes) in [(0, 0), (128, 64 << 10), (262_144, 128 << 20)] {
+            let mut a = alloc(vec![Ok(true), Ok(true)], Ok(sectors));
+            assert_eq!(allocation(&mut a, false, BUDGET), Ok(bytes));
+            assert_eq!(
+                a.s.log,
+                [
+                    "recheck", "observe", "recheck", "measure", "recheck", "observe", "recheck"
+                ]
+            );
+            no_mutation(&a);
+        }
+    }
+
+    #[test]
+    fn allocation_refuses_prior_attempt_without_observing() {
+        let mut a = alloc(vec![], Ok(0));
+        assert!(allocation(&mut a, true, BUDGET).is_err());
+        assert!(a.s.log.is_empty());
+        assert_eq!(a.measured, 0);
+    }
+
+    #[test]
+    fn allocation_guard_failures_refuse_without_mutation() {
+        // Rechecks 0, 1 precede the measurement; 2, 3 follow it.
+        for fail in 0..4 {
+            let mut a = alloc(vec![Ok(true), Ok(true)], Ok(128));
+            a.s.fail_recheck = Some(fail);
+            assert!(allocation(&mut a, false, BUDGET).is_err(), "{fail}");
+            assert_eq!(a.s.rechecks.len(), fail + 1);
+            assert_eq!(a.measured, usize::from(fail >= 2));
+            no_mutation(&a);
+        }
+        // Absent or failed observation before or after the measurement.
+        for (obs, measured) in [
+            (vec![Ok(false)], 0),
+            (vec![Err("in use".to_string())], 0),
+            (vec![Ok(true), Ok(false)], 1),
+            (vec![Ok(true), Err("dm drift".to_string())], 1),
+        ] {
+            let mut a = alloc(obs, Ok(128));
+            assert!(allocation(&mut a, false, BUDGET).is_err());
+            assert_eq!(a.measured, measured);
+            no_mutation(&a);
+        }
+        // Failed measurement stops before the second guard.
+        let mut a = alloc(vec![Ok(true)], Err("malformed thin status".into()));
+        assert!(allocation(&mut a, false, BUDGET).is_err());
+        assert_eq!(a.s.rechecks.len(), 2);
+        no_mutation(&a);
+    }
+
+    #[test]
+    fn mapped_bytes_is_checked_and_bounded() {
+        assert_eq!(mapped_bytes(0, BUDGET), Ok(0));
+        assert_eq!(mapped_bytes(262_144, BUDGET), Ok(128 << 20));
+        assert_eq!(mapped_bytes(BUDGET / 512, BUDGET), Ok(BUDGET));
+        assert!(mapped_bytes(BUDGET / 512 + 1, BUDGET).is_err());
+        assert!(mapped_bytes(u64::MAX / 512 + 1, u64::MAX).is_err());
+        assert!(mapped_bytes(128, 0).is_err());
     }
 
     fn pinned() -> Pinned {
