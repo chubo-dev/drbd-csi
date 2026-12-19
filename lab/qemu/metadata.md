@@ -143,6 +143,51 @@ present. Never retry a mutation to check refusal. This does not cover an
 interruption inside the utility, power loss, or reattachment. Discard the
 guest.
 
+## Lost drbdmeta success
+
+This ignored Linux test shows the single-guest response-loss boundary: the
+real `drbdmeta` returns success but the caller does not learn of it. Use
+one witnessed v2 trial LV in a new disposable single guest, prepared
+exactly as for the interruption test above. Never reuse a guest, and never
+use one that has run any `init-*` mode or the interruption test.
+
+Before running, independently record the LV identity, its prior data, the
+bound LV UUID from your own read, and that
+`/root/lifecycle/metadata-attempt` is absent. Then, as root in the guest:
+
+```sh
+DRBD_CSI_LOST_METADATA=YES VG_UUID=... POOL_UUID=... HOSTNAME=csiN \
+LV_UUID=... cargo test -p drbd-csi --example guest_inventory -- \
+  --ignored --exact initialize::stop::lost_drbdmeta_success
+```
+
+`DRBD_CSI_STOP_METADATA` does not enable this test, and
+`DRBD_CSI_LOST_METADATA` does not enable the others. The test refuses before
+dispatch on a missing or inexact opt-in, a malformed UUID or hostname, a
+paired placement, an existing attempt, a binding other than `LV_UUID`, a
+missing witness or a stale plan. It then runs `init-attach`'s path with
+every real guard and the full outer charge. At the utility site a closure
+runs the real `drbdmeta` exactly once. Only if that call succeeds does it
+count the success and return the fixed error `lost-drbdmeta-success:
+success suppressed by test closure`. It never returns success. A utility
+failure propagates as itself and fails the test.
+
+The test requires exactly one call, one counted success and the exact
+error with `; attempt spent, discard guest` appended. A real failure,
+preflight refusal, other error or wrong count fails the test. It then
+requires an attempt marker equal to the original plan, an unchanged binding
+and witness, and idle kernel state. Nothing is read back, attached or
+re-created. Same-boot refusal is checked only with the refusal-only
+closure at the absent attempt check, with zero calls. There is never a
+second real utility call. Any uncertain result leaves the attempt spent.
+
+Afterwards, use read-only commands inside the guest to check
+independently for a fresh v09 structure, the bitmap, the prior data outside
+the metadata area and the LV identity. Repeat after a reboot and confirm
+the attempt is still present. Do not log raw device bytes. Never retry a
+mutation to check refusal. This does not cover an interruption during the
+write, restoring fencing, `AL_CLEAN` or reattachment. Discard the guest.
+
 ## Lost final DelResource acknowledgement
 
 This ignored Linux test shows how the real single-guest diskful

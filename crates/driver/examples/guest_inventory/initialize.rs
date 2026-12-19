@@ -600,8 +600,10 @@ mod stop;
 mod loss;
 
 /// `init` with the dispatch supplied by the caller. `tool` runs at the exact
-/// former `run_tool` site, inside every last gate. Only `init` passes the
-/// real utility; the guest interruption test passes a refusal-only closure.
+/// former `run_tool` site, inside every last gate. In production only `init`
+/// passes the real utility. Test-only: the guest interruption test passes a
+/// refusal-only closure, and the guest lost-success test passes a closure
+/// that runs the real utility once and always returns a fixed error.
 fn init_with(
     vg: &str,
     pool: &str,
