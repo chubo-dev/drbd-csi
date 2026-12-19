@@ -12,6 +12,7 @@ use super::super::{
 };
 use super::{EPOCH_KEY, FixtureError, FixtureStore, MAX_FIXTURE_SLOTS};
 
+mod allocate;
 mod continuation;
 mod holds;
 mod restart;

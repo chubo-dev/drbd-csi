@@ -193,7 +193,7 @@ fn exact(
     }
 }
 
-fn key(kind: SlotKind) -> String {
+pub(super) fn key(kind: SlotKind) -> String {
     let value = SCRATCH_PAIR.get(kind);
     match kind {
         SlotKind::Minor => format!("slots/minor/{value}"),
@@ -201,7 +201,7 @@ fn key(kind: SlotKind) -> String {
     }
 }
 
-fn dns_label(name: &str) -> bool {
+pub(super) fn dns_label(name: &str) -> bool {
     let b = name.as_bytes();
     (1..=63).contains(&b.len())
         && b.iter()
