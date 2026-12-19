@@ -121,6 +121,12 @@ pub struct PeerConnection {
     /// (native AF_INET, big-endian port, eight zero bytes). Missing or
     /// different evidence is `false`. The addresses are never kept.
     pub loopback_profile: bool,
+    /// Lab only: exactly the left pair path 10.99.0.11:7788 ->
+    /// 10.99.0.12:7788 with the same net_conf requirement.
+    pub pair_left_profile: bool,
+    /// Lab only: exactly the right pair path 10.99.0.12:7788 ->
+    /// 10.99.0.11:7788 with the same net_conf requirement.
+    pub pair_right_profile: bool,
 }
 
 /// One peer device row. Lab observation only; authorizes nothing.
@@ -201,11 +207,23 @@ fn sockaddr_in(addr: [u8; 4]) -> [u8; 16] {
 
 /// Exact PATHS payload for the single lab loopback pair, framing included.
 fn loopback_paths() -> [u8; 40] {
+    paths_for([127, 0, 0, 1], [127, 0, 0, 2])
+}
+
+/// Exact PATHS payload for one of the two reciprocal lab pair profiles:
+/// left 10.99.0.11:7788 -> 10.99.0.12:7788, right the reverse.
+fn pair_paths(left: bool) -> [u8; 40] {
+    let (a, b) = ([10, 99, 0, 11], [10, 99, 0, 12]);
+    if left {
+        paths_for(a, b)
+    } else {
+        paths_for(b, a)
+    }
+}
+
+fn paths_for(my: [u8; 4], peer: [u8; 4]) -> [u8; 40] {
     let mut p = [0u8; 40];
-    for (i, (kind, addr)) in [(MY_ADDR, [127, 0, 0, 1]), (PEER_ADDR, [127, 0, 0, 2])]
-        .into_iter()
-        .enumerate()
-    {
+    for (i, (kind, addr)) in [(MY_ADDR, my), (PEER_ADDR, peer)].into_iter().enumerate() {
         let o = i * 20;
         p[o..o + 2].copy_from_slice(&20u16.to_ne_bytes());
         p[o + 2..o + 4].copy_from_slice(&kind.to_ne_bytes());
@@ -355,6 +373,8 @@ pub(super) fn connection_row(payload: &[u8]) -> io::Result<PeerConnection> {
         peer_role: peer_role(u32_field(req(role)?)?)?,
         standalone_profile: paths.is_empty() && net_ok,
         loopback_profile: net_ok && paths == loopback_paths(),
+        pair_left_profile: net_ok && paths == pair_paths(true),
+        pair_right_profile: net_ok && paths == pair_paths(false),
     })
 }
 
@@ -581,6 +601,7 @@ mod tests {
                 suspended_quorum: false,
                 fail_io: false,
                 lab_policy: true,
+                lab_policy_node1: false,
             })
             .collect();
         let devices = devices
@@ -608,6 +629,8 @@ mod tests {
             peer_role: None,
             standalone_profile: false,
             loopback_profile: false,
+            pair_left_profile: false,
+            pair_right_profile: false,
         }
     }
 
@@ -639,6 +662,8 @@ mod tests {
                 peer_role: None,
                 standalone_profile: false,
                 loopback_profile: false,
+                pair_left_profile: false,
+                pair_right_profile: false,
             }]
         );
         // Empty connection name, no net_conf.
@@ -1055,6 +1080,39 @@ mod tests {
 
     fn lo2() -> Vec<u8> {
         sa(2, 7788, [127, 0, 0, 2], [0; 8])
+    }
+
+    #[test]
+    fn pair_profile_decoding() {
+        let good = net(u32a(NET_PROTOCOL, 3), attr(NET_TWO_PRIMARIES, &[0]));
+        let a = sa(2, 7788, [10, 99, 0, 11], [0; 8]);
+        let b = sa(2, 7788, [10, 99, 0, 12], [0; 8]);
+        let left = pair(a.clone(), b.clone());
+        let right = pair(b.clone(), a.clone());
+        assert_eq!(pair_paths(true).as_slice(), left.as_slice());
+        assert_eq!(pair_paths(false).as_slice(), right.as_slice());
+        let row = profile_row(&left, Some(&good)).unwrap();
+        assert!(row.pair_left_profile && !row.pair_right_profile);
+        assert!(!row.loopback_profile && !row.standalone_profile);
+        let row = profile_row(&right, Some(&good)).unwrap();
+        assert!(row.pair_right_profile && !row.pair_left_profile);
+        assert!(!row.loopback_profile && !row.standalone_profile);
+        // Loopback and pathless rows carry neither pair profile.
+        for p in [pair(lo(), lo2()), vec![]] {
+            let row = profile_row(&p, Some(&good)).unwrap();
+            assert!(!row.pair_left_profile && !row.pair_right_profile);
+        }
+        // Wrong port, address or net_conf: neither.
+        for p in [
+            pair(a.clone(), sa(2, 7789, [10, 99, 0, 12], [0; 8])),
+            pair(a.clone(), sa(2, 7788, [10, 99, 0, 13], [0; 8])),
+            pair(a.clone(), a.clone()),
+        ] {
+            let row = profile_row(&p, Some(&good)).unwrap();
+            assert!(!row.pair_left_profile && !row.pair_right_profile);
+        }
+        let row = profile_row(&left, None).unwrap();
+        assert!(!row.pair_left_profile && !row.pair_right_profile);
     }
 
     #[test]

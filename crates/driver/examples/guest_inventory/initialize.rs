@@ -311,7 +311,7 @@ pub fn readback(bound: &CapacityBound) -> Result<FreshStructure, String> {
 }
 
 pub fn init_metadata(vg: &str, pool: &str, host: &str) -> Result<FreshStructure, String> {
-    init(vg, pool, host, false)
+    init(vg, pool, host, false, None)
 }
 
 /// `init-attach`: the whole `init-metadata` path under one outer admission
@@ -320,12 +320,13 @@ pub fn init_metadata(vg: &str, pool: &str, host: &str) -> Result<FreshStructure,
 /// sequence (`guest_inventory/attach.rs`). The synced attempt marker stays
 /// the one-shot guard for both; nothing is resumed from a later invocation.
 pub fn init_attach(vg: &str, pool: &str, host: &str) -> Result<FreshStructure, String> {
-    init(vg, pool, host, true)
+    init(vg, pool, host, true, None)
 }
 
 /// Continue with the attach sequence on the original context, request,
 /// bound, clock origin and outer reservation.
 fn continue_attach(
+    pair: Option<&crate::attach::Pair>,
     c: &Ctx<'_>,
     request: &Intent<'_>,
     bound: &CapacityBound,
@@ -346,10 +347,30 @@ fn continue_attach(
         size: crate::create::fixed_size()?,
         held: None,
     };
-    crate::attach::run(&mut live, c.host)
+    match pair {
+        Some(p) => crate::attach::run_pair(&mut live, c.host, p),
+        None => crate::attach::run(&mut live, c.host),
+    }
 }
 
-fn init(vg: &str, pool: &str, host: &str, attach: bool) -> Result<FreshStructure, String> {
+pub fn init_pair(
+    vg: &str,
+    pool: &str,
+    host: &str,
+    left: &str,
+    right: &str,
+) -> Result<FreshStructure, String> {
+    let pair = crate::attach::Pair::new(host, left, right)?;
+    init(vg, pool, host, true, Some(&pair))
+}
+
+fn init(
+    vg: &str,
+    pool: &str,
+    host: &str,
+    attach: bool,
+    pair: Option<&crate::attach::Pair>,
+) -> Result<FreshStructure, String> {
     let id = PoolIdentity {
         vg_name: "csilab",
         vg_uuid: vg,
@@ -365,6 +386,10 @@ fn init(vg: &str, pool: &str, host: &str, attach: bool) -> Result<FreshStructure
         incarnation: Incarnation(42),
     };
     let line = plan_line(host, vg, pool, &uuid, &boot);
+    let line = match pair {
+        Some(p) => p.plan(&line),
+        None => line,
+    };
     let c = Ctx {
         vg,
         pool,
@@ -430,7 +455,7 @@ fn init(vg: &str, pool: &str, host: &str, attach: bool) -> Result<FreshStructure
         Handoff::Dispatched(Ok(())) => {
             let fresh = readback(&bound)?;
             if let Some(r) = outer.as_mut() {
-                continue_attach(&c, &request, &bound, start, r)
+                continue_attach(pair, &c, &request, &bound, start, r)
                     .map_err(|e| format!("attach: {e}; attempt spent, discard guest"))?;
             }
             Ok(fresh)

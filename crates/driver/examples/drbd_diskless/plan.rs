@@ -102,6 +102,7 @@ pub fn expected(done: usize, host: &str) -> Drbd934State {
         // Required at every resource-bearing stage, so policy drift stops
         // the next effect. A readback; it does not prove quorum behavior.
         lab_policy: true,
+        lab_policy_node1: false,
     };
     let device = DeviceState {
         resource: host.into(),
@@ -124,6 +125,8 @@ pub fn expected(done: usize, host: &str) -> Drbd934State {
         peer_role: None,
         standalone_profile: true,
         loopback_profile: false,
+        pair_left_profile: false,
+        pair_right_profile: false,
     };
     let peer_device = PeerDevice {
         resource: host.into(),
@@ -211,6 +214,29 @@ fn attr(kind: u16, value: &[u8]) -> Vec<u8> {
 
 /// One native-endian request, sequence 1, NLM_F_REQUEST only.
 pub fn request(cmd: Cmd, family: u16, port: u32, host: &str) -> Vec<u8> {
+    request_for(cmd, family, port, host, None)
+}
+
+/// Local side of a fixed, disconnected lab pair.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[allow(dead_code)]
+pub enum Side {
+    Left,
+    Right,
+}
+
+impl Side {
+    pub fn local(self) -> u32 {
+        u32::from(self == Self::Right)
+    }
+    pub fn peer(self) -> u32 {
+        1 - self.local()
+    }
+}
+
+pub fn request_for(cmd: Cmd, family: u16, port: u32, host: &str, side: Option<Side>) -> Vec<u8> {
+    let local = side.map_or(0, Side::local);
+    let peer = side.map_or(PEER, Side::peer);
     let minor_cmd = matches!(cmd, Cmd::NewMinor | Cmd::DelMinor);
     let path_cmd = matches!(cmd, Cmd::NewPath | Cmd::DelPath);
     let peer_cmd = path_cmd
@@ -223,17 +249,17 @@ pub fn request(cmd: Cmd, family: u16, port: u32, host: &str) -> Vec<u8> {
         ctx.extend(attr(1, &0u32.to_ne_bytes()));
     }
     if peer_cmd {
-        ctx.extend(attr(6, &PEER.to_ne_bytes()));
+        ctx.extend(attr(6, &peer.to_ne_bytes()));
     }
     let mut body = attr(0x8002, &ctx);
     if cmd == Cmd::NewResource {
         // res_opts as in lab/qemu/lab0.res: on-no-data io-error, auto-promote
-        // no, node-id 0, quorum majority (1024), on-no-quorum io-error,
+        // no, local node-id, quorum majority (1024), on-no-quorum io-error,
         // quorum-minimum-redundancy 1.
         let opts = [
             attr(2, &0u32.to_ne_bytes()),
             attr(3, &[0]),
-            attr(4, &0u32.to_ne_bytes()),
+            attr(4, &local.to_ne_bytes()),
             attr(11, &1024i32.to_ne_bytes()),
             attr(12, &0u32.to_ne_bytes()),
             attr(13, &1i32.to_ne_bytes()),
@@ -246,18 +272,27 @@ pub fn request(cmd: Cmd, family: u16, port: u32, host: &str) -> Vec<u8> {
         let net = [
             attr(6, &3u32.to_ne_bytes()),
             attr(24, &[0]),
-            attr(31, b"probepeer1\0"),
+            attr(
+                31,
+                if peer == 1 {
+                    b"probepeer1\0"
+                } else {
+                    b"probepeer0\0"
+                },
+            ),
         ]
         .concat();
         body.extend(attr(0x8005, &net));
     }
     if path_cmd {
-        // path_parms: my_addr 127.0.0.1:7788, peer_addr 127.0.0.2:7788.
-        let path = [
-            attr(1, &loopback_sockaddr(1)),
-            attr(2, &loopback_sockaddr(2)),
-        ]
-        .concat();
+        let endpoint = |node: u32| {
+            let mut addr = loopback_sockaddr(1 + node as u8);
+            if side.is_some() {
+                addr[4..8].copy_from_slice(&[10, 99, 0, 11 + node as u8]);
+            }
+            addr
+        };
+        let path = [attr(1, &endpoint(local)), attr(2, &endpoint(peer))].concat();
         body.extend(attr(0x801c, &path));
     }
     let len = 28 + body.len();
@@ -762,6 +797,7 @@ mod tests {
         let mut drift = expected(0, HOST);
         drift.resources.push(ResourceState {
             lab_policy: false,
+            lab_policy_node1: false,
             ..expected(1, HOST).resources[0].clone()
         });
         let mut f = Fake {

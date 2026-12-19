@@ -102,3 +102,32 @@ checks must reject that state. Any unexpected result stops the sequence.
 Never retry or attempt cleanup commands against uncertain storage.
 Shut down the disposable guest and verify exit before discarding it.
 A successful trial still supplies no recovery or promotion authority.
+
+## Disconnected private path trial
+
+Use a fresh isolated fixture following the same initialization procedure.
+Choose two different single-use guest names, each `csi` followed by 1 to 16
+digits. Agree their order in advance. The left name identifies this run and
+the shared resource, even in the right guest. Each local hostname must match
+its own disk serial and one of the two names. The local storage intent still
+uses the synthetic node 1 in an independent fixture store on each machine.
+It cannot serve as cluster identity or authorize replication.
+
+Instead of the original plan, prefix the local v1 line with
+`pair1 LEFT RIGHT NODE ` including the trailing space. Substitute both
+names and the local DRBD node number (0 on the left, 1 on the right).
+Keep the same exclusive private plan creation and sync rules. Use
+`guest_inventory init-pair-path VG_UUID POOL_UUID HOST LEFT RIGHT` in
+place of init-attach. Never run both on one LV.
+
+The same single-use initialization and readback continue into native
+resource creation, minor creation, attach, peer creation, path creation
+and their ordinary reverse operations. Protocol C and the existing
+single-primary and quorum policy remain required. The left path runs
+from 10.99.0.11 to 10.99.0.12 on TCP port 7788. The right reverses it.
+No Connect request is issued. Each side can be checked alone with no
+replication network. Any other state, ambiguous reply or changed identity
+halts the trial. Leave the attempt spent and discard the isolated guest
+after shutdown. Expect `PairPathDetached` only after complete teardown.
+This exercises local configuration only. It establishes nothing about the
+remote host, synchronization, quorum, fencing or recovery.
