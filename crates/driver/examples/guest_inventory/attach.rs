@@ -1322,6 +1322,170 @@ mod tests {
         assert_eq!(count(&f, "pause"), 2);
     }
 
+    /// Runs a refused join and checks it stopped at the offending sample:
+    /// Connect was the last send, only Ready was flushed, `pauses` hold
+    /// pauses and `gates` joined gates (initial/allocation) were spent.
+    fn refused_join(host: &str, f: &mut Fake, pauses: usize, gates: usize) -> String {
+        let e = run_connect_fake(f, host).unwrap_err();
+        assert!(e.starts_with(join::JOIN_PREFIX), "{e}");
+        assert!(e.len() <= join::JOIN_DIAG_MAX, "{e}");
+        assert_eq!(f.sent, SEQUENCE[..=CONNECT]);
+        assert_eq!(f.readies.len(), 1);
+        assert!(f.readies[0].starts_with("Ready "));
+        assert_eq!(f.hold_pauses, pauses);
+        assert_eq!(count(f, "initial"), gates);
+        assert_eq!(count(f, "allocation"), gates);
+        assert_eq!(f.calls.last(), Some(&"state"));
+        assert!(!e.contains(HOST) && !e.contains("csi43"), "{e}");
+        e
+    }
+
+    #[test]
+    fn join_refusals_are_diagnosed_in_both_directions() {
+        for host in [HOST, "csi43"] {
+            // Mixed dump: Connected while the peer device is still Off and
+            // the peer role unknown, on the first join sample.
+            let mut f = connect_fake(host);
+            f.drift = Some((6, |s| {
+                for c in &mut s.connections {
+                    c.state = ConnectionState::Connected;
+                    c.peer_role = None;
+                }
+            }));
+            let e = refused_join(host, &mut f, 2, 0);
+            for want in [
+                "(attempt 1, prior_joined=false; rows r=1 d=1 c=1 p=1",
+                "role=Secondary",
+                "conn=Connected",
+                "peer_role=None",
+                "repl=Off",
+                "open=false",
+                "quorum=false",
+                "susp=false",
+                "fail_io=false",
+                "rs_user=false",
+                "peer_diskless=false",
+                "match name=true minor=true volume=true peer_id=true policy=true \
+                 policy1=true standalone=true loopback=true left=true right=true)",
+            ] {
+                assert!(e.contains(want), "{want}: {e}");
+            }
+
+            // Unknown peer role with an otherwise joined dump.
+            let mut f = connect_fake(host);
+            f.drift = Some((6, |s| {
+                for c in &mut s.connections {
+                    c.state = ConnectionState::Connected;
+                    c.peer_role = None;
+                }
+                for p in &mut s.peer_devices {
+                    p.replication = ReplicationState::Established;
+                    p.peer_disk = Some(DiskState::Inconsistent);
+                }
+            }));
+            let e = refused_join(host, &mut f, 2, 0);
+            assert!(e.contains("peer_role=None"), "{e}");
+            assert!(e.contains("repl=Established"), "{e}");
+            assert!(e.contains("peer_disk=Some(Inconsistent)"), "{e}");
+
+            // Regression after one exact joined sample (stage-6 reads 0, 1
+            // Connecting, 2 joined, 3 regressed): the first gate was spent.
+            let mut f = connect_fake(host);
+            f.transient = Some((6, 3..4, ConnectionState::Connecting));
+            let e = refused_join(host, &mut f, 5, 1);
+            assert!(e.contains("(attempt 4, prior_joined=true;"), "{e}");
+            assert!(e.contains("conn=Connecting"), "{e}");
+            assert!(e.contains("peer_role=Some(Secondary)"), "{e}");
+            assert!(e.contains("repl=Established"), "{e}");
+
+            // Profile flag flip is explained by a match boolean.
+            let mut f = connect_fake(host);
+            f.drift = Some((6, |s| {
+                for c in &mut s.connections {
+                    c.pair_left_profile = !c.pair_left_profile;
+                    c.pair_right_profile = !c.pair_right_profile;
+                }
+            }));
+            let e = refused_join(host, &mut f, 2, 0);
+            assert!(e.contains("left=false right=false)"), "{e}");
+            assert!(e.contains("standalone=true loopback=true"), "{e}");
+        }
+    }
+
+    #[test]
+    fn join_shape_refusals_show_only_cardinalities() {
+        for host in [HOST, "csi43"] {
+            let mut f = connect_fake(host);
+            f.drift = Some((6, |s| {
+                let p = s.peer_devices[0].clone();
+                s.peer_devices.push(p);
+            }));
+            let e = refused_join(host, &mut f, 2, 0);
+            assert!(e.contains("rows r=1 d=1 c=1 p=2)"), "{e}");
+            assert!(!e.contains("conn=") && !e.contains("match"), "{e}");
+
+            let mut f = connect_fake(host);
+            f.drift = Some((6, |s| s.connections.clear()));
+            let e = refused_join(host, &mut f, 2, 0);
+            assert!(e.contains("rows r=1 d=1 c=0 p=1)"), "{e}");
+            assert!(!e.contains("conn="), "{e}");
+
+            let mut f = connect_fake(host);
+            f.drift = Some((6, |s| {
+                s.resources.clear();
+                s.devices.clear();
+                s.connections.clear();
+                s.peer_devices.clear();
+            }));
+            let e = refused_join(host, &mut f, 2, 0);
+            assert!(e.ends_with("rows r=0 d=0 c=0 p=0)"), "{e}");
+        }
+    }
+
+    #[test]
+    fn join_refusal_redacts_foreign_identity_and_is_bounded() {
+        for host in [HOST, "csi43"] {
+            // Foreign resource (long canary) and minor/peer id, with the
+            // otherwise exact joined fields after the second sample.
+            let mut f = connect_fake(host);
+            f.drift = Some((6, |s| {
+                const CANARY: &str = "canary-7f3e-secret";
+                for r in &mut s.resources {
+                    r.name = CANARY.repeat(256);
+                }
+                for d in &mut s.devices {
+                    d.resource = CANARY.repeat(256);
+                    d.minor = 987_654;
+                }
+                for c in &mut s.connections {
+                    c.resource = CANARY.into();
+                    c.peer_node_id = 987_655;
+                }
+                for p in &mut s.peer_devices {
+                    p.resource = CANARY.into();
+                    p.minor = 987_656;
+                    p.peer_node_id = 987_655;
+                }
+            }));
+            let e = refused_join(host, &mut f, 2, 0);
+            assert!(!e.contains("canary") && !e.contains("98765"), "{e}");
+            assert!(
+                e.contains("match name=false minor=false volume=true peer_id=false"),
+                "{e}"
+            );
+            // Only a foreign minor.
+            let mut f = connect_fake(host);
+            f.drift = Some((6, |s| {
+                for d in &mut s.devices {
+                    d.minor = 987_654;
+                }
+            }));
+            let e = refused_join(host, &mut f, 2, 0);
+            assert!(!e.contains("98765"), "{e}");
+            assert!(e.contains("match name=true minor=false volume=true"), "{e}");
+        }
+    }
+
     #[test]
     fn lost_reply_at_each_paired_step_stops_even_after_matching_refresh() {
         for host in [HOST, "csi43"] {
