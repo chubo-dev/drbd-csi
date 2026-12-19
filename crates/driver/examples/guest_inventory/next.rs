@@ -27,12 +27,20 @@
 //! then revalidated and never released, and 8 probed only when 7 fits and
 //! released right after both revalidate. Any pressure makes the exit nonzero
 //! even after recovery; any other failure stops immediately.
+//!
+//! Every path here (`check-next`, `monitor-next` and both paired monitors)
+//! also runs [`kernel::check_next`] immediately before and after each poll:
+//! a read-only kernel pool veto that resolves the unique `-tpool` UUID by a
+//! bounded `/sys/block/dm-N` scan, since a linear `csilab-pool` alias may
+//! sit over a hidden `csilab-pool-tpool` while a thin is active. It only
+//! refuses and never relaxes `lvs`.
 
 use crate::create::{META_CHARGE, Mono, POLICY, check_guest, fixed_size};
 use crate::intent::{
     BINDING, CREATE_OBSERVED, DELETE_ATTEMPT, INTENT, METADATA_PLAN, Witness, absent,
     check_persisted, pin_witness, read_private, witness_binds_for,
 };
+use crate::monitor::kernel;
 use crate::monitor::{MAX_SAMPLES, parse_samples};
 use drbd_csi::lvs::PoolIdentity;
 use drbd_csi::poll::monitor::{PoolMonitor, Tick};
@@ -92,16 +100,22 @@ pub fn hold_both<R: Runner, C: Clock>(
     m.revalidate(NEXT, demand).map_err(CheckError::Next)
 }
 
-/// One fresh poll, then [`hold_both`]. Any non-poll tick is an error.
+/// Kernel veto immediately before and after one fresh poll, then
+/// [`hold_both`]. Any non-poll tick or kernel failure is an error and no
+/// charge is admitted.
 pub fn check<R: Runner, C: Clock>(
     m: &mut PoolMonitor<'_, R, C>,
     demand: Demand,
+    mut kernel: impl FnMut() -> Result<(), String>,
 ) -> Result<(), CheckError> {
+    let veto = |e: String| CheckError::Poll(format!("kernel: {e}"));
+    kernel().map_err(veto)?;
     match m.tick() {
         Tick::Polled(Ok(_)) => {}
         Tick::Polled(Err(e)) => return Err(CheckError::Poll(format!("failed: {e:?}"))),
         t => return Err(CheckError::Poll(format!("unexpected tick: {t:?}"))),
     }
+    kernel().map_err(veto)?;
     hold_both(m, demand)
 }
 
@@ -168,7 +182,7 @@ pub fn check_next(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<(), Stri
     let start = Instant::now();
     let poller = PoolPoller::new(id, LvsRunner, Mono(start), POLL_TIMEOUT).map_err(|_| "poller")?;
     let mut m = PoolMonitor::new(poller, POLICY, INTERVAL).map_err(|_| "monitor")?;
-    check(&mut m, demand).map_err(|e| e.to_string())?;
+    check(&mut m, demand, || kernel::check_next(vg_uuid, pool_uuid)).map_err(|e| e.to_string())?;
     pinned(vg_uuid, pool_uuid, host, &pin)?;
     // Both charges are dropped with the monitor; nothing is released early.
     drop(m);
@@ -282,11 +296,19 @@ pub fn monitor_next(
 /// Shared real path: fixed demand, real poller and monitor, `monitor-pool`
 /// timing, printed lines. The outstanding charge is dropped with the
 /// monitor, never released.
+///
+/// The kernel veto ([`kernel::check_next`]) runs after `guard` on both
+/// sides of every poll, so kernel uncertainty stops before any line.
 fn monitor_common(
     id: PoolIdentity<'_>,
     samples: u32,
-    guard: impl FnMut() -> Result<(), String>,
+    mut guard: impl FnMut() -> Result<(), String>,
 ) -> Result<bool, String> {
+    let (vg_uuid, pool_uuid) = (id.vg_uuid, id.lv_uuid);
+    let guard = move || {
+        guard()?;
+        kernel::check_next(vg_uuid, pool_uuid)
+    };
     let demand = fixed_demand()?;
     let start = Instant::now();
     let poller = PoolPoller::new(id, LvsRunner, Mono(start), POLL_TIMEOUT).map_err(|_| "poller")?;
@@ -501,7 +523,7 @@ mod tests {
 
     fn one(out: Result<Vec<u8>, RunError>) -> Result<(), CheckError> {
         let (mut m, _, script) = rig(vec![out]);
-        let r = check(&mut m, D);
+        let r = check(&mut m, D, || Ok(()));
         assert!(script.borrow().is_empty());
         r
     }
@@ -554,7 +576,7 @@ mod tests {
         let (mut m, _, script) = rig(vec![report(1024, "10.00", 8, "1.00")]);
         assert!(matches!(m.tick(), Tick::Polled(Ok(_))));
         // Not due again: the tick is not a fresh poll.
-        let r = check(&mut m, D);
+        let r = check(&mut m, D, || Ok(()));
         assert!(matches!(r, Err(CheckError::Poll(_))), "{r:?}");
         assert!(script.borrow().is_empty());
     }
@@ -1042,6 +1064,143 @@ mod tests {
             assert!(parse_samples("0").is_err());
             assert!(parse_samples("61").is_err());
             assert!(parse_samples("+1").is_err());
+        }
+    }
+
+    mod kernel_veto {
+        use super::*;
+        use crate::monitor::kernel::check_next_with;
+        use crate::monitor::kernel::fake::{
+            Fake as KFake, VU as KVU, active_layout, healthy, line,
+        };
+
+        fn full_meta() -> Result<Vec<u8>, String> {
+            line("7 2048/2048 400/4096 - rw discard_passdown queue_if_no_space - 1024 ")
+        }
+        fn full_data() -> Result<Vec<u8>, String> {
+            line("7 100/2048 4096/4096 - rw discard_passdown queue_if_no_space - 1024 ")
+        }
+
+        #[test]
+        fn fixtures_agree() {
+            assert_eq!(KVU, VU);
+        }
+
+        /// `run` with the composed guard of `monitor_common`: an always-ok
+        /// persisted guard, then the kernel veto over scripted IO.
+        fn go(
+            lvs: Vec<Result<Vec<u8>, RunError>>,
+            n: u32,
+            k: KFake,
+        ) -> (
+            Result<bool, String>,
+            Vec<String>,
+            PoolMonitor<'static, Fake, Clk>,
+            Script,
+            Rc<RefCell<KFake>>,
+        ) {
+            let (mut m, clk, script) = rig(lvs);
+            let k = Rc::new(RefCell::new(k));
+            let kk = k.clone();
+            let c = clk.0.clone();
+            let mut lines = Vec::new();
+            let res = run(
+                &mut m,
+                n,
+                D,
+                || check_next_with(&mut *kk.borrow_mut(), VU, LU),
+                || c.get(),
+                |ms| c.set(c.get() + ms),
+                |l| lines.push(l),
+            );
+            (res, lines, m, script, k)
+        }
+
+        #[test]
+        fn healthy_active_alias_layout_runs_on_both_sides() {
+            let k = active_layout(vec![healthy(); 4]);
+            let (res, lines, _, script, k) = go(vec![both(), both()], 2, k);
+            assert_eq!(res, Ok(false));
+            assert_eq!(statuses(&lines), ["NextAdmissible"; 2]);
+            assert!(script.borrow().is_empty());
+            assert_eq!(k.borrow().status_calls, 4);
+        }
+
+        #[test]
+        fn post_poll_exhaustion_with_healthy_lvs_prints_nothing() {
+            for bad in [full_data(), full_meta()] {
+                let (res, lines, mut m, script, k) = go(
+                    vec![both(), both()],
+                    2,
+                    active_layout(vec![healthy(), bad.clone()]),
+                );
+                assert!(res.unwrap_err().starts_with("kernel pool "), "{bad:?}");
+                assert!(lines.is_empty());
+                assert_eq!(script.borrow().len(), 1, "no further poll");
+                assert_eq!(k.borrow().status_calls, 2, "never retried");
+                assert_eq!(m.admit(OUTSTANDING, D), Ok(()), "nothing charged");
+            }
+            // Later exhaustion keeps the earlier line only.
+            let (res, lines, _, _, _) = go(
+                vec![both(), both(), both()],
+                3,
+                active_layout(vec![healthy(), healthy(), healthy(), full_data()]),
+            );
+            assert!(res.is_err());
+            assert_eq!(lines.len(), 1);
+        }
+
+        #[test]
+        fn identity_change_across_poll_stops() {
+            // Name flips between allowed names inside the post-poll veto.
+            let mut k = active_layout(vec![healthy(); 2]);
+            let q = k.drift.entry("/sys/block/dm-4/dm/name".into()).or_default();
+            for n in [
+                "csilab-pool-tpool\n",
+                "csilab-pool-tpool\n",
+                "csilab-pool\n",
+            ] {
+                q.push_back(n.as_bytes().to_vec());
+            }
+            let (res, lines, _, script, _) = go(vec![both()], 1, k);
+            assert!(res.is_err());
+            assert!(lines.is_empty());
+            assert!(script.borrow().is_empty());
+            // Pool missing before the first poll: no poll at all.
+            let mut k = active_layout(vec![]);
+            k.names.retain(|n| n != "dm-4");
+            let (res, lines, _, script, _) = go(vec![both()], 1, k);
+            assert_eq!(res, Err("pool mapping not found".into()));
+            assert!(lines.is_empty());
+            assert_eq!(script.borrow().len(), 1);
+        }
+
+        #[test]
+        fn check_next_brackets_its_single_poll() {
+            let k = Rc::new(RefCell::new(active_layout(vec![healthy(), healthy()])));
+            let (mut m, _, script) = rig(vec![both()]);
+            assert_eq!(
+                check(&mut m, D, || check_next_with(&mut *k.borrow_mut(), VU, LU)),
+                Ok(())
+            );
+            assert_eq!(k.borrow().status_calls, 2);
+            assert!(script.borrow().is_empty());
+            // Post-poll exhaustion: no charge, kernel error.
+            let k = Rc::new(RefCell::new(active_layout(vec![healthy(), full_meta()])));
+            let (mut m, _, _) = rig(vec![both()]);
+            let r = check(&mut m, D, || check_next_with(&mut *k.borrow_mut(), VU, LU));
+            assert_eq!(
+                r,
+                Err(CheckError::Poll("kernel: kernel pool metadata full".into()))
+            );
+            assert_eq!(m.admit(OUTSTANDING, D), Ok(()));
+            // Pre-poll uncertainty: no poll.
+            let mut kf = active_layout(vec![]);
+            kf.names.push("dm-9".into());
+            let k = Rc::new(RefCell::new(kf));
+            let (mut m, _, script) = rig(vec![both()]);
+            assert!(check(&mut m, D, || check_next_with(&mut *k.borrow_mut(), VU, LU)).is_err());
+            assert_eq!(script.borrow().len(), 1);
         }
     }
 

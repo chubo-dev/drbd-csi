@@ -106,6 +106,24 @@ fn positive_line(b: &[u8]) -> Option<u64> {
     })
 }
 
+/// Canonical decimal `u32`: digits only, no leading zero unless `0`.
+fn canonical_u32(x: &str) -> Option<u32> {
+    let digits = !x.is_empty() && x.bytes().all(|c| c.is_ascii_digit());
+    if !digits || (x.len() > 1 && x.starts_with('0')) {
+        return None;
+    }
+    x.parse::<u32>().ok()
+}
+
+/// Canonical `MAJ:MIN` followed by exactly one LF: `(text, minor)`.
+fn parse_dev(b: &[u8]) -> Option<(String, u32)> {
+    let s = std::str::from_utf8(b).ok()?.strip_suffix('\n')?;
+    let (a, m) = s.split_once(':')?;
+    canonical_u32(a)?;
+    let minor = canonical_u32(m)?;
+    Some((s.to_owned(), minor))
+}
+
 /// `(MAJ:MIN text, size in sectors)` of the verified `-tpool` mapping.
 fn identity(io: &mut impl Io, uuid: &str) -> Result<(String, u64), String> {
     let mapper = io.mapper_rdev()?;
@@ -132,22 +150,8 @@ fn identity(io: &mut impl Io, uuid: &str) -> Result<(String, u64), String> {
             hit.ok_or("pool mapping not found")?
         }
     };
-    let dev = io.sysfs(&format!("{base}/dev"))?;
-    let dev = std::str::from_utf8(&dev)
-        .ok()
-        .and_then(|s| s.strip_suffix('\n'))
-        .filter(|s| {
-            s.split_once(':').is_some_and(|(a, b)| {
-                [a, b].iter().all(|x| {
-                    !x.is_empty()
-                        && x.bytes().all(|c| c.is_ascii_digit())
-                        && (x.len() == 1 || !x.starts_with('0'))
-                        && x.parse::<u32>().is_ok()
-                })
-            })
-        })
-        .ok_or("malformed pool sysfs dev")?
-        .to_owned();
+    let (dev, _) =
+        parse_dev(&io.sysfs(&format!("{base}/dev"))?).ok_or("malformed pool sysfs dev")?;
     if let Some(rdev) = mapper {
         let (maj, min) = split(rdev);
         if dev != format!("{maj}:{min}") {
@@ -194,7 +198,12 @@ pub fn check_with(io: &mut impl Io, vg_uuid: &str, pool_uuid: &str) -> Result<()
     if identity(io, &uuid).map_err(|_| String::from("pool mapping changed"))? != before {
         return Err("pool mapping changed during observation".into());
     }
-    let s = parse_line(&raw, before.1)?;
+    veto(&raw, before.1)
+}
+
+/// Decode one status line and refuse full data or metadata.
+fn veto(raw: &[u8], sectors: u64) -> Result<(), String> {
+    let s = parse_line(raw, sectors)?;
     if s.data_used >= s.data_total {
         return Err("kernel pool data full".into());
     }
@@ -206,6 +215,85 @@ pub fn check_with(io: &mut impl Io, vg_uuid: &str, pool_uuid: &str) -> Result<()
 
 pub fn check(vg_uuid: &str, pool_uuid: &str) -> Result<(), String> {
     check_with(&mut Real, vg_uuid, pool_uuid)
+}
+
+/// Names the `-tpool` UUID may carry on the post-reboot `*-next` paths:
+/// the pool itself when no thin is active, or the hidden `-tpool` layer
+/// under a linear `csilab-pool` alias while a thin (the trial) is active.
+const NEXT_NAMES: [&str; 2] = ["csilab-pool\n", "csilab-pool-tpool\n"];
+
+/// Identity of the unique `/sys/block/dm-N` carrying the exact UUID.
+#[derive(Debug, PartialEq)]
+struct NextIdentity {
+    name: String,
+    dev: String,
+    size: u64,
+}
+
+/// `*-next` identity: a bounded scan of `/sys/block` (the mapper node is
+/// ignored, since it may be a linear alias). Every `dm-*` entry must be a
+/// canonical `dm-N` whose `dm/uuid` is readable; exactly one may equal the
+/// expected UUID, whatever its name. That entry's `dev` must be canonical
+/// with minor `N`, its name one of [`NEXT_NAMES`], its UUID unchanged on
+/// reread and its size positive.
+fn next_identity(io: &mut impl Io, uuid: &str) -> Result<NextIdentity, String> {
+    let want = format!("{uuid}\n");
+    let names = io.block_names()?;
+    if names.len() > MAX_DM_ENTRIES {
+        return Err("too many block devices".into());
+    }
+    let mut hit = None;
+    for n in &names {
+        let Some(rest) = n.strip_prefix("dm-") else {
+            continue;
+        };
+        let idx = canonical_u32(rest).ok_or("non-canonical mapping entry")?;
+        let base = format!("/sys/block/dm-{idx}");
+        if io.sysfs(&format!("{base}/dm/uuid"))? == want.as_bytes() {
+            if hit.is_some() {
+                return Err("pool mapping uuid not unique".into());
+            }
+            hit = Some((base, idx));
+        }
+    }
+    let (base, idx) = hit.ok_or("pool mapping not found")?;
+    let (dev, minor) =
+        parse_dev(&io.sysfs(&format!("{base}/dev"))?).ok_or("malformed pool sysfs dev")?;
+    if minor != idx {
+        return Err("pool sysfs dev mismatch".into());
+    }
+    let name = io.sysfs(&format!("{base}/dm/name"))?;
+    let name = NEXT_NAMES
+        .iter()
+        .find(|n| n.as_bytes() == name.as_slice())
+        .ok_or("pool mapping name mismatch")?;
+    if io.sysfs(&format!("{base}/dm/uuid"))? != want.as_bytes() {
+        return Err("pool mapping uuid mismatch".into());
+    }
+    let size = positive_line(&io.sysfs(&format!("{base}/size"))?).ok_or("bad pool size")?;
+    Ok(NextIdentity {
+        name: (*name).to_owned(),
+        dev,
+        size,
+    })
+}
+
+/// `*-next` veto: [`next_identity`], one status read by its verified device
+/// number, the same identity (name, dev, size, UUID) again, then decode.
+/// No retry.
+pub fn check_next_with(io: &mut impl Io, vg_uuid: &str, pool_uuid: &str) -> Result<(), String> {
+    let uuid = expected_uuid(vg_uuid, pool_uuid);
+    let before = next_identity(io, &uuid)?;
+    let (major, minor) = before.dev.split_once(':').ok_or("missing device number")?;
+    let raw = io.dmsetup(&["status", "--noflush", "-j", major, "-m", minor])?;
+    if next_identity(io, &uuid).map_err(|_| String::from("pool mapping changed"))? != before {
+        return Err("pool mapping changed during observation".into());
+    }
+    veto(&raw, before.size)
+}
+
+pub fn check_next(vg_uuid: &str, pool_uuid: &str) -> Result<(), String> {
+    check_next_with(&mut Real, vg_uuid, pool_uuid)
 }
 
 #[cfg(test)]
@@ -273,6 +361,34 @@ pub mod fake {
 
     pub fn healthy() -> Result<Vec<u8>, String> {
         line("7 100/2048 400/4096 - rw discard_passdown queue_if_no_space - 1024 ")
+    }
+
+    /// Active `*-next` layout with a thin active: `dm-0` the trial thin,
+    /// `dm-3` a linear `csilab-pool` alias with its own (non `-tpool`)
+    /// UUID, hidden `dm-4` = `csilab-pool-tpool` at 253:4. The mapper node
+    /// rdev is deliberately the alias, which the next path ignores.
+    pub fn active_layout(status: Vec<Result<Vec<u8>, String>>) -> Fake {
+        let mut files = good_files("/sys/block/dm-4");
+        let f = |s: &str| s.as_bytes().to_vec();
+        files.insert("/sys/block/dm-4/dm/name".into(), f("csilab-pool-tpool\n"));
+        let alias = expected_uuid(VU, LU).replace("-tpool", "-pool");
+        files.insert("/sys/block/dm-3/dm/name".into(), f("csilab-pool\n"));
+        files.insert(
+            "/sys/block/dm-3/dm/uuid".into(),
+            format!("{alias}\n").into_bytes(),
+        );
+        files.insert("/sys/block/dm-3/dev".into(), f("253:3\n"));
+        files.insert("/sys/block/dm-0/dm/name".into(), f("csilab-trial\n"));
+        files.insert("/sys/block/dm-0/dm/uuid".into(), f("LVM-trial\n"));
+        Fake {
+            mapper: Some((253 << 8) | 3),
+            names: ["sda", "loop0", "dm-0", "dm-3", "dm-4"]
+                .map(String::from)
+                .to_vec(),
+            files,
+            status: status.into(),
+            ..Fake::default()
+        }
     }
 
     /// Mapper node present, identity good, statuses as given.
@@ -432,5 +548,141 @@ mod tests {
         }
         let mut f = Flip(with_mapper(vec![healthy()]), 0);
         assert!(check_with(&mut f, VU, LU).is_err());
+    }
+
+    mod next {
+        use super::super::fake::*;
+        use super::super::*;
+
+        fn run(f: &mut Fake) -> Result<(), String> {
+            check_next_with(f, VU, LU)
+        }
+
+        #[test]
+        fn active_alias_layout_and_inactive_pool_name_pass() {
+            let mut f = active_layout(vec![healthy()]);
+            assert_eq!(run(&mut f), Ok(()));
+            assert_eq!(f.status_calls, 1);
+            // No thin active: the pool itself carries the -tpool UUID.
+            let mut f = active_layout(vec![healthy()]);
+            f.files
+                .insert("/sys/block/dm-4/dm/name".into(), b"csilab-pool\n".to_vec());
+            f.files
+                .insert("/sys/block/dm-3/dm/uuid".into(), b"\n".to_vec());
+            assert_eq!(run(&mut f), Ok(()));
+        }
+
+        #[test]
+        fn identity_uncertainty_stops_before_status() {
+            let tp = format!("{}\n", expected_uuid(VU, LU)).into_bytes();
+            let cases: Vec<(&str, Box<dyn Fn(&mut Fake)>)> = vec![
+                (
+                    "missing",
+                    Box::new(|f: &mut Fake| f.names.retain(|n| n != "dm-4")),
+                ),
+                (
+                    "duplicate under foreign name",
+                    Box::new(move |f: &mut Fake| {
+                        f.files.insert("/sys/block/dm-0/dm/uuid".into(), tp.clone());
+                    }),
+                ),
+                (
+                    "unreadable entry",
+                    Box::new(|f: &mut Fake| f.names.push("dm-9".into())),
+                ),
+                (
+                    "non-canonical entry",
+                    Box::new(|f: &mut Fake| f.names.push("dm-04".into())),
+                ),
+                (
+                    "alias name",
+                    Box::new(|f: &mut Fake| {
+                        f.files.insert(
+                            "/sys/block/dm-4/dm/name".into(),
+                            b"csilab-pool_tdata\n".to_vec(),
+                        );
+                    }),
+                ),
+                (
+                    "minor not N",
+                    Box::new(|f: &mut Fake| {
+                        f.files
+                            .insert("/sys/block/dm-4/dev".into(), b"253:3\n".to_vec());
+                    }),
+                ),
+                (
+                    "malformed dev",
+                    Box::new(|f: &mut Fake| {
+                        f.files
+                            .insert("/sys/block/dm-4/dev".into(), b"253:04\n".to_vec());
+                    }),
+                ),
+                (
+                    "missing size",
+                    Box::new(|f: &mut Fake| {
+                        f.files.remove("/sys/block/dm-4/size");
+                    }),
+                ),
+                (
+                    "zero size",
+                    Box::new(|f: &mut Fake| {
+                        f.files
+                            .insert("/sys/block/dm-4/size".into(), b"0\n".to_vec());
+                    }),
+                ),
+                (
+                    "too many entries",
+                    Box::new(|f: &mut Fake| {
+                        f.names = (0..=MAX_DM_ENTRIES).map(|i| format!("sd{i}")).collect();
+                    }),
+                ),
+            ];
+            for (what, edit) in cases {
+                let mut f = active_layout(vec![healthy()]);
+                edit(&mut f);
+                assert!(run(&mut f).is_err(), "{what}");
+                assert_eq!(f.status_calls, 0, "{what}");
+            }
+        }
+
+        #[test]
+        fn drift_even_between_allowed_names_is_refused() {
+            for (k, first, second) in [
+                ("dm/name", "csilab-pool-tpool\n", "csilab-pool\n"),
+                ("dev", "253:4\n", "253:5\n"),
+                ("size", "524288\n", "1048576\n"),
+            ] {
+                let mut f = active_layout(vec![healthy()]);
+                let q = f.drift.entry(format!("/sys/block/dm-4/{k}")).or_default();
+                q.push_back(first.as_bytes().to_vec());
+                q.push_back(second.as_bytes().to_vec());
+                assert!(run(&mut f).is_err(), "{k}");
+                assert_eq!(f.status_calls, 1, "never retried");
+            }
+            // UUID moving to another entry after the status read.
+            let mut f = active_layout(vec![healthy()]);
+            let tp = format!("{}\n", expected_uuid(VU, LU)).into_bytes();
+            let q = f.drift.entry("/sys/block/dm-0/dm/uuid".into()).or_default();
+            q.push_back(b"LVM-trial\n".to_vec());
+            q.push_back(tp);
+            assert!(run(&mut f).is_err());
+            assert_eq!(f.status_calls, 1);
+        }
+
+        #[test]
+        fn exhaustion_and_failed_status_veto_without_raw_data() {
+            for s in [
+                line("7 2048/2048 400/4096 - rw discard_passdown queue_if_no_space - 1024 "),
+                line("7 100/2048 4096/4096 - rw discard_passdown queue_if_no_space - 1024 "),
+                line("7 100/2048 400/4096 - ro discard_passdown queue_if_no_space - 1024 "),
+                line("Fail"),
+                Err("dmsetup failed".into()),
+            ] {
+                let mut f = active_layout(vec![s.clone()]);
+                let e = run(&mut f).unwrap_err();
+                assert!(!e.contains("LVM-") && !e.contains("253"), "{e}");
+                assert_eq!(f.status_calls, 1, "never retried");
+            }
+        }
     }
 }
