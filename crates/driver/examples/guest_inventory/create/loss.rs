@@ -97,6 +97,9 @@ impl<G: Gates> Gates for Lossy<G> {
     fn dm_name_free(&mut self) -> Result<(), String> {
         self.inner.dm_name_free()
     }
+    fn kernel(&mut self) -> Result<(), String> {
+        self.inner.kernel()
+    }
     fn admit(&mut self) -> Result<(), String> {
         self.inner.admit()
     }
@@ -189,6 +192,9 @@ impl<G: Gates> Gates for Refused<G> {
     }
     fn dm_name_free(&mut self) -> Result<(), String> {
         self.inner.dm_name_free()
+    }
+    fn kernel(&mut self) -> Result<(), String> {
+        self.inner.kernel()
     }
     fn admit(&mut self) -> Result<(), String> {
         self.inner.admit()
@@ -299,6 +305,7 @@ mod tests {
     struct Inner {
         lvcreate_ok: bool,
         lvcreates: usize,
+        kernels: usize,
     }
     impl Gates for Inner {
         fn guest(&mut self) -> Result<String, String> {
@@ -317,6 +324,10 @@ mod tests {
             Ok(true)
         }
         fn dm_name_free(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn kernel(&mut self) -> Result<(), String> {
+            self.kernels += 1;
             Ok(())
         }
         fn admit(&mut self) -> Result<(), String> {
@@ -349,6 +360,7 @@ mod tests {
             inner: Inner {
                 lvcreate_ok: ok,
                 lvcreates: 0,
+                kernels: 0,
             },
             counts: Counts::default(),
         }
@@ -364,6 +376,9 @@ mod tests {
         let r = run(&mut g);
         assert_eq!(verdict(&r, &g.counts), Ok(()));
         assert_eq!(g.inner.lvcreates, 1);
+        // The three pre-dispatch kernel vetoes are forwarded; the lost reply
+        // stops before any post-dispatch check, which is never retried.
+        assert_eq!(g.inner.kernels, 3);
     }
 
     #[test]
@@ -488,6 +503,7 @@ mod tests {
             inner: Inner {
                 lvcreate_ok: true,
                 lvcreates: 0,
+                kernels: 0,
             },
             counts: RefusedCounts::default(),
         }
@@ -539,6 +555,10 @@ mod tests {
         fn dm_name_free(&mut self) -> Result<(), String> {
             Ok(())
         }
+        fn kernel(&mut self) -> Result<(), String> {
+            self.0.push("kernel");
+            Ok(())
+        }
         fn admit(&mut self) -> Result<(), String> {
             self.0.push("admit");
             Ok(())
@@ -570,7 +590,17 @@ mod tests {
         };
         let r = sequence(&mut g, |_| Ok("L\n".into()));
         assert_eq!(before_verdict(&r, &g.counts), Ok(()));
-        assert_eq!(g.inner.0, ["admit", "persist", "final_check"]);
+        assert_eq!(
+            g.inner.0,
+            [
+                "kernel",
+                "admit",
+                "kernel",
+                "persist",
+                "kernel",
+                "final_check"
+            ]
+        );
     }
 
     #[test]

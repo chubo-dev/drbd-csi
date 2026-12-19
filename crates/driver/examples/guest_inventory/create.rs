@@ -20,7 +20,12 @@
 //! inventory, users, `check_record`, bound `Present` and mapping evidence,
 //! repeats the guards and exclusively writes `create-observed`
 //! (`observed-v1 UUID ` + the exact intent line). It never writes the
-//! binding. Any failure after dispatch is uncertain. Nothing is retried,
+//! binding. The read-only kernel thin-pool veto (`monitor::kernel::check_next`,
+//! exact `-tpool` UUID, status by device number) runs after each exclusion
+//! immediately before admission, persistence, `final_check`, verification
+//! and the witness; each call pins identity on its own. A veto before
+//! persistence leaves no intent, before dispatch keeps it spent, after
+//! dispatch is uncertain. Any failure after dispatch is uncertain. Nothing is retried,
 //! removed or released; the process exits and the one-shot in-memory
 //! reservation dies with it.
 
@@ -193,6 +198,13 @@ pub(crate) trait Gates {
     fn detached(&mut self) -> Result<bool, String>;
     /// No block device has the `csilab-trial` DM name.
     fn dm_name_free(&mut self) -> Result<(), String>;
+    /// Read-only kernel thin-pool veto: `monitor::kernel::check_next` for
+    /// the pinned VG and pool UUIDs. Each call independently resolves the
+    /// exact `-tpool` DM UUID (so the inactive `csilab-pool` name and the
+    /// active `csilab-pool-tpool` name across `lvcreate` both pass), reads
+    /// status by device number and refuses absent, foreign, ambiguous or
+    /// drifting mappings and any pressure veto. Never retried.
+    fn kernel(&mut self) -> Result<(), String>;
     /// First pool-only inventory and admission by the one reservation owner.
     fn admit(&mut self) -> Result<(), String>;
     /// Exclusive intent persistence with file and directory sync.
@@ -277,18 +289,25 @@ pub(crate) fn sequence(
     let boot = g.guest()?;
     let line = canonical(&boot)?;
     exclusion(g, &boot, None)?;
+    // Kernel thin-pool veto at five fixed positions; each is independent.
+    g.kernel()?;
     g.admit()?;
     exclusion(g, &boot, None)?;
+    g.kernel()?;
     g.persist()?;
     exclusion(g, &boot, Some(&line))?;
+    // A veto here keeps the spent intent and never dispatches.
+    g.kernel()?;
     g.final_check()?;
     // Dispatch. From here every error is uncertain and nothing is retried
     // or removed; the spent intent stays.
     g.lvcreate().map_err(uncertain)?;
     post_exclusion(g, &boot, &line).map_err(uncertain)?;
+    g.kernel().map_err(uncertain)?;
     let uuid = g.verify().map_err(uncertain)?;
     post_exclusion(g, &boot, &line).map_err(uncertain)?;
     let body = crate::intent::observed_line(&uuid, &line).map_err(uncertain)?;
+    g.kernel().map_err(uncertain)?;
     g.witness(&body).map_err(uncertain)
 }
 
@@ -510,6 +529,9 @@ impl Gates for Real<'_> {
     fn dm_name_free(&mut self) -> Result<(), String> {
         sysfs_dm_name_free()
     }
+    fn kernel(&mut self) -> Result<(), String> {
+        crate::monitor::kernel::check_next(self.id.vg_uuid, self.id.lv_uuid)
+    }
     fn admit(&mut self) -> Result<(), String> {
         if self.reservations.is_some() {
             return Err("reservation owner already exists".into());
@@ -632,6 +654,8 @@ mod tests {
         effects: usize,
         witnesses: Vec<String>,
         log: Vec<&'static str>,
+        /// When set, `kernel` runs the real veto over this scripted kernel.
+        kfake: Option<crate::monitor::kernel::fake::Fake>,
     }
 
     impl Fake {
@@ -682,6 +706,16 @@ mod tests {
                 return Err("orphan csilab-trial mapping".into());
             }
             Ok(())
+        }
+        fn kernel(&mut self) -> Result<(), String> {
+            use crate::monitor::kernel::{check_next_with, fake};
+            if self.hit("kernel") {
+                return Err("kernel veto: foreign or exhausted pool".into());
+            }
+            match &mut self.kfake {
+                Some(k) => check_next_with(k, fake::VU, fake::LU),
+                None => Ok(()),
+            }
         }
         fn admit(&mut self) -> Result<(), String> {
             if self.hit("admit") {
@@ -755,6 +789,59 @@ mod tests {
             assert!(!side.contains(&"dm_name_free"));
         }
         assert_eq!(f.witnesses, [format!("observed-v1 {UUID} {LINE}")]);
+        // The kernel veto runs exactly at its five positions, in order.
+        let gated: Vec<_> = f
+            .log
+            .iter()
+            .copied()
+            .filter(|g| {
+                [
+                    "kernel",
+                    "admit",
+                    "persist",
+                    "final_check",
+                    "lvcreate",
+                    "verify",
+                    "witness",
+                ]
+                .contains(g)
+            })
+            .collect();
+        assert_eq!(
+            gated,
+            [
+                "kernel",
+                "admit",
+                "kernel",
+                "persist",
+                "kernel",
+                "final_check",
+                "lvcreate",
+                "kernel",
+                "verify",
+                "kernel",
+                "witness"
+            ]
+        );
+        // Each kernel check directly precedes its guarded step, after the
+        // exclusion that precedes it.
+        // Fresh exclusions end with the DM name check, post-dispatch ones
+        // with detachment.
+        let around: Vec<_> = (0..f.log.len())
+            .filter(|i| f.log[*i] == "kernel")
+            .map(|i| (f.log[i - 1], f.log[i + 1]))
+            .collect();
+        assert_eq!(
+            around,
+            [
+                ("dm_name_free", "admit"),
+                ("dm_name_free", "persist"),
+                ("dm_name_free", "final_check"),
+                ("detached", "verify"),
+                ("detached", "witness"),
+            ]
+        );
+        assert_eq!(f.calls["kernel"], 5);
         // Three fresh and two post-dispatch exclusions plus the initial pin.
         assert_eq!(f.calls["guest"], 6);
         assert_eq!(f.calls["detached"], 5);
@@ -795,6 +882,66 @@ mod tests {
                     assert!(r.unwrap_err().contains("uncertain"), "{gate}#{i}");
                 }
             }
+        }
+    }
+
+    /// A veto at each kernel position: the first two leave no intent, the
+    /// third keeps the spent intent without dispatch, the last two are
+    /// uncertain with one effect, no witness and no further step.
+    #[test]
+    fn kernel_veto_at_every_position() {
+        let want = [
+            (0, 0, false),
+            (0, 0, false),
+            (1, 0, false),
+            (1, 1, true),
+            (1, 1, true),
+        ];
+        for (i, (persists, effects, unsure)) in want.into_iter().enumerate() {
+            let mut f = Fake {
+                fail: Some(("kernel", i)),
+                ..Fake::default()
+            };
+            let e = run(&mut f).unwrap_err();
+            assert!(e.starts_with("kernel veto"), "{i}");
+            assert_eq!(e.contains("uncertain"), unsure, "{i}");
+            assert_eq!((f.persists, f.effects), (persists, effects), "{i}");
+            assert!(f.witnesses.is_empty(), "{i}");
+            assert_eq!(f.log.last(), Some(&"kernel"), "{i}");
+            assert_eq!(f.calls["kernel"], i + 1, "{i}");
+            assert!(f.calls.get("lvcreate").copied().unwrap_or(0) <= 1);
+        }
+    }
+
+    /// The real veto over the existing kernel fake: a healthy active pool
+    /// passes all five checks; a foreign `-tpool` UUID or an exhausted
+    /// metadata status refuses before admission with nothing written.
+    #[test]
+    fn real_kernel_veto_over_fake_kernel() {
+        use crate::monitor::kernel::fake::{active_layout, healthy, line};
+        let mut f = Fake {
+            kfake: Some(active_layout(vec![healthy(); 5])),
+            ..Fake::default()
+        };
+        assert_eq!(run(&mut f), Ok(()));
+        assert_eq!(f.kfake.as_ref().unwrap().status_calls, 5);
+
+        let full_meta =
+            line("7 2048/2048 400/4096 - rw discard_passdown queue_if_no_space - 1024 ");
+        let mut foreign = active_layout(vec![healthy()]);
+        foreign.files.insert(
+            "/sys/block/dm-4/dm/uuid".into(),
+            b"LVM-foreignforeignforeign-tpool\n".to_vec(),
+        );
+        for k in [active_layout(vec![full_meta]), foreign] {
+            let mut f = Fake {
+                kfake: Some(k),
+                ..Fake::default()
+            };
+            assert!(run(&mut f).is_err());
+            assert_eq!((f.persists, f.effects), (0, 0));
+            assert!(!f.log.contains(&"admit"));
+            assert_eq!(f.calls["kernel"], 1);
         }
     }
 
