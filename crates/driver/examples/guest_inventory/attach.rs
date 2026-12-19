@@ -46,6 +46,9 @@ mod wire;
 #[path = "attach/join.rs"]
 mod join;
 
+#[path = "attach/uncertain.rs"]
+mod uncertain;
+
 use drbd_csi::genl::{BackingEvidence, ConnectionState, DiskState, Drbd934State};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -729,17 +732,20 @@ impl Effects for Live<'_, '_> {
     fn send(&mut self, step: Step, host: &str, side: Option<plan::Side>) -> Result<(), String> {
         // Immediately before each dispatch; any drift refuses (spent).
         self.proof.check(self.host, self.vg, self.pool, self.boot)?;
-        let r = match step {
-            Step::Admin(cmd) => live::exchange_with(
-                |family, port| plan::request_for(cmd, family, port, host, side),
-                |data, sent, family| plan::check_reply(cmd, data, sent, family),
-            ),
-            Step::Disk(cmd) => live::exchange_with(
-                |family, port| wire::request(cmd, family, port, host),
-                |data, sent, family| wire::check_reply(cmd, data, sent, family),
-            ),
-        };
-        r.map_err(|e| e.to_string())
+        // Any exchange error: one fresh full resnapshot, then stop (spent).
+        uncertain::guarded(
+            || match step {
+                Step::Admin(cmd) => live::exchange_with(
+                    |family, port| plan::request_for(cmd, family, port, host, side),
+                    |data, sent, family| plan::check_reply(cmd, data, sent, family),
+                ),
+                Step::Disk(cmd) => live::exchange_with(
+                    |family, port| wire::request(cmd, family, port, host),
+                    |data, sent, family| wire::check_reply(cmd, data, sent, family),
+                ),
+            },
+            drbd_csi::genl::recover_drbd_934_state,
+        )
     }
 
     fn release(&mut self) -> Result<Option<Release>, String> {
