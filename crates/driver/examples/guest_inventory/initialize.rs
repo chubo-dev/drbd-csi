@@ -162,7 +162,7 @@ pub use proof::CreateProof;
 
 #[path = "initialize/audit.rs"]
 mod audit;
-pub use audit::audit_pair;
+pub use audit::{audit_pair, diagnose_pair};
 
 struct Ctx<'a> {
     vg: &'a str,
@@ -329,6 +329,43 @@ pub fn readback(bound: &CapacityBound) -> Result<FreshStructure, String> {
     dev.read_exact_at(&mut block, offset)
         .map_err(|_| "superblock read failed")?;
     check_fresh_structure(bound, LV_BYTES, offset, &block).map_err(|e| format!("readback: {e:?}"))
+}
+
+/// `diagnose-pair` read: open only the fixed LV read-only, require a block
+/// device whose rdev and checked mapping size equal the held identity and an
+/// end of exactly `LV_BYTES`, then read the final tail. The file is dropped
+/// before returning. Never syncs, writes or prints the contents.
+pub fn read_log_tail(rdev: u64, size: &[u8]) -> Result<Vec<u8>, String> {
+    use drbd_csi::metadata::readback::LOG_TAIL_BYTES;
+    use std::io::{Seek, SeekFrom};
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let sectors = std::str::from_utf8(size)
+        .ok()
+        .map(|s| s.strip_suffix('\n').unwrap_or(s))
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|s| s.parse::<u64>().ok())
+        .ok_or("malformed held size")?;
+    if sectors.checked_mul(512) != Some(LV_BYTES) {
+        return Err("held size mismatch".into());
+    }
+    let mut dev = File::open(DEVICE).map_err(|_| "cannot open device")?;
+    let m = dev.metadata().map_err(|_| "cannot stat device")?;
+    if !m.file_type().is_block_device() || m.rdev() != rdev {
+        return Err("device identity mismatch".into());
+    }
+    if dev
+        .seek(SeekFrom::End(0))
+        .map_err(|_| "device seek failed")?
+        != LV_BYTES
+    {
+        return Err("device size mismatch".into());
+    }
+    let len = usize::try_from(LOG_TAIL_BYTES).map_err(|_| "tail size")?;
+    let mut tail = vec![0u8; len];
+    dev.read_exact_at(&mut tail, LV_BYTES - LOG_TAIL_BYTES)
+        .map_err(|_| "log read failed")?;
+    drop(dev);
+    Ok(tail)
 }
 
 pub fn init_metadata(vg: &str, pool: &str, host: &str) -> Result<FreshStructure, String> {

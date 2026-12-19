@@ -382,6 +382,137 @@ pub fn check_fresh_structure(
     Ok(FreshStructure { _private: () })
 }
 
+// Initialized activity log shape. The 4096-byte transaction values are the
+// initialized AL transaction of drbd-utils v9.34.0 (drbdmeta.c:1417-1448):
+// BE magic at 0, BE CRC32C at 8, BE type at 12,
+// all other bytes zero.
+/// Activity log blocks in the profile.
+pub const LOG_BLOCKS: usize = 8;
+/// Bytes read for the diagnostic: the activity log and the superblock.
+pub const LOG_TAIL_BYTES: u64 = (LOG_BLOCKS as u64 + 1) * SUPERBLOCK_BYTES;
+// Native Attach omits al-extents. DRBD 9.3.4 writes the live count in
+// drbd_md_encode_9 (drbd_main.c), from DRBD_AL_EXTENTS_DEF in
+// drbd-headers 778d527b uapi/linux/drbd_limits.h. Fresh create-md uses 257.
+const ATTACHED_AL_EXTENTS: u32 = 1237;
+const AL_BLOCK: usize = 4096;
+const AL_MAGIC: [u8; 4] = 0x69cb_65a2u32.to_be_bytes();
+const AL_CRC: [u8; 4] = 0x709c_c651u32.to_be_bytes();
+const AL_TYPE: [u8; 2] = 0xffffu16.to_be_bytes();
+
+/// Why the tail is outside the narrow initialized-log shape. Carries no
+/// on-disk content.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogError {
+    /// Tail is not exactly [`LOG_TAIL_BYTES`].
+    Length,
+    /// Read offset is not exactly `backing - LOG_TAIL_BYTES`.
+    Offset,
+    /// The bound does not plan exactly two peer slots.
+    Slots,
+    /// Local node is not 0 or 1.
+    Local,
+    /// [`compare`] rejected the superblock geometry.
+    Geometry(ReadbackError),
+    /// Signed `node_id` is not the local node.
+    NodeId,
+    /// `flags` is not exactly zero.
+    Flags,
+    /// `al_nr_extents` is not the kernel default of 1237.
+    AlExtents,
+    /// Bitmap indices are not -1 except exactly one in range for the
+    /// opposite node.
+    BitmapIndex,
+    /// Activity log block `n` is not the initialized transaction.
+    Block(u8),
+}
+
+/// The tail matched the narrow initialized-log shape: eight initialized AL
+/// transactions and an attached-shape superblock with zero flags. Diagnostic
+/// only: no claim about bitmap content, generation, write history,
+/// anti-restore or safety to reattach. Never derive authority from it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InitializedLog {
+    _private: (),
+}
+
+impl InitializedLog {
+    /// The only line this result may produce.
+    pub fn line(&self) -> &'static str {
+        "InitializedLog blocks=8 clean=false\n"
+    }
+}
+
+fn initialized_block(b: &[u8]) -> bool {
+    b.len() == AL_BLOCK
+        && b[0..4] == AL_MAGIC
+        && b[4..8].iter().all(|&x| x == 0)
+        && b[8..12] == AL_CRC
+        && b[12..14] == AL_TYPE
+        && b[14..].iter().all(|&x| x == 0)
+}
+
+/// Check the final [`LOG_TAIL_BYTES`] of the backing device, read at
+/// `read_offset`. Pure: no I/O, copies or allocation. Does not change or
+/// replace [`check_attached_structure`].
+pub fn check_initialized_log(
+    expected: &CapacityBound,
+    local: drbd_csi_core::NodeId,
+    actual_backing_bytes: u64,
+    read_offset: u64,
+    tail: &[u8],
+) -> Result<InitializedLog, LogError> {
+    use LogError as L;
+    if u64::try_from(tail.len()).ok() != Some(LOG_TAIL_BYTES) {
+        return Err(L::Length);
+    }
+    if Some(read_offset) != actual_backing_bytes.checked_sub(LOG_TAIL_BYTES) {
+        return Err(L::Offset);
+    }
+    if expected.peer_slots() != 2 {
+        return Err(L::Slots);
+    }
+    let local = i32::from(local.get());
+    if !(0..2).contains(&local) {
+        return Err(L::Local);
+    }
+    let al_bytes = LOG_BLOCKS * AL_BLOCK;
+    let sb = &tail[al_bytes..];
+    let sb_offset = read_offset + al_bytes as u64;
+    compare(expected, actual_backing_bytes, sb_offset, sb).map_err(L::Geometry)?;
+    let geo = L::Geometry;
+    if be_i32(sb, OFF_NODE_ID).map_err(geo)? != local {
+        return Err(L::NodeId);
+    }
+    if be_u32(sb, OFF_FLAGS).map_err(geo)? != 0 {
+        return Err(L::Flags);
+    }
+    if be_u32(sb, OFF_AL_EXTENTS).map_err(geo)? != ATTACHED_AL_EXTENTS {
+        return Err(L::AlExtents);
+    }
+    let opposite = (1 - local) as usize;
+    for i in 0..PEER_RECORDS {
+        let idx = be_i32(
+            sb,
+            OFF_PEERS + PEER_RECORD_BYTES * i + PEER_OFF_BITMAP_INDEX,
+        )
+        .map_err(geo)?;
+        let ok = if i == opposite {
+            (0..2).contains(&idx)
+        } else {
+            idx == -1
+        };
+        if !ok {
+            return Err(L::BitmapIndex);
+        }
+    }
+    for (n, b) in tail[..al_bytes].chunks_exact(AL_BLOCK).enumerate() {
+        if !initialized_block(b) {
+            return Err(L::Block(n as u8));
+        }
+    }
+    Ok(InitializedLog { _private: () })
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::sizing::capacity_bound;
@@ -818,5 +949,126 @@ mod tests {
         let mut v = fresh();
         put32(&mut v, 84, 1_048_576u32.to_be_bytes());
         assert_eq!(fr(&v), Err(F::PeerMaxBio));
+    }
+
+    use LogError as L;
+
+    /// Independent literal tail: eight literal AL transactions, then an
+    /// attached-shape superblock with zero flags for `local`.
+    fn tail(local: i32) -> Vec<u8> {
+        let mut al = [0u8; 4096];
+        al[0..4].copy_from_slice(&[0x69, 0xcb, 0x65, 0xa2]);
+        al[8..12].copy_from_slice(&[0x70, 0x9c, 0xc6, 0x51]);
+        al[12..14].copy_from_slice(&[0xff, 0xff]);
+        let mut v = Vec::new();
+        for _ in 0..8 {
+            v.extend_from_slice(&al);
+        }
+        let mut sb = attached(local);
+        put32(&mut sb, 56, [0; 4]);
+        put32(&mut sb, 72, [0, 0, 0x04, 0xd5]);
+        bmi(&mut sb, (1 - local) as usize, 0);
+        v.extend_from_slice(&sb);
+        v
+    }
+
+    const T: u64 = 36_864;
+
+    fn lg(local: u8, v: &[u8]) -> Result<InitializedLog, LogError> {
+        check_initialized_log(&capacity_bound(PR, B, 2).unwrap(), node(local), B, B - T, v)
+    }
+
+    #[test]
+    fn log_both_sides_match() {
+        assert_eq!(LOG_TAIL_BYTES, T);
+        for local in [0u8, 1] {
+            let v = tail(i32::from(local));
+            let r = lg(local, &v).unwrap();
+            assert_eq!(r.line(), "InitializedLog blocks=8 clean=false\n");
+            // Opposite node may hold either in-range index.
+            let mut w = v.clone();
+            bmi(&mut w[32_768..], usize::from(1 - local), 1);
+            assert!(lg(local, &w).is_ok());
+            assert_eq!(lg(1 - local, &v), Err(L::NodeId));
+        }
+    }
+
+    #[test]
+    fn log_every_block_mutated() {
+        for local in [0u8, 1] {
+            for n in 0..8usize {
+                for off in [0, 3, 4, 7, 8, 11, 12, 13, 14, 4095] {
+                    let mut v = tail(i32::from(local));
+                    v[n * 4096 + off] ^= 0x01;
+                    assert_eq!(lg(local, &v), Err(L::Block(n as u8)), "{n}/{off}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn log_superblock_mutations() {
+        let s = 32_768;
+        let cases: [(usize, [u8; 4], LogError); 10] = [
+            (60, [0; 4], L::Geometry(E::Magic)),
+            (92, (-1i32).to_be_bytes(), L::NodeId),
+            (92, 2i32.to_be_bytes(), L::NodeId),
+            (56, [0, 0, 0, 0x80], L::Flags), // AL clean
+            (56, [0, 0, 0, 0x01], L::Flags),
+            (56, 2u32.to_be_bytes(), L::Flags), // primary indicator
+            (56, [0x80, 0, 0, 0], L::Flags),
+            (72, 257u32.to_be_bytes(), L::AlExtents),
+            (112 + 32 + 20, 2i32.to_be_bytes(), L::BitmapIndex),
+            (112 + 32 + 20, (-1i32).to_be_bytes(), L::BitmapIndex),
+        ];
+        for (off, val, err) in cases {
+            let mut v = tail(0);
+            put32(&mut v[s..], off, val);
+            assert_eq!(lg(0, &v), Err(err), "{off}");
+        }
+        for (rec, x) in [(0usize, 0), (0, 1), (2, 0), (31, 1)] {
+            let mut v = tail(0);
+            bmi(&mut v[s..], rec, x);
+            assert_eq!(lg(0, &v), Err(L::BitmapIndex), "{rec}");
+        }
+    }
+
+    #[test]
+    fn log_length_offset_slots_local() {
+        let v = tail(0);
+        let c = capacity_bound(PR, B, 2).unwrap();
+        assert_eq!(lg(0, &v[..v.len() - 1]), Err(L::Length));
+        assert_eq!(lg(0, &v[4096..]), Err(L::Length));
+        let mut w = v.clone();
+        w.push(0);
+        assert_eq!(lg(0, &w), Err(L::Length));
+        for off in [B - 4096, B - T - 4096, 0, B] {
+            assert_eq!(
+                check_initialized_log(&c, node(0), B, off, &v),
+                Err(L::Offset)
+            );
+        }
+        assert_eq!(
+            check_initialized_log(&c, node(0), B + 4096, B - T, &v),
+            Err(L::Offset)
+        );
+        assert_eq!(
+            check_initialized_log(&c, node(0), B + 4096, B + 4096 - T, &v),
+            Err(L::Geometry(E::BackingMismatch))
+        );
+        let c3 = capacity_bound(PR, B, 3).unwrap();
+        assert_eq!(
+            check_initialized_log(&c3, node(0), B, B - T, &v),
+            Err(L::Slots)
+        );
+        assert_eq!(lg(2, &v), Err(L::Local));
+    }
+
+    #[test]
+    fn log_does_not_change_attached_priority() {
+        let v = tail(0);
+        // Zero flags: the attached check still reports AlNotClean.
+        assert_eq!(st(0, &v[32_768..]), Err(S::AlNotClean));
+        assert_eq!(fr(&v[32_768..]), Err(F::EffectiveSize));
     }
 }

@@ -77,15 +77,16 @@ fn main() -> std::process::ExitCode {
         | "init-pair-hold"
         | "init-pair-connect"
         | "init-pair-path"
-        | "audit-pair"),
+        | "audit-pair"
+        | "diagnose-pair"),
     ) = std::env::args().nth(1).as_deref()
     {
         let args: Vec<String> = std::env::args().skip(2).collect();
-        // `audit-pair` alone takes two extra independent caller values.
-        let (base, extra) = if mode == "audit-pair" {
+        // `audit-pair` and `diagnose-pair` take two extra independent values.
+        let (base, extra) = if matches!(mode, "audit-pair" | "diagnose-pair") {
             if args.len() != 7 {
                 eprintln!(
-                    "guest_inventory: usage: audit-pair VG_UUID POOL_UUID HOST LEFT RIGHT LV_UUID INIT_BOOT"
+                    "guest_inventory: usage: {mode} VG_UUID POOL_UUID HOST LEFT RIGHT LV_UUID INIT_BOOT"
                 );
                 return std::process::ExitCode::FAILURE;
             }
@@ -102,10 +103,15 @@ fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
         if let [lv, init_boot] = extra {
-            return match initialize::audit_pair(vg, pool, host, left, right, lv, init_boot) {
+            let run = if mode == "diagnose-pair" {
+                initialize::diagnose_pair
+            } else {
+                initialize::audit_pair
+            };
+            return match run(vg, pool, host, left, right, lv, init_boot) {
                 Ok(()) => std::process::ExitCode::SUCCESS,
                 Err(e) => {
-                    eprintln!("guest_inventory: audit-pair refused: {e}");
+                    eprintln!("guest_inventory: {mode} refused: {e}");
                     std::process::ExitCode::FAILURE
                 }
             };
