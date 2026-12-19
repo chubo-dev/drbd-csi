@@ -108,6 +108,41 @@ Never retry or attempt cleanup commands against uncertain storage.
 Shut down the disposable guest and verify exit before discarding it.
 A successful trial still supplies no recovery or promotion authority.
 
+## Interruption before drbdmeta
+
+This ignored Linux test shows that the real single first-use path stops
+safely when interrupted immediately before `drbdmeta`, after the durable
+attempt is spent. It is independent of the paired native watch. Use one
+new disposable single v2 guest, prepared as for `init-attach` through the
+private metadata plan, with the binding create witness present. Never use a
+guest that has run any `init-*` mode.
+
+Before running, independently record the blank LV, the bound LV UUID from
+your own read, and that `/root/lifecycle/metadata-attempt` is absent. Then,
+as root in the guest:
+
+```sh
+DRBD_CSI_STOP_METADATA=YES VG_UUID=... POOL_UUID=... HOSTNAME=csiN \
+LV_UUID=... cargo test -p drbd-csi --example guest_inventory -- \
+  --ignored --exact initialize::stop::stop_before_drbdmeta
+```
+
+The test refuses before dispatch on a missing or inexact opt-in, a
+malformed UUID or hostname, a paired placement, an existing attempt, a
+binding other than `LV_UUID`, a missing witness or a stale plan, then relies
+on every real `init-attach` guard and the full outer charge. At the exact
+utility site it calls a refusal-only closure; the real utility is never
+reachable. It requires the exact spent error after exactly one call, an
+attempt marker equal to the original plan, an unchanged binding and witness
+and idle kernel state. It then confirms same-boot refusal at the absent
+attempt check with zero calls. Nothing is deleted, resumed or cleaned up.
+
+Afterwards, check identity, blankness and the attempt independently with
+read-only commands; after a reboot, check that the attempt is still
+present. Never retry a mutation to check refusal. This does not cover an
+interruption inside the utility, power loss, or reattachment. Discard the
+guest.
+
 ## Paired creation and binding
 
 Use this setup for each path, hold or connect trial. Start each trial on

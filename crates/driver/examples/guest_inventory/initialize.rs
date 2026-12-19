@@ -586,6 +586,26 @@ fn init(
     attach: bool,
     pair: Option<&crate::attach::Pair>,
 ) -> Result<FreshStructure, String> {
+    init_with(vg, pool, host, attach, pair, || {
+        crate::create::run_tool(DRBDMETA, &DRBDMETA_ARGS)
+    })
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "initialize/stop.rs"]
+mod stop;
+
+/// `init` with the dispatch supplied by the caller. `tool` runs at the exact
+/// former `run_tool` site, inside every last gate. Only `init` passes the
+/// real utility; the guest interruption test passes a refusal-only closure.
+fn init_with(
+    vg: &str,
+    pool: &str,
+    host: &str,
+    attach: bool,
+    pair: Option<&crate::attach::Pair>,
+    tool: impl FnOnce() -> Result<(), String>,
+) -> Result<FreshStructure, String> {
     // Before any IO: a pair must equal the installed placement in the same
     // mode, and a single run must not happen in a paired process.
     pair_matches(crate::placement::installed(), host, pair)?;
@@ -718,7 +738,7 @@ fn init(
                 markers.gate(&line, || {
                     proof::gate_live(&proof, host, vg, pool, &boot, || {
                         no_relay()?;
-                        crate::create::run_tool(DRBDMETA, &DRBDMETA_ARGS)
+                        tool()
                     })
                 })
             },
