@@ -364,7 +364,7 @@ fn parse_thin(raw: &[u8]) -> Option<u64> {
 
 /// One bounded `/sbin/dmsetup` run with fixed arguments and a cleared
 /// environment. Returns raw stdout. No retry.
-fn dmsetup(args: &[&str]) -> Result<Vec<u8>, String> {
+pub(crate) fn dmsetup(args: &[&str]) -> Result<Vec<u8>, String> {
     let deadline = Instant::now() + DMSETUP_TIMEOUT;
     let mut child = Command::new("/sbin/dmsetup")
         .args(args)

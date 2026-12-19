@@ -671,6 +671,42 @@ Nothing is written and no LVM change is made. As with recovery, space
 already allocated by an existing `trial` is counted in the sample and the
 hypothetical charge. Real ENOSPC remains untested.
 
+### Kernel pool status veto
+
+Each `monitor-pool` guard (before and after every poll, inside the same
+freshness window) also reads the kernel's thin-pool status. It is a
+veto only: it never relaxes `lvs`, grants admission, affects other modes
+or infers production geometry. Preconditions are the exclusive fixture
+above with fixed 64 KiB chunks.
+
+On Alpine with LVM 2.03.35, the mapping name is `csilab-pool`. Only the
+DM UUID ends in `-tpool`. The monitor resolves the mapping from
+`/dev/mapper/csilab-pool` when that node exists. Otherwise it
+searches `/sys/block/dm-*` for exactly one `dm/name` match, because hidden
+pool nodes can be absent. Its sysfs `dev`, `dm/name`, `dm/uuid` (`LVM-`,
+the unhyphenated VG and pool UUIDs, then `-tpool`) and a positive `size`
+must match. It then runs one bounded
+`/sbin/dmsetup status --noflush -j MAJ -m MIN` by that device number and reads the identity
+again, which must be unchanged. The output must be exactly one
+`0 SECTORS thin-pool PAYLOAD` line ending in LF. Only a stripped final
+payload space is restored before `drbd_csi::pool::status::decode` runs
+with 65536-byte chunks. Full data or metadata, `ro`, `out_of_data_space`,
+`needs_check`, a held metadata root, `Fail`, unknown keywords, overflow,
+extra lines, size or device drift, a wrong UUID or a command failure
+exit nonzero without printing that sample and without retrying, even when
+`lvs` reported headroom. The output format is unchanged.
+
+Guest procedure: in the disposable guest, set up the fixture as above.
+Before the run, check `dmsetup info -c -o name,uuid` and
+`dmsetup status --noflush csilab-pool` by hand. Confirm the target
+name, UUID form and single-line framing. Run
+`monitor-pool` and record the exit status and lines.
+
+Other naming conventions fail closed. Physical
+metadata exhaustion is not demonstrated: only injected status text is
+tested. The identity reads before and after the status read cannot detect
+ABA changes between them.
+
 ## Next-volume admission after reboot
 
 `guest_inventory check-next VG_UUID POOL_UUID HOSTNAME` is read-only and
