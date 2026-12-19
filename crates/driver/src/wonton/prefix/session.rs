@@ -133,21 +133,7 @@ impl<T: Transport> PrefixSession<'_, T> {
                 .and_then(|rest| rest.strip_prefix('/'))
                 .ok_or(Gap::Invalid)?;
             let want = encode_revision(&self.cursor.namespace, path, *modify);
-            match self.vars.get(key) {
-                Ok(Observation::Found { record, revision }) => {
-                    if revision != want {
-                        return Err(Gap::Replaced);
-                    }
-                    out.push(VisibleRecord {
-                        key: key.to_owned(),
-                        record,
-                        revision,
-                    });
-                }
-                // A 404 may be deletion or ACL masking; never absence.
-                Ok(Observation::MissingUnverified) => return Err(Gap::Missing),
-                Err(_) => return Err(Gap::Unavailable),
-            }
+            out.push(read_at(self.vars, key, &want)?);
         }
         read_epoch(self.vars, &self.expected, Some(&self.revision))?;
         self.poisoned = false;
@@ -155,7 +141,9 @@ impl<T: Transport> PrefixSession<'_, T> {
     }
 }
 
-/// One record read by [`PrefixSession::read_visible`]. Not authoritative.
+/// One record read by [`PrefixSession::read_visible`] or
+/// [`ScanReader::next_batch`](super::ScanReader::next_batch). Not
+/// authoritative.
 pub struct VisibleRecord {
     key: String,
     record: Vec<u8>,
@@ -184,6 +172,31 @@ impl fmt::Debug for VisibleRecord {
         f.debug_struct("VisibleRecord")
             .field("record_len", &self.record.len())
             .finish_non_exhaustive()
+    }
+}
+
+/// One `get` of `key`, which must be found at exactly `want`: a different
+/// revision is [`Gap::Replaced`], a 404 [`Gap::Missing`] (never absence) and
+/// any read error [`Gap::Unavailable`]. Nothing is retried.
+pub(super) fn read_at<T: Transport>(
+    vars: &Variables<T>,
+    key: &str,
+    want: &Revision,
+) -> Result<VisibleRecord, Gap> {
+    match vars.get(key) {
+        Ok(Observation::Found { record, revision }) => {
+            if revision != *want {
+                return Err(Gap::Replaced);
+            }
+            Ok(VisibleRecord {
+                key: key.to_owned(),
+                record,
+                revision,
+            })
+        }
+        // A 404 may be deletion or ACL masking; never absence.
+        Ok(Observation::MissingUnverified) => Err(Gap::Missing),
+        Err(_) => Err(Gap::Unavailable),
     }
 }
 

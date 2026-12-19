@@ -121,7 +121,10 @@ impl Reply {
     /// `per_page`). `next` is the untrusted `X-Nomad-NextToken` value, `None`
     /// when the header was absent. Transports must reject duplicate, empty or
     /// malformed index or continuation headers as a [`TransportFailure`].
-    /// Every caller except [`Variables::scan_visible`] rejects paged replies.
+    /// Only the list pages of [`Variables::scan_visible`],
+    /// [`Variables::scan_session`] and [`ScanSession::watch`] accept paged
+    /// replies; every other caller, including the per-key reads of
+    /// [`ScanReader::next_batch`], rejects them.
     /// The continuation is never logged or shown by `Debug`.
     pub fn paged(status: u16, body: Vec<u8>, index: u64, next: Option<String>) -> Self {
         Self {
@@ -529,7 +532,7 @@ mod watch;
 
 pub use prefix::{
     MAX_PREFIX_ROWS, MAX_SCAN_PAGES, MAX_SCAN_ROWS, PrefixCursor, PrefixSession, PrefixStep,
-    SCAN_PAGE_ROWS, ScanSession, ScanStep, VisibleRecord, VisibleScan,
+    READ_BATCH_ROWS, SCAN_PAGE_ROWS, ScanReader, ScanSession, ScanStep, VisibleRecord, VisibleScan,
 };
 pub use watch::{Gap, WatchCursor, WatchStep};
 
