@@ -1,6 +1,7 @@
 # First use of a bound thin LV
 
-Use a **separate fresh disposable guest** following the [lifecycle
+For a pair, start with [paired creation and binding](#paired-creation-and-binding).
+For a single node, use a **separate fresh disposable guest** following the [lifecycle
 procedure](lifecycle.md). Stop after the first reboot and reactivate the
 verified VG using the same private LVM configuration. Do not run the
 ext4 recovery script or any delete. Require one writer with exclusive
@@ -40,6 +41,10 @@ attach, start replication, prove power-loss durability or enable
 production effects.
 
 ## Optional first-use attach trial
+
+The single v2 fixture records node 1 while the native loopback resource
+uses local node 0. Keep this trial separate from paired recovery. Never
+use its records to infer the local node for reattachment.
 
 For this variant start with another new guest and follow the same procedure
 through creation of the private metadata plan. Also require an unused
@@ -103,15 +108,56 @@ Never retry or attempt cleanup commands against uncertain storage.
 Shut down the disposable guest and verify exit before discarding it.
 A successful trial still supplies no recovery or promotion authority.
 
+## Paired creation and binding
+
+Use this setup for each path, hold or connect trial. Start each trial on
+fresh disks in the [isolated guest fixture](README.md). Choose two distinct
+names, each `csi` followed by 1 to 16 digits. Fix their order **before**
+creating either LV. Use the same `LEFT RIGHT` arguments on both guests.
+`HOST` is the local name and disk serial. The shared DRBD resource name is
+`LEFT`. Left persists node 0 and right persists node 1.
+
+1. Follow the [lifecycle setup](lifecycle.md#reproduce) through blank-disk
+   verification and creation of the 768 MiB pool with 8 MiB metadata.
+   Stop before `lifecycle.sh`. Keep the same private LVM configuration,
+   exclusive guest and empty DRBD checks. Verify the only PV is the new
+   data disk, the only LV is the pool, extents are 4 MiB and chunks are
+   64 KiB. Save the original PV UUID independently.
+2. In each guest, create a new root-owned `/root/lifecycle` directory
+   (0700). Exclusively write private files (0600) named `identity` with
+   one line `VG_UUID POOL_UUID` and `boot` with the current boot ID.
+   Sync both and their directory. Run
+   `guest_inventory apply-create-pair VG_UUID POOL_UUID HOST LEFT RIGHT`
+   once. Require `Created`, the tagged 128 MiB trial LV, and an intent
+   beginning with `drbd-csi-intent v3 left=LEFT right=RIGHT host=HOST `
+   containing the expected local node. Verify `create-observed` contains
+   `observed-v1 LV_UUID ` followed by that exact intent including its LF.
+   Use the LV UUID from an independent LVM report. Save it as one line
+   in `oracle`, copy the intent byte for byte to `intent.copy`, and sync
+   these private test records. Leave the LV unbound. Deactivate the VG,
+   verify no mappings and reboot.
+3. Recheck guest identity and boot change. Restore the private LVM
+   configuration and verify the original PV, VG, pool and LV UUIDs before
+   reactivating the VG. Require the module, utility, empty state,
+   provenance and idle device checks from the first section. Place [pair-binding.sh](pair-binding.sh), `guest_inventory`
+   and `drbd_discover` in the guest's private `/root`. Use util-linux
+   `unshare` with private mount propagation. Run
+   `ash /root/pair-binding.sh HOST LEFT RIGHT` once. The test checks
+   refusals for single mode, reversed order, a changed peer, legacy v2
+   and a missing witness on copies in a private mount namespace. It then runs
+   `recover-binding-pair VG_UUID POOL_UUID HOST LEFT RIGHT` on the original
+   records and requires the original UUID in the binding and
+   `PairBound node=0` or `PairBound node=1` on the corresponding side.
+4. Proceed only on complete success. Never migrate the original records,
+   supply a missing witness, retry an uncertain binding or run the
+   single-guest recovery script. Stop and discard the fixture on any unexpected outcome. Binding
+   proves neither cluster ownership nor readiness for synchronization.
+
 ## Disconnected private path trial
 
-Use a fresh isolated fixture following the same initialization procedure.
-Choose two different single-use guest names, each `csi` followed by 1 to 16
-digits. Agree their order in advance. The left name identifies this run and
-the shared resource, even in the right guest. Each local hostname must match
-its own disk serial and one of the two names. The local storage intent still
-uses the synthetic node 1 in an independent fixture store on each machine.
-It cannot serve as cluster identity or authorize replication.
+Start with [paired creation and binding](#paired-creation-and-binding).
+Use the local boot ID after binding, together with the verified UUIDs,
+to form the v1 metadata plan line described above.
 
 Instead of the original plan, prefix the local v1 line with
 `pair1 LEFT RIGHT NODE ` including the trailing space. Substitute both
@@ -165,7 +211,10 @@ connected states, role changes or partitions.
 
 ### Coordinated connect (`init-pair-connect`)
 
-Plan prefix `connect1 LEFT RIGHT NODE `. Before initialization
+On two fresh guests follow [paired creation and binding](#paired-creation-and-binding).
+Use the plan prefix `connect1 LEFT RIGHT NODE ` and invoke
+`guest_inventory init-pair-connect VG_UUID POOL_UUID HOST LEFT RIGHT`
+on each guest once the harness is ready. Before initialization
 `/root/lifecycle/pair-release`, `pair-arm`, `pair-disconnect` and
 `pair-drain` must all be absent on each guest. Every approval is a private
 regular file (root, mode 0600, one link) written and installed by the

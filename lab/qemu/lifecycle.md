@@ -7,12 +7,20 @@ untagged replacement. Use only a fresh single-user fixture
 with no concurrent storage operations.
 
 The observer commands are read-only and use a simulated reservation.
-Only `guest_inventory apply-create VG_UUID POOL_UUID HOSTNAME` can create an LV
+In this single-guest procedure, `guest_inventory apply-create VG_UUID POOL_UUID HOSTNAME` creates the LV
 and only `guest_inventory apply-delete VG_UUID POOL_UUID HOSTNAME` can remove it.
 The recovery mode writes a private binding file.
 Run it through the script, which verifies the PV, 4 MiB extents, 64 KiB
 chunks and a pool-only VG. Before allowing the create, the script tests
 that a wrong hostname fails and leaves the VG unchanged.
+
+For the [paired metadata trials](metadata.md#paired-creation-and-binding),
+use `apply-create-pair` on the first boot and the
+[pair binding test](pair-binding.sh) on the second. Decide the ordered
+pair before creation. Those trials require the v3 intent and the exact
+create witness on each side. The single-guest script below creates v2
+records and its recovery phase formats the LV. Do not use either phase
+of that script to prepare a pair.
 
 The Rust create path checks root, QEMU DMI, a `csi` plus digits hostname
 matching the virtio serial, and a 4,194,304-sector `/dev/vdb` at 253:16.
@@ -118,7 +126,7 @@ capacity, a planted marker, intent drift, any other uncertainty or a
 partial sync reports an uncertain outcome (`do not retry`) with the intent
 spent; nothing is retried or removed.
 
-Recovery pins the optional witness at entry (identity, metadata and exact
+Single-guest recovery pins the optional witness at entry (identity, metadata and exact
 bytes; only `NotFound` counts as absent) and every guard requires it
 unchanged, including continued absence. If present, it must byte-match the
 witness line for each pass's candidate UUID before binding, so a
