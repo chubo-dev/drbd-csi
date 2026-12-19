@@ -63,6 +63,23 @@ mod users;
 
 #[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
+    if std::env::args().nth(1).as_deref() == Some("init-pair-hold") {
+        let args: Vec<_> = std::env::args().skip(2).collect();
+        let [vg, pool, host, left, right] = args.as_slice() else {
+            eprintln!("guest_inventory: usage: init-pair-hold VG_UUID POOL_UUID HOST LEFT RIGHT");
+            return std::process::ExitCode::FAILURE;
+        };
+        return match initialize::init_pair_hold(vg, pool, host, left, right) {
+            Ok(_) => {
+                println!("PairHoldReleased");
+                std::process::ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("guest_inventory: init-pair-hold refused: {e}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
     if std::env::args().nth(1).as_deref() == Some("init-pair-path") {
         let args: Vec<_> = std::env::args().skip(2).collect();
         let [vg, pool, host, left, right] = args.as_slice() else {

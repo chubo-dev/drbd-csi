@@ -137,7 +137,29 @@ trait Effects {
     /// Wait `SAMPLE_GAP` before the next post-send sample.
     fn pause(&mut self);
     fn send(&mut self, step: Step, host: &str, side: Option<plan::Side>) -> Result<(), String>;
+    /// Hold mode only. `None` only when the release file is absent;
+    /// otherwise its exact private contents and (dev, ino).
+    fn release(&mut self) -> Result<Option<Release>, String>;
+    /// Hold mode only. Outer tick (Idle or Polled(Ok)) and capacity-only
+    /// revalidation of the held admission. Grants no device authority.
+    fn capacity(&mut self) -> Result<(), String>;
+    /// Hold mode only. Write the one Ready line to stdout and flush.
+    fn ready(&mut self, line: &str) -> Result<(), String>;
+    /// Hold mode only. Monotonic time since the clock origin.
+    fn now(&mut self) -> std::time::Duration;
+    /// Hold mode only. Wait `HOLD_GAP` before the next hold sample.
+    fn hold_pause(&mut self);
 }
+
+/// Fixture-only release written by the exclusive pair harness.
+pub const RELEASE: &str = "/root/lifecycle/pair-release";
+/// Absolute hold bound, nominal pause and iteration bound.
+const HOLD_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+const HOLD_GAP: std::time::Duration = std::time::Duration::from_millis(250);
+const HOLD_SAMPLES: usize = 240;
+
+/// Release contents and the file's (dev, ino).
+type Release = (String, (u64, u64));
 
 /// One full fresh sample: fixture, identity, profile and joined state.
 fn sample(g: &mut impl Effects, done: usize, host: &str) -> Result<Drbd934State, String> {
@@ -215,9 +237,20 @@ pub struct Pair {
     left: String,
     right: String,
     side: plan::Side,
+    hold: bool,
 }
 
 impl Pair {
+    /// `init-pair-hold`: same identities, `hold1` plan prefix.
+    pub fn new_hold(host: &str, left: &str, right: &str) -> Result<Self, String> {
+        Ok(Self {
+            hold: true,
+            ..Self::new(host, left, right)?
+        })
+    }
+    pub fn holds(&self) -> bool {
+        self.hold
+    }
     pub fn new(host: &str, left: &str, right: &str) -> Result<Self, String> {
         if !plan::valid_host(left) || !plan::valid_host(right) || left == right {
             return Err("invalid pair identities".into());
@@ -233,11 +266,13 @@ impl Pair {
             left: left.into(),
             right: right.into(),
             side,
+            hold: false,
         })
     }
     pub fn plan(&self, local: &str) -> String {
         format!(
-            "pair1 {} {} {} {local}",
+            "{} {} {} {} {local}",
+            if self.hold { "hold1" } else { "pair1" },
             self.left,
             self.right,
             self.side.local()
@@ -270,7 +305,7 @@ pub fn run_pair(g: &mut Live<'_, '_>, host: &str, pair: &Pair) -> Result<(), Str
 }
 
 fn paired(g: &mut impl Effects, host: &str, pair: &Pair) -> Result<(), String> {
-    if Pair::new(host, &pair.left, &pair.right)?.side != pair.side {
+    if pair.hold || Pair::new(host, &pair.left, &pair.right)?.side != pair.side {
         return Err("pair direction changed".into());
     }
     g.minor_absent()?;
@@ -298,6 +333,139 @@ fn paired(g: &mut impl Effects, host: &str, pair: &Pair) -> Result<(), String> {
         g.send(step, &pair.left, Some(pair.side))
             .map_err(|e| format!("{step:?} uncertain ({e}); stopped without recovery"))?;
         check(g, i + 1)?;
+        if matches!(i + 1, 10 | 12) {
+            g.closed(false)?;
+        }
+    }
+    Ok(())
+}
+
+/// `init-pair-hold`: the paired forward stages up to the checked NewPath,
+/// one flushed Ready line, a bounded wait for the exact out-of-band
+/// release, then the ordinary reverse stages from 7. Never Connect.
+pub fn run_hold(g: &mut Live<'_, '_>, host: &str, pair: &Pair) -> Result<(), String> {
+    let line = g.line.to_owned();
+    held(g, host, pair, &line)
+}
+
+fn pair_check(g: &mut impl Effects, host: &str, pair: &Pair, stage: usize) -> Result<(), String> {
+    if sample(g, stage, host)? != pair.state(stage) {
+        return Err(format!("unexpected pair state at stage {stage}"));
+    }
+    Ok(())
+}
+
+/// One complete hold sample: exact stage 5, attached holder, capacity.
+fn hold_gate(g: &mut impl Effects, host: &str, pair: &Pair) -> Result<(), String> {
+    pair_check(g, host, pair, 5)?;
+    g.attached()?;
+    g.capacity()
+}
+
+fn no_release(g: &mut impl Effects) -> Result<(), String> {
+    match g.release()? {
+        None => Ok(()),
+        Some(_) => Err("release present before ready".into()),
+    }
+}
+
+/// Time after a blocking operation: never backwards, never at the deadline.
+fn hold_clock(
+    g: &mut impl Effects,
+    last: &mut std::time::Duration,
+    deadline: std::time::Duration,
+) -> Result<(), String> {
+    let t = g.now();
+    if t < *last {
+        return Err("clock regressed".into());
+    }
+    if t >= deadline {
+        return Err("hold timed out".into());
+    }
+    *last = t;
+    Ok(())
+}
+
+fn held(g: &mut impl Effects, host: &str, pair: &Pair, line: &str) -> Result<(), String> {
+    if !pair.hold || Pair::new(host, &pair.left, &pair.right)?.side != pair.side {
+        return Err("pair direction changed".into());
+    }
+    if !line.starts_with("hold1 ") || !line.ends_with('\n') {
+        return Err("not a hold plan".into());
+    }
+    let want = format!("release-v1 {line}");
+    no_release(g)?;
+    g.minor_absent()?;
+    for (i, &step) in SEQUENCE[..CONNECT].iter().enumerate() {
+        pair_check(g, host, pair, i)?;
+        match i {
+            0 => g.closed(false)?,
+            2 => g.closed(true)?,
+            3.. => g.attached()?,
+            _ => {}
+        }
+        no_release(g)?;
+        g.send(step, &pair.left, Some(pair.side))
+            .map_err(|e| format!("{step:?} uncertain ({e}); stopped without recovery"))?;
+        pair_check(g, host, pair, i + 1)?;
+    }
+    hold_gate(g, host, pair)?;
+    no_release(g)?;
+    let mut last = g.now();
+    let deadline = last.checked_add(HOLD_LIMIT).ok_or("clock overflow")?;
+    g.ready(&format!(
+        "Ready {} {} {}\n",
+        pair.left,
+        pair.right,
+        pair.side.local()
+    ))?;
+    hold_clock(g, &mut last, deadline)?;
+    let mut accepted = None;
+    for _ in 0..HOLD_SAMPLES {
+        g.hold_pause();
+        hold_clock(g, &mut last, deadline)?;
+        hold_gate(g, host, pair)?;
+        hold_clock(g, &mut last, deadline)?;
+        let release = g.release()?;
+        hold_clock(g, &mut last, deadline)?;
+        let Some((body, id)) = release else {
+            continue;
+        };
+        if body != want {
+            return Err("foreign release".into());
+        }
+        // Second identical complete good sample, no pause and no retry.
+        hold_gate(g, host, pair)?;
+        hold_clock(g, &mut last, deadline)?;
+        match g.release()? {
+            Some((b, i)) if b == want && i == id => {}
+            _ => return Err("release changed".into()),
+        }
+        hold_clock(g, &mut last, deadline)?;
+        accepted = Some(id);
+        break;
+    }
+    let id = accepted.ok_or("hold samples exhausted")?;
+    for i in [7, 8, 9, 10, 11] {
+        let step = SEQUENCE[i];
+        if matches!(
+            step,
+            Step::Admin(plan::Cmd::Connect | plan::Cmd::Disconnect)
+        ) {
+            return Err("connection forbidden".into());
+        }
+        pair_check(g, host, pair, i)?;
+        if (7..=9).contains(&i) {
+            g.attached()?;
+        }
+        g.capacity()?;
+        match g.release()? {
+            Some((b, i)) if b == want && i == id => {}
+            _ => return Err("release changed".into()),
+        }
+        g.send(step, &pair.left, Some(pair.side))
+            .map_err(|e| format!("{step:?} uncertain ({e}); stopped without recovery"))?;
+        pair_check(g, host, pair, i + 1)?;
         if matches!(i + 1, 10 | 12) {
             g.closed(false)?;
         }
@@ -516,6 +684,50 @@ impl Effects for Live<'_, '_> {
         };
         r.map_err(|e| e.to_string())
     }
+
+    fn release(&mut self) -> Result<Option<Release>, String> {
+        use std::os::unix::fs::MetadataExt;
+        let before = match std::fs::symlink_metadata(RELEASE) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err("cannot inspect release".into()),
+            Ok(m) => m,
+        };
+        // read_private refuses symlinks, links, wrong owner or mode.
+        let body = crate::intent::read_private(RELEASE)?;
+        let after = std::fs::symlink_metadata(RELEASE).map_err(|_| "release changed")?;
+        if (before.dev(), before.ino()) != (after.dev(), after.ino()) {
+            return Err("release replaced".into());
+        }
+        Ok(Some((body, (after.dev(), after.ino()))))
+    }
+
+    fn capacity(&mut self) -> Result<(), String> {
+        match self.outer.tick() {
+            drbd_csi::poll::monitor::Tick::Idle | drbd_csi::poll::monitor::Tick::Polled(Ok(_)) => {}
+            t => return Err(format!("tick: {t:?}")),
+        }
+        let unbound = unbound(self.vg, self.pool);
+        let size = self.size;
+        self.outer
+            .revalidate_capacity(&unbound, &size, crate::create::META_CHARGE)
+            .map_err(|e| format!("capacity: {e:?}"))
+    }
+
+    fn ready(&mut self, line: &str) -> Result<(), String> {
+        use std::io::Write;
+        let mut out = std::io::stdout().lock();
+        out.write_all(line.as_bytes())
+            .and_then(|()| out.flush())
+            .map_err(|_| "ready not delivered".into())
+    }
+
+    fn now(&mut self) -> std::time::Duration {
+        self.start.elapsed()
+    }
+
+    fn hold_pause(&mut self) {
+        std::thread::sleep(HOLD_GAP);
+    }
 }
 
 #[cfg(test)]
@@ -541,12 +753,35 @@ mod tests {
         transient: Option<(usize, std::ops::Range<usize>, ConnectionState)>,
         reads: (usize, usize),
         ports_taken: bool,
+        /// Hold: release visible from the start (preexisting).
+        pre_release: bool,
+        /// Hold: (hold pauses before visible, body).
+        release_after: Option<(usize, String)>,
+        /// Simulate a blocking read on the second release sample.
+        slow_confirmation: bool,
+        /// Hold: inode changes after this many release checks.
+        replace_at: Option<usize>,
+        /// Hold: fail the nth (0-based) call with this name.
+        fail_named: Option<(&'static str, usize)>,
+        clock_ms: u64,
+        step_ms: u64,
+        /// Hold: `now` goes back to zero after this many reads.
+        regress_after: Option<usize>,
+        nows: usize,
+        hold_pauses: usize,
+        readies: Vec<String>,
     }
 
     impl Fake {
         fn hit(&mut self, name: &'static str) -> Result<(), String> {
             self.calls.push(name);
             if self.fail_at == Some(self.calls.len() - 1) {
+                return Err("injected".into());
+            }
+            if let Some((n, k)) = self.fail_named
+                && n == name
+                && count(self, name) == k + 1
+            {
                 return Err("injected".into());
             }
             Ok(())
@@ -567,6 +802,7 @@ mod tests {
                     side,
                     left: HOST.into(),
                     right: "csi43".into(),
+                    hold: false,
                 }
                 .state(self.done),
                 None => expected(self.done, HOST),
@@ -644,6 +880,46 @@ mod tests {
             self.done += 1;
             Ok(())
         }
+        fn release(&mut self) -> Result<Option<Release>, String> {
+            self.hit("release")?;
+            if self.slow_confirmation && count(self, "release") == 9 {
+                self.clock_ms += 60_000;
+            }
+            let ino = if self.replace_at.is_some_and(|n| count(self, "release") > n) {
+                2
+            } else {
+                1
+            };
+            let line = Pair::new_hold(HOST, HOST, "csi43")
+                .unwrap()
+                .plan("v1 local\n");
+            if self.pre_release {
+                return Ok(Some((format!("release-v1 {line}"), (0, ino))));
+            }
+            Ok(match &self.release_after {
+                Some((n, body)) if self.hold_pauses >= *n => Some((body.clone(), (0, ino))),
+                _ => None,
+            })
+        }
+        fn capacity(&mut self) -> Result<(), String> {
+            self.hit("capacity")
+        }
+        fn ready(&mut self, line: &str) -> Result<(), String> {
+            self.readies.push(line.into());
+            self.hit("ready")
+        }
+        fn now(&mut self) -> std::time::Duration {
+            self.nows += 1;
+            self.clock_ms += self.step_ms;
+            if self.regress_after.is_some_and(|n| self.nows > n) {
+                return std::time::Duration::ZERO;
+            }
+            std::time::Duration::from_millis(self.clock_ms)
+        }
+        fn hold_pause(&mut self) {
+            self.hold_pauses += 1;
+            self.calls.push("hold-pause");
+        }
     }
 
     #[test]
@@ -718,6 +994,150 @@ mod tests {
         ] {
             assert!(Pair::new(h, l, r).is_err());
         }
+    }
+
+    fn hold_line() -> String {
+        Pair::new_hold(HOST, HOST, "csi43")
+            .unwrap()
+            .plan("v1 local\n")
+    }
+
+    fn hold_fake(after: usize, body: String) -> Fake {
+        Fake {
+            side: Some(plan::Side::Left),
+            release_after: Some((after, body)),
+            step_ms: 250,
+            ..Fake::default()
+        }
+    }
+
+    fn run_hold_fake(f: &mut Fake) -> Result<(), String> {
+        let p = Pair::new_hold(HOST, HOST, "csi43").unwrap();
+        held(f, HOST, &p, &hold_line())
+    }
+
+    const FORWARD: usize = 5;
+
+    #[test]
+    fn hold_waits_then_tears_down_without_connect() {
+        assert_eq!(hold_line(), "hold1 csi42 csi43 0 v1 local\n");
+        let right = Pair::new_hold("csi43", "csi42", "csi43").unwrap();
+        assert!(right.plan("x\n").starts_with("hold1 csi42 csi43 1 "));
+        // The init-pair-path line is unchanged.
+        let p = Pair::new(HOST, HOST, "csi43").unwrap();
+        assert!(p.plan("x\n").starts_with("pair1 "));
+        let hold = Pair::new_hold(HOST, HOST, "csi43").unwrap();
+        assert!(paired(&mut Fake::default(), HOST, &hold).is_err());
+        let mut f = hold_fake(4, format!("release-v1 {}", hold_line()));
+        run_hold_fake(&mut f).unwrap();
+        assert_eq!(f.sent, [&SEQUENCE[..5], &SEQUENCE[7..]].concat());
+        assert!(!f.sent.contains(&SEQUENCE[CONNECT]));
+        assert_eq!(f.readies, ["Ready csi42 csi43 0\n"]);
+        assert_eq!(f.hold_pauses, 4);
+        // Capacity on Ready gate, every wait sample, the confirming
+        // sample and before each of the five reverse sends.
+        assert_eq!(count(&f, "capacity"), 1 + 4 + 1 + 5);
+        assert_eq!(count(&f, "ports"), 0);
+        // Nothing is sent between Ready and the accepted release.
+        let ready = f.calls.iter().position(|c| *c == "ready").unwrap();
+        let first_reverse = f
+            .calls
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| **c == "send")
+            .nth(FORWARD)
+            .unwrap()
+            .0;
+        assert!(f.calls[ready..first_reverse].iter().all(|c| *c != "send"));
+    }
+
+    #[test]
+    fn hold_refuses_bad_releases_and_drift_with_no_later_send() {
+        let good = format!("release-v1 {}", hold_line());
+        let pair_line = Pair::new(HOST, HOST, "csi43").unwrap().plan("v1 local\n");
+        // Preexisting release: nothing sent, no Ready.
+        let mut f = hold_fake(0, good.clone());
+        f.pre_release = true;
+        assert!(run_hold_fake(&mut f).is_err());
+        assert!(f.sent.is_empty() && f.readies.is_empty());
+        // Wrong, truncated, other-direction or pair1 releases halt.
+        let other = Pair::new_hold("csi43", HOST, "csi43")
+            .unwrap()
+            .plan("v1 local\n");
+        for body in [
+            format!("release-v1 {pair_line}"),
+            format!("release-v1 {other}"),
+            good.trim_end().to_owned(),
+            format!("release-v2 {}", hold_line()),
+            hold_line(),
+        ] {
+            let mut f = hold_fake(2, body);
+            assert!(run_hold_fake(&mut f).is_err());
+            assert_eq!(f.sent.len(), FORWARD);
+        }
+        // Release reads: preflight, 5 forward, pre-Ready, first seen (8th),
+        // confirming (9th), then one before each reverse send.
+        // Replaced between the two accepting samples: nothing reversed.
+        let mut f = hold_fake(1, good.clone());
+        f.replace_at = Some(8);
+        assert!(run_hold_fake(&mut f).is_err());
+        assert_eq!(f.sent.len(), FORWARD);
+        // Replaced mid-teardown: stops before the third reverse send.
+        let mut f = hold_fake(1, good.clone());
+        f.replace_at = Some(11);
+        assert!(run_hold_fake(&mut f).is_err());
+        assert_eq!(f.sent.len(), FORWARD + 2);
+        // Never released: bounded by the deadline.
+        let mut f = hold_fake(usize::MAX, good.clone());
+        assert!(run_hold_fake(&mut f).unwrap_err().contains("timed out"));
+        assert_eq!(f.sent.len(), FORWARD);
+        assert!(f.hold_pauses <= HOLD_SAMPLES);
+        // A slow clock still stops after bounded iterations.
+        let mut f = hold_fake(usize::MAX, good.clone());
+        f.step_ms = 0;
+        assert!(run_hold_fake(&mut f).unwrap_err().contains("exhausted"));
+        assert_eq!(f.hold_pauses, HOLD_SAMPLES);
+        assert_eq!(f.sent.len(), FORWARD);
+        // Time overrun across one blocking step.
+        let mut f = hold_fake(3, good.clone());
+        f.step_ms = 61_000;
+        assert!(run_hold_fake(&mut f).is_err());
+        assert_eq!(f.sent.len(), FORWARD);
+        // The confirmation read itself can complete past the deadline.
+        let mut f = hold_fake(1, good.clone());
+        f.slow_confirmation = true;
+        assert!(run_hold_fake(&mut f).unwrap_err().contains("timed out"));
+        assert_eq!(f.sent.len(), FORWARD);
+        // Regressed clock.
+        let mut f = hold_fake(3, good.clone());
+        f.regress_after = Some(3);
+        assert!(run_hold_fake(&mut f).unwrap_err().contains("regressed"));
+        assert_eq!(f.sent.len(), FORWARD);
+        // Holder drift, capacity (poll or pressure) or sample failure while
+        // waiting, on Ready or on the confirming sample.
+        for (name, nth) in [
+            ("attached", 3),
+            ("attached", 5),
+            ("capacity", 0),
+            ("capacity", 2),
+            ("capacity", 5),
+            ("state", 12),
+            ("ready", 0),
+            ("release", 9),
+        ] {
+            let mut f = hold_fake(4, good.clone());
+            f.fail_named = Some((name, nth));
+            assert!(run_hold_fake(&mut f).is_err(), "{name} {nth}");
+            assert!(f.sent.len() <= FORWARD, "{name} {nth}");
+            let last_send = f.calls.iter().rposition(|c| *c == "send");
+            let failed = f.calls.len() - 1;
+            assert!(last_send.is_none_or(|s| s < failed));
+        }
+        // Capacity failure before a reverse send stops that send.
+        let mut f = hold_fake(1, good);
+        f.fail_named = Some(("capacity", 1 + 1 + 1 + 2));
+        assert!(run_hold_fake(&mut f).is_err());
+        assert_eq!(f.sent.len(), FORWARD + 2);
     }
 
     fn count(f: &Fake, name: &str) -> usize {
