@@ -8,7 +8,9 @@
 //! never slot authority and never wired into production.
 
 use drbd_csi_store::WriteError as StoreWriteError;
-use drbd_csi_store::conformance::{SlotProbeFailed, pair_race, pair_takeover, single_slot_race};
+use drbd_csi_store::conformance::{
+    AdoptionOutcome, SlotProbeFailed, adoption_race, pair_race, pair_takeover, single_slot_race,
+};
 
 use super::{Observation, Transport, Variables, WriteError};
 
@@ -72,6 +74,27 @@ impl<T: Transport + Sync> Variables<T> {
             Err(_) => Err(StoreWriteError::Ambiguous),
         };
         pair_takeover(
+            |key, record| map(self.create(key, record)),
+            |key, record, expected| map(self.update(key, record, expected)),
+            |key| match self.get(key) {
+                Ok(Observation::Found { record, revision }) => Some((record, revision)),
+                _ => None,
+            },
+        )
+    }
+
+    /// Runs [`drbd_csi_store::conformance::adoption_race`] on its fixed keys,
+    /// relative to [`super::SCRATCH_PREFIX`], with the same assumptions and
+    /// error mapping as [`Self::probe_pair_takeover`]. Its keys overlap that
+    /// probe's, so it needs its own fresh namespace. The orphan timeout is
+    /// simulated; no real timer, allocator authority or ACL is involved.
+    pub fn probe_adoption_race(&self) -> Result<AdoptionOutcome, SlotProbeFailed> {
+        let map = |result: Result<_, WriteError>| match result {
+            Ok(revision) => Ok(revision),
+            Err(WriteError::Conflict) => Err(StoreWriteError::Conflict),
+            Err(_) => Err(StoreWriteError::Ambiguous),
+        };
+        adoption_race(
             |key, record| map(self.create(key, record)),
             |key, record, expected| map(self.update(key, record, expected)),
             |key| match self.get(key) {
@@ -179,6 +202,37 @@ mod pair_tests {
         assert_eq!(v.probe_pair_takeover(), Err(SlotProbeFailed));
         let s = v.transport().0.lock().unwrap();
         assert_eq!((s.puts, s.gets), (puts + 1, gets));
+    }
+
+    #[test]
+    fn adoption_race_has_one_winner_then_reuse_is_rejected() {
+        let v = Variables::new(NS, Multi::default()).unwrap();
+        let outcome = v.probe_adoption_race().expect("clean race");
+        let (puts, gets) = {
+            let s = v.transport().0.lock().unwrap();
+            (s.puts, s.gets)
+        };
+        // Prefix: 3 creates, 2 holds, pending2, stale ready, minor adoption;
+        // 2 racers. Reads: 2 pins, sweeper reread, 2 orphan observations,
+        // 3 post-race. Adoption adds ready2 and 3 final reads.
+        let expected = match outcome {
+            AdoptionOutcome::Adopted => (11, 11),
+            AdoptionOutcome::Swept => (10, 8),
+        };
+        assert_eq!((puts, gets), expected);
+        {
+            let s = v.transport().0.lock().unwrap();
+            let volume = &s.vars["drbd-csi-scratch/volumes/takeover"].0;
+            let ready = volume.contains(&hex("state=ready"));
+            assert_eq!(ready, outcome == AdoptionOutcome::Adopted);
+        }
+        assert_eq!(v.probe_adoption_race(), Err(SlotProbeFailed));
+        let s = v.transport().0.lock().unwrap();
+        assert_eq!((s.puts, s.gets), (puts + 1, gets));
+    }
+
+    fn hex(text: &str) -> String {
+        text.bytes().map(|b| format!("{b:02x}")).collect()
     }
 }
 
