@@ -325,6 +325,20 @@ impl<T: Transport> Variables<T> {
         self.put(path, body, record, index.get())
     }
 
+    /// `update` whose success reply must also carry the original
+    /// `CreateIndex` of `key`. Any other success shape is ambiguous.
+    fn update_pinned(
+        &self,
+        key: &str,
+        record: &[u8],
+        cas: NonZeroU64,
+        created: NonZeroU64,
+    ) -> Result<Revision, WriteError> {
+        let path = var_path(key).ok_or(WriteError::Invalid)?;
+        let body = self.body(&path, record)?;
+        self.put_checked(path, body, record, cas.get(), Some(created))
+    }
+
     fn body(&self, path: &str, record: &[u8]) -> Result<Vec<u8>, WriteError> {
         if record.len() > MAX_RECORD_BYTES {
             return Err(WriteError::TooLarge);
@@ -350,6 +364,17 @@ impl<T: Transport> Variables<T> {
         record: &[u8],
         cas: u64,
     ) -> Result<Revision, WriteError> {
+        self.put_checked(path, body, record, cas, None)
+    }
+
+    fn put_checked(
+        &self,
+        path: String,
+        body: Vec<u8>,
+        record: &[u8],
+        cas: u64,
+        created: Option<NonZeroU64>,
+    ) -> Result<Revision, WriteError> {
         let request = Request {
             method: Method::Put,
             path: url_path(&path),
@@ -371,6 +396,11 @@ impl<T: Transport> Variables<T> {
                 let (stored, index) =
                     parse_var(&reply.body, &self.namespace, &path).ok_or(WriteError::Ambiguous)?;
                 if stored != record || index.get() <= cas {
+                    return Err(WriteError::Ambiguous);
+                }
+                if let Some(expected) = created
+                    && watch::parse_meta(&reply.body) != Some((expected, index))
+                {
                     return Err(WriteError::Ambiguous);
                 }
                 Ok(encode_revision(&self.namespace, &path, index))
@@ -538,11 +568,13 @@ fn hex_decode(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
+mod fixture;
 mod prefix;
 mod probes;
 mod race;
 mod watch;
 
+pub use fixture::{EPOCH_KEY, FixtureError, FixtureStore, MAX_FIXTURE_SLOTS};
 pub use race::RACE_KEY;
 
 pub use prefix::{
