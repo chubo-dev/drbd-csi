@@ -161,12 +161,12 @@ impl super::Live<'_, '_> {
 
     /// Requires the identity pinned during the trial.
     pub fn finish_allocation(&mut self) -> Result<(), String> {
-        if self.held.is_none() {
-            return Err("no held identity".into());
-        }
+        let (rdev, dm_uuid, size) = self.held.clone().ok_or("no held identity")?;
         let host = self.host;
         let budget = self.size.data_charge_bytes();
-        measure(self, host, budget, crate::users::thin_mapped_sectors)
+        measure(self, host, budget, move || {
+            crate::users::held_thin_mapped_sectors(rdev, &dm_uuid, &size)
+        })
     }
 }
 

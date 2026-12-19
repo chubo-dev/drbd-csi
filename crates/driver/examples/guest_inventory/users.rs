@@ -270,6 +270,55 @@ pub fn thin_mapped_sectors() -> Result<u64, String> {
     Ok(mapped)
 }
 
+/// Mapped sectors of the held trial thin LV. `rdev`, `dm_uuid` and `size`
+/// are the exact nonzero held tuple established under admission. Before and
+/// after one fixed, bounded `dmsetup status --noflush` selected only by the
+/// held rdev, both aliases must name that rdev, and the sysfs `dev` line,
+/// raw `dm/uuid` and `size` must equal the held values. Point in time;
+/// cannot detect between-read ABA and confers no authority; read-only; no
+/// retry. Errors never carry identifiers or raw output.
+pub fn held_thin_mapped_sectors(rdev: u64, dm_uuid: &[u8], size: &[u8]) -> Result<u64, String> {
+    held_steps(rdev, dm_uuid, size, held_identity, dmsetup)
+}
+
+/// Read-only identity gate against the held tuple.
+fn held_identity(rdev: u64, dm_uuid: &[u8], size: &[u8]) -> Result<(), String> {
+    if alias_device()? != rdev {
+        return Err("device changed".into());
+    }
+    let (maj, min) = split(rdev);
+    let base = format!("/sys/dev/block/{maj}:{min}");
+    if bounded(&format!("{base}/dev"), SYSFS_LIMIT)? != format!("{maj}:{min}\n").as_bytes() {
+        return Err("sysfs dev mismatch".into());
+    }
+    if bounded(&format!("{base}/dm/uuid"), SYSFS_LIMIT)? != dm_uuid
+        || bounded(&format!("{base}/size"), SYSFS_LIMIT)? != size
+    {
+        return Err("held mapping changed".into());
+    }
+    Ok(())
+}
+
+/// Gate, one status read by the held rdev, gate, then parse. Injected
+/// callbacks for adverse tests.
+fn held_steps(
+    rdev: u64,
+    dm_uuid: &[u8],
+    size: &[u8],
+    mut gate: impl FnMut(u64, &[u8], &[u8]) -> Result<(), String>,
+    status: impl FnOnce(&[&str]) -> Result<Vec<u8>, String>,
+) -> Result<u64, String> {
+    if rdev == 0 || dm_uuid.is_empty() || size.is_empty() {
+        return Err("empty held identity".into());
+    }
+    gate(rdev, dm_uuid, size)?;
+    let (maj, min) = split(rdev);
+    let (maj, min) = (maj.to_string(), min.to_string());
+    let buf = status(&["status", "--noflush", "-j", &maj, "-m", &min])?;
+    gate(rdev, dm_uuid, size).map_err(|_| String::from("device changed during observation"))?;
+    parse_thin(&buf).ok_or_else(|| "malformed or impossible thin status".into())
+}
+
 /// Canonical decimal `u64`: ASCII digits only, no sign or leading zero
 /// (except `0`), no overflow.
 fn dec64(b: &[u8]) -> Option<u64> {
@@ -531,6 +580,115 @@ mod tests {
             b"18446744073709551616",
         ] {
             assert_eq!(dec64(bad), None);
+        }
+    }
+
+    /// Held rdev 253:3.
+    const RDEV: u64 = (253 << 8) | 3;
+    type World = (u64, &'static [u8], &'static [u8]);
+    const GOOD: World = (RDEV, b"LVM-abc\n", b"262144\n");
+
+    /// Runs `held_steps` against the held `GOOD` tuple; `worlds[i]` is the
+    /// observed identity at gate call `i` (aliases, uuid, size).
+    fn held(
+        worlds: &[World],
+        out: Result<&'static [u8], &'static str>,
+    ) -> (Result<u64, String>, usize, Vec<Vec<String>>) {
+        let mut gates = 0;
+        let mut reqs = Vec::new();
+        let r = held_steps(
+            GOOD.0,
+            GOOD.1,
+            GOOD.2,
+            |r, u, s| {
+                let w = worlds[gates];
+                gates += 1;
+                if w.0 != r {
+                    return Err("device changed".into());
+                }
+                if w.1 != u || w.2 != s {
+                    return Err("held mapping changed".into());
+                }
+                Ok(())
+            },
+            |args| {
+                reqs.push(args.iter().map(|a| a.to_string()).collect());
+                out.map(<[u8]>::to_vec).map_err(String::from)
+            },
+        );
+        (r, gates, reqs)
+    }
+
+    fn exact() -> Vec<Vec<String>> {
+        vec![
+            ["status", "--noflush", "-j", "253", "-m", "3"]
+                .map(String::from)
+                .to_vec(),
+        ]
+    }
+
+    #[test]
+    fn held_stable_read_selects_held_rdev() {
+        let (r, gates, reqs) = held(&[GOOD, GOOD], Ok(b"0 262144 thin 1024 131071\n"));
+        assert_eq!(r, Ok(1024));
+        assert_eq!(gates, 2);
+        assert_eq!(reqs, exact());
+    }
+
+    #[test]
+    fn held_pre_change_never_reads_status() {
+        let other = (253 << 8) | 4;
+        for pre in [
+            // Both aliases agree on another rdev (restored later).
+            (other, GOOD.1, GOOD.2),
+            (RDEV, &b"LVM-xyz\n"[..], GOOD.2),
+            (RDEV, GOOD.1, &b"262145\n"[..]),
+        ] {
+            let (r, gates, reqs) = held(&[pre, GOOD], Ok(b"0 262144 thin 0 -\n"));
+            assert!(r.is_err());
+            assert_eq!(gates, 1);
+            assert!(reqs.is_empty());
+        }
+    }
+
+    #[test]
+    fn held_post_drift_or_bad_status_fails() {
+        let other = (253 << 8) | 4;
+        for post in [
+            (other, GOOD.1, GOOD.2),
+            (RDEV, &b"LVM-xyz\n"[..], GOOD.2),
+            (RDEV, GOOD.1, &b"0\n"[..]),
+        ] {
+            let (r, gates, reqs) = held(&[GOOD, post], Ok(b"0 262144 thin 128 127\n"));
+            assert_eq!(r, Err("device changed during observation".into()));
+            assert_eq!((gates, reqs), (2, exact()));
+        }
+        // Failed status: no second gate, no measurement.
+        let (r, gates, reqs) = held(&[GOOD, GOOD], Err("dmsetup failed"));
+        assert!(r.is_err());
+        assert_eq!((gates, reqs.len()), (1, 1));
+        for bad in [&b""[..], b"0 262144 thin 128 127", b"0 262144 error\n"] {
+            let (r, gates, reqs) = held(&[GOOD, GOOD], Ok(bad));
+            assert!(r.is_err());
+            assert_eq!((gates, reqs.len()), (2, 1));
+        }
+    }
+
+    #[test]
+    fn held_rejects_empty_evidence() {
+        for (r, u, s) in [
+            (0, GOOD.1, GOOD.2),
+            (RDEV, &b""[..], GOOD.2),
+            (RDEV, GOOD.1, &b""[..]),
+        ] {
+            let out = held_steps(
+                r,
+                u,
+                s,
+                |_, _, _| panic!("unexpected identity check"),
+                |_| panic!("unexpected status request"),
+            );
+            assert_eq!(out, Err("empty held identity".into()));
         }
     }
 }
