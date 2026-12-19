@@ -146,7 +146,13 @@ enum Seen {
 }
 
 /// A metadata handoff attempt strands the LV: the guest is discarded instead.
-const METADATA_ATTEMPT: &str = "/root/lifecycle/metadata-attempt";
+pub(super) const METADATA_ATTEMPT: &str = "/root/lifecycle/metadata-attempt";
+
+/// Real kernel detachment evidence for create recovery; same strict checks
+/// (ABI, helper, block devices, empty dump) as deletion.
+pub(super) fn kernel_detached() -> Result<bool, String> {
+    drbd_detached(&Kernel)
+}
 const DRBD_VERSION: &[u8] = b"9.3.4";
 const DRBD_HELPER: &[u8] = b"disabled";
 
