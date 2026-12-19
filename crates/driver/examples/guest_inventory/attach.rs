@@ -276,9 +276,30 @@ pub struct Pair {
     side: plan::Side,
     hold: bool,
     connect: bool,
+    agree: bool,
 }
 
 impl Pair {
+    /// `init-pair-agree`: the connect flow with the private `agree1` plan
+    /// and `-v2` approvals naming the local node.
+    pub fn new_agree(host: &str, left: &str, right: &str) -> Result<Self, String> {
+        Ok(Self {
+            agree: true,
+            ..Self::new_connect(host, left, right)?
+        })
+    }
+    pub fn agrees(&self) -> bool {
+        self.agree
+    }
+    pub fn left(&self) -> &str {
+        &self.left
+    }
+    pub fn right(&self) -> &str {
+        &self.right
+    }
+    pub fn local_index(&self) -> u32 {
+        self.side.local()
+    }
     /// `init-pair-connect`: same identities, `connect1` plan prefix.
     pub fn new_connect(host: &str, left: &str, right: &str) -> Result<Self, String> {
         Ok(Self {
@@ -316,12 +337,15 @@ impl Pair {
             side,
             hold: false,
             connect: false,
+            agree: false,
         })
     }
     pub fn plan(&self, local: &str) -> String {
         format!(
             "{} {} {} {} {local}",
-            if self.connect {
+            if self.agree {
+                "agree1"
+            } else if self.connect {
                 "connect1"
             } else if self.hold {
                 "hold1"
@@ -981,6 +1005,7 @@ mod tests {
                     right: "csi43".into(),
                     hold: false,
                     connect: false,
+                    agree: false,
                 }
                 .state(self.done),
                 None => expected(self.done, HOST),

@@ -164,6 +164,9 @@ pub use proof::CreateProof;
 mod audit;
 pub use audit::{audit_pair, diagnose_pair};
 
+#[path = "initialize/agreement.rs"]
+mod agreement;
+
 #[path = "initialize/markers.rs"]
 mod markers;
 pub use markers::MarkerPin;
@@ -469,6 +472,19 @@ pub fn init_pair_connect(
     init(vg, pool, host, true, Some(&pair))
 }
 
+/// `init-pair-agree`: the connect flow, but the private plan is the
+/// validated two-sided `agree1` line and approvals are `-v2 N`.
+pub fn init_pair_agree(
+    vg: &str,
+    pool: &str,
+    host: &str,
+    left: &str,
+    right: &str,
+) -> Result<FreshStructure, String> {
+    let pair = crate::attach::Pair::new_agree(host, left, right)?;
+    init(vg, pool, host, true, Some(&pair))
+}
+
 #[cfg(test)]
 mod pair_placement_tests {
     use super::pair_matches;
@@ -485,6 +501,11 @@ mod pair_placement_tests {
         assert_eq!(pair_matches(p, "csi42", Some(&hold)), Ok(()));
         let conn = Pair::new_connect("csi42", "csi42", "csi43").unwrap();
         assert_eq!(pair_matches(p, "csi42", Some(&conn)), Ok(()));
+        let agree = Pair::new_agree("csi42", "csi42", "csi43").unwrap();
+        assert_eq!(pair_matches(p, "csi42", Some(&agree)), Ok(()));
+        assert_ne!(agree.plan(""), conn.plan(""));
+        let agree_swapped = Pair::new_agree("csi42", "csi43", "csi42").unwrap();
+        assert!(pair_matches(p, "csi42", Some(&agree_swapped)).is_err());
         let swapped = Pair::new("csi42", "csi43", "csi42").unwrap();
         let changed = Pair::new("csi42", "csi42", "csi44").unwrap();
         for bad in [&swapped, &changed] {
@@ -514,7 +535,9 @@ fn pair_matches(
             if pl.host() != host {
                 return Err("host differs from installed pair placement".into());
             }
-            let pinned = if p.connects() {
+            let pinned = if p.agrees() {
+                Pair::new_agree(pl.host(), pl.left(), pl.right())
+            } else if p.connects() {
                 Pair::new_connect(pl.host(), pl.left(), pl.right())
             } else if p.holds() {
                 Pair::new_hold(pl.host(), pl.left(), pl.right())
@@ -569,6 +592,44 @@ fn init(
     };
     let line = plan_line(host, vg, pool, &uuid, &boot);
     let line = match pair {
+        // Agreement: the whole private plan is validated here, before
+        // pin_plan and before any effect, against actual local evidence.
+        Some(p) if p.agrees() => {
+            proof.check_init_boot(&boot)?;
+            let key = crate::create::fixed_intent(vg, pool).key;
+            if key.volume.get() != 1
+                || key.incarnation != b.incarnation
+                || key.generation != drbd_csi_core::Generation::FIRST
+            {
+                return Err("agreement key mismatch".into());
+            }
+            let bound = capacity_bound(Profile::Drbd934FlexInternalV09, LV_BYTES, PEER_SLOTS)
+                .map_err(|e| format!("sizing: {e:?}"))?;
+            if bound.backing_bytes() != LV_BYTES || bound.peer_slots() != PEER_SLOTS {
+                return Err("agreement geometry mismatch".into());
+            }
+            let geometry = agreement::geometry(
+                1,
+                b.incarnation.0,
+                1,
+                LV_BYTES,
+                PEER_SLOTS,
+                bound.data_upper_bound_bytes(),
+            )?;
+            let planned = intent::read_private(PLAN).map_err(|_| "cannot read agreement plan")?;
+            let local = agreement::Local {
+                node: p.local_index(),
+                host,
+                create_boot: proof.original(),
+                init_boot: &boot,
+                vg,
+                pool,
+                lv: &uuid,
+                witnessed: proof.witnessed(),
+            };
+            agreement::validate(&planned, &geometry, p.left(), p.right(), &local)?;
+            planned
+        }
         Some(p) => p.plan(&line),
         None => line,
     };

@@ -557,6 +557,85 @@ fn await_disconnected(
     ))
 }
 
+/// The exact approval bodies: `connect1` keeps the legacy `-v1` bodies;
+/// `agree1` only in agreement mode, with `-v2 N` naming the local node.
+fn approvals_for(pair: &Pair, line: &str) -> Result<Approvals, String> {
+    if !pair.agree {
+        if !line.starts_with("connect1 ") || !line.ends_with('\n') {
+            return Err("not a connect plan".into());
+        }
+        return Ok(Approvals {
+            release: format!("connect-v1 {line}"),
+            arm: format!("arm-v1 {line}"),
+            disconnect: format!("disconnect-v1 {line}"),
+            drain: format!("drain-v1 {line}"),
+        });
+    }
+    if !line.starts_with("agree1 ") || !line.ends_with('\n') {
+        return Err("not an agreement plan".into());
+    }
+    let n = pair.side.local();
+    let ap = Approvals {
+        release: format!("connect-v2 {n} {line}"),
+        arm: format!("arm-v2 {n} {line}"),
+        disconnect: format!("disconnect-v2 {n} {line}"),
+        drain: format!("drain-v2 {n} {line}"),
+    };
+    for w in [Which::Release, Which::Arm, Which::Disconnect, Which::Drain] {
+        if ap.body(w).len() > 512 {
+            return Err("agreement approval too long".into());
+        }
+    }
+    Ok(ap)
+}
+
+#[cfg(test)]
+mod agree_approval_tests {
+    use super::*;
+
+    const L: &str = "agree1 1 42 1 134217728 2 262056 0 a x 1 b y\n";
+
+    #[test]
+    fn agreement_approvals_name_the_local_node_and_whole_line() {
+        let left = Pair::new_agree("csi42", "csi42", "csi43").unwrap();
+        let right = Pair::new_agree("csi43", "csi42", "csi43").unwrap();
+        let l = approvals_for(&left, L).unwrap();
+        let r = approvals_for(&right, L).unwrap();
+        assert_eq!(l.release, format!("connect-v2 0 {L}"));
+        assert_eq!(l.arm, format!("arm-v2 0 {L}"));
+        assert_eq!(l.disconnect, format!("disconnect-v2 0 {L}"));
+        assert_eq!(l.drain, format!("drain-v2 0 {L}"));
+        assert_eq!(r.release, format!("connect-v2 1 {L}"));
+        for w in [Which::Release, Which::Arm, Which::Disconnect, Which::Drain] {
+            // The other side's and legacy bodies never match.
+            assert_ne!(l.body(w), r.body(w));
+            assert!(!l.body(w).contains("-v1 "));
+        }
+    }
+
+    #[test]
+    fn modes_do_not_cross() {
+        let agree = Pair::new_agree("csi42", "csi42", "csi43").unwrap();
+        let connect = Pair::new_connect("csi42", "csi42", "csi43").unwrap();
+        let legacy = "connect1 a b 0 v1 rest\n";
+        assert!(approvals_for(&agree, legacy).is_err());
+        assert!(approvals_for(&connect, L).is_err());
+        assert!(approvals_for(&agree, L.trim_end()).is_err());
+        let c = approvals_for(&connect, legacy).unwrap();
+        assert_eq!(c.release, format!("connect-v1 {legacy}"));
+    }
+
+    #[test]
+    fn oversized_approval_is_refused() {
+        let agree = Pair::new_agree("csi42", "csi42", "csi43").unwrap();
+        let fits = format!("agree1 {}\n", "x".repeat(512 - 16 - 8));
+        assert_eq!(format!("disconnect-v2 0 {fits}").len(), 512);
+        approvals_for(&agree, &fits).unwrap();
+        let over = format!("agree1 {}\n", "x".repeat(512 - 16 - 7));
+        assert!(approvals_for(&agree, &over).is_err());
+    }
+}
+
 pub(super) fn connected(
     g: &mut impl Effects,
     host: &str,
@@ -566,15 +645,7 @@ pub(super) fn connected(
     if !pair.connect || pair.hold || Pair::new(host, &pair.left, &pair.right)?.side != pair.side {
         return Err("pair direction changed".into());
     }
-    if !line.starts_with("connect1 ") || !line.ends_with('\n') {
-        return Err("not a connect plan".into());
-    }
-    let ap = Approvals {
-        release: format!("connect-v1 {line}"),
-        arm: format!("arm-v1 {line}"),
-        disconnect: format!("disconnect-v1 {line}"),
-        drain: format!("drain-v1 {line}"),
-    };
+    let ap = approvals_for(pair, line)?;
     let mut m = Marks::default();
     approvals(g, &ap, &m)?;
     g.minor_absent()?;

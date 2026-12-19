@@ -130,6 +130,16 @@ impl CreateProof {
     pub fn binding(&self) -> &str {
         &self.binding
     }
+
+    /// The saved original (create) boot pinned at entry.
+    pub(super) fn original(&self) -> &str {
+        &self.original
+    }
+
+    /// Whether a binding create witness was pinned.
+    pub(super) fn witnessed(&self) -> bool {
+        self.witness.is_some()
+    }
 }
 
 /// Live gate used by the dispatch closure.
