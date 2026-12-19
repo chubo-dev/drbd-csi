@@ -95,13 +95,39 @@ pub fn exchange_with(
     let timeout = TimeVal::seconds(2);
     socket::setsockopt(&sock, sockopt::ReceiveTimeout, &timeout)?;
     socket::setsockopt(&sock, sockopt::SendTimeout, &timeout)?;
-    let sent = build(family, local.pid());
-    if socket::sendto(fd, &sent, &kernel, MsgFlags::empty())? != sent.len() {
+    datagram(
+        family,
+        local.pid(),
+        build,
+        |sent| Ok(socket::sendto(fd, sent, &kernel, MsgFlags::empty())?),
+        |buf| Ok(socket::recvfrom::<NetlinkAddr>(fd, buf)?),
+        check,
+    )
+}
+
+/// The one-shot datagram portion of `exchange_with`: build, one full send,
+/// one bounded receive into `MAX_REPLY + 1` bytes, kernel unicast sender
+/// check, explicit oversize rejection, then `check`. Never retries; nothing
+/// is received after a short send and nothing is parsed from a foreign
+/// sender or an oversize datagram.
+pub(crate) fn datagram(
+    family: u16,
+    port: u32,
+    build: impl FnOnce(u16, u32) -> Vec<u8>,
+    send: impl FnOnce(&[u8]) -> io::Result<usize>,
+    recv: impl FnOnce(&mut [u8]) -> io::Result<(usize, Option<nix::sys::socket::NetlinkAddr>)>,
+    check: impl FnOnce(&[u8], &[u8], u16) -> io::Result<()>,
+) -> io::Result<()> {
+    let sent = build(family, port);
+    if send(&sent)? != sent.len() {
         return Err(ErrorKind::InvalidData.into());
     }
     let mut buf = vec![0; plan::MAX_REPLY + 1];
-    let (n, sender) = socket::recvfrom::<NetlinkAddr>(fd, &mut buf)?;
+    let (n, sender) = recv(&mut buf)?;
     if !sender.is_some_and(|s| s.pid() == 0 && s.groups() == 0) {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    if n > plan::MAX_REPLY {
         return Err(ErrorKind::InvalidData.into());
     }
     check(&buf[..n], &sent, family)
