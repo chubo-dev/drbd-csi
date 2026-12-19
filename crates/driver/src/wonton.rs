@@ -574,7 +574,9 @@ mod probes;
 mod race;
 mod watch;
 
-pub use fixture::{EPOCH_KEY, FixtureError, FixtureStore, MAX_FIXTURE_SLOTS};
+pub use fixture::{
+    EPOCH_KEY, FixtureError, FixtureStore, HoldError, MAX_FIXTURE_SLOTS, SCRATCH_PAIR, hold_pair,
+};
 pub use race::RACE_KEY;
 
 pub use prefix::{
