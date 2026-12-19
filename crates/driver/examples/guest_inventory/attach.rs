@@ -174,7 +174,19 @@ trait Effects {
     /// joined device shows exactly `expected` with first-use generation and
     /// the fixed profile's effective size. Read-only, no authority.
     fn joined_initial(&mut self, expected: &Drbd934State) -> Result<(), String>;
+    /// Agreement mode only. Like `release`, for the `INITIAL` file. Never
+    /// read by the legacy connect flow.
+    fn initial(&mut self) -> Result<Option<Release>, String>;
 }
+
+/// Agreement-only relay, written by the trusted harness only after it saw
+/// both exact Joined lines from the current still-running processes and
+/// validated their common externally built plan. Contents
+/// `initial-v1 PEER PLAN` (PEER is the opposite node, 0 or 1). It is
+/// sequential evidence for a second local lineage observation only: no
+/// authorization, no atomicity or remote liveness proof, and it cannot
+/// select a source, promote, clear or sync.
+pub const INITIAL: &str = "/root/lifecycle/pair-initial";
 
 /// Fixture-only approval for the right only, written by the harness only
 /// after both sides emitted Joined. Contents `arm-v1 PLAN`.
@@ -862,6 +874,10 @@ impl Effects for Live<'_, '_> {
         private_marker(DRAIN)
     }
 
+    fn initial(&mut self) -> Result<Option<Release>, String> {
+        private_marker(INITIAL)
+    }
+
     fn joined_allocation(&mut self) -> Result<(u64, u64), String> {
         let (rdev, dm_uuid, size) = self.held.as_ref().ok_or("no held identity")?;
         let sectors = crate::users::held_thin_mapped_sectors(*rdev, dm_uuid, size)?;
@@ -969,6 +985,12 @@ mod tests {
         allocation: Option<(u64, u64)>,
         /// `now` reads before the measurement.
         alloc_nows: usize,
+        /// Agree: (hold pauses before visible, body) of `pair-initial`.
+        initial_after: Option<(usize, String)>,
+        /// Agree: `pair-initial` inode changes after this many reads.
+        initial_replace_at: Option<usize>,
+        /// Agree: budget returned by the second allocation, if different.
+        second_budget: Option<u64>,
     }
 
     const FAKE_BUDGET: u64 = 1 << 20;
@@ -1217,10 +1239,31 @@ mod tests {
         fn joined_allocation(&mut self) -> Result<(u64, u64), String> {
             self.alloc_nows = self.nows;
             self.hit("allocation")?;
-            Ok(self.allocation.unwrap_or((8, FAKE_BUDGET)))
+            let (s, b) = self.allocation.unwrap_or((8, FAKE_BUDGET));
+            if count(self, "allocation") > 1
+                && let Some(b2) = self.second_budget
+            {
+                return Ok((s, b2));
+            }
+            Ok((s, b))
         }
         fn joined_initial(&mut self, _expected: &Drbd934State) -> Result<(), String> {
             self.hit("initial")
+        }
+        fn initial(&mut self) -> Result<Option<Release>, String> {
+            self.hit("pair-initial")?;
+            let ino = if self
+                .initial_replace_at
+                .is_some_and(|n| count(self, "pair-initial") > n)
+            {
+                2
+            } else {
+                1
+            };
+            Ok(match &self.initial_after {
+                Some((n, body)) if self.hold_pauses >= *n => Some((body.clone(), (0, ino))),
+                _ => None,
+            })
         }
     }
 
@@ -1349,6 +1392,196 @@ mod tests {
         f.transient = Some((7, 0..2, ConnectionState::Disconnecting));
         run_connect_fake(&mut f, HOST).unwrap();
         assert_eq!(count(&f, "pause"), 2);
+    }
+
+    fn agree_line(host: &str) -> String {
+        Pair::new_agree(host, HOST, "csi43")
+            .unwrap()
+            .plan("v1 local\n")
+    }
+
+    /// `connect_fake` with `-v2` bodies and `pair-initial` on the 6th
+    /// pause; every later approval one pause later.
+    fn agree_fake(host: &str) -> Fake {
+        let line = agree_line(host);
+        let left = host == HOST;
+        let (n, peer) = if left { (0, 1) } else { (1, 0) };
+        Fake {
+            release_after: Some((1, format!("connect-v2 {n} {line}"))),
+            initial_after: Some((6, format!("initial-v1 {peer} {line}"))),
+            arm_after: (!left).then(|| (7, format!("arm-v2 {n} {line}"))),
+            disconnect_after: Some((
+                if left { 7 } else { 12 },
+                format!("disconnect-v2 {n} {line}"),
+            )),
+            drain_after: Some((if left { 8 } else { 13 }, format!("drain-v2 {n} {line}"))),
+            ..connect_fake(host)
+        }
+    }
+
+    fn run_agree_fake(f: &mut Fake, host: &str) -> Result<(), String> {
+        let p = Pair::new_agree(host, HOST, "csi43").unwrap();
+        join::connected(f, host, &p, &agree_line(host))
+    }
+
+    #[test]
+    fn agree_observes_initial_twice_then_tears_down_both_sides() {
+        for host in [HOST, "csi43"] {
+            let n = u8::from(host != HOST);
+            let mut f = agree_fake(host);
+            run_agree_fake(&mut f, host).unwrap();
+            assert_eq!(f.sent, SEQUENCE);
+            let tag = format!("csi42 csi43 {n}\n");
+            let joined = f.readies.iter().position(|r| *r == format!("Joined {tag}"));
+            let initial = f
+                .readies
+                .iter()
+                .position(|r| *r == format!("Initial {tag}"));
+            assert_eq!(initial, joined.map(|j| j + 1));
+            // The fake must see two lineage checks and two allocations.
+            assert_eq!(count(&f, "initial"), 2);
+            assert_eq!(count(&f, "allocation"), 2);
+            // Nothing sent between Joined and Initial; the second lineage
+            // sample follows the accepted relay.
+            let j = nth_call(&f, "ready", joined.unwrap());
+            let i = nth_call(&f, "ready", initial.unwrap());
+            assert!(!f.calls[j..i].contains(&"send"));
+            let second = nth_call(&f, "initial", 1);
+            assert!(j < second && second < i);
+            assert!(
+                f.calls[j..second]
+                    .iter()
+                    .filter(|&&c| c == "pair-initial")
+                    .count()
+                    >= 2
+            );
+            assert!(nth_call(&f, "send", CONNECT + 1) > i);
+            if n == 1 {
+                assert!(nth_call(&f, "ready", initial.unwrap() + 1) > i);
+                assert!(f.readies[initial.unwrap() + 1].starts_with("Armed "));
+            }
+            assert_eq!(f.hold_pauses, if n == 0 { 8 } else { 13 });
+        }
+        // Legacy connect never reads the relay.
+        let mut f = connect_fake(HOST);
+        run_connect_fake(&mut f, HOST).unwrap();
+        assert_eq!(count(&f, "pair-initial"), 0);
+    }
+
+    /// The run stopped after Joined: Connect was the last send and no
+    /// Initial line was flushed.
+    fn stopped_after_joined(f: &Fake, err: &str, want: &str) {
+        assert!(err.contains(want), "{err}");
+        assert_eq!(f.sent, SEQUENCE[..=CONNECT]);
+        assert!(!f.readies.iter().any(|r| r.starts_with("Initial ")));
+        assert!(f.readies.iter().any(|r| r.starts_with("Joined ")));
+    }
+
+    #[test]
+    fn agree_initial_refusals_spend_nothing_further() {
+        for host in [HOST, "csi43"] {
+            let line = agree_line(host);
+            let (n, peer) = if host == HOST { (0, 1) } else { (1, 0) };
+            // Missing relay (peer exited or never joined).
+            let mut f = Fake {
+                initial_after: None,
+                arm_after: None,
+                disconnect_after: None,
+                drain_after: None,
+                step_ms: 1,
+                ..agree_fake(host)
+            };
+            let e = run_agree_fake(&mut f, host).unwrap_err();
+            stopped_after_joined(&f, &e, "initial approval samples exhausted");
+            // Malformed, own-side, legacy-shaped, unterminated or for
+            // another plan.
+            for body in [
+                format!("initial-v1 {n} {line}"),
+                format!("initial-v1 {peer} {}", line.trim_end()),
+                format!("initial-v2 {peer} {line}"),
+                format!("connect-v2 {n} {line}"),
+                format!(
+                    "initial-v1 {peer} {}",
+                    agree_line(if n == 0 { "csi43" } else { HOST })
+                ),
+            ] {
+                let mut f = Fake {
+                    initial_after: Some((6, body)),
+                    ..agree_fake(host)
+                };
+                let e = run_agree_fake(&mut f, host).unwrap_err();
+                stopped_after_joined(&f, &e, "foreign initial approval");
+            }
+            // Early: present before Ready.
+            let mut f = Fake {
+                initial_after: Some((0, format!("initial-v1 {peer} {line}"))),
+                ..agree_fake(host)
+            };
+            let e = run_agree_fake(&mut f, host).unwrap_err();
+            assert!(e.contains("initial present early"), "{e}");
+            assert!(f.sent.is_empty());
+            // Early during the join wait.
+            let mut f = Fake {
+                initial_after: Some((3, format!("initial-v1 {peer} {line}"))),
+                ..agree_fake(host)
+            };
+            let e = run_agree_fake(&mut f, host).unwrap_err();
+            assert!(e.contains("initial present early"), "{e}");
+            assert_eq!(f.sent, SEQUENCE[..=CONNECT]);
+            assert!(!f.readies.iter().any(|r| r.starts_with("Joined ")));
+            // Second lineage sample refused.
+            let mut f = Fake {
+                fail_named: Some(("initial", 1)),
+                ..agree_fake(host)
+            };
+            let e = run_agree_fake(&mut f, host).unwrap_err();
+            stopped_after_joined(&f, &e, "second joined initial");
+            // Charge drift between the two allocations.
+            let mut f = Fake {
+                second_budget: Some(FAKE_BUDGET + 1),
+                ..agree_fake(host)
+            };
+            let e = run_agree_fake(&mut f, host).unwrap_err();
+            stopped_after_joined(&f, &e, "joined charge drifted");
+            // Output failure on the Initial line.
+            let mut f = agree_fake(host);
+            f.fail_named = Some(("ready", 3));
+            let e = run_agree_fake(&mut f, host).unwrap_err();
+            assert_eq!(e, "injected");
+            assert!(f.readies[3].starts_with("Initial "));
+            assert_eq!(f.sent, SEQUENCE[..=CONNECT]);
+            // Disconnect visible before the observation.
+            let mut f = Fake {
+                initial_after: Some((7, format!("initial-v1 {peer} {line}"))),
+                disconnect_after: Some((6, format!("disconnect-v2 {n} {line}"))),
+                ..agree_fake(host)
+            };
+            let e = run_agree_fake(&mut f, host).unwrap_err();
+            assert!(e.contains("disconnect present early"), "{e}");
+            assert_eq!(f.sent, SEQUENCE[..=CONNECT]);
+            // Substituted after acceptance: the last relay read differs.
+            let mut ok = agree_fake(host);
+            run_agree_fake(&mut ok, host).unwrap();
+            let reads = count(&ok, "pair-initial");
+            let mut f = Fake {
+                initial_replace_at: Some(reads - 1),
+                ..agree_fake(host)
+            };
+            let e = run_agree_fake(&mut f, host).unwrap_err();
+            assert!(e.contains("initial changed"), "{e}");
+            assert_ne!(f.sent, SEQUENCE);
+            assert!(f.readies.iter().any(|r| r.starts_with("Initial ")));
+        }
+        // Right only: arm visible before the relay is refused.
+        let line = agree_line("csi43");
+        let mut f = Fake {
+            arm_after: Some((6, format!("arm-v2 1 {line}"))),
+            initial_after: Some((7, format!("initial-v1 0 {line}"))),
+            ..agree_fake("csi43")
+        };
+        let e = run_agree_fake(&mut f, "csi43").unwrap_err();
+        assert!(e.contains("arm present early"), "{e}");
+        assert_eq!(f.sent, SEQUENCE[..=CONNECT]);
     }
 
     /// Runs a refused join and checks it stopped at the offending sample:

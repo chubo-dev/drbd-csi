@@ -264,6 +264,37 @@ an uncertain send, the deadline or a lost harness halts with a nonzero exit
 and no further request. Do not retry or recover; leave the attempt spent
 and discard both guests.
 
+`init-pair-agree` (`agree1` plans, `-v2 NODE` approvals) inserts one step
+between steps 1 and 2; `init-pair-connect` is unchanged and never reads
+`/root/lifecycle/pair-initial`. In agreement mode `pair-initial` must be
+absent before initialization and through Joined. The driver checks before
+spending the attempt, immediately before running the metadata utility and
+at the connect trial gates. After accepting the relay it pins the body and
+inode through teardown.
+
+- 1a. Only after seeing both exact `Joined` lines from the current,
+  still-running processes, and validating that both run the common
+  externally built `agree1` plan, the harness writes `initial-v1 PEER `
+  followed by that guest's complete `agree1` line including its final
+  newline (PEER is the opposite node, `1` on the left and `0` on the right;
+  at most 512 bytes) to `pair-initial` on both. Each side accepts it with
+  two exact joined gates under the same 60 s clock, then takes a fresh
+  virgin-lineage sample and allocation within the held identity and the
+  budget measured during the join, an exact joined gate and every marker,
+  and prints `Initial LEFT RIGHT NODE`. Only after both Initial lines may
+  the harness write `arm-v2` on the right and continue with step 2 and
+  the same ordinary disconnect path.
+
+This is sequential evidence on an exclusive disposable fixture, not an
+atomic or remote-liveness proof. It issues only additional reads,
+authorizes nothing and cannot select a source, promote, clear or sync. The
+harness must stop on peer exit or plan mismatch and never replay a relay.
+The driver cannot distinguish a byte-identical replay at the expected
+time. A missing, prematurely observed, foreign or replaced relay, lineage
+or charge change, output failure or timeout stops the trial. Leave any
+spent attempt in place without retries or blind cleanup. Do not log the
+relay or plan records.
+
 ### Read-only inspection after `init-pair-agree`
 
 After a completed `init-pair-agree` run, a new process (for example after

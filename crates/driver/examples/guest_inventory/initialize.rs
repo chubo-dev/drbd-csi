@@ -609,6 +609,13 @@ fn init(
         intent::absent(crate::attach::DISCONNECT)?;
         intent::absent(crate::attach::DRAIN)?;
     }
+    let no_relay = || {
+        if pair.is_some_and(|p| p.agrees()) {
+            intent::absent(crate::attach::INITIAL)?;
+        }
+        Ok::<(), String>(())
+    };
+    no_relay()?;
     let uuid = crate::create::saved_line(BINDING)?;
     if uuid != proof.binding() {
         return Err("binding changed".into());
@@ -710,6 +717,7 @@ fn init(
                 // boot and create proof, immediately before DRBDMETA.
                 markers.gate(&line, || {
                     proof::gate_live(&proof, host, vg, pool, &boot, || {
+                        no_relay()?;
                         crate::create::run_tool(DRBDMETA, &DRBDMETA_ARGS)
                     })
                 })

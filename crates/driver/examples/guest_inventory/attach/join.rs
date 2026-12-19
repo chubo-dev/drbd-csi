@@ -1,6 +1,11 @@
 //! `init-pair-connect`: the hold stages through Ready and the first exact
 //! approval, then one native Connect, a bounded wait for the exact joined
-//! state and one flushed Joined line. Then the sides diverge so that real
+//! state and one flushed Joined line. `agree1` only: then waits (exact
+//! joined gates) for `pair-initial` = `initial-v1 PEER PLAN`, takes a
+//! fresh second lineage sample and allocation within the held budget and
+//! flushes Initial. That observation authorizes and mutates nothing; the
+//! relay must be absent before it and keep its body and inode after.
+//! Then the sides diverge so that real
 //! DRBD 9.3.4 disconnects in order:
 //!
 //! - right: waits for `pair-arm`, flushes Armed, sends nothing while the
@@ -32,9 +37,16 @@ enum Which {
     Arm,
     Disconnect,
     Drain,
+    Initial,
 }
 
-const ALL: [Which; 4] = [Which::Release, Which::Arm, Which::Disconnect, Which::Drain];
+const ALL: [Which; 5] = [
+    Which::Release,
+    Which::Arm,
+    Which::Disconnect,
+    Which::Drain,
+    Which::Initial,
+];
 
 impl Which {
     fn name(self) -> &'static str {
@@ -43,6 +55,7 @@ impl Which {
             Which::Arm => "arm",
             Which::Disconnect => "disconnect",
             Which::Drain => "drain",
+            Which::Initial => "initial",
         }
     }
     fn read(self, g: &mut impl Effects) -> Result<Option<Release>, String> {
@@ -51,6 +64,7 @@ impl Which {
             Which::Arm => g.arm(),
             Which::Disconnect => g.disconnect(),
             Which::Drain => g.drain(),
+            Which::Initial => g.initial(),
         }
     }
 }
@@ -61,6 +75,9 @@ struct Approvals {
     arm: String,
     disconnect: String,
     drain: String,
+    /// Agreement only: `initial-v1 PEER PLAN`. `None` (legacy) means the
+    /// file is never read.
+    initial: Option<String>,
 }
 
 impl Approvals {
@@ -70,7 +87,11 @@ impl Approvals {
             Which::Arm => &self.arm,
             Which::Disconnect => &self.disconnect,
             Which::Drain => &self.drain,
+            Which::Initial => self.initial.as_deref().unwrap_or(""),
         }
+    }
+    fn uses(&self, w: Which) -> bool {
+        w != Which::Initial || self.initial.is_some()
     }
 }
 
@@ -81,6 +102,7 @@ struct Marks {
     arm: Option<Id>,
     disconnect: Option<Id>,
     drain: Option<Id>,
+    initial: Option<Id>,
 }
 
 impl Marks {
@@ -90,6 +112,7 @@ impl Marks {
             Which::Arm => self.arm,
             Which::Disconnect => self.disconnect,
             Which::Drain => self.drain,
+            Which::Initial => self.initial,
         }
     }
     fn set(&mut self, w: Which, id: Id) {
@@ -98,6 +121,7 @@ impl Marks {
             Which::Arm => &mut self.arm,
             Which::Disconnect => &mut self.disconnect,
             Which::Drain => &mut self.drain,
+            Which::Initial => &mut self.initial,
         };
         *slot = Some(id);
     }
@@ -188,7 +212,7 @@ fn approvals_except(
     skip: Option<Which>,
 ) -> Result<(), String> {
     for w in ALL {
-        if Some(w) != skip {
+        if Some(w) != skip && ap.uses(w) {
             marker(w.read(g)?, ap.body(w), m.get(w), w.name())?;
         }
     }
@@ -272,7 +296,7 @@ fn await_join(
     ap: &Approvals,
     m: &Marks,
     clock: &mut Clock,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     let joined = joined_state(pair);
     let waiting = [
         pair.state(6),
@@ -308,7 +332,7 @@ fn await_join(
                 "WhileJoined mapped_bytes={bytes} budget_bytes={budget}\n"
             ))?;
             clock.tick(g)?;
-            return Ok(());
+            return Ok(budget);
         }
     }
     Err("join samples exhausted".into())
@@ -569,19 +593,25 @@ fn approvals_for(pair: &Pair, line: &str) -> Result<Approvals, String> {
             arm: format!("arm-v1 {line}"),
             disconnect: format!("disconnect-v1 {line}"),
             drain: format!("drain-v1 {line}"),
+            initial: None,
         });
     }
     if !line.starts_with("agree1 ") || !line.ends_with('\n') {
         return Err("not an agreement plan".into());
     }
     let n = pair.side.local();
+    let peer = match pair.side {
+        super::plan::Side::Left => 1,
+        super::plan::Side::Right => 0,
+    };
     let ap = Approvals {
         release: format!("connect-v2 {n} {line}"),
         arm: format!("arm-v2 {n} {line}"),
         disconnect: format!("disconnect-v2 {n} {line}"),
         drain: format!("drain-v2 {n} {line}"),
+        initial: Some(format!("initial-v1 {peer} {line}")),
     };
-    for w in [Which::Release, Which::Arm, Which::Disconnect, Which::Drain] {
+    for w in ALL {
         if ap.body(w).len() > 512 {
             return Err("agreement approval too long".into());
         }
@@ -681,10 +711,28 @@ pub(super) fn connected(
     g.side_free(pair.side)?;
     clock.tick(g)?;
     send(g, pair, CONNECT)?;
-    await_join(g, host, pair, &ap, &m, &mut clock)?;
+    let budget = await_join(g, host, pair, &ap, &m, &mut clock)?;
     g.ready(&format!("Joined {tag}"))?;
     clock.tick(g)?;
     let joined = joined_state(pair);
+    if ap.initial.is_some() {
+        // Agreement only: after the harness relays that it saw both exact
+        // Joined lines, a distinct second lineage observation. Sequential
+        // evidence only; it authorizes and mutates nothing.
+        await_approval(g, &mut clock, &ap, &mut m, Which::Initial, |g| {
+            state_gate(g, host, 6, &joined, true)
+        })?;
+        g.joined_initial(&joined)
+            .map_err(|e| format!("second joined initial: {e}"))?;
+        if joined_allocation(g)?.1 != budget {
+            return Err("joined charge drifted".into());
+        }
+        state_gate(g, host, 6, &joined, true)?;
+        approvals(g, &ap, &m)?;
+        clock.tick(g)?;
+        g.ready(&format!("Initial {tag}"))?;
+        clock.tick(g)?;
+    }
     let preflight = match pair.side {
         super::plan::Side::Right => {
             await_approval(g, &mut clock, &ap, &mut m, Which::Arm, |g| {
