@@ -4,15 +4,17 @@
 //! successful `drbdmeta` dispatch and readback, under the original context
 //! and outer reservation. Never resumed from a file, marker or later run.
 //!
-//! Sequence for resource `HOST`, minor 100, volume 0, no peers: NewResource,
-//! NewMinor, Attach (`/dev/csilab/trial`, flex-internal), Detach, DelMinor,
-//! DelResource. Every phase has a fresh preflight and postcheck: guest boot,
+//! Sequence for resource `HOST`, minor 100, volume 0: NewResource,
+//! NewMinor, Attach (`/dev/csilab/trial`, flex-internal), NewPeer (peer 1,
+//! `probepeer1`, protocol C, two primaries off, no path or network),
+//! DelPeer, Detach, DelMinor, DelResource. The peer must stay StandAlone
+//! with unknown role and disk and replication Off; no connection is made. Every phase has a fresh preflight and postcheck: guest boot,
 //! persisted intent, binding, plan and attempt, no delete attempt, only the
 //! utility files under `/var/lib/drbd`, helper disabled, the 9.3.4 profile
 //! and the exact state. Closed-LV evidence under the outer reservation is
 //! required before the first send, before Attach (with readback and a
-//! capacity recheck), after Detach and at the end. Before Detach the
-//! attached LV must be held only by `drbd100`. Any uncertain reply or
+//! capacity recheck), after Detach and at the end. Before NewPeer, DelPeer
+//! and Detach the attached LV must be held only by `drbd100`. Any uncertain reply or
 //! unexpected observation stops with no further effect, retry, recovery
 //! dispatch or cleanup. Errors carry no frames or dump contents.
 
@@ -34,20 +36,26 @@ enum Step {
     Disk(wire::DiskCmd),
 }
 
-const SEQUENCE: [Step; 6] = [
+const SEQUENCE: [Step; 8] = [
     Step::Admin(plan::Cmd::NewResource),
     Step::Admin(plan::Cmd::NewMinor),
     Step::Disk(wire::DiskCmd::Attach),
+    Step::Admin(plan::Cmd::NewPeer),
+    Step::Admin(plan::Cmd::DelPeer),
     Step::Disk(wire::DiskCmd::Detach),
     Step::Admin(plan::Cmd::DelMinor),
     Step::Admin(plan::Cmd::DelResource),
 ];
 
-/// Exact state after `done` steps: the diskless shape, except that while
-/// attached the device is Inconsistent on the trial flex-internal backing.
+/// `plan::expected` stage for each of our `done` counts.
+const PLAN_STAGE: [usize; 9] = [0, 1, 2, 2, 3, 2, 4, 5, 6];
+
+/// Exact state after `done` steps: the diskless shape, including the single
+/// pathless StandAlone peer after NewPeer, except that while attached the
+/// device is Inconsistent on the trial flex-internal backing.
 fn expected(done: usize, host: &str) -> Drbd934State {
-    let mut s = plan::expected(if done == 3 { 2 } else { done }, host);
-    if done == 3 {
+    let mut s = plan::expected(PLAN_STAGE[done], host);
+    if (3..=5).contains(&done) {
         for d in &mut s.devices {
             d.disk = DiskState::Inconsistent;
             d.backing = BackingEvidence::TrialFlexInternal;
@@ -92,13 +100,13 @@ fn run_with(g: &mut impl Effects, host: &str) -> Result<(), String> {
         match i {
             0 => g.closed(false)?,
             2 => g.closed(true)?,
-            3 => g.attached()?,
+            3..=5 => g.attached()?,
             _ => {}
         }
         g.send(step, host)
             .map_err(|e| format!("{step:?} uncertain ({e}); stopped without recovery"))?;
         observe(g, i + 1, host)?;
-        if matches!(i + 1, 4 | 6) {
+        if matches!(i + 1, 6 | 8) {
             g.closed(false)?;
         }
     }
@@ -305,7 +313,7 @@ impl Effects for Live<'_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use drbd_csi::genl::{ResourceState, Role};
+    use drbd_csi::genl::{ConnectionState, ReplicationState, ResourceState, Role};
 
     const HOST: &str = "csi42";
 
@@ -391,13 +399,13 @@ mod tests {
         let mut f = Fake::default();
         run_with(&mut f, HOST).unwrap();
         assert_eq!(f.sent, SEQUENCE);
-        assert_eq!(f.done, 6);
+        assert_eq!(f.done, 8);
         assert_eq!(count(&f, "absent"), 1);
-        assert_eq!(count(&f, "fixture"), 12);
-        assert_eq!(count(&f, "state"), 12);
+        assert_eq!(count(&f, "fixture"), 16);
+        assert_eq!(count(&f, "state"), 16);
         assert_eq!(count(&f, "closed"), 3);
         assert_eq!(count(&f, "closed+readback"), 1);
-        assert_eq!(count(&f, "attached"), 1);
+        assert_eq!(count(&f, "attached"), 3);
         let send = |n: usize| {
             f.calls
                 .iter()
@@ -407,15 +415,18 @@ mod tests {
                 .unwrap()
                 .0
         };
-        // Before the first send, Attach and Detach.
+        // Before the first send, Attach, NewPeer, DelPeer and Detach.
         assert_eq!(f.calls[send(0) - 1], "closed");
         assert_eq!(f.calls[send(2) - 1], "closed+readback");
-        assert_eq!(f.calls[send(3) - 1], "attached");
-        // After Detach and at the end.
-        assert_eq!(f.calls[send(4) - 5], "closed");
+        for i in 3..=5 {
+            assert_eq!(f.calls[send(i) - 1], "attached");
+        }
+        // After Detach (before DelMinor's preflight) and at the end.
+        assert_eq!(f.calls[send(6) - 5], "closed");
+        assert_eq!(f.calls[send(6) - 6], "state");
         assert_eq!(*f.calls.last().unwrap(), "closed");
         // Every send is preceded by fixture, identity, profile and state.
-        for i in 0..6 {
+        for i in 0..8 {
             let s = send(i);
             let last = f.calls[..s].iter().rposition(|c| *c == "fixture").unwrap();
             assert_eq!(
@@ -449,7 +460,7 @@ mod tests {
 
     #[test]
     fn drift_at_any_stage_stops_before_next_effect() {
-        let cases: [fn(&mut Drbd934State); 5] = [
+        let cases: [fn(&mut Drbd934State); 4] = [
             |s| s.resources[0].lab_policy = false,
             |s| s.resources[0].role = Role::Primary,
             |s| {
@@ -458,8 +469,13 @@ mod tests {
                     ..s.resources[0].clone()
                 })
             },
-            |s| s.connections = plan::expected(3, HOST).connections,
             |s| s.resources.clear(),
+        ];
+        // A peer appearing where none is expected (never applied at stage 4,
+        // where it would equal the expectation).
+        let unexpected_peer: [fn(&mut Drbd934State); 2] = [
+            |s| s.connections = plan::expected(3, HOST).connections,
+            |s| s.peer_devices = plan::expected(3, HOST).peer_devices,
         ];
         let device: [fn(&mut Drbd934State); 4] = [
             |s| s.devices[0].quorum = true,
@@ -467,9 +483,30 @@ mod tests {
             |s| s.devices[0].backing = BackingEvidence::Other,
             |s| s.devices[0].disk = DiskState::UpToDate,
         ];
-        for stage in 1..=5 {
+        let peer: [fn(&mut Drbd934State); 14] = [
+            |s| s.connections.clear(),
+            |s| s.peer_devices.clear(),
+            |s| s.connections.push(s.connections[0].clone()),
+            |s| s.peer_devices.push(s.peer_devices[0].clone()),
+            |s| s.connections[0].peer_node_id = 2,
+            |s| s.peer_devices[0].peer_node_id = 2,
+            |s| s.connections[0].standalone_profile = false,
+            |s| s.connections[0].state = ConnectionState::Connecting,
+            |s| s.connections[0].peer_role = Some(Role::Secondary),
+            |s| s.peer_devices[0].replication = ReplicationState::Established,
+            |s| s.peer_devices[0].peer_disk = Some(DiskState::Inconsistent),
+            |s| s.peer_devices[0].resync_susp_user = true,
+            |s| s.peer_devices[0].resync_susp_dependency = true,
+            |s| s.devices[0].disk = DiskState::Diskless,
+        ];
+        for stage in 1..=7 {
             let mut all: Vec<fn(&mut Drbd934State)> = cases.to_vec();
-            if (2..=4).contains(&stage) {
+            if stage == 4 {
+                all.extend(peer);
+            } else {
+                all.extend(unexpected_peer);
+            }
+            if (2..=6).contains(&stage) {
                 all.extend(device);
             }
             for (i, m) in all.into_iter().enumerate() {
@@ -505,10 +542,12 @@ mod tests {
     }
 
     #[test]
-    fn expected_states_have_no_peers() {
-        for done in 0..=6 {
+    fn expected_states_have_one_standalone_peer_only_while_joined() {
+        for done in 0..=8 {
             let s = expected(done, HOST);
-            assert!(s.connections.is_empty() && s.peer_devices.is_empty());
+            if done != 4 {
+                assert!(s.connections.is_empty() && s.peer_devices.is_empty());
+            }
             assert!(s.devices.iter().all(|d| !d.quorum && !d.open));
             assert!(
                 s.resources
@@ -516,14 +555,48 @@ mod tests {
                     .all(|r| r.lab_policy && r.role == Role::Secondary)
             );
         }
-        let a = expected(3, HOST);
-        let mut d = plan::expected(2, HOST);
-        d.devices[0].disk = DiskState::Inconsistent;
-        d.devices[0].backing = BackingEvidence::TrialFlexInternal;
-        assert_eq!(a, d);
-        for done in [0, 1, 2, 4, 5, 6] {
-            assert_eq!(expected(done, HOST), plan::expected(done, HOST));
+        // Independently spelled joined-peer state at stage 4.
+        let s = expected(4, HOST);
+        assert_eq!(s.connections.len(), 1);
+        let c = &s.connections[0];
+        assert_eq!(
+            (c.resource.as_str(), c.peer_node_id, c.state, c.peer_role),
+            (HOST, 1, ConnectionState::StandAlone, None)
+        );
+        assert!(c.standalone_profile);
+        assert_eq!(s.peer_devices.len(), 1);
+        let p = &s.peer_devices[0];
+        assert_eq!(
+            (
+                p.peer_node_id,
+                p.volume,
+                p.minor,
+                p.replication,
+                p.peer_disk
+            ),
+            (1, 0, 100, ReplicationState::Off, None)
+        );
+        assert!(
+            !p.resync_susp_user
+                && !p.resync_susp_peer
+                && !p.resync_susp_dependency
+                && !p.resync_susp_max_parallel
+                && !p.peer_intentional_diskless
+        );
+        for done in 3..=5 {
+            let s = expected(done, HOST);
+            assert_eq!(s.devices.len(), 1);
+            assert_eq!(s.devices[0].disk, DiskState::Inconsistent);
+            assert_eq!(s.devices[0].backing, BackingEvidence::TrialFlexInternal);
+            let mut d = plan::expected(PLAN_STAGE[done], HOST);
+            d.devices[0].disk = DiskState::Inconsistent;
+            d.devices[0].backing = BackingEvidence::TrialFlexInternal;
+            assert_eq!(s, d);
         }
-        assert_eq!(expected(4, HOST), expected(2, HOST));
+        assert_eq!(expected(3, HOST), expected(5, HOST));
+        for (done, stage) in [(0, 0), (1, 1), (2, 2), (6, 2), (7, 5), (8, 6)] {
+            assert_eq!(expected(done, HOST), plan::expected(stage, HOST));
+        }
+        assert_eq!(expected(8, HOST), expected(0, HOST));
     }
 }

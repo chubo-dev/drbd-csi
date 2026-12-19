@@ -55,13 +55,25 @@ is spent even on failure. The trial checks the original files, boot,
 helper-disabled profile and four kernel dumps before and after each request.
 It creates a Secondary resource with explicit promotion, majority quorum and
 minimum redundancy one, adds volume 0 at minor 100, attaches the trial LV
-with flexible internal metadata, detaches normally and removes the minor
-and resource. There are no peers or writes through the DRBD device.
+with flexible internal metadata, then configures and removes one pathless
+peer (node 1, `probepeer1`, protocol C, two primaries off) while the trial
+LV stays attached. It then detaches normally and removes the minor and
+resource. The peer has no path or network, so no connection, replication
+or data authority results. There are no writes through the DRBD device.
+
+While the peer is configured the trial requires exactly one StandAlone
+connection with the expected profile, unknown peer role and disk, and a
+peer device in replication Off without suspension flags. The local disk
+must stay Inconsistent on the same backing. A missing, extra or changed
+peer, any connection or replication start, or local drift stops before the
+next request. A failed or uncertain peer request may leave the resource,
+attached minor or peer configured; do not retry or remove it manually.
 
 Expect `AttachedThenDetached` only after a return to empty kernel state
 and a closed LV with the original identity. Attachment requires an
 Inconsistent disk without quorum, exact backing configuration, the sole
-drbd100 holder and a matching reverse link. The ordinary user and delete
+drbd100 holder and a matching reverse link, checked again before adding
+the peer, removing it and detaching. The ordinary user and delete
 checks must reject that state. Any unexpected result stops the sequence.
 Never retry or attempt cleanup commands against uncertain storage.
 Shut down the disposable guest and verify exit before discarding it.
