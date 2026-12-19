@@ -185,3 +185,44 @@ no revision repeats across leader changes and restarts, reads after a leader
 change see the last acknowledged write, partition timeouts resolve to applied
 or not, 8 KiB records round-trip, paging under concurrent writes misses no
 stable key, reset tokens yield `Gap` and `node_uid` is on persistent storage.
+
+### `verify-backend` binary
+
+`verify-backend --backend=wonton --port=N` runs the read-only
+`wonton::bootstrap::verify_backend` check against an OpenWonton server on
+`127.0.0.1:N` (canonical decimal, 1024..=65535). No other arguments or orders
+are accepted. It never writes and does not use the scratch prefix.
+
+Stdin carries three LF-terminated JSON lines from a trusted supervisor:
+
+1. Manifest, at most 36 MiB including the LF:
+   `{"generation":G,"epoch_index":u64,"slots":[{"key":str,"created":u64,"modified":u64,"record":hex}]}`
+2. Current generation before the scan, at most 256 bytes including LF.
+   Use `{"namespace":str,"epoch":hex}`.
+
+3. Current generation after the scan, with the same format and limit.
+
+The binary prints and flushes `current` immediately before reading each
+generation line, once before and once after the reads, so the supervisor
+should acquire each generation on demand, not prefetch it. Every level must be
+a JSON object; arrays in place of objects, unknown or duplicate fields and
+anything but lowercase even-length hex are refused. `epoch` is 16 bytes. Slot
+count, keys, indices and record size use the limits of `verify_backend`.
+
+Each read is one `GET /v1/var/drbd-csi/<key>?namespace=<ns>` over HTTP/1.0
+with `Connection: close`, no body, credentials, proxy, DNS, redirects or
+retries. One absolute 5 s deadline bounds connect, request and reply. Headers
+are capped at 8 KiB and bodies at `MAX_REPLY_BYTES`. Only status 200 is
+accepted; transfer or content encoding, `X-Nomad-NextToken`, `Location`,
+duplicate or invalid `Content-Length`, a length mismatch, bare LF, folded or
+control-character headers are refused. Only HTTP/1.0 may omit `Content-Length`. Such a reply is
+read to clean EOF, as OpenWonton does for 8 KiB records. Repeated `Vary`
+headers are allowed.
+
+It prints `matched` and exits 0 only on success. Any refusal exits nonzero
+without a reason. Success grants no authority and is not durable fencing. The
+manifest is not an authority: the stdin provider alone must ensure that the
+generation is independently live, the manifest is the latest complete
+inventory, writers are quiescent and drained, and a new namespace and epoch
+follow any restore. A stale service and a stale authority together cannot be
+detected. Nothing is inferred about keys the manifest omits.
