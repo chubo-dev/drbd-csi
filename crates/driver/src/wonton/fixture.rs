@@ -29,7 +29,9 @@
 //! never retried.
 //!
 //! `list` is a full direct scan of matching manifest keys (untouched slots
-//! omitted), snapshotted into pages; `watch` rescans and diffs revisions.
+//! omitted), snapshotted into pages; each continuation rereads its items
+//! between epoch checks before serving them; `watch` rescans and diffs
+//! revisions.
 //! Neither ever derives absence.
 
 use std::collections::{BTreeMap, VecDeque};
@@ -414,6 +416,68 @@ impl<'a, T: Transport> FixtureStore<'a, T> {
             .map(|(_, p)| p)
     }
 
+    /// Rechecks a cached continuation page before serving it: the pinned
+    /// epoch, a fresh direct [`read`](Self::read) of every item about to be
+    /// returned, then the epoch again. Cached bytes are released only when
+    /// each item still reads back at exactly its cached revision with
+    /// identical bytes.
+    ///
+    /// Any read failure, logical absence, rollback, or equal-revision content
+    /// change poisons and yields `Unavailable`. A legitimately later revision
+    /// (even with the same bytes) drops the page and yields `Expired` without
+    /// poisoning, so the caller relists. Never returns a partial page; sends
+    /// no write and never retries.
+    ///
+    /// # Limits
+    ///
+    /// Costs up to [`MAX_PAGE_ITEMS`] + 2 reads per resumed page. These
+    /// sequential checks prove only that access held at read time; they do
+    /// not protect against a revocation after this call returns. Soundness
+    /// still requires the trusted exclusive, fenced fixture. This is not
+    /// production authorization.
+    fn revalidate(&self, st: &mut State, cursor: &Cursor, page: Page) -> Result<Page, ListError> {
+        self.check_epoch(st).map_err(|()| ListError::Unavailable)?;
+        let mut expired = false;
+        for cached in &page.items {
+            let poison = |st: &mut State| {
+                st.poisoned = true;
+                ListError::Unavailable
+            };
+            let path = var_path(&cached.key).ok_or_else(|| poison(st))?;
+            let cached_index = decode_revision(&cached.revision, &self.vars.namespace, &path)
+                .ok_or_else(|| poison(st))?;
+            match self.read(st, &cached.key) {
+                Err(()) => return Err(ListError::Unavailable),
+                // Cached items were never at the seed: absence now is a
+                // rollback or a masked slot, never a legitimate state.
+                Ok(None) => return Err(poison(st)),
+                Ok(Some((record, index))) => {
+                    if index == cached_index {
+                        if record != cached.record {
+                            return Err(poison(st));
+                        }
+                    } else if index > cached_index {
+                        expired = true;
+                    } else {
+                        return Err(poison(st));
+                    }
+                }
+            }
+        }
+        self.check_epoch(st).map_err(|()| ListError::Unavailable)?;
+        if expired {
+            let serial = cursor
+                .as_bytes()
+                .get(cursor.as_bytes().len().saturating_sub(8)..)
+                .and_then(|b| b.try_into().ok())
+                .map(u64::from_be_bytes);
+            st.positions
+                .retain(|(s, p)| !(Some(*s) == serial && matches!(p, Position::Page { .. })));
+            return Err(ListError::Expired);
+        }
+        Ok(page)
+    }
+
     fn item(&self, key: &str, record: Vec<u8>, index: NonZeroU64) -> Option<Item> {
         let path = var_path(key)?;
         Some(Item {
@@ -488,12 +552,12 @@ impl<T: Transport> StateStore for FixtureStore<'_, T> {
             return Err(ListError::Unavailable);
         }
         if let Some(cursor) = cursor {
-            self.check_epoch(&mut st)
-                .map_err(|()| ListError::Unavailable)?;
-            return match self.find(&st, KIND_PAGE, cursor.as_bytes()) {
-                Some(Position::Page { prefix: p, page }) if p == prefix => Ok(page.clone()),
-                _ => Err(ListError::Expired),
+            // Invalid, foreign or stale cursors are rejected before any IO.
+            let page = match self.find(&st, KIND_PAGE, cursor.as_bytes()) {
+                Some(Position::Page { prefix: p, page }) if p == prefix => page.clone(),
+                _ => return Err(ListError::Expired),
             };
+            return self.revalidate(&mut st, cursor, page);
         }
         // Reserve room for the watch token and every continuation before
         // allocating positions. A wrapped serial could revive a stale cursor.
