@@ -10,6 +10,7 @@ pub const MAX_REPLY: usize = 65536;
 const MINOR: u32 = 100;
 const PEER: u32 = 1;
 const NO_ERROR: i32 = 101;
+const SS_SUCCESS: i32 = 1;
 
 /// The six DRBD commands, in their only permitted order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -27,6 +28,25 @@ pub enum Cmd {
     /// Removes that path; used only by `guest_inventory`.
     #[allow(dead_code)]
     DelPath = 47,
+    /// Connect peer 1 over the loopback path; used only by
+    /// `guest_inventory`. Same context as `DelPeer`, no other attributes.
+    #[allow(dead_code)]
+    Connect = 10,
+    /// Ordinary Disconnect of peer 1; used only by `guest_inventory`.
+    #[allow(dead_code)]
+    Disconnect = 11,
+}
+
+impl Cmd {
+    /// The only accepted reply code: `SS_SUCCESS` (1) for Connect,
+    /// `NO_ERROR` (101) for every other admin command. Never
+    /// `SS_NOTHING_TO_DO`.
+    fn success(self) -> i32 {
+        match self {
+            Cmd::Connect => SS_SUCCESS,
+            _ => NO_ERROR,
+        }
+    }
 }
 
 /// 16-byte Linux `sockaddr_in`: native AF_INET, port 7788 big endian, the
@@ -193,7 +213,11 @@ fn attr(kind: u16, value: &[u8]) -> Vec<u8> {
 pub fn request(cmd: Cmd, family: u16, port: u32, host: &str) -> Vec<u8> {
     let minor_cmd = matches!(cmd, Cmd::NewMinor | Cmd::DelMinor);
     let path_cmd = matches!(cmd, Cmd::NewPath | Cmd::DelPath);
-    let peer_cmd = path_cmd || matches!(cmd, Cmd::NewPeer | Cmd::DelPeer);
+    let peer_cmd = path_cmd
+        || matches!(
+            cmd,
+            Cmd::NewPeer | Cmd::DelPeer | Cmd::Connect | Cmd::Disconnect
+        );
     let mut ctx = attr(2, &[host.as_bytes(), &[0]].concat());
     if minor_cmd {
         ctx.extend(attr(1, &0u32.to_ne_bytes()));
@@ -250,10 +274,13 @@ pub fn request(cmd: Cmd, family: u16, port: u32, host: &str) -> Vec<u8> {
     msg
 }
 
-/// Accept only the family's own reply echoing the request header, NO_ERROR.
-pub fn check_reply(data: &[u8], sent: &[u8], family: u16) -> io::Result<()> {
+/// Accept only the family's own reply to `cmd` echoing the request header
+/// with the command's single success code (see `Cmd::success`).
+pub fn check_reply(cmd: Cmd, data: &[u8], sent: &[u8], family: u16) -> io::Result<()> {
     let bad = || io::Error::from(ErrorKind::InvalidData);
-    if !(28..=MAX_REPLY).contains(&data.len())
+    if sent.len() < 28
+        || sent[16] != cmd as u8
+        || !(28..=MAX_REPLY).contains(&data.len())
         || u32::from_ne_bytes(data[0..4].try_into().map_err(|_| bad())?) as usize != data.len()
         || data[4..6] != family.to_ne_bytes()
         || data[6..8] != [0, 0]
@@ -262,8 +289,8 @@ pub fn check_reply(data: &[u8], sent: &[u8], family: u16) -> io::Result<()> {
         return Err(bad());
     }
     let code = i32::from_ne_bytes(data[24..28].try_into().map_err(|_| bad())?);
-    if code != NO_ERROR {
-        return Err(io::Error::other(format!("DRBD returned {code}")));
+    if code != cmd.success() {
+        return Err(io::Error::other(format!("DRBD {cmd:?} returned {code}")));
     }
     Ok(())
 }
@@ -658,7 +685,7 @@ mod tests {
             ok.extend([0, 0]);
             ok.extend(&sent[8..24]);
             ok.extend(101i32.to_ne_bytes());
-            check_reply(&ok, &sent, 30).unwrap();
+            check_reply(cmd, &ok, &sent, 30).unwrap();
         }
         // No other command carries path_parms.
         for cmd in SEQUENCE {
@@ -843,28 +870,73 @@ mod tests {
     #[test]
     fn accepts_only_exact_no_error_reply() {
         let sent = request(Cmd::NewMinor, 30, 77, HOST);
+        let nm = Cmd::NewMinor;
         let ok = reply(&sent, 30, 101, &[]);
-        check_reply(&ok, &sent, 30).unwrap();
-        check_reply(&reply(&sent, 30, 101, &[0; 8]), &sent, 30).unwrap();
+        check_reply(nm, &ok, &sent, 30).unwrap();
+        check_reply(nm, &reply(&sent, 30, 101, &[0; 8]), &sent, 30).unwrap();
         for end in 0..ok.len() {
-            assert!(check_reply(&ok[..end], &sent, 30).is_err());
+            assert!(check_reply(nm, &ok[..end], &sent, 30).is_err());
         }
         for i in 0..28 {
             let mut bad = ok.clone();
             bad[i] ^= 1;
-            assert!(check_reply(&bad, &sent, 30).is_err(), "byte {i}");
+            assert!(check_reply(nm, &bad, &sent, 30).is_err(), "byte {i}");
         }
-        for code in [0, 100, 102, -1, 162] {
-            assert!(check_reply(&reply(&sent, 30, code, &[]), &sent, 30).is_err());
+        for code in [0, 1, 2, 100, 102, -1, 162] {
+            assert!(check_reply(nm, &reply(&sent, 30, code, &[]), &sent, 30).is_err());
         }
-        assert!(check_reply(&ok, &sent, 31).is_err());
-        assert!(check_reply(&reply(&sent, 2, 101, &[]), &sent, 30).is_err());
+        assert!(check_reply(nm, &ok, &sent, 31).is_err());
+        assert!(check_reply(nm, &reply(&sent, 2, 101, &[]), &sent, 30).is_err());
         let big = reply(&sent, 30, 101, &vec![0; MAX_REPLY - 27]);
-        assert!(check_reply(&big, &sent, 30).is_err());
+        assert!(check_reply(nm, &big, &sent, 30).is_err());
         let max = reply(&sent, 30, 101, &vec![0; MAX_REPLY - 28]);
-        check_reply(&max, &sent, 30).unwrap();
+        check_reply(nm, &max, &sent, 30).unwrap();
         let mut short = ok.clone();
         short.extend([0; 4]);
-        assert!(check_reply(&short, &sent, 30).is_err());
+        assert!(check_reply(nm, &short, &sent, 30).is_err());
+        // The typed command must match what was sent.
+        assert!(check_reply(Cmd::DelMinor, &ok, &sent, 30).is_err());
+        assert!(check_reply(nm, &ok, &sent[..27], 30).is_err());
+    }
+
+    #[test]
+    fn encodes_connect_and_disconnect_like_del_peer() {
+        let del = request(Cmd::DelPeer, 30, 77, HOST);
+        for (cmd, code) in [(Cmd::Connect, 10u8), (Cmd::Disconnect, 11)] {
+            let m = request(cmd, 30, 77, HOST);
+            let mut want = del.clone();
+            want[16] = code;
+            assert_eq!(m, want);
+            assert_eq!(m.len(), 52);
+            assert_eq!(&m[20..24], ne32(u32::MAX));
+        }
+        assert!(!SEQUENCE.contains(&Cmd::Connect) && !SEQUENCE.contains(&Cmd::Disconnect));
+    }
+
+    #[test]
+    fn connect_accepts_only_ss_success_and_disconnect_only_no_error() {
+        let c = request(Cmd::Connect, 30, 77, HOST);
+        let d = request(Cmd::Disconnect, 30, 77, HOST);
+        check_reply(Cmd::Connect, &reply(&c, 30, 1, &[]), &c, 30).unwrap();
+        check_reply(Cmd::Disconnect, &reply(&d, 30, 101, &[]), &d, 30).unwrap();
+        // Swapped codes.
+        assert!(check_reply(Cmd::Connect, &reply(&c, 30, 101, &[]), &c, 30).is_err());
+        assert!(check_reply(Cmd::Disconnect, &reply(&d, 30, 1, &[]), &d, 30).is_err());
+        // SS_NOTHING_TO_DO, negative and other unexpected codes.
+        for code in [0, 2, 3, -1, -2, -11, -15, 100, 102, 125, 162, i32::MIN] {
+            assert!(check_reply(Cmd::Connect, &reply(&c, 30, code, &[]), &c, 30).is_err());
+            assert!(check_reply(Cmd::Disconnect, &reply(&d, 30, code, &[]), &d, 30).is_err());
+        }
+        // Swapped commands: header echo and sent command both checked.
+        assert!(check_reply(Cmd::Disconnect, &reply(&c, 30, 1, &[]), &c, 30).is_err());
+        assert!(check_reply(Cmd::Connect, &reply(&d, 30, 1, &[]), &d, 30).is_err());
+        assert!(check_reply(Cmd::Connect, &reply(&d, 30, 1, &[]), &c, 30).is_err());
+        let ok = reply(&c, 30, 1, &[]);
+        for i in 0..28 {
+            let mut bad = ok.clone();
+            bad[i] ^= 1;
+            assert!(check_reply(Cmd::Connect, &bad, &c, 30).is_err(), "byte {i}");
+        }
+        assert!(check_reply(Cmd::Connect, &ok, &c, 31).is_err());
     }
 }

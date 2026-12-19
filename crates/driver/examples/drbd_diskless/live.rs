@@ -65,7 +65,7 @@ impl Guest for Live {
 fn exchange(cmd: plan::Cmd, host: &str) -> io::Result<()> {
     exchange_with(
         |family, port| plan::request(cmd, family, port, host),
-        plan::check_reply,
+        |data, sent, family| plan::check_reply(cmd, data, sent, family),
     )
 }
 

@@ -7,17 +7,29 @@
 //! Sequence for resource `HOST`, minor 100, volume 0: NewResource,
 //! NewMinor, Attach (`/dev/csilab/trial`, flex-internal), NewPeer (peer 1,
 //! `probepeer1`, protocol C, two primaries off), NewPath (one fixed
-//! loopback pair 127.0.0.1:7788 -> 127.0.0.2:7788, never connected),
-//! DelPath, DelPeer, Detach, DelMinor, DelResource. The peer must stay
-//! StandAlone with unknown role and disk and replication Off; the path must
-//! be absent again before DelPeer; no Connect, listener or connection is
-//! made. Every phase has a fresh preflight and postcheck: guest boot,
+//! loopback pair 127.0.0.1:7788 -> 127.0.0.2:7788), Connect, Disconnect,
+//! DelPath, DelPeer, Detach, DelMinor, DelResource. The one native Connect
+//! targets the fixed absent loopback peer and must reach exactly
+//! Connecting; the ordinary Disconnect must return it to StandAlone before
+//! the path is removed. The peer keeps unknown role and disk, replication
+//! Off and no quorum throughout; the path must be absent again before
+//! DelPeer. Before Connect both loopback addresses must be bindable on port
+//! 7788 at the same time (listeners are dropped at once, nothing accepted);
+//! this proves nothing about later binds, so the guest must be dedicated,
+//! with no other service on those ports and no concurrent changes. After
+//! Connect, and after Disconnect, a bounded fresh observation loop (at most
+//! 20 full samples 50 ms apart) tolerates only the otherwise exact
+//! Unconnected, respectively Disconnecting, transient; every preflight is
+//! exact. Connect may dirty the bitmap even when it fails. No force,
+//! discard, tentative or recovery sends are made, and no replication or
+//! promotion is attempted. Every phase has a fresh preflight and postcheck: guest boot,
 //! persisted intent, binding, plan and attempt, no delete attempt, only the
 //! utility files under `/var/lib/drbd`, helper disabled, the 9.3.4 profile
 //! and the exact state. Closed-LV evidence under the outer reservation is
 //! required before the first send, before Attach (with readback and a
 //! capacity recheck), after Detach and at the end. Before NewPeer, NewPath,
-//! DelPath, DelPeer and Detach the attached LV must be held only by `drbd100`. Any uncertain reply or
+//! Connect, Disconnect, DelPath, DelPeer and Detach the attached LV must be
+//! held only by `drbd100`. Any uncertain reply or
 //! unexpected observation stops with no further effect, retry, recovery
 //! dispatch or cleanup. Errors carry no frames or dump contents.
 
@@ -31,7 +43,7 @@ mod live;
 #[path = "attach/wire.rs"]
 mod wire;
 
-use drbd_csi::genl::{BackingEvidence, DiskState, Drbd934State};
+use drbd_csi::genl::{BackingEvidence, ConnectionState, DiskState, Drbd934State};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Step {
@@ -39,12 +51,14 @@ enum Step {
     Disk(wire::DiskCmd),
 }
 
-const SEQUENCE: [Step; 10] = [
+const SEQUENCE: [Step; 12] = [
     Step::Admin(plan::Cmd::NewResource),
     Step::Admin(plan::Cmd::NewMinor),
     Step::Disk(wire::DiskCmd::Attach),
     Step::Admin(plan::Cmd::NewPeer),
     Step::Admin(plan::Cmd::NewPath),
+    Step::Admin(plan::Cmd::Connect),
+    Step::Admin(plan::Cmd::Disconnect),
     Step::Admin(plan::Cmd::DelPath),
     Step::Admin(plan::Cmd::DelPeer),
     Step::Disk(wire::DiskCmd::Detach),
@@ -53,28 +67,56 @@ const SEQUENCE: [Step; 10] = [
 ];
 
 /// `plan::expected` stage for each of our `done` counts.
-const PLAN_STAGE: [usize; 11] = [0, 1, 2, 2, 3, 3, 3, 2, 4, 5, 6];
+const PLAN_STAGE: [usize; 13] = [0, 1, 2, 2, 3, 3, 3, 3, 3, 2, 4, 5, 6];
+
+/// Index in `SEQUENCE` of Connect; the port check precedes only this send.
+const CONNECT: usize = 5;
+
+/// Bounded post-send observation: samples and the pause between them.
+const MAX_SAMPLES: usize = 20;
+const SAMPLE_GAP: std::time::Duration = std::time::Duration::from_millis(50);
 
 /// Exact state after `done` steps: the diskless shape, including the single
-/// StandAlone peer after NewPeer, except that while attached the device is
-/// Inconsistent on the trial flex-internal backing, and while the loopback
-/// path is configured (done 5) the peer carries the loopback profile
-/// instead of the pathless one.
+/// StandAlone peer after NewPeer, except that while attached (done 3..=9)
+/// the device is Inconsistent on the trial flex-internal backing, while the
+/// loopback path is configured (done 5..=7) the peer carries the loopback
+/// profile instead of the pathless one, and after Connect (done 6) the peer
+/// is Connecting.
 fn expected(done: usize, host: &str) -> Drbd934State {
     let mut s = plan::expected(PLAN_STAGE[done], host);
-    if (3..=7).contains(&done) {
+    if (3..=9).contains(&done) {
         for d in &mut s.devices {
             d.disk = DiskState::Inconsistent;
             d.backing = BackingEvidence::TrialFlexInternal;
         }
     }
-    if done == 5 {
+    if (5..=7).contains(&done) {
         for c in &mut s.connections {
             c.standalone_profile = false;
             c.loopback_profile = true;
         }
     }
+    if done == 6 {
+        for c in &mut s.connections {
+            c.state = ConnectionState::Connecting;
+        }
+    }
     s
+}
+
+/// The only tolerated post-send transient: the exact state for `done` with
+/// the peer Unconnected after Connect or Disconnecting after Disconnect.
+fn transient(done: usize, host: &str) -> Option<Drbd934State> {
+    let state = match done {
+        6 => ConnectionState::Unconnected,
+        7 => ConnectionState::Disconnecting,
+        _ => return None,
+    };
+    let mut s = expected(done, host);
+    for c in &mut s.connections {
+        c.state = state;
+    }
+    Some(s)
 }
 
 /// Guest effects and observations. Every method is a fresh observation.
@@ -90,17 +132,51 @@ trait Effects {
     fn closed(&mut self, before_attach: bool) -> Result<(), String>;
     /// The LV is held only by `drbd100` with the held identity.
     fn attached(&mut self) -> Result<(), String>;
+    /// 127.0.0.1:7788 and 127.0.0.2:7788 bind together, then are dropped.
+    fn ports_free(&mut self) -> Result<(), String>;
+    /// Wait `SAMPLE_GAP` before the next post-send sample.
+    fn pause(&mut self);
     fn send(&mut self, step: Step, host: &str) -> Result<(), String>;
 }
 
-fn observe(g: &mut impl Effects, done: usize, host: &str) -> Result<(), String> {
+/// One full fresh sample: fixture, identity, profile and joined state.
+fn sample(g: &mut impl Effects, done: usize, host: &str) -> Result<Drbd934State, String> {
     g.fixture().map_err(|e| format!("stage {done}: {e}"))?;
     g.identity(host)?;
     g.profile()?;
-    if g.state()? != expected(done, host) {
+    g.state()
+}
+
+/// Exact observation; used for every preflight and ordinary postcheck.
+fn observe(g: &mut impl Effects, done: usize, host: &str) -> Result<(), String> {
+    if sample(g, done, host)? != expected(done, host) {
         return Err(format!("unexpected DRBD state at stage {done}"));
     }
     Ok(())
+}
+
+/// Postcheck after a send: exact, except that after Connect or Disconnect
+/// at most `MAX_SAMPLES` fresh samples may show only the exact transient.
+fn settle(g: &mut impl Effects, done: usize, host: &str) -> Result<(), String> {
+    let Some(interim) = transient(done, host) else {
+        return observe(g, done, host);
+    };
+    let want = expected(done, host);
+    for n in 0..MAX_SAMPLES {
+        if n > 0 {
+            g.pause();
+        }
+        let s = sample(g, done, host)?;
+        if s == want {
+            return Ok(());
+        }
+        if s != interim {
+            return Err(format!("unexpected DRBD state at stage {done}"));
+        }
+    }
+    Err(format!(
+        "stage {done} still transient after {MAX_SAMPLES} samples"
+    ))
 }
 
 fn run_with(g: &mut impl Effects, host: &str) -> Result<(), String> {
@@ -113,13 +189,16 @@ fn run_with(g: &mut impl Effects, host: &str) -> Result<(), String> {
         match i {
             0 => g.closed(false)?,
             2 => g.closed(true)?,
-            3..=7 => g.attached()?,
+            3..=9 => g.attached()?,
             _ => {}
+        }
+        if i == CONNECT {
+            g.ports_free()?;
         }
         g.send(step, host)
             .map_err(|e| format!("{step:?} uncertain ({e}); stopped without recovery"))?;
-        observe(g, i + 1, host)?;
-        if matches!(i + 1, 8 | 10) {
+        settle(g, i + 1, host)?;
+        if matches!(i + 1, 10 | 12) {
             g.closed(false)?;
         }
     }
@@ -311,6 +390,23 @@ impl Effects for Live<'_, '_> {
         Ok(())
     }
 
+    fn ports_free(&mut self) -> Result<(), String> {
+        use std::net::{SocketAddr, TcpListener};
+        let bind = |ip: [u8; 4]| {
+            TcpListener::bind(SocketAddr::from((ip, 7788)))
+                .map_err(|e| format!("loopback port 7788 unavailable: {:?}", e.kind()))
+        };
+        // Both held at once, never accepted on, dropped immediately.
+        let a = bind([127, 0, 0, 1])?;
+        let b = bind([127, 0, 0, 2])?;
+        drop((a, b));
+        Ok(())
+    }
+
+    fn pause(&mut self) {
+        std::thread::sleep(SAMPLE_GAP);
+    }
+
     fn send(&mut self, step: Step, host: &str) -> Result<(), String> {
         let r = match step {
             Step::Admin(cmd) => plan::Guest::send(&mut live::Live, cmd, host),
@@ -341,6 +437,10 @@ mod tests {
         applies: bool,
         minor_present: bool,
         drift: Option<Drift>,
+        /// (stage, state reads at that stage, peer state shown on them)
+        transient: Option<(usize, std::ops::Range<usize>, ConnectionState)>,
+        reads: (usize, usize),
+        ports_taken: bool,
     }
 
     impl Fake {
@@ -368,7 +468,30 @@ mod tests {
             {
                 m(&mut s);
             }
+            if self.reads.0 != self.done {
+                self.reads = (self.done, 0);
+            }
+            let prior = self.reads.1;
+            self.reads.1 += 1;
+            if let Some((stage, reads, state)) = &self.transient
+                && *stage == self.done
+                && reads.contains(&prior)
+            {
+                for c in &mut s.connections {
+                    c.state = *state;
+                }
+            }
             Ok(s)
+        }
+        fn ports_free(&mut self) -> Result<(), String> {
+            self.hit("ports")?;
+            if self.ports_taken {
+                return Err("taken".into());
+            }
+            Ok(())
+        }
+        fn pause(&mut self) {
+            self.calls.push("pause");
         }
         fn minor_absent(&mut self) -> Result<(), String> {
             self.hit("absent")?;
@@ -412,19 +535,24 @@ mod tests {
         let mut f = Fake::default();
         run_with(&mut f, HOST).unwrap();
         assert_eq!(f.sent, SEQUENCE);
-        assert_eq!(f.done, 10);
+        assert_eq!(f.done, 12);
         assert_eq!(count(&f, "absent"), 1);
-        assert_eq!(count(&f, "fixture"), 20);
-        assert_eq!(count(&f, "state"), 20);
+        assert_eq!(count(&f, "fixture"), 24);
+        assert_eq!(count(&f, "state"), 24);
         assert_eq!(count(&f, "closed"), 3);
         assert_eq!(count(&f, "closed+readback"), 1);
-        assert_eq!(count(&f, "attached"), 5);
-        // The path lives strictly between NewPeer and DelPeer.
+        assert_eq!(count(&f, "attached"), 7);
+        assert_eq!(count(&f, "ports"), 1);
+        assert_eq!(count(&f, "pause"), 0);
+        // The path lives strictly between NewPeer and DelPeer, and the one
+        // Connect and Disconnect strictly between NewPath and DelPath.
         assert_eq!(
-            f.sent[3..7],
+            f.sent[3..9],
             [
                 Step::Admin(plan::Cmd::NewPeer),
                 Step::Admin(plan::Cmd::NewPath),
+                Step::Admin(plan::Cmd::Connect),
+                Step::Admin(plan::Cmd::Disconnect),
                 Step::Admin(plan::Cmd::DelPath),
                 Step::Admin(plan::Cmd::DelPeer),
             ]
@@ -438,19 +566,21 @@ mod tests {
                 .unwrap()
                 .0
         };
-        // Before the first send, Attach, NewPeer, NewPath, DelPath, DelPeer
-        // and Detach.
+        // Before the first send, Attach, NewPeer, NewPath, Connect (then the
+        // port check), Disconnect, DelPath, DelPeer and Detach.
         assert_eq!(f.calls[send(0) - 1], "closed");
         assert_eq!(f.calls[send(2) - 1], "closed+readback");
-        for i in 3..=7 {
-            assert_eq!(f.calls[send(i) - 1], "attached");
+        for i in 3..=9 {
+            let k = if i == CONNECT { 2 } else { 1 };
+            assert_eq!(f.calls[send(i) - k], "attached", "send {i}");
         }
+        assert_eq!(f.calls[send(CONNECT) - 1], "ports");
         // After Detach (before DelMinor's preflight) and at the end.
-        assert_eq!(f.calls[send(8) - 5], "closed");
-        assert_eq!(f.calls[send(8) - 6], "state");
+        assert_eq!(f.calls[send(10) - 5], "closed");
+        assert_eq!(f.calls[send(10) - 6], "state");
         assert_eq!(*f.calls.last().unwrap(), "closed");
         // Every send is preceded by fixture, identity, profile and state.
-        for i in 0..10 {
+        for i in 0..12 {
             let s = send(i);
             let last = f.calls[..s].iter().rposition(|c| *c == "fixture").unwrap();
             assert_eq!(
@@ -496,7 +626,7 @@ mod tests {
             |s| s.resources.clear(),
         ];
         // A peer appearing where none is expected (never applied at stages
-        // 4..=6, where a peer is expected).
+        // 4..=8, where a peer is expected).
         let unexpected_peer: [fn(&mut Drbd934State); 2] = [
             |s| s.connections = plan::expected(3, HOST).connections,
             |s| s.peer_devices = plan::expected(3, HOST).peer_devices,
@@ -507,7 +637,15 @@ mod tests {
             |s| s.devices[0].backing = BackingEvidence::Other,
             |s| s.devices[0].disk = DiskState::UpToDate,
         ];
-        let peer: [fn(&mut Drbd934State); 16] = [
+        let peer: [fn(&mut Drbd934State); 18] = [
+            |s| s.connections[0].state = ConnectionState::Connected,
+            |s| s.devices[0].quorum = true,
+            |s| {
+                s.connections[0].state = match s.connections[0].state {
+                    ConnectionState::Connecting => ConnectionState::StandAlone,
+                    _ => ConnectionState::Connecting,
+                }
+            },
             |s| s.connections.clear(),
             |s| s.peer_devices.clear(),
             |s| s.connections.push(s.connections[0].clone()),
@@ -523,7 +661,6 @@ mod tests {
                 c.standalone_profile = false;
                 c.loopback_profile = false;
             },
-            |s| s.connections[0].state = ConnectionState::Connecting,
             |s| s.connections[0].peer_role = Some(Role::Secondary),
             |s| s.peer_devices[0].replication = ReplicationState::Established,
             |s| s.peer_devices[0].peer_disk = Some(DiskState::Inconsistent),
@@ -531,14 +668,14 @@ mod tests {
             |s| s.peer_devices[0].resync_susp_dependency = true,
             |s| s.devices[0].disk = DiskState::Diskless,
         ];
-        for stage in 1..=9 {
+        for stage in 1..=11 {
             let mut all: Vec<fn(&mut Drbd934State)> = cases.to_vec();
-            if (4..=6).contains(&stage) {
+            if (4..=8).contains(&stage) {
                 all.extend(peer);
             } else {
                 all.extend(unexpected_peer);
             }
-            if (2..=8).contains(&stage) {
+            if (2..=10).contains(&stage) {
                 all.extend(device);
             }
             for (i, m) in all.into_iter().enumerate() {
@@ -575,9 +712,10 @@ mod tests {
 
     #[test]
     fn expected_states_have_one_standalone_peer_only_while_joined() {
-        for done in 0..=10 {
+        assert_eq!(PLAN_STAGE, [0, 1, 2, 2, 3, 3, 3, 3, 3, 2, 4, 5, 6]);
+        for done in 0..=12 {
             let s = expected(done, HOST);
-            if !(4..=6).contains(&done) {
+            if !(4..=8).contains(&done) {
                 assert!(s.connections.is_empty() && s.peer_devices.is_empty());
             }
             assert!(s.devices.iter().all(|d| !d.quorum && !d.open));
@@ -605,7 +743,38 @@ mod tests {
         back.connections[0].standalone_profile = true;
         back.connections[0].loopback_profile = false;
         assert_eq!(back, s);
-        assert_eq!(expected(6, HOST), s);
+        assert_eq!(expected(7, HOST), lp);
+        // Only the connection state differs after Connect.
+        let mut connecting = lp.clone();
+        connecting.connections[0].state = ConnectionState::Connecting;
+        assert_eq!(expected(6, HOST), connecting);
+        assert_eq!(expected(8, HOST), s);
+        // The transients differ from the exact state only in that field.
+        let mut un = expected(6, HOST);
+        un.connections[0].state = ConnectionState::Unconnected;
+        assert_eq!(transient(6, HOST), Some(un));
+        let mut dis = expected(7, HOST);
+        dis.connections[0].state = ConnectionState::Disconnecting;
+        assert_eq!(transient(7, HOST), Some(dis));
+        for done in (0..=12).filter(|d| !matches!(d, 6 | 7)) {
+            assert_eq!(transient(done, HOST), None);
+        }
+        for done in 0..=12 {
+            let s = expected(done, HOST);
+            assert!(
+                s.peer_devices
+                    .iter()
+                    .all(|p| p.replication == ReplicationState::Off && p.peer_disk.is_none())
+            );
+            assert!(s.connections.iter().all(|c| c.peer_role.is_none()));
+            let connecting = s
+                .connections
+                .iter()
+                .any(|c| c.state == ConnectionState::Connecting);
+            assert_eq!(connecting, done == 6);
+            let looped = s.connections.iter().any(|c| c.loopback_profile);
+            assert_eq!(looped, (5..=7).contains(&done));
+        }
         assert_eq!(s.peer_devices.len(), 1);
         let p = &s.peer_devices[0];
         assert_eq!(
@@ -625,7 +794,7 @@ mod tests {
                 && !p.resync_susp_max_parallel
                 && !p.peer_intentional_diskless
         );
-        for done in 3..=7 {
+        for done in 3..=9 {
             let s = expected(done, HOST);
             assert_eq!(s.devices.len(), 1);
             assert_eq!(s.devices[0].disk, DiskState::Inconsistent);
@@ -633,17 +802,120 @@ mod tests {
             let mut d = plan::expected(PLAN_STAGE[done], HOST);
             d.devices[0].disk = DiskState::Inconsistent;
             d.devices[0].backing = BackingEvidence::TrialFlexInternal;
-            if done == 5 {
+            if (5..=7).contains(&done) {
                 d.connections[0].standalone_profile = false;
                 d.connections[0].loopback_profile = true;
             }
+            if done == 6 {
+                d.connections[0].state = ConnectionState::Connecting;
+            }
             assert_eq!(s, d);
         }
-        assert_eq!(expected(3, HOST), expected(7, HOST));
-        assert_eq!(expected(4, HOST), expected(6, HOST));
-        for (done, stage) in [(0, 0), (1, 1), (2, 2), (8, 2), (9, 5), (10, 6)] {
+        assert_eq!(expected(3, HOST), expected(9, HOST));
+        assert_eq!(expected(4, HOST), expected(8, HOST));
+        assert_eq!(expected(5, HOST), expected(7, HOST));
+        for (done, stage) in [(0, 0), (1, 1), (2, 2), (10, 2), (11, 5), (12, 6)] {
             assert_eq!(expected(done, HOST), plan::expected(stage, HOST));
         }
-        assert_eq!(expected(10, HOST), expected(0, HOST));
+        assert_eq!(expected(12, HOST), expected(0, HOST));
+    }
+
+    fn run_transient(
+        stage: usize,
+        reads: std::ops::Range<usize>,
+        state: ConnectionState,
+    ) -> (Result<(), String>, Fake) {
+        let mut f = Fake {
+            transient: Some((stage, reads, state)),
+            ..Fake::default()
+        };
+        let r = run_with(&mut f, HOST);
+        (r, f)
+    }
+
+    #[test]
+    fn bounded_transient_after_connect_and_disconnect() {
+        for (stage, state) in [
+            (6, ConnectionState::Unconnected),
+            (7, ConnectionState::Disconnecting),
+        ] {
+            // Up to 19 transient samples settle; each sample is a full
+            // fresh observation with a pause before it.
+            for n in [1, 5, 19] {
+                let (r, f) = run_transient(stage, 0..n, state);
+                r.unwrap();
+                assert_eq!(f.sent, SEQUENCE, "stage {stage} n {n}");
+                assert_eq!(count(&f, "pause"), n);
+                assert_eq!(count(&f, "fixture"), 24 + n);
+                assert_eq!(count(&f, "state"), 24 + n);
+                for (i, _) in f.calls.iter().enumerate().filter(|c| *c.1 == "pause") {
+                    assert_eq!(
+                        f.calls[i + 1..i + 5],
+                        ["fixture", "identity", "profile", "state"]
+                    );
+                }
+            }
+            // Timeout: 20 transient samples stop with no further effect.
+            let (r, f) = run_transient(stage, 0..MAX_SAMPLES, state);
+            assert!(r.unwrap_err().contains("still transient"));
+            assert_eq!(f.sent.len(), stage);
+            assert_eq!(count(&f, "pause"), MAX_SAMPLES - 1);
+            assert_eq!(*f.calls.last().unwrap(), "state");
+            // The transient is refused at the exact preflight.
+            let (r, f) = run_transient(stage, 1..2, state);
+            assert!(r.is_err());
+            assert_eq!(f.sent.len(), stage);
+            assert_eq!(count(&f, "pause"), 0);
+        }
+        // Swapped transients, Connected and StandAlone after Connect, and
+        // Connecting or Unconnected after Disconnect, stop at once.
+        for (stage, state) in [
+            (6, ConnectionState::Disconnecting),
+            (6, ConnectionState::Connected),
+            (6, ConnectionState::StandAlone),
+            (7, ConnectionState::Unconnected),
+            (7, ConnectionState::Connecting),
+            (7, ConnectionState::Connected),
+        ] {
+            let (r, f) = run_transient(stage, 0..1, state);
+            assert!(r.is_err(), "stage {stage} {state:?}");
+            assert_eq!(f.sent.len(), stage);
+            assert_eq!(count(&f, "pause"), 0);
+        }
+        // No transient is tolerated after any other send.
+        for stage in [5, 8] {
+            let (r, f) = run_transient(stage, 0..1, ConnectionState::Unconnected);
+            assert!(r.is_err());
+            assert_eq!(f.sent.len(), stage);
+        }
+        // Drift during the transient also stops at once.
+        let mut f = Fake {
+            transient: Some((6, 0..3, ConnectionState::Unconnected)),
+            drift: Some((6, |s| {
+                s.peer_devices[0].replication = ReplicationState::Established
+            })),
+            ..Fake::default()
+        };
+        assert!(run_with(&mut f, HOST).is_err());
+        assert_eq!((f.sent.len(), count(&f, "pause")), (6, 0));
+        let mut f = Fake {
+            transient: Some((7, 0..3, ConnectionState::Disconnecting)),
+            drift: Some((7, |s| s.connections[0].loopback_profile = false)),
+            ..Fake::default()
+        };
+        assert!(run_with(&mut f, HOST).is_err());
+        assert_eq!((f.sent.len(), count(&f, "pause")), (7, 0));
+    }
+
+    #[test]
+    fn occupied_ports_refuse_connect() {
+        let mut f = Fake {
+            ports_taken: true,
+            ..Fake::default()
+        };
+        assert!(run_with(&mut f, HOST).is_err());
+        assert_eq!(f.sent[..], SEQUENCE[..CONNECT]);
+        assert_eq!(*f.calls.last().unwrap(), "ports");
+        assert_eq!(f.done, CONNECT);
     }
 }
