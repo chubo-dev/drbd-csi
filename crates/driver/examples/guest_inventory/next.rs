@@ -30,7 +30,8 @@
 
 use crate::create::{META_CHARGE, Mono, POLICY, check_guest, fixed_size};
 use crate::intent::{
-    BINDING, DELETE_ATTEMPT, INTENT, METADATA_PLAN, absent, check_persisted, read_private,
+    BINDING, DELETE_ATTEMPT, INTENT, METADATA_PLAN, Witness, absent, check_persisted, pin_witness,
+    read_private, witness_binds_for,
 };
 use crate::monitor::{MAX_SAMPLES, parse_samples};
 use drbd_csi::lvs::PoolIdentity;
@@ -110,7 +111,14 @@ pub fn check<R: Runner, C: Clock>(
 fn guards(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<(String, String), String> {
     let boot = check_guest(vg_uuid, pool_uuid, host)?;
     check_persisted(host, vg_uuid, pool_uuid, &boot)?;
+    // Pin the bytes we actually validated, even if a record changed
+    // between check_persisted and this read.
+    let original = crate::create::saved_line("/root/lifecycle/boot")?;
     let intent = read_private(INTENT)?;
+    if boot == original || intent != crate::intent::canonical(host, vg_uuid, pool_uuid, &original)?
+    {
+        return Err("persisted intent changed".into());
+    }
     absent(DELETE_ATTEMPT)?;
     absent(BINDING)?;
     absent(METADATA_PLAN)?;
@@ -261,9 +269,24 @@ pub fn monitor_next(
     host: &str,
     samples: &str,
 ) -> Result<bool, String> {
+    // The single (v2) observer never runs inside a paired process.
+    if crate::placement::installed().is_some() {
+        return Err("monitor-next refuses an installed pair placement".into());
+    }
     let samples = parse_samples(samples)?;
     let id = identity(vg_uuid, pool_uuid)?;
     let pin = guards(vg_uuid, pool_uuid, host)?;
+    monitor_common(id, samples, || pinned(vg_uuid, pool_uuid, host, &pin))
+}
+
+/// Shared real path: fixed demand, real poller and monitor, `monitor-pool`
+/// timing, printed lines. The outstanding charge is dropped with the
+/// monitor, never released.
+fn monitor_common(
+    id: PoolIdentity<'_>,
+    samples: u32,
+    guard: impl FnMut() -> Result<(), String>,
+) -> Result<bool, String> {
     let demand = fixed_demand()?;
     let start = Instant::now();
     let poller = PoolPoller::new(id, LvsRunner, Mono(start), POLL_TIMEOUT).map_err(|_| "poller")?;
@@ -273,12 +296,80 @@ pub fn monitor_next(
         &mut m,
         samples,
         demand,
-        || pinned(vg_uuid, pool_uuid, host, &pin),
+        guard,
         || clock.now(),
         |ms| std::thread::sleep(Duration::from_millis(ms)),
         |line| println!("{line}"),
     )
-    // The outstanding charge is dropped with the monitor, never released.
+}
+
+/// Pure paired recheck: a pair placement, unchanged boot and intent bytes,
+/// a canonical v3 intent, the exact pinned witness (inode and metadata
+/// included) and that witness binding `lv_uuid` to the pinned intent.
+fn pair_check(
+    placement: Option<&crate::placement::Placement>,
+    pin: &(String, String),
+    pinned_w: &Option<Witness>,
+    now: &(String, String),
+    now_w: &Option<Witness>,
+    lv_uuid: &str,
+) -> Result<(), String> {
+    let pair = placement.ok_or("pair placement not installed")?;
+    if now.0 != pin.0 {
+        return Err("boot changed".into());
+    }
+    if now.1 != pin.1 {
+        return Err("persisted intent changed".into());
+    }
+    if !pin.1.starts_with("drbd-csi-intent v3 ") {
+        return Err("persisted intent is not v3".into());
+    }
+    let prefix = format!(
+        "drbd-csi-intent v3 left={} right={} host={} ",
+        pair.left(),
+        pair.right(),
+        pair.host()
+    );
+    if !pin.1.starts_with(&prefix) {
+        return Err("pair placement changed".into());
+    }
+    if now_w != pinned_w {
+        return Err("create witness changed".into());
+    }
+    witness_binds_for(placement, pinned_w, lv_uuid, &pin.1)
+}
+
+/// `monitor-next-pair`: [`monitor_next`] for a paired guest after the
+/// placement is installed, additionally pinning the mandatory v3 create
+/// witness for the independently supplied `lv_uuid`. Read-only.
+pub fn monitor_next_pair(
+    vg_uuid: &str,
+    pool_uuid: &str,
+    host: &str,
+    lv_uuid: &str,
+    samples: &str,
+) -> Result<bool, String> {
+    let placement = crate::placement::installed();
+    if placement.is_none() {
+        return Err("pair placement not installed".into());
+    }
+    let samples = parse_samples(samples)?;
+    let id = identity(vg_uuid, pool_uuid)?;
+    let pin = guards(vg_uuid, pool_uuid, host)?;
+    PoolIdentity {
+        lv_name: "trial",
+        lv_uuid,
+        ..id
+    }
+    .validate()
+    .map_err(|_| "invalid trial identity")?;
+    let w = pin_witness()?;
+    pair_check(placement, &pin, &w, &pin, &w, lv_uuid)?;
+    monitor_common(id, samples, || {
+        let now = guards(vg_uuid, pool_uuid, host)?;
+        let now_w = pin_witness()?;
+        pair_check(placement, &pin, &w, &now, &now_w, lv_uuid)
+    })
 }
 
 #[cfg(test)]
@@ -611,6 +702,118 @@ mod tests {
         let (mut m, clk, _) = rig(vec![]);
         assert!(go_with(&mut m, &clk, 0, None, None).0.is_err());
         assert!(go_with(&mut m, &clk, 61, None, None).0.is_err());
+    }
+
+    mod pair {
+        use super::*;
+        use crate::intent::{canonical_for, observed_line, test_witness};
+        use crate::placement::Placement;
+
+        const BOOT: &str = "0123abcd-0123-4567-89ab-0123456789ab";
+        const NEWBOOT: &str = "fedcba98-0123-4567-89ab-0123456789ab";
+        const LV: &str = "HHHHHH-BBBB-CCCC-DDDD-EEEE-FFFF-GGGGGG";
+        const OTHER: &str = "IIIIII-BBBB-CCCC-DDDD-EEEE-FFFF-GGGGGG";
+
+        fn fx() -> (Placement, (String, String), Option<Witness>) {
+            let p = Placement::new("csi42", "csi42", "csi43").unwrap();
+            let intent = canonical_for(Some(&p), "csi42", VU, LU, BOOT).unwrap();
+            let w = Some(test_witness(&observed_line(LV, &intent).unwrap(), 9));
+            (p, (NEWBOOT.into(), intent), w)
+        }
+
+        #[test]
+        fn exact_witness_binds() {
+            let (p, pin, w) = fx();
+            assert_eq!(pair_check(Some(&p), &pin, &w, &pin, &w, LV), Ok(()));
+        }
+
+        #[test]
+        fn refusals() {
+            let (p, pin, w) = fx();
+            let chk = |pl: Option<&Placement>, now: &(String, String), nw: &Option<Witness>, lv| {
+                pair_check(pl, &pin, &w, now, nw, lv)
+            };
+            assert!(chk(None, &pin, &w, LV).is_err(), "no placement");
+            assert!(chk(Some(&p), &pin, &None, LV).is_err(), "witness removed");
+            assert!(chk(Some(&p), &pin, &w, OTHER).is_err(), "wrong LV uuid");
+            // Same bytes, replaced inode.
+            let body = observed_line(LV, &pin.1).unwrap();
+            let replaced = Some(test_witness(&body, 10));
+            assert_eq!(
+                chk(Some(&p), &pin, &replaced, LV),
+                Err("create witness changed".into())
+            );
+            let boot = (BOOT.to_owned(), pin.1.clone());
+            assert_eq!(chk(Some(&p), &boot, &w, LV), Err("boot changed".into()));
+            let changed = (pin.0.clone(), pin.1.replace("csi42", "csi44"));
+            assert!(chk(Some(&p), &changed, &w, LV).is_err());
+            // Missing witness at pin time.
+            assert_eq!(
+                pair_check(Some(&p), &pin, &None, &pin, &None, LV),
+                Err("pair create witness missing".into())
+            );
+            // Swapped placement: witness of the right-side intent.
+            let swapped = Placement::new("csi42", "csi43", "csi42").unwrap();
+            assert!(pair_check(Some(&swapped), &pin, &w, &pin, &w, LV).is_err());
+            // v2 intent with a matching v2 witness is refused.
+            let v2 = canonical_for(None, "csi42", VU, LU, BOOT).unwrap();
+            let v2pin = (NEWBOOT.to_owned(), v2.clone());
+            let v2w = Some(test_witness(&observed_line(LV, &v2).unwrap(), 9));
+            assert_eq!(
+                pair_check(Some(&p), &v2pin, &v2w, &v2pin, &v2w, LV),
+                Err("persisted intent is not v3".into())
+            );
+        }
+
+        #[test]
+        fn late_witness_replacement_stops_before_output() {
+            let (p, pin, w) = fx();
+            let (mut m, clk, script) = rig(vec![both(), both()]);
+            let c = clk.0.clone();
+            let calls = Cell::new(0);
+            let mut lines = Vec::new();
+            let body = observed_line(LV, &pin.1).unwrap();
+            let res = run(
+                &mut m,
+                2,
+                D,
+                || {
+                    calls.set(calls.get() + 1);
+                    // Replaced after the first sample's opening guard.
+                    let nw = if calls.get() >= 2 {
+                        Some(test_witness(&body, 11))
+                    } else {
+                        w.clone()
+                    };
+                    pair_check(Some(&p), &pin, &w, &pin, &nw, LV)
+                },
+                || c.get(),
+                |ms| c.set(c.get() + ms),
+                |l| lines.push(l),
+            );
+            assert_eq!(res, Err("create witness changed".into()));
+            assert!(lines.is_empty());
+            assert_eq!(script.borrow().len(), 1);
+        }
+
+        #[test]
+        fn pressure_sticky_under_pair_guard() {
+            let (p, pin, w) = fx();
+            let (mut m, clk, _) = rig(vec![next_data(), both()]);
+            let c = clk.0.clone();
+            let res = run(
+                &mut m,
+                2,
+                D,
+                || pair_check(Some(&p), &pin, &w, &pin, &w, LV),
+                || c.get(),
+                |ms| c.set(c.get() + ms),
+                |_| {},
+            );
+            assert_eq!(res, Ok(true));
+            assert_eq!(m.admit(OUTSTANDING, D), Err(Refusal::DuplicateReservation));
+            assert!(!m.release(NEXT));
+        }
     }
 
     #[test]

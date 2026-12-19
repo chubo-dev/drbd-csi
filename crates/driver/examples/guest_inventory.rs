@@ -78,15 +78,23 @@ fn main() -> std::process::ExitCode {
         | "init-pair-connect"
         | "init-pair-path"
         | "audit-pair"
-        | "diagnose-pair"),
+        | "diagnose-pair"
+        | "monitor-next-pair"),
     ) = std::env::args().nth(1).as_deref()
     {
         let args: Vec<String> = std::env::args().skip(2).collect();
-        // `audit-pair` and `diagnose-pair` take two extra independent values.
-        let (base, extra) = if matches!(mode, "audit-pair" | "diagnose-pair") {
+        // `audit-pair`, `diagnose-pair` and `monitor-next-pair` take two
+        // extra independent values.
+        let (base, extra) = if matches!(mode, "audit-pair" | "diagnose-pair" | "monitor-next-pair")
+        {
             if args.len() != 7 {
+                let tail = if mode == "monitor-next-pair" {
+                    "LV_UUID SAMPLES"
+                } else {
+                    "LV_UUID INIT_BOOT"
+                };
                 eprintln!(
-                    "guest_inventory: usage: {mode} VG_UUID POOL_UUID HOST LEFT RIGHT LV_UUID INIT_BOOT"
+                    "guest_inventory: usage: {mode} VG_UUID POOL_UUID HOST LEFT RIGHT {tail}"
                 );
                 return std::process::ExitCode::FAILURE;
             }
@@ -101,6 +109,19 @@ fn main() -> std::process::ExitCode {
         if let Err(e) = placement::install(host, left, right) {
             eprintln!("guest_inventory: {mode} refused: {e}");
             return std::process::ExitCode::FAILURE;
+        }
+        if let ("monitor-next-pair", [lv, samples]) = (mode, extra) {
+            return match next::monitor_next_pair(vg, pool, host, lv, samples) {
+                Ok(false) => std::process::ExitCode::SUCCESS,
+                Ok(true) => {
+                    eprintln!("guest_inventory: monitor-next-pair observed capacity pressure");
+                    std::process::ExitCode::FAILURE
+                }
+                Err(e) => {
+                    eprintln!("guest_inventory: monitor-next-pair failed: {e}");
+                    std::process::ExitCode::FAILURE
+                }
+            };
         }
         if let [lv, init_boot] = extra {
             let run = if mode == "diagnose-pair" {
