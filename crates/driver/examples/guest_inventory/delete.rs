@@ -31,8 +31,21 @@
 //! drained (reboot, or its wrapper exited with no children).
 //!
 //! Never repeat an uncertain effect. Discard the guest if drain or the
-//! attempt record is uncertain. Records are immutable. Settled single writer,
-//! no DRBD (detached) and no concurrent changes are fixture assumptions.
+//! attempt record is uncertain. Records are immutable. Settled single writer
+//! and no concurrent changes are fixture assumptions.
+//!
+//! Every observation first requires `/root/lifecycle/metadata-attempt` to be
+//! absent (`symlink_metadata` `NotFound`; a symlink also refuses), so a
+//! recorded metadata handoff strands the LV for guest discard. It then
+//! requires positive kernel evidence of DRBD detachment: either the module
+//! is absent (`/sys/module` inspectable, `/sys/module/drbd` `NotFound`; it is
+//! never loaded or probed) or it is DRBD 9.3.4 with `usermode_helper`
+//! `disabled` (exact sysfs bytes, one optional trailing LF) and a successful
+//! `dump_drbd_934_state` with all four vectors empty. In both cases a full
+//! `/sys/block` enumeration must show no `drbd*` entry. Any configured
+//! resource refuses, even unrelated or diskless. sysfs is trusted as the
+//! kernel's view; the module state is re-read at the end of each check and
+//! must be unchanged. Only that result feeds `Users::detached`.
 
 use crate::create::Mono;
 use drbd_csi::lv::{self, Binding, Decision, Intent, Observation, Op, Users};
@@ -132,7 +145,133 @@ enum Seen {
     Delete,
 }
 
+/// A metadata handoff attempt strands the LV: the guest is discarded instead.
+const METADATA_ATTEMPT: &str = "/root/lifecycle/metadata-attempt";
+const DRBD_VERSION: &[u8] = b"9.3.4";
+const DRBD_HELPER: &[u8] = b"disabled";
+
+/// Raw DRBD module observation. Absence is positive only when `/sys/module`
+/// itself is inspectable.
+#[derive(Debug, Clone, PartialEq)]
+enum Module {
+    Absent,
+    Loaded { version: Vec<u8>, helper: Vec<u8> },
+}
+
+/// Kernel evidence sources, injectable for tests. sysfs is trusted as the
+/// kernel's view; this fixture is a single writer, so no concurrent DRBD
+/// configuration is expected between reads (changes are still re-checked).
+trait DrbdKernel {
+    fn module(&self) -> Result<Module, String>;
+    /// Whether any `/sys/block/drbd*` entry exists; full enumeration or error.
+    fn drbd_block(&self) -> Result<bool, String>;
+    /// Lengths of resources, devices, connections and peer devices.
+    fn dump(&self) -> Result<[usize; 4], String>;
+}
+
+/// Exact sysfs value with at most one trailing LF.
+fn exact(raw: &[u8], want: &[u8]) -> bool {
+    raw.strip_suffix(b"\n").unwrap_or(raw) == want
+}
+
+/// Positive evidence that no DRBD device can hold the LV: either the module
+/// is absent (never loaded or probed here), or it is the verified
+/// helper-disabled 9.3.4 profile with an empty successful state dump. Either
+/// way no `/sys/block/drbd*` may exist. Deliberately refuses any configured
+/// resource, even unrelated or diskless, rather than guessing from paths.
+fn drbd_detached(k: &impl DrbdKernel) -> Result<bool, String> {
+    let module = k.module()?;
+    if let Module::Loaded { version, helper } = &module {
+        if !exact(version, DRBD_VERSION) {
+            return Err("unexpected DRBD module version".into());
+        }
+        if !exact(helper, DRBD_HELPER) {
+            return Err("unexpected DRBD usermode helper".into());
+        }
+    }
+    if k.drbd_block()? {
+        return Err("DRBD block device present".into());
+    }
+    if let Module::Loaded { .. } = module {
+        let n = k.dump().map_err(|e| format!("DRBD state dump: {e}"))?;
+        if n != [0; 4] {
+            return Err(format!("DRBD state not empty: {n:?}"));
+        }
+        if k.drbd_block()? {
+            return Err("DRBD block device appeared".into());
+        }
+    }
+    if k.module()? != module {
+        return Err("DRBD module state changed during check".into());
+    }
+    Ok(true)
+}
+
+struct Kernel;
+
+fn read_sysfs(path: &str) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let f = std::fs::File::open(path).map_err(|_| format!("cannot read {path}"))?;
+    let mut buf = Vec::new();
+    f.take(SYSFS_LIMIT + 1)
+        .read_to_end(&mut buf)
+        .map_err(|_| format!("cannot read {path}"))?;
+    if buf.len() as u64 > SYSFS_LIMIT {
+        return Err(format!("{path} too large"));
+    }
+    Ok(buf)
+}
+
+impl DrbdKernel for Kernel {
+    fn module(&self) -> Result<Module, String> {
+        match std::fs::symlink_metadata("/sys/module") {
+            Ok(m) if m.is_dir() => {}
+            _ => return Err("cannot inspect /sys/module".into()),
+        }
+        match std::fs::symlink_metadata("/sys/module/drbd") {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Module::Absent),
+            Ok(m) if m.is_dir() => Ok(Module::Loaded {
+                version: read_sysfs("/sys/module/drbd/version")?,
+                helper: read_sysfs("/sys/module/drbd/parameters/usermode_helper")?,
+            }),
+            _ => Err("cannot inspect /sys/module/drbd".into()),
+        }
+    }
+
+    fn drbd_block(&self) -> Result<bool, String> {
+        let dir = std::fs::read_dir("/sys/block").map_err(|_| "cannot read /sys/block")?;
+        let mut found = false;
+        for entry in dir {
+            let entry = entry.map_err(|_| "cannot read /sys/block")?;
+            found |= entry.file_name().as_encoded_bytes().starts_with(b"drbd");
+        }
+        Ok(found)
+    }
+
+    fn dump(&self) -> Result<[usize; 4], String> {
+        let s = drbd_csi::genl::dump_drbd_934_state().map_err(|e| e.to_string())?;
+        Ok([
+            s.resources.len(),
+            s.devices.len(),
+            s.connections.len(),
+            s.peer_devices.len(),
+        ])
+    }
+}
+
 fn observe(id: PoolIdentity<'_>, intent: &Intent<'_>) -> Result<Seen, String> {
+    observe_with(id, intent, &Kernel)
+}
+
+fn observe_with(
+    id: PoolIdentity<'_>,
+    intent: &Intent<'_>,
+    kernel: &impl DrbdKernel,
+) -> Result<Seen, String> {
+    // Every observation (before and after the marker, after removal and on
+    // replay) refuses a metadata handoff attempt and re-proves detachment.
+    crate::intent::absent(METADATA_ATTEMPT)?;
+    let detached = drbd_detached(kernel)?;
     let start = Instant::now();
     let mut poller = PoolPoller::new(id, LvsRunner, Mono(start), 5_000).map_err(|_| "poller")?;
     poller.poll().map_err(|e| format!("poll failed: {e:?}"))?;
@@ -140,7 +279,7 @@ fn observe(id: PoolIdentity<'_>, intent: &Intent<'_>) -> Result<Seen, String> {
         InventoryReader::new(id, LvsRunner, Mono(start), 5_000).map_err(|_| "reader")?;
     let rows = reader.read().map_err(|e| format!("read failed: {e:?}"))?;
     let listed = shape(rows.iter().map(|r| (r.name, r.uuid)), intent.pool_uuid)?;
-    // Simulated settled single writer; real users replace these before an effect.
+    // Settled single writer; real users replace mount/open before an effect.
     let obs = Observation {
         key: intent.key,
         settled: true,
@@ -149,7 +288,7 @@ fn observe(id: PoolIdentity<'_>, intent: &Intent<'_>) -> Result<Seen, String> {
         inventory: Some(&rows),
         reservation: Some(intent.token),
         users: Users {
-            detached: Some(true),
+            detached: Some(detached),
             unmounted: Some(true),
             open: Some(0),
         },
@@ -163,7 +302,7 @@ fn observe(id: PoolIdentity<'_>, intent: &Intent<'_>) -> Result<Seen, String> {
             let ev = crate::users::collect().map_err(|e| format!("user evidence: {e}"))?;
             let real = Observation {
                 users: Users {
-                    detached: Some(true),
+                    detached: Some(detached),
                     unmounted: Some(ev.unmounted),
                     open: Some(ev.open),
                 },
@@ -191,7 +330,7 @@ fn absence(vg: &str, uuid: &str) -> Result<(), String> {
 }
 
 const ATTEMPT_TAG: &str = "drbd-csi-delete v1 lv=";
-const INTENT_TAG: &str = "drbd-csi-intent v1 ";
+const INTENT_TAG: &str = "drbd-csi-intent v2 ";
 
 /// Canonical v1 delete attempt: marker, bound LV UUID, then the exact
 /// validated persisted create intent line (host, VG, pool, original boot and
@@ -363,7 +502,8 @@ mod tests {
         );
         assert_eq!(line.matches('\n').count(), 1);
         assert!(line.ends_with('\n'));
-        let long = format!("drbd-csi-intent v1 {}\n", "x".repeat(512));
+        assert!(attempt_line(LV, &intent_line(&host).replace(" v2 ", " v1 ")).is_err());
+        let long = format!("drbd-csi-intent v2 {}\n", "x".repeat(512));
         assert!(attempt_line(LV, &long).is_err());
     }
 
@@ -385,7 +525,149 @@ mod tests {
         assert!(attempt_line(LV, good.trim_end()).is_err());
         assert!(attempt_line(LV, &format!("{good}\n")).is_err());
         assert!(attempt_line(LV, &good.replace("drbd-csi-intent", "drbd-csi-other")).is_err());
-        assert!(attempt_line(LV, "drbd-csi-intent v1 \n").is_err());
+        assert!(attempt_line(LV, "drbd-csi-intent v2 \n").is_err());
+    }
+
+    use std::cell::{Cell, RefCell};
+    use std::collections::VecDeque;
+
+    /// Scripted kernel: each call pops the next outcome; an exhausted queue
+    /// fails the test. Counts dumps to prove no probing when absent.
+    struct Fake {
+        modules: RefCell<VecDeque<Result<Module, String>>>,
+        blocks: RefCell<VecDeque<Result<bool, String>>>,
+        dump: Result<[usize; 4], String>,
+        dumps: Cell<u32>,
+    }
+
+    fn fake(
+        modules: Vec<Result<Module, String>>,
+        blocks: Vec<Result<bool, String>>,
+        dump: Result<[usize; 4], String>,
+    ) -> Fake {
+        Fake {
+            modules: RefCell::new(modules.into()),
+            blocks: RefCell::new(blocks.into()),
+            dump,
+            dumps: Cell::new(0),
+        }
+    }
+
+    impl DrbdKernel for Fake {
+        fn module(&self) -> Result<Module, String> {
+            self.modules.borrow_mut().pop_front().expect("module call")
+        }
+        fn drbd_block(&self) -> Result<bool, String> {
+            self.blocks.borrow_mut().pop_front().expect("block call")
+        }
+        fn dump(&self) -> Result<[usize; 4], String> {
+            self.dumps.set(self.dumps.get() + 1);
+            self.dump.clone()
+        }
+    }
+
+    fn loaded(version: &[u8], helper: &[u8]) -> Module {
+        Module::Loaded {
+            version: version.to_vec(),
+            helper: helper.to_vec(),
+        }
+    }
+
+    fn good() -> Module {
+        loaded(b"9.3.4\n", b"disabled\n")
+    }
+
+    #[test]
+    fn absent_module_is_detached_without_dump() {
+        let k = fake(
+            vec![Ok(Module::Absent), Ok(Module::Absent)],
+            vec![Ok(false)],
+            Err("must not dump".into()),
+        );
+        assert_eq!(drbd_detached(&k), Ok(true));
+        assert_eq!(k.dumps.get(), 0);
+    }
+
+    #[test]
+    fn absent_module_refuses_orphan_or_unreadable_block() {
+        for b in [Ok(true), Err("cannot read /sys/block".to_string())] {
+            let k = fake(vec![Ok(Module::Absent)], vec![b], Ok([0; 4]));
+            assert!(drbd_detached(&k).is_err());
+            assert_eq!(k.dumps.get(), 0);
+        }
+    }
+
+    #[test]
+    fn verified_empty_profile_is_detached() {
+        for m in [good(), loaded(b"9.3.4", b"disabled")] {
+            let k = fake(
+                vec![Ok(m.clone()), Ok(m)],
+                vec![Ok(false), Ok(false)],
+                Ok([0; 4]),
+            );
+            assert_eq!(drbd_detached(&k), Ok(true));
+            assert_eq!(k.dumps.get(), 1);
+        }
+    }
+
+    #[test]
+    fn nonempty_or_failed_dump_refuses() {
+        for d in [
+            Ok([1, 0, 0, 0]),
+            Ok([0, 1, 0, 0]),
+            Ok([0, 0, 1, 0]),
+            Ok([0, 0, 0, 1]),
+            Err("partial dump".to_string()),
+        ] {
+            let k = fake(vec![Ok(good()), Ok(good())], vec![Ok(false), Ok(false)], d);
+            assert!(drbd_detached(&k).is_err());
+        }
+    }
+
+    #[test]
+    fn malformed_profile_refuses_before_dump() {
+        for m in [
+            loaded(b"9.3.3\n", b"disabled\n"),
+            loaded(b"9.3.4\n\n", b"disabled\n"),
+            loaded(b"9.3.4 \n", b"disabled\n"),
+            loaded(b"", b"disabled\n"),
+            loaded(b"9.3.4\n", b"/sbin/drbdadm\n"),
+            loaded(b"9.3.4\n", b"disabled\n\n"),
+            loaded(b"9.3.4\n", b""),
+        ] {
+            let k = fake(vec![Ok(m)], vec![], Ok([0; 4]));
+            assert!(drbd_detached(&k).is_err());
+            assert_eq!(k.dumps.get(), 0);
+        }
+        let k = fake(
+            vec![Err("cannot inspect /sys/module".into())],
+            vec![],
+            Ok([0; 4]),
+        );
+        assert!(drbd_detached(&k).is_err());
+    }
+
+    #[test]
+    fn changes_between_reads_refuse() {
+        // Device appears after the dump.
+        let k = fake(vec![Ok(good())], vec![Ok(false), Ok(true)], Ok([0; 4]));
+        assert!(drbd_detached(&k).is_err());
+        // Module loaded during an absent check.
+        let k = fake(
+            vec![Ok(Module::Absent), Ok(good())],
+            vec![Ok(false)],
+            Ok([0; 4]),
+        );
+        assert!(drbd_detached(&k).is_err());
+        // Module unloaded or unreadable after a verified check.
+        for last in [Ok(Module::Absent), Err("x".to_string())] {
+            let k = fake(
+                vec![Ok(good()), last],
+                vec![Ok(false), Ok(false)],
+                Ok([0; 4]),
+            );
+            assert!(drbd_detached(&k).is_err());
+        }
     }
 
     #[test]

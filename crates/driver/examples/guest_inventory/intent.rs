@@ -13,12 +13,11 @@
 //! user evidence for that UUID, then exclusively writes
 //! `/root/lifecycle/binding`. It never reads the shell's test oracle.
 
+use crate::create::{META_CHARGE, Mono, POLICY};
 use drbd_csi::lv::{self, Binding, Decision, Intent, Observation, Users};
 use drbd_csi::lvs::PoolIdentity;
 use drbd_csi::poll::inventory::InventoryReader;
 use drbd_csi::poll::process::LvsRunner;
-use drbd_csi::poll::{Clock, PoolPoller};
-use drbd_csi::pool::Millis;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -29,15 +28,9 @@ pub const INTENT: &str = "/root/lifecycle/intent";
 pub const BINDING: &str = "/root/lifecycle/binding";
 /// One-shot delete attempt marker written by `apply-delete`.
 pub const DELETE_ATTEMPT: &str = "/root/lifecycle/delete-attempt";
-/// Upper bound on any persisted file; the canonical intent is under 320 bytes.
+/// Upper bound on any persisted file; the canonical v2 intent is under
+/// 450 bytes even with a 64-byte host.
 pub const MAX: u64 = 512;
-
-struct Mono(Instant);
-impl Clock for Mono {
-    fn now(&mut self) -> Millis {
-        Millis::try_from(self.0.elapsed().as_millis()).unwrap_or(Millis::MAX)
-    }
-}
 
 /// Linux `boot_id`: lowercase 8-4-4-4-12 hex.
 pub fn valid_boot(b: &str) -> bool {
@@ -53,23 +46,38 @@ fn field(f: &str) -> bool {
 }
 
 /// The only accepted intent encoding. Every fixed field is spelled out so a
-/// change to the fixture constants invalidates older files.
+/// change to the fixture constants invalidates older files. Version 2 adds
+/// the exact outstanding create charge (data and metadata), the extent and
+/// chunk sizes it was computed from and the admission reserves, all from
+/// the same sizing as `apply-create`. Version 1 files never match.
 pub fn canonical(host: &str, vg: &str, pool: &str, boot: &str) -> Result<String, String> {
     if !field(host) || !field(vg) || !field(pool) || !valid_boot(boot) {
         return Err("invalid intent field".into());
     }
     let i = crate::create::fixed_intent(vg, pool);
-    Ok(format!(
-        "drbd-csi-intent v1 host={host} vg={vg} pool={pool} boot={boot} op=create \
-         name={} size={} token={} incarnation={} volume={} node={} generation={}\n",
+    let size = crate::create::fixed_size()?;
+    let line = format!(
+        "drbd-csi-intent v2 host={host} vg={vg} pool={pool} boot={boot} op=create \
+         name={} size={} token={} incarnation={} volume={} node={} generation={} \
+         data={} meta={} extent={} chunk={} data_reserve={} meta_reserve={}\n",
         i.name,
         i.size,
         i.token.0,
         i.key.incarnation.0,
         i.key.volume.get(),
         i.key.node.get(),
-        i.key.generation.get()
-    ))
+        i.key.generation.get(),
+        size.data_charge_bytes(),
+        META_CHARGE,
+        crate::create::EXTENT_BYTES,
+        crate::create::CHUNK_BYTES,
+        POLICY.data_reserve,
+        POLICY.meta_reserve,
+    );
+    if line.len() as u64 > MAX {
+        return Err("intent too large".into());
+    }
+    Ok(line)
 }
 
 fn check_dir() -> Result<(), String> {
@@ -168,10 +176,16 @@ pub fn recover(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<String, Str
     let boot = crate::create::check_guest(vg_uuid, pool_uuid, host)?;
     check_persisted(host, vg_uuid, pool_uuid, &boot)?;
     absent(BINDING)?;
+    // A prior delete attempt may have removed or partly removed the LV.
+    absent(DELETE_ATTEMPT)?;
 
+    // Reconstruct the one outstanding create charge, validated above by the
+    // exact v2 intent, with a fresh single-owner monitor. The full charge is
+    // admitted even if part of it is already allocated (conservative double
+    // count). Never lvcreate here and never release: the process exits.
+    let size = crate::create::fixed_size()?;
     let start = Instant::now();
-    let mut poller = PoolPoller::new(id, LvsRunner, Mono(start), 5_000).map_err(|_| "poller")?;
-    poller.poll().map_err(|e| format!("poll failed: {e:?}"))?;
+    let mut reservations = crate::create::fresh_reservations(id, start)?;
     let mut reader =
         InventoryReader::new(id, LvsRunner, Mono(start), 5_000).map_err(|_| "reader")?;
     let rows = reader.read().map_err(|e| format!("read failed: {e:?}"))?;
@@ -179,39 +193,31 @@ pub fn recover(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<String, Str
     let mut unbound = crate::create::fixed_intent(vg_uuid, pool_uuid);
     // Two fixture epochs, distinguished above by the full Linux boot IDs.
     unbound.key.boot = drbd_csi_core::BootId(2);
-    // Simulated single-writer reservation for token 7; users replaced below.
-    let obs = Observation {
+    reservations
+        .admit(&unbound, &size, META_CHARGE)
+        .map_err(|e| format!("admit: {e:?}"))?;
+
+    let ev = crate::users::collect().map_err(|e| format!("user evidence: {e}"))?;
+    // No reservation is claimed; check_record substitutes the one it holds.
+    let real = Observation {
         key: unbound.key,
         settled: true,
         vg_uuid,
         pool_uuid,
         inventory: Some(&rows),
-        reservation: Some(unbound.token),
-        users: Users {
-            detached: Some(true),
-            unmounted: Some(true),
-            open: Some(0),
-        },
-    };
-    let uuid = match lv::decide(&unbound, &unbound, &obs) {
-        Decision::Record(u) => u,
-        d => return Err(format!("expected Record, got {d:?}")),
-    };
-    let ev = crate::users::collect().map_err(|e| format!("user evidence: {e}"))?;
-    let real = Observation {
+        reservation: None,
         users: Users {
             detached: Some(true),
             unmounted: Some(ev.unmounted),
             open: Some(ev.open),
         },
-        ..obs
     };
     if !real.users.clear() {
         return Err("device is in use".into());
     }
-    if lv::decide(&unbound, &unbound, &real) != Decision::Record(uuid) {
-        return Err("decision changed with real users".into());
-    }
+    let uuid = reservations
+        .check_record(&unbound, &unbound, &real, &size, META_CHARGE)
+        .map_err(|e| format!("check_record: {e:?}"))?;
     let bound = Intent {
         binding: Binding::Bound(uuid),
         ..unbound
@@ -221,6 +227,65 @@ pub fn recover(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<String, Str
     }
     lv::mapping::check(&bound, &bound, &real, &ev.dm_uuid, &ev.size)
         .map_err(|e| format!("mapping evidence: {e:?}"))?;
+    // Poll if due, then revalidate with the same evidence immediately before
+    // the binding. A failed or stale sample refuses here.
+    let _ = reservations.tick();
+    if reservations.check_record(&unbound, &unbound, &real, &size, META_CHARGE) != Ok(uuid) {
+        return Err("check_record changed before binding".into());
+    }
     create_once(BINDING, &format!("{uuid}\n"))?;
+    // The owner, and with it the charge, is held through the binding sync.
+    drop(reservations);
     Ok(uuid.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VG: &str = "aaaaaa-bbbb-cccc-dddd-eeee-ffff-gggggg";
+    const POOL: &str = "AAAAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGGGG";
+    const BOOT: &str = "0123abcd-0123-4567-89ab-0123456789ab";
+
+    #[test]
+    fn canonical_v2_carries_exact_charge() {
+        let l = canonical("csi123", VG, POOL, BOOT).unwrap();
+        assert!(l.starts_with("drbd-csi-intent v2 "));
+        assert!(l.ends_with(
+            " data=134217728 meta=1048576 extent=4194304 chunk=65536 \
+             data_reserve=67108864 meta_reserve=3145728\n"
+        ));
+        assert_eq!(l.matches('\n').count(), 1);
+        let long = "c".repeat(64);
+        assert!(canonical(&long, VG, POOL, BOOT).unwrap().len() as u64 <= MAX);
+    }
+
+    #[test]
+    fn damaged_or_v1_intent_never_matches() {
+        let l = canonical("csi123", VG, POOL, BOOT).unwrap();
+        let v1 = l.replacen(" v2 ", " v1 ", 1);
+        let trimmed = l.split(" data=").next().unwrap().to_owned() + "\n";
+        for bad in [
+            v1,
+            trimmed,
+            l.replace("meta=1048576", "meta=1048575"),
+            l.replace("data=134217728", "data=134217729"),
+            l.replace("chunk=65536", "chunk=131072"),
+            l.replace("meta_reserve=3145728", "meta_reserve=0"),
+            l.trim_end().to_owned(),
+        ] {
+            assert_ne!(bad, l);
+        }
+        assert_ne!(canonical("csi124", VG, POOL, BOOT).unwrap(), l);
+        let other_boot = "1123abcd-0123-4567-89ab-0123456789ab";
+        assert_ne!(canonical("csi123", VG, POOL, other_boot).unwrap(), l);
+        for (h, v, p, b) in [
+            ("", VG, POOL, BOOT),
+            ("csi 1", VG, POOL, BOOT),
+            ("csi123", VG, POOL, "not-a-boot"),
+            ("csi123", "a\nb", POOL, BOOT),
+        ] {
+            assert!(canonical(h, v, p, b).is_err());
+        }
+    }
 }
