@@ -139,6 +139,43 @@ impl<'a, T: Transport> ScanSession<'a, T> {
         Ok(step)
     }
 
+    /// Nonblocking dirty-key discovery against the held scan. Sends a pinned
+    /// epoch `get`, every list page without `index`/`wait` and a closing
+    /// pinned epoch `get`, stopping at the first error, then holds the result
+    /// to exactly the continuity rules of [`ScanSession::watch`].
+    ///
+    /// Returns every non-epoch relative key whose row is new or whose
+    /// `ModifyIndex` changed since the held scan, sorted, each exactly once,
+    /// including insertions sorting before any earlier position and rewrites
+    /// with identical bytes. Empty when quiet or when only rows outside the
+    /// scratch prefix changed. No values, revisions or epoch.
+    ///
+    /// Polling advances the **whole** session baseline. There is no prefix
+    /// argument: filter the returned [`ScanChanges`] with
+    /// [`ScanChanges::under`] so switching filters never skips a change.
+    ///
+    /// The baseline advances only after a successful full comparison. Any
+    /// error poisons the session before the result is known, keeps the last
+    /// good scan for [`ScanSession::relist_on`] and returns no partial
+    /// result. Nothing is retried; invisible unknown keys are never inferred.
+    /// [`Gap::Invalid`] without I/O once poisoned. Grants no authority and
+    /// proves no absence.
+    pub fn poll_dirty(&mut self) -> Result<ScanChanges, Gap> {
+        if self.poisoned {
+            return Err(Gap::Invalid);
+        }
+        self.poisoned = true;
+        read_epoch(self.vars, &self.expected, Some(&self.revision))?;
+        let next = self
+            .vars
+            .scan_pinned(&self.expected, &self.revision, None)?;
+        compare(&self.scan, &next)?;
+        let keys = changed_keys(&self.scan, &next);
+        self.scan = next;
+        self.poisoned = false;
+        Ok(ScanChanges { keys })
+    }
+
     /// Starts reading values of the held scan from its first row. Call after
     /// opening or after a [`ScanStep::Dirty`] wake. The reader borrows the
     /// session mutably, so no watch can replace the scan while it is alive.
@@ -256,6 +293,61 @@ impl<T: Transport> ScanReader<'_, '_, T> {
         sess.poisoned = false;
         Ok(Some(out))
     }
+}
+
+/// Relative keys changed by one [`ScanSession::poll_dirty`], sorted and
+/// unique. Keys only; redacted. Not authoritative.
+pub struct ScanChanges {
+    keys: Vec<String>,
+}
+
+impl ScanChanges {
+    /// Every changed relative key, sorted.
+    pub fn keys(&self) -> impl ExactSizeIterator<Item = &str> + '_ {
+        self.keys.iter().map(String::as_str)
+    }
+
+    /// Changed keys that literally start with `prefix`, sorted. No
+    /// validation or normalisation; pass a directory ending in `/` to avoid
+    /// matching siblings.
+    pub fn under<'s>(&'s self, prefix: &'s str) -> impl Iterator<Item = &'s str> + 's {
+        self.keys().filter(move |k| k.starts_with(prefix))
+    }
+
+    /// Number of changed keys.
+    pub fn len(&self) -> usize {
+        self.keys.len()
+    }
+
+    /// Whether nothing visible changed. Never proves absence.
+    pub fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+}
+
+impl fmt::Debug for ScanChanges {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScanChanges")
+            .field("len", &self.keys.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// New keys and keys whose `ModifyIndex` changed. Call only after
+/// [`compare`] succeeded; both scans are sorted and unique.
+fn changed_keys(old: &VisibleScan, new: &VisibleScan) -> Vec<String> {
+    let prior: BTreeMap<&str, NonZeroU64> = old
+        .entries
+        .iter()
+        .map(|(k, _)| k.as_str())
+        .zip(old.meta.iter().map(|&(_, m)| m))
+        .collect();
+    new.entries
+        .iter()
+        .zip(new.meta.iter())
+        .filter(|((k, _), (_, m))| prior.get(k.as_str()) != Some(m))
+        .map(|((k, _), _)| k.clone())
+        .collect()
 }
 
 fn compare(old: &VisibleScan, new: &VisibleScan) -> Result<ScanStep, Gap> {
@@ -1923,5 +2015,246 @@ mod tests {
         r.extend(list);
         r.push(epoch_var(&EPOCH, 10, 10));
         verified_fails(&good, &e, r, Gap::Replaced);
+    }
+
+    fn sp(key: &str) -> String {
+        format!("drbd-csi-scratch/{key}")
+    }
+
+    /// Epoch, then one page per group (rows as `(key, create, modify)`),
+    /// tokens naming the next group's first row, then the closing epoch.
+    fn poll_replies(
+        groups: &[&[(&str, u64, u64)]],
+        index: u64,
+    ) -> Vec<Result<Reply, TransportFailure>> {
+        let mut out = vec![epoch_var(&EPOCH, 5, 5)];
+        for (i, g) in groups.iter().enumerate() {
+            let rows: Vec<String> = g
+                .iter()
+                .map(|&(k, c, m)| {
+                    if k == "meta/epoch" {
+                        row(EPOCH_PATH, 5, 5)
+                    } else {
+                        row(&sp(k), c, m)
+                    }
+                })
+                .collect();
+            let next = groups.get(i + 1).map(|n| format!("{NS}.{}", sp(n[0].0)));
+            out.push(page(&rows, index, next.as_deref()));
+        }
+        out.push(epoch_var(&EPOCH, 5, 5));
+        out
+    }
+
+    const BASE: &[(&str, u64, u64)] = &[("meta/epoch", 5, 5), ("vol/a", 3, 7), ("vol/c", 3, 7)];
+
+    fn open_base<'v, 's>(
+        vars: &'v Variables<&'s Script>,
+        s: &Script,
+    ) -> ScanSession<'v, &'s Script> {
+        poll_replies(&[BASE], 9).into_iter().for_each(|r| s.push(r));
+        vars.scan_session(EPOCH).expect("open")
+    }
+
+    fn keys(c: &ScanChanges) -> Vec<&str> {
+        c.keys().collect()
+    }
+
+    #[test]
+    fn poll_dirty_writes_outside_quiet_and_advance() {
+        let s = Script::default();
+        let vars = Variables::new(NS, &s).unwrap();
+        let mut sess = open_base(&vars, &s);
+        let opened = s.count();
+
+        // Same-bytes rewrite of vol/a (newer ModifyIndex) plus an insertion
+        // sorting before it, across two pages.
+        for r in poll_replies(
+            &[
+                &[("meta/epoch", 5, 5), ("vol/0", 11, 11)],
+                &[("vol/a", 3, 12), ("vol/c", 3, 7)],
+            ],
+            12,
+        ) {
+            s.push(r);
+        }
+        let c = sess.poll_dirty().expect("poll");
+        assert_eq!(keys(&c), ["vol/0", "vol/a"]);
+        assert_eq!(c.under("vol/").collect::<Vec<_>>(), ["vol/0", "vol/a"]);
+        assert_eq!(c.under("other/").count(), 0);
+        let tok = format!("{NS}.{}", sp("vol/a"));
+        assert_eq!(
+            s.shapes()[opened..],
+            [
+                get_shape(),
+                list_shape(None),
+                list_shape(Some(&tok)),
+                get_shape()
+            ]
+        );
+        assert_eq!(sess.scan().unwrap().len(), 3);
+
+        // Write outside the caller's filter: reported once, filtered out.
+        let base2: &[(&str, u64, u64)] = &[
+            ("meta/epoch", 5, 5),
+            ("other/b", 13, 13),
+            ("vol/0", 11, 11),
+            ("vol/a", 3, 12),
+            ("vol/c", 3, 7),
+        ];
+        poll_replies(&[base2], 13)
+            .into_iter()
+            .for_each(|r| s.push(r));
+        let c = sess.poll_dirty().expect("poll");
+        assert_eq!(keys(&c), ["other/b"]);
+        assert_eq!(c.under("vol/").count(), 0);
+
+        // Quiet: same index and rows.
+        poll_replies(&[base2], 13)
+            .into_iter()
+            .for_each(|r| s.push(r));
+        assert!(sess.poll_dirty().expect("quiet").is_empty());
+
+        // Only unrelated updates: higher index, identical rows, empty; the
+        // baseline still advances to 20.
+        poll_replies(&[base2], 20)
+            .into_iter()
+            .for_each(|r| s.push(r));
+        assert!(sess.poll_dirty().expect("advance").is_empty());
+        assert_eq!(sess.scan().unwrap().index.get(), 20);
+        let mut r = base2.to_vec();
+        r[4] = ("vol/c", 3, 15);
+        poll_replies(&[&r[..]], 21)
+            .into_iter()
+            .for_each(|x| s.push(x));
+        assert_eq!(sess.poll_dirty().err(), Some(Gap::Rollback));
+        assert!(s.replies.borrow().is_empty());
+        assert!(
+            s.sent
+                .borrow()
+                .iter()
+                .all(|q| q.query().iter().all(|(k, _)| *k != "index" && *k != "wait"))
+        );
+
+        let dbg = format!("{c:?} {sess:?}");
+        for needle in ["vol", "other", NS, "drbd-csi", "epoch", "13"] {
+            assert!(!dbg.contains(needle), "{needle} leaked: {dbg}");
+        }
+    }
+
+    /// Opens [`BASE`] at 9, scripts `after` for one poll that must fail with
+    /// `gap`, then checks poison and that relisting keeps the old baseline.
+    fn poll_fails(after: Vec<Result<Reply, TransportFailure>>, gap: Gap) {
+        let s = Script::default();
+        let vars = Variables::new(NS, &s).unwrap();
+        let mut sess = open_base(&vars, &s);
+        let n = s.count() + after.len();
+        after.into_iter().for_each(|r| s.push(r));
+        assert_eq!(sess.poll_dirty().err(), Some(gap));
+        assert_eq!(s.count(), n, "request count");
+        assert!(s.replies.borrow().is_empty());
+        let m = s.count();
+        assert_eq!(sess.poll_dirty().err(), Some(Gap::Invalid));
+        assert_poisoned(&mut sess, &s);
+        assert_eq!(s.count(), m, "I/O after poison");
+        // Last good baseline (index 9, vol/a at 7) is what relist compares to.
+        let t = Script::default();
+        let target = Variables::new(NS, &t).unwrap();
+        poll_replies(&[BASE], 9).into_iter().for_each(|r| t.push(r));
+        let (_, step) = sess.relist_on(&target).expect("relist");
+        assert_eq!(step, ScanStep::Quiet);
+    }
+
+    #[test]
+    fn poll_dirty_adverse_gaps_poison() {
+        let e = || epoch_var(&EPOCH, 5, 5);
+        // Missing known row (deleted or ACL-masked).
+        poll_fails(
+            poll_replies(&[&[("meta/epoch", 5, 5), ("vol/c", 3, 7)]], 12),
+            Gap::Missing,
+        );
+        // Same index, masked row.
+        poll_fails(
+            poll_replies(&[&[("meta/epoch", 5, 5), ("vol/c", 3, 7)]], 9),
+            Gap::Missing,
+        );
+        // Recreated row.
+        poll_fails(
+            poll_replies(
+                &[&[("meta/epoch", 5, 5), ("vol/a", 11, 11), ("vol/c", 3, 7)]],
+                12,
+            ),
+            Gap::Replaced,
+        );
+        // Rollbacks: table index, ModifyIndex, stale change, stale insert.
+        poll_fails(poll_replies(&[BASE], 8), Gap::Rollback);
+        poll_fails(
+            poll_replies(
+                &[&[("meta/epoch", 5, 5), ("vol/a", 3, 6), ("vol/c", 3, 7)]],
+                12,
+            ),
+            Gap::Rollback,
+        );
+        poll_fails(
+            poll_replies(
+                &[&[("meta/epoch", 5, 5), ("vol/a", 3, 8), ("vol/c", 3, 7)]],
+                12,
+            ),
+            Gap::Rollback,
+        );
+        poll_fails(
+            poll_replies(
+                &[&[
+                    ("meta/epoch", 5, 5),
+                    ("vol/0", 4, 4),
+                    ("vol/a", 3, 7),
+                    ("vol/c", 3, 7),
+                ]],
+                12,
+            ),
+            Gap::Rollback,
+        );
+        // Same index, extra row: visibility drift.
+        poll_fails(
+            poll_replies(
+                &[&[
+                    ("meta/epoch", 5, 5),
+                    ("vol/0", 4, 4),
+                    ("vol/a", 3, 7),
+                    ("vol/c", 3, 7),
+                ]],
+                9,
+            ),
+            Gap::Unavailable,
+        );
+        // Epoch replaced at the opening or closing get, or missing.
+        poll_fails(vec![epoch_var(&EPOCH, 10, 10)], Gap::Replaced);
+        let mut r = poll_replies(&[BASE], 12);
+        let last = r.len() - 1;
+        r[last] = epoch_var(&EPOCH, 10, 10);
+        poll_fails(r, Gap::Replaced);
+        poll_fails(vec![Ok(Reply::indexed(404, Vec::new(), 9))], Gap::Missing);
+        // Table moved between pages.
+        let mut r = poll_replies(
+            &[&[("meta/epoch", 5, 5), ("vol/a", 3, 7)], &[("vol/c", 3, 7)]],
+            12,
+        );
+        r[2] = page(&[row(&sp("vol/c"), 3, 7)], 13, None);
+        r.pop();
+        poll_fails(r, Gap::Unavailable);
+        // Malformed reply.
+        poll_fails(
+            vec![e(), Ok(Reply::paged(200, b"{bad".to_vec(), 12, None))],
+            Gap::Unavailable,
+        );
+        // Interrupted first and continuation pages.
+        poll_fails(vec![e(), Err(TransportFailure)], Gap::Interrupted);
+        let mut r = poll_replies(
+            &[&[("meta/epoch", 5, 5), ("vol/a", 3, 7)], &[("vol/c", 3, 7)]],
+            12,
+        );
+        r[2] = Err(TransportFailure);
+        r.pop();
+        poll_fails(r, Gap::Interrupted);
     }
 }
