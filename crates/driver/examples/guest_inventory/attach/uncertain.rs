@@ -116,27 +116,23 @@ mod tests {
 
     #[test]
     fn expected_and_unexpected_complete_state_both_terminal() {
-        for dump in [(|| Ok(empty())) as fn() -> io::Result<Drbd934State>, || {
-            Ok(Drbd934State {
-                resources: vec![],
-                devices: vec![],
-                connections: vec![],
-                peer_devices: vec![],
-            })
-        }] {
+        // A lost Attach reply may leave the expected backing in place
+        // or no resource at all. Neither result permits the next send.
+        for (dump, counts) in [
+            (
+                (|| Ok(super::super::expected(3, "csi42"))) as fn() -> io::Result<Drbd934State>,
+                "resources=1 devices=1 connections=0 peer_devices=0",
+            ),
+            (
+                || Ok(empty()),
+                "resources=0 devices=0 connections=0 peer_devices=0",
+            ),
+        ] {
             let k = Kernel::new();
-            assert!(sequence(&k, Some(2), dump).is_err());
+            let error = sequence(&k, Some(2), dump).unwrap_err();
             assert_eq!((k.sends.get(), k.dumps.get()), (3, 1));
+            assert!(error.contains(counts) && !error.contains("csi42"));
         }
-        let e = guarded(
-            || Err(ErrorKind::BrokenPipe.into()),
-            || Ok((empty(), Refresh::Recovery)),
-        )
-        .unwrap_err();
-        assert!(
-            e.contains("resources=0 devices=0 connections=0 peer_devices=0"),
-            "{e}"
-        );
     }
 
     #[test]

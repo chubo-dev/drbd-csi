@@ -230,6 +230,25 @@ mod tests {
     }
 
     #[test]
+    fn overflow_and_ambiguous_ack_require_a_complete_stable_refresh() {
+        for reason in [Refresh::Overflow, Refresh::AmbiguousAck] {
+            let mut ops = Mock::new(
+                5,
+                Ok(reason),
+                vec![Ok(1), Err(ErrorKind::InvalidData.into())],
+            );
+            assert_eq!(watch(&mut ops).unwrap_err().kind(), ErrorKind::InvalidData);
+            assert_eq!(ops.log, ORDER[..8]);
+            for (index, changed, calls) in [(3, (36, 9), 7), (4, (35, 10), 9)] {
+                let mut ops = Mock::new(5, Ok(reason), vec![Ok(1), Ok(2)]);
+                ops.groups[index] = Ok(changed);
+                assert_eq!(watch(&mut ops).unwrap_err().kind(), ErrorKind::Interrupted);
+                assert_eq!(ops.log, ORDER[..calls]);
+            }
+        }
+    }
+
+    #[test]
     fn recovery_redumps_without_waiting() {
         let mut ops = Mock::new(3, Ok(Refresh::Event), vec![Ok(7)]);
         assert_eq!(recover(&mut ops).unwrap(), (7, Refresh::Recovery));
