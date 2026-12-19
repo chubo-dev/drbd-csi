@@ -56,7 +56,40 @@ pub(super) fn measure(
     ))
 }
 
+/// Read-only audit sequencing: no identity may be held on entry, the full
+/// gate must establish one, and only then does `finish` run.
+fn audit_steps<S>(
+    s: &mut S,
+    held: impl Fn(&S) -> bool,
+    gate: impl FnOnce(&mut S) -> Result<(), String>,
+    finish: impl FnOnce(&mut S) -> Result<(), String>,
+) -> Result<(), String> {
+    if held(s) {
+        return Err("audit must start without a held identity".into());
+    }
+    gate(s)?;
+    if !held(s) {
+        return Err("no held identity".into());
+    }
+    finish(s)
+}
+
 impl super::Live<'_, '_> {
+    /// `audit-pair`: a fresh process re-establishes the held identity with
+    /// one full detached gate, then the ordinary bracketed measurement.
+    /// Read-only; emits only the diagnostic `AfterDetach` line.
+    pub fn audit_allocation(&mut self) -> Result<(), String> {
+        audit_steps(
+            self,
+            |l| l.held.is_some(),
+            |l| {
+                let host = l.host;
+                gate(l, host)
+            },
+            |l| l.finish_allocation(),
+        )
+    }
+
     /// Requires the identity pinned during the trial.
     pub fn finish_allocation(&mut self) -> Result<(), String> {
         if self.held.is_none() {
@@ -65,5 +98,62 @@ impl super::Live<'_, '_> {
         let host = self.host;
         let budget = self.size.data_charge_bytes();
         measure(self, host, budget, crate::users::thin_mapped_sectors)
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::audit_steps;
+
+    #[derive(Default)]
+    struct S {
+        held: bool,
+        log: Vec<&'static str>,
+    }
+
+    fn run(start: bool, gate: Result<(), String>, sets: bool) -> (Result<(), String>, S) {
+        let mut s = S {
+            held: start,
+            ..S::default()
+        };
+        let r = audit_steps(
+            &mut s,
+            |s| s.held,
+            |s| {
+                s.log.push("gate");
+                s.held |= sets;
+                gate
+            },
+            |s| {
+                s.log.push("finish");
+                Ok(())
+            },
+        );
+        (r, s)
+    }
+
+    #[test]
+    fn gate_establishes_identity_before_measurement() {
+        let (r, s) = run(false, Ok(()), true);
+        assert_eq!(r, Ok(()));
+        assert_eq!(s.log, ["gate", "finish"]);
+    }
+
+    #[test]
+    fn adverse_sequences_never_measure() {
+        // Pre-held identity: refused before any gate.
+        let (r, s) = run(true, Ok(()), true);
+        assert!(r.is_err());
+        assert!(s.log.is_empty());
+        // Gate failure (even after identity was captured).
+        for sets in [true, false] {
+            let (r, s) = run(false, Err("closed".into()), sets);
+            assert!(r.is_err());
+            assert_eq!(s.log, ["gate"]);
+        }
+        // Gate passing without establishing identity.
+        let (r, s) = run(false, Ok(()), false);
+        assert_eq!(r, Err("no held identity".into()));
+        assert_eq!(s.log, ["gate"]);
     }
 }

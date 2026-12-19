@@ -160,6 +160,10 @@ fn check_drbd_idle() -> Result<(), String> {
 mod proof;
 pub use proof::CreateProof;
 
+#[path = "initialize/audit.rs"]
+mod audit;
+pub use audit::audit_pair;
+
 struct Ctx<'a> {
     vg: &'a str,
     pool: &'a str,

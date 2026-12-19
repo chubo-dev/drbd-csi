@@ -97,6 +97,15 @@ impl CreateProof {
             .map_err(|_| "create witness does not bind".into())
     }
 
+    /// Binding is possible only after a reboot from the create boot.
+    /// This also applies when auditing a plan from an earlier process.
+    pub(super) fn check_init_boot(&self, boot: &str) -> Result<(), String> {
+        if !intent::valid_boot(boot) || self.original == boot {
+            return Err("invalid initialization boot".into());
+        }
+        Ok(())
+    }
+
     /// Full live revalidation: `check_persisted` for the current boot plus
     /// the exact recheck of every pinned value.
     pub fn check(&self, host: &str, vg: &str, pool: &str, boot: &str) -> Result<(), String> {
@@ -163,6 +172,14 @@ mod tests {
 
     fn pinned(w: Option<u64>) -> CreateProof {
         CreateProof::from_observed(HOST, VG, POOL, obs(BOOT, LV, w)).unwrap()
+    }
+
+    #[test]
+    fn audit_rejects_the_pinned_create_boot_even_for_matching_markers() {
+        let p = pinned(Some(7));
+        assert!(p.check_init_boot(BOOT).is_err());
+        assert!(p.check_init_boot("").is_err());
+        p.check_init_boot(BOOT2).unwrap();
     }
 
     #[test]
