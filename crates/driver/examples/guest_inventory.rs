@@ -26,6 +26,10 @@
 //! The read-only `check-allocation VG_UUID POOL_UUID HOSTNAME` mode prints
 //! `mapped_bytes=N budget_bytes=B` for the bound trial LV under the delete
 //! pinning (`guest_inventory/delete.rs`).
+//! `apply-create-pair` and `recover-binding-pair`, like the `init-pair-*`
+//! modes, take `VG_UUID POOL_UUID HOST LEFT RIGHT` and first install one
+//! immutable pair placement (`guest_inventory/placement.rs`): the v3 intent,
+//! node 0 for left and 1 for right, and a mandatory create witness.
 //! `init-attach` adds a single native attach and detach after successful initialization.
 //! `init-metadata` writes DRBD metadata once in the separate
 //! [first-use fixture](../../../lab/qemu/metadata.md).
@@ -58,11 +62,54 @@ mod monitor;
 #[path = "guest_inventory/next.rs"]
 mod next;
 #[cfg(target_os = "linux")]
+#[path = "guest_inventory/placement.rs"]
+mod placement;
+#[cfg(target_os = "linux")]
 #[path = "guest_inventory/users.rs"]
 mod users;
 
 #[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
+    // Paired modes install their one immutable placement before anything else.
+    if let Some(
+        mode @ ("apply-create-pair"
+        | "recover-binding-pair"
+        | "init-pair-hold"
+        | "init-pair-connect"
+        | "init-pair-path"),
+    ) = std::env::args().nth(1).as_deref()
+    {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        let [vg, pool, host, left, right] = args.as_slice() else {
+            eprintln!("guest_inventory: usage: {mode} VG_UUID POOL_UUID HOST LEFT RIGHT");
+            return std::process::ExitCode::FAILURE;
+        };
+        if let Err(e) = placement::install(host, left, right) {
+            eprintln!("guest_inventory: {mode} refused: {e}");
+            return std::process::ExitCode::FAILURE;
+        }
+        let pair_result = match mode {
+            "apply-create-pair" => {
+                Some(create::apply_create(vg, pool, host).map(|()| "Created".to_owned()))
+            }
+            "recover-binding-pair" => {
+                Some(intent::recover(vg, pool, host).map(|u| format!("Recovered {u}")))
+            }
+            _ => None,
+        };
+        if let Some(r) = pair_result {
+            return match r {
+                Ok(s) => {
+                    println!("{s}");
+                    std::process::ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("guest_inventory: {mode} refused: {e}");
+                    std::process::ExitCode::FAILURE
+                }
+            };
+        }
+    }
     if std::env::args().nth(1).as_deref() == Some("init-pair-hold") {
         let args: Vec<_> = std::env::args().skip(2).collect();
         let [vg, pool, host, left, right] = args.as_slice() else {

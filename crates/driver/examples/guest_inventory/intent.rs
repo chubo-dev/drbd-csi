@@ -53,14 +53,45 @@ fn field(f: &str) -> bool {
 /// the exact outstanding create charge (data and metadata), the extent and
 /// chunk sizes it was computed from and the admission reserves, all from
 /// the same sizing as `apply-create`. Version 1 files never match.
+///
+/// A paired process (installed placement) uses only version 3, which leads
+/// with `left=L right=R host=H` and otherwise carries the same fields; the
+/// host must be the installed host and the node its pinned local node.
+/// Single observers produce v2 and so never match a v3 record.
 pub fn canonical(host: &str, vg: &str, pool: &str, boot: &str) -> Result<String, String> {
+    canonical_for(crate::placement::installed(), host, vg, pool, boot)
+}
+
+/// Bytes of `observed-v1 UUID ` for a 38-byte LVM UUID.
+const WITNESS_PREFIX: u64 = "observed-v1 ".len() as u64 + 38 + 1;
+
+/// Pure form of [`canonical`] for an explicit placement.
+pub fn canonical_for(
+    placement: Option<&crate::placement::Placement>,
+    host: &str,
+    vg: &str,
+    pool: &str,
+    boot: &str,
+) -> Result<String, String> {
     if !field(host) || !field(vg) || !field(pool) || !valid_boot(boot) {
         return Err("invalid intent field".into());
     }
-    let i = crate::create::fixed_intent(vg, pool);
+    let i = crate::create::fixed_intent_for(placement, vg, pool);
+    let head = match placement {
+        None => "v2 ".to_owned(),
+        Some(p) => {
+            if p.host() != host {
+                return Err("host differs from installed pair placement".into());
+            }
+            if i.key.node.get() != p.node() {
+                return Err("local node differs from installed pair placement".into());
+            }
+            format!("v3 left={} right={} ", p.left(), p.right())
+        }
+    };
     let size = crate::create::fixed_size()?;
     let line = format!(
-        "drbd-csi-intent v2 host={host} vg={vg} pool={pool} boot={boot} op=create \
+        "drbd-csi-intent {head}host={host} vg={vg} pool={pool} boot={boot} op=create \
          name={} size={} token={} incarnation={} volume={} node={} generation={} \
          data={} meta={} extent={} chunk={} data_reserve={} meta_reserve={}\n",
         i.name,
@@ -79,6 +110,10 @@ pub fn canonical(host: &str, vg: &str, pool: &str, boot: &str) -> Result<String,
     );
     if line.len() as u64 > MAX {
         return Err("intent too large".into());
+    }
+    // A pair must also fit its mandatory witness, refused before create.
+    if placement.is_some() && line.len() as u64 + WITNESS_PREFIX > MAX {
+        return Err("pair witness would not fit".into());
     }
     Ok(line)
 }
@@ -240,9 +275,21 @@ pub fn pin_witness() -> Result<Option<Witness>, String> {
 }
 
 /// The pinned witness, if present, must byte-match the line for `uuid`.
-/// Absence grants nothing and blocks nothing beyond the existing checks.
+/// Absence grants nothing and blocks nothing beyond the existing checks,
+/// except in a paired process, where the witness is mandatory.
 pub fn witness_binds(pinned: &Option<Witness>, uuid: &str, intent: &str) -> Result<(), String> {
+    witness_binds_for(crate::placement::installed(), pinned, uuid, intent)
+}
+
+/// Pure form of [`witness_binds`] for an explicit placement.
+pub fn witness_binds_for(
+    placement: Option<&crate::placement::Placement>,
+    pinned: &Option<Witness>,
+    uuid: &str,
+    intent: &str,
+) -> Result<(), String> {
     match pinned {
+        None if placement.is_some() => Err("pair create witness missing".into()),
         None => Ok(()),
         Some(w) if w.body == observed_line(uuid, intent)? => Ok(()),
         Some(_) => Err("create witness does not match candidate".into()),
@@ -705,6 +752,89 @@ mod tests {
         assert_eq!(l.matches('\n').count(), 1);
         let long = "c".repeat(64);
         assert!(canonical(&long, VG, POOL, BOOT).unwrap().len() as u64 <= MAX);
+    }
+
+    use crate::placement::Placement;
+
+    fn pl(host: &str) -> Placement {
+        Placement::new(host, "csi42", "csi43").unwrap()
+    }
+
+    #[test]
+    fn pair_canonical_is_v3_with_pinned_node_per_side() {
+        let tail = " data=134217728 meta=1048576 extent=4194304 chunk=65536 \
+                    data_reserve=67108864 meta_reserve=3145728\n";
+        for (host, node) in [("csi42", 0), ("csi43", 1)] {
+            let p = pl(host);
+            let l = canonical_for(Some(&p), host, VG, POOL, BOOT).unwrap();
+            assert_eq!(
+                l,
+                format!(
+                    "drbd-csi-intent v3 left=csi42 right=csi43 host={host} vg={VG} pool={POOL} \
+                     boot={BOOT} op=create name=trial size=134217728 token=7 incarnation=42 \
+                     volume=1 node={node} generation=1{tail}"
+                )
+            );
+            assert_eq!(
+                crate::create::fixed_intent_for(Some(&p), VG, POOL)
+                    .key
+                    .node
+                    .get(),
+                node
+            );
+            // The mandatory witness fits for a 38-byte UUID.
+            assert!(observed_line(U1, &l).is_ok());
+        }
+    }
+
+    #[test]
+    fn pair_and_legacy_records_are_isolated() {
+        let legacy = canonical_for(None, "csi42", VG, POOL, BOOT).unwrap();
+        assert_eq!(legacy, canonical("csi42", VG, POOL, BOOT).unwrap());
+        assert!(legacy.contains(" node=1 "));
+        let left = canonical_for(Some(&pl("csi42")), "csi42", VG, POOL, BOOT).unwrap();
+        let right = canonical_for(Some(&pl("csi43")), "csi43", VG, POOL, BOOT).unwrap();
+        // Swapped members, a changed member or the legacy record never match.
+        let swapped = Placement::new("csi42", "csi43", "csi42").unwrap();
+        let swapped = canonical_for(Some(&swapped), "csi42", VG, POOL, BOOT).unwrap();
+        let changed = Placement::new("csi42", "csi42", "csi44").unwrap();
+        let changed = canonical_for(Some(&changed), "csi42", VG, POOL, BOOT).unwrap();
+        for other in [&legacy, &right, &swapped, &changed] {
+            assert_ne!(other, &left);
+        }
+        assert!(swapped.contains(" node=1 "));
+        // Wrong host for the installed placement refuses.
+        assert!(canonical_for(Some(&pl("csi42")), "csi43", VG, POOL, BOOT).is_err());
+        assert!(canonical_for(Some(&pl("csi42")), "csi44", VG, POOL, BOOT).is_err());
+    }
+
+    #[test]
+    fn pair_witness_is_mandatory_and_exact() {
+        let p = pl("csi42");
+        let l = canonical_for(Some(&p), "csi42", VG, POOL, BOOT).unwrap();
+        let good = observed_line(U1, &l).unwrap();
+        assert_eq!(witness_binds_for(Some(&p), &wit(&good), U1, &l), Ok(()));
+        assert!(witness_binds_for(Some(&p), &None, U1, &l).is_err());
+        assert_eq!(witness_binds_for(None, &None, U1, &l), Ok(()));
+        assert!(witness_binds_for(Some(&p), &wit(&good), U2, &l).is_err());
+        // A foreign (legacy or other side) witness never binds.
+        let legacy = canonical_for(None, "csi42", VG, POOL, BOOT).unwrap();
+        let foreign = observed_line(U1, &legacy).unwrap();
+        assert!(witness_binds_for(Some(&p), &wit(&foreign), U1, &l).is_err());
+        assert!(witness_binds_for(None, &wit(&good), U1, &legacy).is_err());
+    }
+
+    #[test]
+    fn longest_pair_and_its_witness_fit_the_cap() {
+        let (h, r) = (
+            format!("csi{}", "1".repeat(16)),
+            format!("csi{}", "2".repeat(16)),
+        );
+        let p = Placement::new(&r, &h, &r).unwrap();
+        let l = canonical_for(Some(&p), &r, VG, POOL, BOOT).unwrap();
+        assert!(l.len() as u64 + WITNESS_PREFIX <= MAX);
+        assert!(observed_line(U1, &l).unwrap().len() as u64 <= MAX);
+        assert!(Placement::new(&format!("{h}1"), &format!("{h}1"), &r).is_err());
     }
 
     #[test]

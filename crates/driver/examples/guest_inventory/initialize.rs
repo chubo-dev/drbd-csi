@@ -413,6 +413,66 @@ pub fn init_pair_connect(
     init(vg, pool, host, true, Some(&pair))
 }
 
+#[cfg(test)]
+mod pair_placement_tests {
+    use super::pair_matches;
+    use crate::attach::Pair;
+    use crate::placement::Placement;
+
+    #[test]
+    fn pair_must_equal_installed_placement_in_the_same_mode() {
+        let pl = Placement::new("csi42", "csi42", "csi43").unwrap();
+        let p = Some(&pl);
+        let ok = Pair::new("csi42", "csi42", "csi43").unwrap();
+        assert_eq!(pair_matches(p, "csi42", Some(&ok)), Ok(()));
+        let hold = Pair::new_hold("csi42", "csi42", "csi43").unwrap();
+        assert_eq!(pair_matches(p, "csi42", Some(&hold)), Ok(()));
+        let conn = Pair::new_connect("csi42", "csi42", "csi43").unwrap();
+        assert_eq!(pair_matches(p, "csi42", Some(&conn)), Ok(()));
+        let swapped = Pair::new("csi42", "csi43", "csi42").unwrap();
+        let changed = Pair::new("csi42", "csi42", "csi44").unwrap();
+        for bad in [&swapped, &changed] {
+            assert!(pair_matches(p, "csi42", Some(bad)).is_err());
+        }
+        let other = Pair::new("csi43", "csi42", "csi43").unwrap();
+        assert!(pair_matches(p, "csi43", Some(&other)).is_err());
+        assert!(pair_matches(p, "csi42", None).is_err());
+        assert!(pair_matches(None, "csi42", Some(&ok)).is_err());
+        assert_eq!(pair_matches(None, "csi42", None), Ok(()));
+    }
+}
+
+/// Compares `pair` with the equivalent pair built from `placement` in the
+/// same mode, by their `plan("")` lines.
+fn pair_matches(
+    placement: Option<&crate::placement::Placement>,
+    host: &str,
+    pair: Option<&crate::attach::Pair>,
+) -> Result<(), String> {
+    use crate::attach::Pair;
+    match (placement, pair) {
+        (None, None) => Ok(()),
+        (Some(_), None) => Err("paired process cannot run a single initialization".into()),
+        (None, Some(_)) => Err("pair placement not installed".into()),
+        (Some(pl), Some(p)) => {
+            if pl.host() != host {
+                return Err("host differs from installed pair placement".into());
+            }
+            let pinned = if p.connects() {
+                Pair::new_connect(pl.host(), pl.left(), pl.right())
+            } else if p.holds() {
+                Pair::new_hold(pl.host(), pl.left(), pl.right())
+            } else {
+                Pair::new(pl.host(), pl.left(), pl.right())
+            }?;
+            if pinned.plan("") != p.plan("") {
+                return Err("pair differs from installed placement".into());
+            }
+            Ok(())
+        }
+    }
+}
+
 fn init(
     vg: &str,
     pool: &str,
@@ -420,6 +480,9 @@ fn init(
     attach: bool,
     pair: Option<&crate::attach::Pair>,
 ) -> Result<FreshStructure, String> {
+    // Before any IO: a pair must equal the installed placement in the same
+    // mode, and a single run must not happen in a paired process.
+    pair_matches(crate::placement::installed(), host, pair)?;
     let id = PoolIdentity {
         vg_name: "csilab",
         vg_uuid: vg,

@@ -84,14 +84,26 @@ fn single_line(path: &str, s: String) -> Result<String, String> {
     }
 }
 
-/// The fixed unbound create intent shared by create and recovery.
+/// The fixed unbound create intent shared by create and recovery. A paired
+/// process uses its installed placement's node (left 0, right 1); single
+/// modes keep node 1.
 pub fn fixed_intent<'a>(vg_uuid: &'a str, pool_uuid: &'a str) -> Intent<'a> {
+    fixed_intent_for(crate::placement::installed(), vg_uuid, pool_uuid)
+}
+
+/// Pure form of [`fixed_intent`] for an explicit placement.
+pub fn fixed_intent_for<'a>(
+    placement: Option<&crate::placement::Placement>,
+    vg_uuid: &'a str,
+    pool_uuid: &'a str,
+) -> Intent<'a> {
+    let node = placement.map_or(1, crate::placement::Placement::node);
     Intent {
         op: Op::Create,
         key: ReplicaKey {
             volume: VolumeId::new(1).unwrap(),
             incarnation: Incarnation(42),
-            node: NodeId::new(1).unwrap(),
+            node: NodeId::new(node).unwrap(),
             generation: Generation::FIRST,
             boot: BootId(1),
         },
