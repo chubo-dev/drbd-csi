@@ -46,7 +46,7 @@ use drbd_csi_store::{
 
 mod allocate;
 mod holds;
-pub use allocate::{PairProgress, allocate_pair, inspect_pair};
+pub use allocate::{PairProgress, adopt_pair, allocate_pair, inspect_pair};
 pub use holds::{HoldError, SCRATCH_PAIR, hold_pair};
 
 use super::{

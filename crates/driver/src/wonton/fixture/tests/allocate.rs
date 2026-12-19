@@ -20,18 +20,23 @@ const MINOR: &str = "slots/minor/1003";
 const PORT: &str = "slots/port/7003";
 const OPS: [Id; 6] = [31, 32, 33, 34, 35, 36];
 
+mod adopt;
+
 type Arm = Box<dyn FnOnce(&Fake) + Send>;
 
 #[derive(Default)]
 struct Hook {
     fake: Fake,
     puts: AtomicUsize,
+    /// Request path of every PUT sent, in order.
+    paths: Mutex<Vec<String>>,
     arm: Mutex<Option<(usize, Arm)>>,
 }
 
 impl Transport for Hook {
     fn send(&self, request: &Request) -> Result<Reply, TransportFailure> {
         if request.method() == Method::Put {
+            self.paths.lock().unwrap().push(request.path().to_owned());
             let n = self.puts.fetch_add(1, Ordering::SeqCst);
             let mut arm = self.arm.lock().unwrap();
             if matches!(&*arm, Some((at, _)) if *at == n) {

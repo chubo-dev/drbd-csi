@@ -6,7 +6,9 @@
 //!
 //! An external trusted harness has fixed every competing pending owner to
 //! [`SCRATCH_PAIR`] and calls [`hold_pair`] once per distinct attempt. There
-//! is no takeover, release, recycling or any other writer of these slots.
+//! is no release, recycling or any other writer of these slots, except the
+//! conditional attempt 2 takeover in [`adopt_pair`](super::adopt_pair),
+//! which moves each exact attempt 1 hold by CAS from its pinned revision.
 //! The [`FixtureStore`] trust model applies unchanged.
 //!
 //! # Semantics
@@ -18,8 +20,9 @@
 //!
 //! # Outstanding
 //!
-//! The volume record CAS (recording the pair and `ready`) and recovery of
-//! partial holds (sweeping, takeover, next attempt) are not implemented here.
+//! The volume record CAS and the `BothHeld` takeover live in the allocate
+//! module. Sweeping, release and takeover of partial holds are not
+//! implemented.
 
 use drbd_csi_store::allocator::{Hold, Id, MAX_ATTEMPTS, Pair, Slot, SlotKind};
 use drbd_csi_store::{Lookup, MAX_RECORD_BYTES, Revision, StateStore, WriteError};
