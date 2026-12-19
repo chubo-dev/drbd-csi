@@ -76,17 +76,39 @@ fn main() -> std::process::ExitCode {
         | "recover-binding-pair"
         | "init-pair-hold"
         | "init-pair-connect"
-        | "init-pair-path"),
+        | "init-pair-path"
+        | "audit-pair"),
     ) = std::env::args().nth(1).as_deref()
     {
         let args: Vec<String> = std::env::args().skip(2).collect();
-        let [vg, pool, host, left, right] = args.as_slice() else {
+        // `audit-pair` alone takes two extra independent caller values.
+        let (base, extra) = if mode == "audit-pair" {
+            if args.len() != 7 {
+                eprintln!(
+                    "guest_inventory: usage: audit-pair VG_UUID POOL_UUID HOST LEFT RIGHT LV_UUID INIT_BOOT"
+                );
+                return std::process::ExitCode::FAILURE;
+            }
+            args.split_at(5)
+        } else {
+            (args.as_slice(), &[][..])
+        };
+        let [vg, pool, host, left, right] = base else {
             eprintln!("guest_inventory: usage: {mode} VG_UUID POOL_UUID HOST LEFT RIGHT");
             return std::process::ExitCode::FAILURE;
         };
         if let Err(e) = placement::install(host, left, right) {
             eprintln!("guest_inventory: {mode} refused: {e}");
             return std::process::ExitCode::FAILURE;
+        }
+        if let [lv, init_boot] = extra {
+            return match initialize::audit_pair(vg, pool, host, left, right, lv, init_boot) {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("guest_inventory: audit-pair refused: {e}");
+                    std::process::ExitCode::FAILURE
+                }
+            };
         }
         let pair_result = match mode {
             "apply-create-pair" => {
