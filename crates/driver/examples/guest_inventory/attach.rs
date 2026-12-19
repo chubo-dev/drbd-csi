@@ -859,9 +859,12 @@ impl Effects for Live<'_, '_> {
         }
         let unbound = unbound(self.vg, self.pool);
         let size = self.size;
-        self.outer
+        let lvm = self
+            .outer
             .revalidate_capacity(&unbound, &size, crate::create::META_CHARGE)
-            .map_err(|e| format!("capacity: {e:?}"))
+            .map_err(|e| format!("capacity: {e:?}"));
+        let (vg, pool) = (self.vg, self.pool);
+        kernel_gate(lvm, || crate::monitor::kernel::check_charge(vg, pool))
     }
 
     fn ready(&mut self, line: &str) -> Result<(), String> {
@@ -934,6 +937,18 @@ impl Effects for Live<'_, '_> {
         drbd_csi::genl::check_drbd_934_initial(expected, bytes / 512)
             .map_err(|e| format!("first-use lineage: {:?}", e.kind()))
     }
+}
+
+/// Shared tail of every `Effects::capacity` gate (live and test): an LVM
+/// failure stops first and is never waived; otherwise exactly one fresh
+/// kernel full-charge veto runs (no caching, no retry) and its refusal
+/// stops before the next dispatch with the attempt spent.
+fn kernel_gate(
+    lvm: Result<(), String>,
+    kernel: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    lvm?;
+    kernel().map_err(|e| format!("kernel capacity: {e}"))
 }
 
 /// Exact private contents and (dev, ino); `None` only when absent.
@@ -1032,6 +1047,9 @@ mod tests {
         watch_drift: Option<fn(&mut Drbd934State)>,
         /// Agree: clock advance while the watch blocks.
         watch_ms: u64,
+        /// Kernel veto: when set, every passing LVM capacity gate runs the
+        /// real `check_charge_with` against this scripted kernel once.
+        kernel: Option<crate::monitor::kernel::fake::Fake>,
     }
 
     const FAKE_BUDGET: u64 = 1 << 20;
@@ -1222,7 +1240,13 @@ mod tests {
             })
         }
         fn capacity(&mut self) -> Result<(), String> {
-            self.hit("capacity")
+            use crate::monitor::kernel::{check_charge_with, fake};
+            let lvm = self.hit("capacity");
+            let kernel = &mut self.kernel;
+            kernel_gate(lvm, || match kernel {
+                Some(k) => check_charge_with(k, fake::VU, fake::LU),
+                None => Ok(()),
+            })
         }
         fn ready(&mut self, line: &str) -> Result<(), String> {
             self.readies.push(line.into());
@@ -2981,6 +3005,183 @@ mod tests {
                 assert_eq!(f.sent, want, "{host} {n}");
                 assert_eq!(*f.calls.last().unwrap(), "capacity", "{host} {n}");
             }
+        }
+    }
+
+    /// Scripted kernel: `ok` statuses alternating at the exact data and
+    /// metadata edges (equality passes), then `last` if given. An exhausted
+    /// queue panics, so any extra or retried read fails the test.
+    fn kernel(
+        ok: usize,
+        last: Option<Result<Vec<u8>, String>>,
+    ) -> crate::monitor::kernel::fake::Fake {
+        use crate::monitor::kernel::fake::{
+            active_layout, data_edge, data_line, meta_edge, meta_line,
+        };
+        let mut s: Vec<_> = (0..ok)
+            .map(|i| {
+                if i % 2 == 0 {
+                    data_line(data_edge())
+                } else {
+                    meta_line(meta_edge())
+                }
+            })
+            .collect();
+        s.extend(last);
+        active_layout(s)
+    }
+
+    fn kernel_shorts() -> Vec<(Result<Vec<u8>, String>, &'static str)> {
+        use crate::monitor::kernel::fake::{data_edge, data_line, meta_edge, meta_line};
+        vec![
+            (data_line(data_edge() + 1), "data"),
+            (meta_line(meta_edge() + 1), "metadata"),
+            (Err("dmsetup failed".into()), "dmsetup"),
+        ]
+    }
+
+    #[test]
+    fn kernel_veto_stops_before_each_dispatch() {
+        // Healthy at the exact edges on every gate: one read per gate.
+        let mut ok = Fake {
+            kernel: Some(kernel(SEQUENCE.len(), None)),
+            ..Fake::default()
+        };
+        run_with(&mut ok, HOST).unwrap();
+        assert_eq!(count(&ok, "capacity"), SEQUENCE.len());
+        assert_eq!(
+            ok.kernel.as_ref().unwrap().status_calls as usize,
+            SEQUENCE.len()
+        );
+        // One chunk, one metadata block short, or a failed read: stop
+        // before that send, spent, no extra read and no retry.
+        for (short, what) in kernel_shorts() {
+            for n in 0..SEQUENCE.len() {
+                let mut f = Fake {
+                    kernel: Some(kernel(n, Some(short.clone()))),
+                    ..Fake::default()
+                };
+                let e = run_with(&mut f, HOST).unwrap_err();
+                assert!(e.contains(what) || what == "dmsetup", "{what} {n}: {e}");
+                assert_eq!(f.sent[..], SEQUENCE[..n], "{what} {n}");
+                assert_eq!(f.done, n, "{what} {n}");
+                assert_eq!(*f.calls.last().unwrap(), "capacity", "{what} {n}");
+                assert_eq!(f.kernel.as_ref().unwrap().status_calls as usize, n + 1);
+            }
+        }
+        // Disconnected pair, including every teardown send.
+        let stages = [0, 1, 2, 3, 4, 7, 8, 9, 10, 11];
+        for host in ["csi42", "csi43"] {
+            let p = Pair::new(host, "csi42", "csi43").unwrap();
+            for (short, what) in kernel_shorts() {
+                for n in 0..stages.len() {
+                    let mut f = Fake {
+                        side: Some(p.side),
+                        kernel: Some(kernel(n, Some(short.clone()))),
+                        ..Fake::default()
+                    };
+                    assert!(paired(&mut f, host, &p).is_err(), "{host} {what} {n}");
+                    let want: Vec<_> = stages[..n].iter().map(|&i| SEQUENCE[i]).collect();
+                    assert_eq!(f.sent, want, "{host} {what} {n}");
+                    assert_eq!(*f.calls.last().unwrap(), "capacity", "{host} {what} {n}");
+                    assert_eq!(f.kernel.as_ref().unwrap().status_calls as usize, n + 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn kernel_identity_failures_stop_before_dispatch() {
+        let missing = |k: &mut crate::monitor::kernel::fake::Fake| {
+            k.names.retain(|n| n != "dm-4");
+        };
+        let foreign = |k: &mut crate::monitor::kernel::fake::Fake| {
+            k.files.insert(
+                "/sys/block/dm-4/dm/uuid".into(),
+                b"LVM-foreign-tpool\n".to_vec(),
+            );
+        };
+        let drift = |k: &mut crate::monitor::kernel::fake::Fake| {
+            // First identity read sees the real size, the next a changed one.
+            let good = k.files["/sys/block/dm-4/size"].clone();
+            k.drift.insert(
+                "/sys/block/dm-4/size".into(),
+                [good, b"1048576\n".to_vec()].into(),
+            );
+        };
+        let cases: [(&str, fn(&mut crate::monitor::kernel::fake::Fake)); 3] =
+            [("missing", missing), ("foreign", foreign), ("drift", drift)];
+        for (what, spoil) in cases {
+            let mut k = kernel(1, None);
+            spoil(&mut k);
+            let mut f = Fake {
+                kernel: Some(k),
+                ..Fake::default()
+            };
+            assert!(run_with(&mut f, HOST).is_err(), "{what}");
+            assert!(f.sent.is_empty(), "{what}");
+            assert_eq!(f.done, 0, "{what}");
+            assert_eq!(*f.calls.last().unwrap(), "capacity", "{what}");
+            assert!(f.kernel.as_ref().unwrap().status_calls <= 1, "{what}");
+        }
+    }
+
+    #[test]
+    fn lvm_failure_is_never_waived_by_kernel_headroom() {
+        for n in 0..SEQUENCE.len() {
+            // Ample kernel headroom is scripted for every gate; only the
+            // passing LVM gates may read it.
+            let mut f = Fake {
+                fail_named: Some(("capacity", n)),
+                kernel: Some(kernel(SEQUENCE.len(), None)),
+                ..Fake::default()
+            };
+            assert!(run_with(&mut f, HOST).is_err(), "{n}");
+            assert_eq!(f.sent[..], SEQUENCE[..n], "{n}");
+            assert_eq!(*f.calls.last().unwrap(), "capacity", "{n}");
+            assert_eq!(f.kernel.as_ref().unwrap().status_calls as usize, n, "{n}");
+        }
+    }
+
+    #[test]
+    fn kernel_veto_on_late_joined_and_drain_gates() {
+        for host in [HOST, "csi43"] {
+            let mut ok = connect_fake(host);
+            run_connect_fake(&mut ok, host).unwrap();
+            let caps_total = count(&ok, "capacity");
+            // Healthy kernel on every gate leaves the run unchanged.
+            let mut h = connect_fake(host);
+            h.kernel = Some(kernel(caps_total, None));
+            run_connect_fake(&mut h, host).unwrap();
+            assert_eq!(
+                (h.sent.clone(), h.readies.clone()),
+                (ok.sent.clone(), ok.readies.clone())
+            );
+            assert_eq!(h.kernel.as_ref().unwrap().status_calls as usize, caps_total);
+            // Late gate after the joined measurement.
+            let a = nth_call(&ok, "allocation", 0);
+            let caps = ok.calls[..a].iter().filter(|c| **c == "capacity").count();
+            for (short, what) in kernel_shorts() {
+                let mut f = connect_fake(host);
+                f.kernel = Some(kernel(caps, Some(short)));
+                assert!(run_connect_fake(&mut f, host).is_err(), "{host} {what}");
+                assert_eq!(f.sent.len(), CONNECT + 1, "{host} {what}");
+                assert_eq!(count(&f, "allocation"), 1, "{host} {what}");
+                assert!(!f.readies.iter().any(|r| r.starts_with("Joined ")));
+                assert_eq!(f.readies.len(), 1, "{host} {what}");
+                assert_eq!(*f.calls.last().unwrap(), "capacity", "{host} {what}");
+                assert_eq!(f.kernel.as_ref().unwrap().status_calls as usize, caps + 1);
+            }
+            // While waiting for drain approval, after earlier healthy gates.
+            let n = if host == HOST { 3 } else { 5 };
+            let at = nth_call(&ok, "ready", n);
+            let before = ok.calls[..at].iter().filter(|c| **c == "capacity").count();
+            let mut f = connect_fake(host);
+            f.kernel = Some(kernel(before, Some(kernel_shorts().remove(0).0)));
+            assert!(run_connect_fake(&mut f, host).is_err(), "{host} drain");
+            assert_eq!(f.sent.len(), CONNECT + 2, "{host} drain");
+            assert_eq!(*f.calls.last().unwrap(), "capacity", "{host} drain");
+            assert_eq!(f.kernel.as_ref().unwrap().status_calls as usize, before + 1);
         }
     }
 

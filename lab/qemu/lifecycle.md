@@ -137,6 +137,23 @@ independent `lvs` reservation, and the monitor and next-volume charges are
 unchanged. This is a fake-kernel tested guard, not a claim about physical
 exhaustion behaviour.
 
+The same veto now also runs in native DRBD attachment, join and teardown
+(`attach.rs`, post-metadata only). Every `Effects::capacity` gate there
+(before each of the twelve ordinary sends, before each of the ten
+disconnected-pair sends including teardown, and the hold, drain and
+late joined gates) first keeps `outer.tick` and `revalidate_capacity`;
+an LVM failure stops there and is never waived by kernel status. Only then
+it runs exactly one fresh `check_charge` for the bound pool, with no
+caching (also on an `Idle` tick) and no retry. A refusal (one data chunk
+or one metadata block short, missing or foreign pool, failed `dmsetup`,
+identity drift) stops before the next send with the attempt spent and no
+compensating effect. Live and fake gates share `kernel_gate`; the example
+tests drive the real `check_charge_with` against the fake kernel at both
+exact edges. Remaining gaps: the gates still observe accounting only, so
+physical exhaustion, actual resync allocation and production use are not
+covered, and guest evidence for the attach-path veto is still to be
+collected.
+
 ### Verified create result
 
 Only after `lvcreate` succeeds, `apply-create` verifies its own result
