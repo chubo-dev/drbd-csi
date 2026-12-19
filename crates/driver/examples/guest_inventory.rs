@@ -21,7 +21,8 @@
 //! `monitor-pool VG_UUID POOL_UUID HOSTNAME SAMPLES` mode probes capacity
 //! periodically (`guest_inventory/monitor.rs`). The read-only
 //! `check-next VG_UUID POOL_UUID HOSTNAME` mode checks after a reboot that
-//! the outstanding create plus one more volume fit (`guest_inventory/next.rs`).
+//! the outstanding create plus one more volume fit (`guest_inventory/next.rs`);
+//! `monitor-next VG_UUID POOL_UUID HOSTNAME SAMPLES` repeats it periodically.
 //! `init-attach` adds a single native attach and detach after successful initialization.
 //! `init-metadata` writes DRBD metadata once in the separate
 //! [first-use fixture](../../../lab/qemu/metadata.md).
@@ -103,6 +104,24 @@ fn main() -> std::process::ExitCode {
             }
             Err(e) => {
                 eprintln!("guest_inventory: monitor-pool failed: {e}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
+    if std::env::args().nth(1).as_deref() == Some("monitor-next") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        let [vg, pool, host, samples] = args.as_slice() else {
+            eprintln!("guest_inventory: usage: monitor-next VG_UUID POOL_UUID HOSTNAME SAMPLES");
+            return std::process::ExitCode::FAILURE;
+        };
+        return match next::monitor_next(vg, pool, host, samples) {
+            Ok(false) => std::process::ExitCode::SUCCESS,
+            Ok(true) => {
+                eprintln!("guest_inventory: monitor-next observed capacity pressure");
+                std::process::ExitCode::FAILURE
+            }
+            Err(e) => {
+                eprintln!("guest_inventory: monitor-next failed: {e}");
                 std::process::ExitCode::FAILURE
             }
         };

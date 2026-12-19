@@ -317,7 +317,9 @@ hypothetical charge. Real ENOSPC remains untested.
 `guest_inventory check-next VG_UUID POOL_UUID HOSTNAME` is read-only and
 runs after the reboot, before `recover-binding`. It repeats the
 `check_guest` identity checks and requires a changed boot, the exact
-canonical v2 intent and no `delete-attempt` or `binding` file. Even if the
+canonical v2 intent and no `delete-attempt`, `binding`, `metadata-plan`
+or `metadata-attempt` entry (a dangling symlink counts as present). The
+boot and exact intent bytes read at start must be unchanged at the end. Even if the
 create is ambiguous, it counts one full outstanding demand (128 MiB data
 charge, 1 MiB metadata) as `ReservationId(7)` regardless of inventory or
 allocation, so space already allocated by `trial` is double counted. One
@@ -338,6 +340,36 @@ only in this process and are never released early, adopted or used to
 authorize a create. Nothing is written and no LVM command other than the
 `lvs` poll runs. Durable multi-owner accounting, real resync, production
 use and Chubo remain open.
+
+### Periodic next-volume headroom
+
+`guest_inventory monitor-next VG_UUID POOL_UUID HOSTNAME SAMPLES` is the
+read-only periodic form of `check-next`, run while the create intent stays
+unresolved after the reboot. `SAMPLES` is a canonical decimal from 1 to
+60, and timing matches `monitor-pool` (immediate first poll, then
+`next_due` every 1000 ms, 5000 ms poll timeout). The same guards, with the
+boot and exact intent bytes pinned at start, run immediately before and
+after every poll. After each poll the outstanding `ReservationId(7)` is
+admitted once, or revalidated once held; a refused admission is retried
+only after the next poll and 7 is never released. Only when 7 fits is
+`ReservationId(8)` admitted, both revalidated and 8 released at once, so
+no hypothetical charge outlives its sample.
+
+Each sample prints
+`sample N data_total=B data_used=B meta_total=B meta_used=B STATUS` with
+`NextAdmissible`, `OutstandingData`, `OutstandingMeta` (the outstanding
+create itself does not fit), `NextData` or `NextMeta` (it fits but a second
+full copy does not). Any status other than `NextAdmissible` is pressure and
+makes the final exit nonzero even if later samples recovered. A poll
+error, stale sample, unexpected tick, guard, boot or intent drift, any
+marker appearing, failed revalidation after 8 is admitted or failed
+release exits nonzero immediately; a guard failure after a poll prints no
+line for that sample.
+
+Limitations: as for `check-next`, the charges are in memory only, already
+allocated space is double counted, and the output grants no authority to
+create. Pool pressure here is accounting headroom; physical exhaustion
+(ENOSPC) and resync are distinct and untested.
 
 ## Reproduce
 
