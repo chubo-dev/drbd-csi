@@ -165,6 +165,10 @@ trait Effects {
     fn arm(&mut self) -> Result<Option<Release>, String>;
     /// Connect mode only. Like `release`, for the `DRAIN` file.
     fn drain(&mut self) -> Result<Option<Release>, String>;
+    /// Connect mode only, between the two exact joined gates. Requires the
+    /// held identity; one bounded thin status read of the held LV. Returns
+    /// (mapped sectors, data budget bytes). Read-only, no authority.
+    fn joined_allocation(&mut self) -> Result<(u64, u64), String>;
 }
 
 /// Fixture-only approval for the right only, written by the harness only
@@ -824,6 +828,14 @@ impl Effects for Live<'_, '_> {
     fn drain(&mut self) -> Result<Option<Release>, String> {
         private_marker(DRAIN)
     }
+
+    fn joined_allocation(&mut self) -> Result<(u64, u64), String> {
+        if self.held.is_none() {
+            return Err("no held identity".into());
+        }
+        let sectors = crate::users::thin_mapped_sectors()?;
+        Ok((sectors, self.size.data_charge_bytes()))
+    }
 }
 
 /// Exact private contents and (dev, ino); `None` only when absent.
@@ -903,7 +915,14 @@ mod tests {
         armed_reads: usize,
         /// Connect: replaces the retained peer disk after Armed and at 7, 8.
         peer_disk: Option<Option<DiskState>>,
+        /// Connect: (mapped sectors, budget) from `joined_allocation`;
+        /// `None` means (8, FAKE_BUDGET).
+        allocation: Option<(u64, u64)>,
+        /// `now` reads before the measurement.
+        alloc_nows: usize,
     }
+
+    const FAKE_BUDGET: u64 = 1 << 20;
 
     impl Fake {
         fn hit(&mut self, name: &'static str) -> Result<(), String> {
@@ -1145,6 +1164,11 @@ mod tests {
                 _ => None,
             })
         }
+        fn joined_allocation(&mut self) -> Result<(u64, u64), String> {
+            self.alloc_nows = self.nows;
+            self.hit("allocation")?;
+            Ok(self.allocation.unwrap_or((8, FAKE_BUDGET)))
+        }
     }
 
     fn connect_line(host: &str) -> String {
@@ -1211,12 +1235,38 @@ mod tests {
             assert_eq!(f.sent, SEQUENCE);
             let tag = format!("csi42 csi43 {n}\n");
             let lines: &[&str] = if n == 0 {
-                &["Ready", "Joined", "Disconnected"]
+                &["Ready", "WhileJoined", "Joined", "Disconnected"]
             } else {
-                &["Ready", "Joined", "Armed", "Waiting", "Disconnected"]
+                &[
+                    "Ready",
+                    "WhileJoined",
+                    "Joined",
+                    "Armed",
+                    "Waiting",
+                    "Disconnected",
+                ]
             };
-            let want: Vec<String> = lines.iter().map(|l| format!("{l} {tag}")).collect();
+            let want: Vec<String> = lines
+                .iter()
+                .map(|l| match *l {
+                    "WhileJoined" => {
+                        format!("WhileJoined mapped_bytes=4096 budget_bytes={FAKE_BUDGET}\n")
+                    }
+                    l => format!("{l} {tag}"),
+                })
+                .collect();
             assert_eq!(f.readies, want);
+            // Exactly one measurement, strictly between the two exact
+            // joined gates (the last two stage-6 samples before it and
+            // after it), and the line follows the second gate.
+            assert_eq!(count(&f, "allocation"), 1);
+            let a = nth_call(&f, "allocation", 0);
+            let while_joined = nth_call(&f, "ready", 1);
+            assert!(f.calls[a + 1..while_joined].contains(&"state"));
+            assert!(f.calls[a + 1..while_joined].contains(&"capacity"));
+            assert!(f.calls[a + 1..while_joined].contains(&"attached"));
+            assert!(!f.calls[a + 1..while_joined].contains(&"send"));
+            assert_eq!(nth_call(&f, "ready", 2), while_joined + 1);
             assert_eq!(count(&f, "side"), 2);
             assert_eq!(f.hold_pauses, if n == 0 { 7 } else { 12 });
             // Nothing sent between Ready and Connect; Connect follows the
@@ -1234,7 +1284,7 @@ mod tests {
             assert!(disconnect > joined);
             assert!(nth_call(&f, "send", CONNECT + 2) > last_ready);
             if n == 1 {
-                assert!(disconnect > nth_call(&f, "ready", 3));
+                assert!(disconnect > nth_call(&f, "ready", 4));
             }
             // The other modes are unchanged and refuse this pair.
             let p = Pair::new_connect(host, HOST, "csi43").unwrap();
@@ -1322,7 +1372,7 @@ mod tests {
         let first = {
             let mut ok = connect_fake(HOST);
             run_connect_fake(&mut ok, HOST).unwrap();
-            let joined = nth_call(&ok, "ready", 1);
+            let joined = nth_call(&ok, "ready", 2);
             ok.calls[..joined]
                 .iter()
                 .filter(|c| **c == "disconnect")
@@ -1414,7 +1464,7 @@ mod tests {
         // Left: arm is always absent, even after Joined.
         let mut f = connect_fake(HOST);
         f.arm_after = Some((6, format!("arm-v1 {}", line(HOST))));
-        fails(&mut f, HOST, CONNECT + 1, 2, "left arm");
+        fails(&mut f, HOST, CONNECT + 1, 3, "left arm");
         // Right: disconnect before Armed or before Waiting; drain early.
         for at in [6, 8] {
             let mut f = connect_fake(RIGHT);
@@ -1423,21 +1473,21 @@ mod tests {
                 &mut f,
                 RIGHT,
                 CONNECT + 1,
-                if at == 6 { 2 } else { 3 },
+                if at == 6 { 3 } else { 4 },
                 "early dis",
             );
         }
         let mut f = connect_fake(RIGHT);
         f.drain_after = Some((9, format!("drain-v1 {}", line(RIGHT))));
-        fails(&mut f, RIGHT, CONNECT + 1, 3, "early drain");
+        fails(&mut f, RIGHT, CONNECT + 1, 4, "early drain");
         // Right: missing, foreign or replaced arm; never sends Disconnect.
         let mut f = connect_fake(RIGHT);
         f.arm_after = None;
         f.step_ms = 0;
-        fails(&mut f, RIGHT, CONNECT + 1, 2, "no arm");
+        fails(&mut f, RIGHT, CONNECT + 1, 3, "no arm");
         let mut f = connect_fake(RIGHT);
         f.arm_after = Some((6, format!("arm-v1 {}", line(HOST))));
-        fails(&mut f, RIGHT, CONNECT + 1, 2, "foreign arm");
+        fails(&mut f, RIGHT, CONNECT + 1, 3, "foreign arm");
         // Right: backwards, skipped-to-joined or unknown transitions.
         for script in [
             vec![ConnectionState::Unconnected, ConnectionState::TearDown],
@@ -1447,12 +1497,12 @@ mod tests {
         ] {
             let mut f = connect_fake(RIGHT);
             f.retreat = script;
-            fails(&mut f, RIGHT, CONNECT + 1, 3, "retreat");
+            fails(&mut f, RIGHT, CONNECT + 1, 4, "retreat");
         }
         // Right: Connected without the joined role and replication halts.
         let mut f = connect_fake(RIGHT);
         f.retreat = vec![ConnectionState::Connected];
-        fails(&mut f, RIGHT, CONNECT + 1, 3, "mixed joined");
+        fails(&mut f, RIGHT, CONNECT + 1, 4, "mixed joined");
         // Right: the peer never retreats (stays exactly joined); bounded
         // by the deadline, no Waiting and no Disconnect.
         let mut f = connect_fake(RIGHT);
@@ -1472,19 +1522,19 @@ mod tests {
                 .unwrap_err()
                 .contains("timed out")
         );
-        assert_eq!((f.sent.len(), f.readies.len()), (CONNECT + 1, 3));
+        assert_eq!((f.sent.len(), f.readies.len()), (CONNECT + 1, 4));
         // Right: unexpected peer disk after the join.
         for disk in [None, Some(DiskState::UpToDate), Some(DiskState::Outdated)] {
             let mut f = connect_fake(RIGHT);
             f.peer_disk = Some(disk);
-            fails(&mut f, RIGHT, CONNECT + 1, 3, "retreat disk");
+            fails(&mut f, RIGHT, CONNECT + 1, 4, "retreat disk");
         }
         // Stage 7 without the retained Inconsistent peer disk halts on
         // both sides before Disconnected.
         for host in [HOST, RIGHT] {
             let mut f = connect_fake(host);
             f.drift = Some((7, |s| s.peer_devices[0].peer_disk = None));
-            let n = if host == HOST { 2 } else { 4 };
+            let n = if host == HOST { 3 } else { 5 };
             fails(&mut f, host, CONNECT + 2, n, "stage 7 disk");
             // Missing drain: bounded, no reverse send.
             let mut f = connect_fake(host);
@@ -1505,6 +1555,95 @@ mod tests {
             let mut f = connect_fake(host);
             f.drift = Some((8, |s| s.peer_devices[0].peer_disk = None));
             fails(&mut f, host, CONNECT + 3, n + 1, "stage 8 disk");
+        }
+    }
+
+    #[test]
+    fn joined_allocation_is_bracketed_and_fails_closed() {
+        for host in [HOST, "csi43"] {
+            // Spent before WhileJoined/Joined: one measurement at most, no
+            // Disconnect, nothing after the failing call.
+            let stops = |f: &mut Fake, measured: usize, last: &str, what: &str| {
+                assert!(run_connect_fake(f, host).is_err(), "{what}");
+                assert_eq!(f.sent.len(), CONNECT + 1, "{what}");
+                assert_eq!(count(f, "allocation"), measured, "{what}");
+                assert!(
+                    !f.readies.iter().any(|r| r.starts_with("Joined ")),
+                    "{what}"
+                );
+                assert_eq!(*f.calls.last().unwrap(), last, "{what}");
+            };
+            let ok = {
+                let mut ok = connect_fake(host);
+                run_connect_fake(&mut ok, host).unwrap();
+                ok
+            };
+            let a = nth_call(&ok, "allocation", 0);
+            let caps = ok.calls[..a].iter().filter(|c| **c == "capacity").count();
+            let states = ok.calls[..a].iter().filter(|c| **c == "state").count();
+            // Read failure.
+            let mut f = connect_fake(host);
+            f.fail_named = Some(("allocation", 0));
+            stops(&mut f, 1, "allocation", "read");
+            assert_eq!(f.readies.len(), 1);
+            // Overflow and excess; exactly the budget passes.
+            for (sectors, pass) in [
+                (u64::MAX, false),
+                (FAKE_BUDGET / 512 + 1, false),
+                (FAKE_BUDGET / 512, true),
+            ] {
+                let mut f = connect_fake(host);
+                f.allocation = Some((sectors, FAKE_BUDGET));
+                if pass {
+                    run_connect_fake(&mut f, host).unwrap();
+                    let b = FAKE_BUDGET;
+                    let want = format!("WhileJoined mapped_bytes={b} budget_bytes={b}\n");
+                    assert_eq!(f.readies[1], want);
+                } else {
+                    stops(&mut f, 1, "allocation", "bound");
+                    assert_eq!(f.readies.len(), 1);
+                }
+            }
+            // Clock regresses on the tick right after the measurement.
+            let mut f = connect_fake(host);
+            f.regress_after = Some(ok.alloc_nows);
+            stops(&mut f, 1, "allocation", "clock");
+            assert_eq!(f.readies.len(), 1);
+            // Late second gate: capacity, state drift, approval.
+            let mut f = connect_fake(host);
+            f.fail_named = Some(("capacity", caps));
+            stops(&mut f, 1, "capacity", "late capacity");
+            assert_eq!(f.readies.len(), 1);
+            let mut f = connect_fake(host);
+            f.fail_named = Some(("state", states));
+            stops(&mut f, 1, "state", "late state");
+            assert_eq!(f.readies.len(), 1);
+            let mut f = connect_fake(host);
+            let held = ok.calls[..a].iter().filter(|c| **c == "attached").count();
+            f.fail_named = Some(("attached", held));
+            stops(&mut f, 1, "attached", "late holder");
+            assert_eq!(f.readies.len(), 1);
+            let mut f = connect_fake(host);
+            let late = ok.hold_pauses_at_alloc() + 1;
+            f.disconnect_after = Some((late, format!("disconnect-v1 {}", connect_line(host))));
+            stops(&mut f, 1, "disconnect", "late approval");
+            assert_eq!(f.readies.len(), 1);
+            // Output failure of the extra line.
+            let mut f = connect_fake(host);
+            f.fail_named = Some(("ready", 1));
+            stops(&mut f, 1, "ready", "output");
+            assert!(f.readies[1].starts_with("WhileJoined "));
+        }
+    }
+
+    impl Fake {
+        /// Hold pauses before the (single) measurement in a passing run.
+        fn hold_pauses_at_alloc(&self) -> usize {
+            let a = nth_call(self, "allocation", 0);
+            self.calls[..a]
+                .iter()
+                .filter(|c| **c == "hold-pause")
+                .count()
         }
     }
 

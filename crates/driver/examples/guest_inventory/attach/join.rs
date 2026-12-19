@@ -279,6 +279,7 @@ fn await_join(
         with_conn(pair.state(6), ConnectionState::Unconnected),
     ];
     let mut good = 0;
+    let mut measured: Option<(u64, u64)> = None;
     for _ in 0..HOLD_SAMPLES {
         g.hold_pause();
         clock.tick(g)?;
@@ -293,11 +294,37 @@ fn await_join(
         g.capacity()?;
         approvals(g, ap, m)?;
         clock.tick(g)?;
+        if good == 1 {
+            // Bracketed by the two consecutive exact joined gates.
+            measured = Some(joined_allocation(g)?);
+            clock.tick(g)?;
+        }
         if good == 2 {
+            let (bytes, budget) = measured.ok_or("joined allocation missing")?;
+            g.ready(&format!(
+                "WhileJoined mapped_bytes={bytes} budget_bytes={budget}\n"
+            ))?;
+            clock.tick(g)?;
             return Ok(());
         }
     }
     Err("join samples exhausted".into())
+}
+
+/// One point-in-time thin measurement while Established: mapped bytes of
+/// the held backing LV (not resync progress, not pool exhaustion) against
+/// the full data reservation. Only the checked pair is kept.
+fn joined_allocation(g: &mut impl Effects) -> Result<(u64, u64), String> {
+    let (sectors, budget) = g
+        .joined_allocation()
+        .map_err(|e| format!("joined allocation: {e}"))?;
+    let bytes = sectors
+        .checked_mul(512)
+        .ok_or("joined allocation overflow")?;
+    if bytes > budget {
+        return Err("joined allocation over budget".into());
+    }
+    Ok((bytes, budget))
 }
 
 /// Armed right, sending nothing: joined, then a monotonic subset of
