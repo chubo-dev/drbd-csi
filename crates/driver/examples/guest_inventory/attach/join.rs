@@ -427,8 +427,9 @@ fn join_diag(joined: &Drbd934State, s: &Drbd934State, attempt: usize, prior: boo
 pub(super) const WATCH_DIAG: &str = "joined watch accepted";
 
 /// Agreement only, once, after the accepted relay and before the second
-/// lineage sample. The same clock is ticked immediately before and after
-/// the blocking watch. Only the four invalidation reasons are accepted and
+/// lineage sample. Consumes the single watch begun before Ready (no later
+/// or fallback subscription). The same clock is ticked immediately before
+/// and after the blocking watch. Only the four invalidation reasons are accepted and
 /// only with the exact joined state; Recovery is unexpected. The wake is
 /// never a command acknowledgement and no event content is inferred. Then
 /// the full state gate (holder, exclusion, capacity), every approval and
@@ -803,6 +804,21 @@ pub(super) fn connected(
     let last = g.now();
     let deadline = last.checked_add(HOLD_LIMIT).ok_or("clock overflow")?;
     let mut clock = Clock { last, deadline };
+    if ap.initial.is_some() {
+        // Agreement only: subscribe now so notifications queued during the
+        // guarded Connect and join stay on this one socket until the single
+        // wait before Initial. The subscription interval is therefore Ready
+        // through Initial (previously only the stable joined pair). Any
+        // begin error, including drift of its bracketed baseline, stops
+        // here before Ready and Connect. Every Ready gate is then repeated.
+        g.begin_watch()
+            .map_err(|e| format!("joined watch begin failed: {e}"))?;
+        clock.tick(g)?;
+        hold_gate(g, host, pair)?;
+        approvals(g, &ap, &m)?;
+        g.side_free(pair.side)?;
+        clock.tick(g)?;
+    }
     let tag = format!("{} {} {}\n", pair.left, pair.right, pair.side.local());
     g.ready(&format!("Ready {tag}"))?;
     clock.tick(g)?;

@@ -427,6 +427,7 @@ fn continue_attach(
         outer,
         size: crate::create::fixed_size()?,
         held: None,
+        watch: None,
     };
     match pair {
         Some(p) if p.connects() => crate::attach::run_connect(&mut live, c.host, p),

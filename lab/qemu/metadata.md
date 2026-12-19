@@ -426,8 +426,21 @@ inode through teardown.
   budget measured during the join, an exact joined gate and every marker,
   and prints `Initial LEFT RIGHT NODE`. After that flush it writes one
   bounded line `joined watch accepted reason=REASON` to stderr only, as
-  guest evidence; stdout protocol lines are unchanged. Real guest evidence
-  of this watch on both joined members is still needed. Only after both
+  guest evidence; stdout protocol lines are unchanged. Subscription
+  interval (changed): agreement mode now begins this one watch after the
+  stage-5 hold under the hold clock and before Ready (verified family and
+  group, one subscription, a 1024-byte receive buffer on that socket only,
+  a dropped complete baseline bracketed by profile checks), then repeats
+  the hold gate, every marker, the side address check and the clock before
+  Ready. Any begin error stops before Ready and Connect. After the Initial
+  relay it consumes that same socket once; there is no later or fallback
+  subscription, and a missing or duplicate watch stops spent. Every wake
+  reason still requires four fresh dumps bracketed by the original group
+  checks. Overflow is not promised. Only `reason=Overflow` after both
+  Joined lines, with fresh independent matching dumps on both members,
+  counts as guest evidence for lost-notification recovery; Timeout, Event
+  and AmbiguousAck do not. Real guest evidence on both joined members is
+  still needed. Only after both
   Initial lines may
   the harness write `arm-v2` on the right and continue with step 2 and
   the same ordinary disconnect path.

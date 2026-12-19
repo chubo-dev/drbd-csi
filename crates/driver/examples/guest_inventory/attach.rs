@@ -182,12 +182,17 @@ trait Effects {
     /// Agreement mode only. Like `release`, for the `INITIAL` file. Never
     /// read by the legacy connect flow.
     fn initial(&mut self) -> Result<Option<Release>, String>;
+    /// Agreement mode only, once, after the stage-5 hold and before Ready.
+    /// Subscribes the trial watch (verified family/group, one subscription,
+    /// small receive buffer, dropped complete baseline) and keeps it
+    /// pending. A second begin is refused. Errors carry only the kind.
+    fn begin_watch(&mut self) -> Result<(), String>;
     /// Agreement mode only, once, after the accepted `pair-initial` and
-    /// before Initial. Read-only multicast invalidation: discards its
-    /// baseline, waits once (bounded quiet wait, up to 5s), rechecks the
-    /// profile and returns four fresh dumps with the wake reason. A wake
-    /// is never a command acknowledgement and grants no authority. Errors
-    /// carry only the error kind.
+    /// before Initial. Consumes the watch pending since `begin_watch` (no
+    /// fallback subscription; missing is an error), waits once (bounded,
+    /// up to 5s) on that socket, rechecks the pinned profile and returns
+    /// four fresh dumps with the wake reason. A wake is never a command
+    /// acknowledgement and grants no authority. Errors carry only the kind.
     fn watch(&mut self) -> Result<(Drbd934State, drbd_csi::genl::Refresh), String>;
 }
 
@@ -612,6 +617,9 @@ pub struct Live<'a, 'r> {
     pub size: drbd_csi::lv::sizing::LvSize,
     /// Original (rdev, raw dm/uuid, raw size), held across observations.
     pub held: Option<(u64, Vec<u8>, Vec<u8>)>,
+    /// Agreement only: the trial watch begun before Ready, consumed once
+    /// before Initial. Initialized `None`.
+    pub watch: Option<drbd_csi::genl::Drbd934TrialWatch>,
 }
 
 fn check_var_lib() -> Result<(), String> {
@@ -910,8 +918,19 @@ impl Effects for Live<'_, '_> {
         private_marker(INITIAL)
     }
 
+    fn begin_watch(&mut self) -> Result<(), String> {
+        if self.watch.is_some() {
+            return Err("duplicate watch begin".into());
+        }
+        let w =
+            drbd_csi::genl::Drbd934TrialWatch::begin().map_err(|e| format!("{:?}", e.kind()))?;
+        self.watch = Some(w);
+        Ok(())
+    }
+
     fn watch(&mut self) -> Result<(Drbd934State, drbd_csi::genl::Refresh), String> {
-        drbd_csi::genl::watch_drbd_934_state().map_err(|e| format!("{:?}", e.kind()))
+        let w = self.watch.take().ok_or("no pending watch")?;
+        w.finish().map_err(|e| format!("{:?}", e.kind()))
     }
 
     fn joined_allocation(&mut self) -> Result<(u64, u64), String> {
@@ -1047,6 +1066,8 @@ mod tests {
         watch_drift: Option<fn(&mut Drbd934State)>,
         /// Agree: clock advance while the watch blocks.
         watch_ms: u64,
+        /// Agree: a trial watch is begun and not yet consumed.
+        pending_watch: bool,
         /// Kernel veto: when set, every passing LVM capacity gate runs the
         /// real `check_charge_with` against this scripted kernel once.
         kernel: Option<crate::monitor::kernel::fake::Fake>,
@@ -1330,8 +1351,19 @@ mod tests {
                 _ => None,
             })
         }
+        fn begin_watch(&mut self) -> Result<(), String> {
+            self.hit("begin-watch")?;
+            if self.pending_watch {
+                return Err("duplicate watch begin".into());
+            }
+            self.pending_watch = true;
+            Ok(())
+        }
         fn watch(&mut self) -> Result<(Drbd934State, drbd_csi::genl::Refresh), String> {
             self.hit("watch")?;
+            if !std::mem::take(&mut self.pending_watch) {
+                return Err("no pending watch".into());
+            }
             self.clock_ms += self.watch_ms;
             if let Some(k) = self.watch_fail {
                 return Err(format!("{k:?}"));
@@ -1558,6 +1590,100 @@ mod tests {
         let mut f = connect_fake(HOST);
         run_connect_fake(&mut f, HOST).unwrap();
         assert_eq!(count(&f, "pair-initial"), 0);
+    }
+
+    #[test]
+    fn agree_watch_begins_before_ready_and_is_consumed_once_before_initial() {
+        use drbd_csi::genl::Refresh;
+        for host in [HOST, "csi43"] {
+            for reason in [
+                Refresh::Timeout,
+                Refresh::Event,
+                Refresh::Overflow,
+                Refresh::AmbiguousAck,
+            ] {
+                let mut f = Fake {
+                    watch_reason: Some(reason),
+                    ..agree_fake(host)
+                };
+                run_agree_fake(&mut f, host).unwrap();
+                assert_eq!(f.sent, SEQUENCE);
+                assert_eq!(count(&f, "begin-watch"), 1);
+                assert_eq!(count(&f, "watch"), 1);
+                assert!(!f.pending_watch);
+                let b = nth_call(&f, "begin-watch", 0);
+                let ready = nth_call(&f, "ready", 0);
+                assert!(f.readies[0].starts_with("Ready "));
+                // After the last forward send and the stage-5 hold; the
+                // Ready gates are repeated after begin.
+                assert!(nth_call(&f, "send", CONNECT - 1) < b && b < ready);
+                for gate in ["state", "attached", "capacity", "side", "release"] {
+                    assert!(f.calls[b..ready].contains(&gate), "{gate}");
+                }
+                // The watch is consumed after both Joined relays, before Initial.
+                let joined = f
+                    .readies
+                    .iter()
+                    .position(|r| r.starts_with("Joined "))
+                    .unwrap();
+                let initial = f
+                    .readies
+                    .iter()
+                    .position(|r| r.starts_with("Initial "))
+                    .unwrap();
+                let w = nth_call(&f, "watch", 0);
+                assert!(nth_call(&f, "ready", joined) < w && w < nth_call(&f, "ready", initial));
+                assert!(nth_call(&f, "send", CONNECT) > ready);
+            }
+        }
+        // Legacy connect never begins or consumes a watch.
+        let mut f = connect_fake(HOST);
+        run_connect_fake(&mut f, HOST).unwrap();
+        assert_eq!(count(&f, "begin-watch"), 0);
+        assert_eq!(count(&f, "watch"), 0);
+    }
+
+    #[test]
+    fn agree_watch_begin_refusals_stop_before_ready_and_connect() {
+        for host in [HOST, "csi43"] {
+            // Begin (setup, baseline or drift) failure, and duplicate begin.
+            let mut a = Fake {
+                fail_named: Some(("begin-watch", 0)),
+                ..agree_fake(host)
+            };
+            let mut b = Fake {
+                pending_watch: true,
+                ..agree_fake(host)
+            };
+            for (f, want) in [(&mut a, "injected"), (&mut b, "duplicate watch begin")] {
+                let e = run_agree_fake(f, host).unwrap_err();
+                assert!(
+                    e.contains("joined watch begin failed") && e.contains(want),
+                    "{e}"
+                );
+                assert_eq!(f.sent, SEQUENCE[..CONNECT]);
+                assert!(f.readies.is_empty());
+                assert_eq!(count(f, "watch"), 0);
+            }
+            // A failing repeated Ready gate after begin: no Ready, no Connect.
+            let ok = {
+                let mut f = agree_fake(host);
+                run_agree_fake(&mut f, host).unwrap();
+                f
+            };
+            let b = nth_call(&ok, "begin-watch", 0);
+            for name in ["state", "attached", "capacity", "side", "release"] {
+                let k = ok.calls[..b].iter().filter(|&&c| c == name).count();
+                let mut f = agree_fake(host);
+                f.fail_named = Some((name, k));
+                assert!(run_agree_fake(&mut f, host).is_err());
+                assert_eq!(f.sent, SEQUENCE[..CONNECT]);
+                assert!(f.readies.is_empty());
+            }
+        }
+        // Missing pending watch: no fallback subscription.
+        let mut f = agree_fake(HOST);
+        assert_eq!(f.watch().unwrap_err(), "no pending watch");
     }
 
     /// The run stopped after Joined: Connect was the last send and no

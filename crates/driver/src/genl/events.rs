@@ -63,13 +63,44 @@ fn watch_with<O: Ops>(
     ops: &mut O,
     after_baseline: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<(O::State, Refresh)> {
+    let expected = begin(ops)?;
+    after_baseline()?;
+    finish(ops, expected)
+}
+
+/// Phase one: verified group, exactly one subscription, then a complete
+/// baseline refresh that is dropped. Returns the pinned (family, group).
+fn begin<O: Ops>(ops: &mut O) -> io::Result<(u16, u32)> {
     let expected = ops.group()?;
     ops.subscribe(expected.1)?;
     // Taken only so a change can race the subscription; never returned.
     drop(refresh(ops, expected)?);
-    after_baseline()?;
+    Ok(expected)
+}
+
+/// Phase two: one wait on the already subscribed socket, then a complete
+/// fresh refresh bracketed by the pinned group, for every reason.
+fn finish<O: Ops>(ops: &mut O, expected: (u16, u32)) -> io::Result<(O::State, Refresh)> {
     let reason = ops.wait()?;
     Ok((refresh(ops, expected)?, reason))
+}
+
+/// Two-phase watch whose subscription spans the caller's guarded interval.
+/// Not Clone; `finish` consumes it, so it waits at most once.
+pub(super) struct Trial<O: Ops> {
+    ops: O,
+    expected: (u16, u32),
+}
+
+impl<O: Ops> Trial<O> {
+    pub(super) fn begin(mut ops: O) -> io::Result<Self> {
+        let expected = begin(&mut ops)?;
+        Ok(Self { ops, expected })
+    }
+
+    pub(super) fn finish(mut self) -> io::Result<(O::State, Refresh)> {
+        finish(&mut self.ops, self.expected)
+    }
 }
 
 pub(super) fn recover<O: Ops>(ops: &mut O) -> io::Result<(O::State, Refresh)> {
@@ -81,6 +112,18 @@ pub(super) fn recover<O: Ops>(ops: &mut O) -> io::Result<(O::State, Refresh)> {
 #[derive(Default)]
 pub(super) struct Live {
     socket: Option<netlink_sys::Socket>,
+    /// Trial only: SO_RCVBUF 1024 on this socket, as in `Starved`.
+    starved: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl Live {
+    pub(super) fn starved() -> Self {
+        Self {
+            socket: None,
+            starved: true,
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -98,6 +141,9 @@ impl Ops for Live {
         socket.bind_auto()?;
         socket.add_membership(group)?;
         setsockopt(&socket, sockopt::ReceiveTimeout, &TimeVal::seconds(5))?;
+        if self.starved {
+            setsockopt(&socket, sockopt::RcvBuf, &1024)?;
+        }
         self.socket = Some(socket);
         Ok(())
     }
@@ -354,6 +400,69 @@ mod tests {
                 ErrorKind::Interrupted
             );
             assert_eq!(*ops.trace.borrow(), HOOKED[..calls]);
+        }
+    }
+
+    #[test]
+    fn trial_splits_the_same_order_across_the_caller_interval() {
+        for reason in [
+            Refresh::Event,
+            Refresh::Timeout,
+            Refresh::Overflow,
+            Refresh::AmbiguousAck,
+        ] {
+            let ops = Mock::new(5, Ok(reason), vec![Ok(1), Ok(2)]);
+            let trace = Rc::clone(&ops.trace);
+            let trial = Trial::begin(ops).unwrap();
+            // Begin stops after the verified, dropped baseline.
+            assert_eq!(*trace.borrow(), ORDER[..5]);
+            trace.borrow_mut().push("caller");
+            assert_eq!(trial.finish().unwrap(), (2, reason));
+            assert_eq!(
+                *trace.borrow(),
+                HOOKED.map(|c| if c == "hook" { "caller" } else { c })
+            );
+        }
+    }
+
+    #[test]
+    fn trial_rejects_setup_baseline_wait_and_drift() {
+        // Setup and baseline failures never yield a trial.
+        let mut ops = Mock::new(5, Ok(Refresh::Event), vec![Ok(1), Ok(2)]);
+        ops.subscribe = Some(ErrorKind::PermissionDenied.into());
+        assert!(Trial::begin(ops).is_err());
+        let ops = Mock::new(
+            5,
+            Ok(Refresh::Event),
+            vec![Err(ErrorKind::InvalidData.into())],
+        );
+        assert!(Trial::begin(ops).is_err());
+        for index in [0, 1, 2] {
+            let mut ops = Mock::new(5, Ok(Refresh::Event), vec![Ok(1), Ok(2)]);
+            ops.groups[index] = if index == 0 {
+                Err(ErrorKind::Unsupported.into())
+            } else {
+                Ok((35, 10))
+            };
+            assert!(Trial::begin(ops).is_err());
+        }
+        // Wait, final dump and group drift after begin: no state.
+        let ops = Mock::new(5, Err(ErrorKind::Other.into()), vec![Ok(1), Ok(2)]);
+        assert!(Trial::begin(ops).unwrap().finish().is_err());
+        for reason in [Refresh::Overflow, Refresh::Timeout] {
+            let ops = Mock::new(
+                5,
+                Ok(reason),
+                vec![Ok(1), Err(ErrorKind::InvalidData.into())],
+            );
+            let e = Trial::begin(ops).unwrap().finish().unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::InvalidData);
+            for (index, changed) in [(3, (36, 9)), (4, (35, 10))] {
+                let mut ops = Mock::new(5, Ok(reason), vec![Ok(1), Ok(2)]);
+                ops.groups[index] = Ok(changed);
+                let e = Trial::begin(ops).unwrap().finish().unwrap_err();
+                assert_eq!(e.kind(), ErrorKind::Interrupted);
+            }
         }
     }
 
