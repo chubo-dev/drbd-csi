@@ -22,6 +22,20 @@
 //!   cargo test --example guest_inventory \
 //!   create::loss::tests::lost_lvcreate_result -- --ignored --exact
 //! ```
+//!
+//! The paired v3 variant shares the same body, after explicit
+//! `DRBD_CSI_PAIR_LEFT`/`DRBD_CSI_PAIR_RIGHT` are validated and the process
+//! placement installed before any observation. The global install requires
+//! process isolation, so run it alone:
+//!
+//! ```text
+//! DRBD_CSI_DISPOSABLE_HOST=csiNNN DRBD_CSI_VG_UUID=... DRBD_CSI_POOL_UUID=... \
+//!   DRBD_CSI_PAIR_LEFT=csiNNN DRBD_CSI_PAIR_RIGHT=csiMMM \
+//!   cargo test --example guest_inventory \
+//!   create::loss::tests::lost_pair_lvcreate_result -- --ignored --exact
+//! ```
+//!
+//! The v2 test refuses if either pair variable is present.
 
 use super::*;
 
@@ -127,6 +141,43 @@ fn opt_in() -> Result<(String, String, String), String> {
     if crate::placement::installed().is_some() {
         return Err("single placement only".into());
     }
+    Ok((host, vg, pool))
+}
+
+const PAIR_LEFT: &str = "DRBD_CSI_PAIR_LEFT";
+const PAIR_RIGHT: &str = "DRBD_CSI_PAIR_RIGHT";
+
+/// True if either pair variable is present at all (even empty), so the
+/// single-placement test refuses instead of silently running v2.
+fn pair_env_present() -> bool {
+    std::env::var_os(PAIR_LEFT).is_some() || std::env::var_os(PAIR_RIGHT).is_some()
+}
+
+/// Pure validation of the explicit pair inputs; never touches the global.
+/// Missing, partial, equal or foreign (host not a member) placements refuse.
+pub(super) fn pair_placement(
+    host: &str,
+    left: Option<&str>,
+    right: Option<&str>,
+) -> Result<crate::placement::Placement, String> {
+    let left = left.filter(|v| !v.is_empty());
+    let right = right.filter(|v| !v.is_empty());
+    let (Some(left), Some(right)) = (left, right) else {
+        return Err(format!(
+            "{PAIR_LEFT} and {PAIR_RIGHT} both required; refusing"
+        ));
+    };
+    crate::placement::Placement::new(host, left, right)
+}
+
+/// Explicit paired opt-in: the single opt-in, then explicit pair members
+/// validated and installed, all before any guest observation.
+fn pair_opt_in() -> Result<(String, String, String), String> {
+    let (host, vg, pool) = opt_in()?;
+    let left = std::env::var(PAIR_LEFT).ok();
+    let right = std::env::var(PAIR_RIGHT).ok();
+    let p = pair_placement(&host, left.as_deref(), right.as_deref())?;
+    crate::placement::install(p.host(), p.left(), p.right())?;
     Ok((host, vg, pool))
 }
 
@@ -277,10 +328,54 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "new disposable single-placement guest only; requires DRBD_CSI_DISPOSABLE_HOST, DRBD_CSI_VG_UUID and DRBD_CSI_POOL_UUID"]
-    fn lost_lvcreate_result() {
-        let (host, vg, pool) =
-            opt_in().unwrap_or_else(|e| panic!("refused before any observation: {e}"));
+    fn pair_inputs_missing_partial_equal_or_foreign_refuse() {
+        for (h, l, r) in [
+            ("csi42", None, None),
+            ("csi42", Some("csi42"), None),
+            ("csi42", None, Some("csi43")),
+            ("csi42", Some(""), Some("csi43")),
+            ("csi42", Some("csi42"), Some("")),
+            ("csi42", Some("csi42"), Some("csi42")),
+            ("csi44", Some("csi42"), Some("csi43")),
+            ("csi42", Some("csi42"), Some("csi 43")),
+        ] {
+            assert!(pair_placement(h, l, r).is_err(), "{h} {l:?} {r:?}");
+        }
+        assert!(crate::placement::installed().is_none());
+    }
+
+    #[test]
+    fn pair_inputs_set_direction() {
+        let l = pair_placement("csi42", Some("csi42"), Some("csi43")).unwrap();
+        let r = pair_placement("csi43", Some("csi42"), Some("csi43")).unwrap();
+        assert_eq!((l.node(), r.node()), (0, 1));
+        assert!(crate::placement::installed().is_none());
+    }
+
+    #[test]
+    fn both_directions_expect_exact_v3_intent() {
+        let vg = "AAAAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAAAA";
+        let pool = "BBBBBB-BBBB-BBBB-BBBB-BBBB-BBBB-BBBBBB";
+        let boot = "01234567-89ab-cdef-0123-456789abcdef";
+        for (host, node) in [("csi42", 0u8), ("csi43", 1u8)] {
+            let p = pair_placement(host, Some("csi42"), Some("csi43")).unwrap();
+            let line =
+                crate::intent::canonical_for(Some(&p), host, vg, pool, boot).expect("v3 intent");
+            let head = format!("drbd-csi-intent v3 left=csi42 right=csi43 host={host} ");
+            assert!(line.starts_with(&head), "{line}");
+            assert!(line.contains(&format!(" node={node} ")), "{line}");
+            let v2 = crate::intent::canonical_for(None, host, vg, pool, boot).unwrap();
+            assert_ne!(line, v2);
+            // The other member's placement never yields this side's line.
+            let other = if host == "csi42" { "csi43" } else { "csi42" };
+            assert!(crate::intent::canonical_for(Some(&p), other, vg, pool, boot).is_err());
+        }
+        assert!(crate::placement::installed().is_none());
+    }
+
+    /// Shared ignored body for the v2 and v3 variants. The caller has
+    /// already passed every opt-in (and, for v3, installed the placement).
+    fn lost_result_body(host: String, vg: String, pool: String) {
         let id = PoolIdentity {
             vg_name: "csilab",
             vg_uuid: &vg,
@@ -315,5 +410,27 @@ mod tests {
         post_exclusion(&mut real, &boot, &line).expect("post guards after evidence");
         // `real` (and its one-shot reservation) drops here; no witness, no
         // binding, no removal.
+    }
+
+    #[test]
+    #[ignore = "new disposable single-placement guest only; requires DRBD_CSI_DISPOSABLE_HOST, DRBD_CSI_VG_UUID and DRBD_CSI_POOL_UUID"]
+    fn lost_lvcreate_result() {
+        if pair_env_present() {
+            panic!(
+                "refused before any observation: pair variables set; run lost_pair_lvcreate_result"
+            );
+        }
+        let (host, vg, pool) =
+            opt_in().unwrap_or_else(|e| panic!("refused before any observation: {e}"));
+        lost_result_body(host, vg, pool);
+    }
+
+    #[test]
+    #[ignore = "new disposable paired guest only, isolated via --ignored --exact; requires DRBD_CSI_DISPOSABLE_HOST, DRBD_CSI_VG_UUID, DRBD_CSI_POOL_UUID, DRBD_CSI_PAIR_LEFT and DRBD_CSI_PAIR_RIGHT"]
+    fn lost_pair_lvcreate_result() {
+        let (host, vg, pool) =
+            pair_opt_in().unwrap_or_else(|e| panic!("refused before any observation: {e}"));
+        // `canonical` now yields the exact v3 line for the installed side.
+        lost_result_body(host, vg, pool);
     }
 }

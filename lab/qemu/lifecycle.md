@@ -166,7 +166,37 @@ DRBD_CSI_DISPOSABLE_HOST=csiNNN DRBD_CSI_VG_UUID=... DRBD_CSI_POOL_UUID=... \
 
 Without all three non-empty variables it refuses before any observation.
 Afterwards the guest holds a spent intent and an unwitnessed LV; discard
-the guest and its disks instead of cleaning up.
+the guest and its disks instead of cleaning up. If `DRBD_CSI_PAIR_LEFT` or
+`DRBD_CSI_PAIR_RIGHT` is present, this v2 test refuses so the paired
+variant cannot be skipped by accident.
+
+The paired variant `create::loss::tests::lost_pair_lvcreate_result` runs
+the same body after additionally requiring explicit, non-empty
+`DRBD_CSI_PAIR_LEFT` and `DRBD_CSI_PAIR_RIGHT`. Missing, partial, equal or
+foreign members (the host is neither) fail validation. Then
+the process placement is installed before any observation, so the
+sequence writes and checks the exact canonical v3 intent for the installed
+side (left node 0, right node 1) under the pinned boot, and the evidence
+step uses the same full held charge. Because the placement is a
+process-wide global, run it alone in its own process on a fresh disposable
+guest. The other member only needs a distinct name for this test.
+
+```sh
+DRBD_CSI_DISPOSABLE_HOST=csiNNN DRBD_CSI_VG_UUID=... DRBD_CSI_POOL_UUID=... \
+  DRBD_CSI_PAIR_LEFT=csiNNN DRBD_CSI_PAIR_RIGHT=csiMMM \
+  cargo test --example guest_inventory \
+  create::loss::tests::lost_pair_lvcreate_result -- --ignored --exact
+```
+
+Afterwards the member holds a spent v3 intent and a tagged LV but no
+witness or binding. After a reboot, check that the paired recovery
+(`recover-binding-pair VG_UUID POOL_UUID HOST LEFT RIGHT`) refuses without
+a witness even while the original LV UUID is still visible. Check that
+`init-pair-connect` and a repeated `apply-create-pair` refuse with the same
+arguments and that the tagged LV and intent remain unchanged. This tests
+a settled success whose reply was lost. Interruption inside the VG
+metadata commit needs a separate test. Discard the guest and its disks
+afterwards.
 
 Fresh-guest refusals are exercised in unit tests with injected
 observations at every gate. In a guest they can be checked without host
