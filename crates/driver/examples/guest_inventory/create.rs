@@ -251,13 +251,24 @@ fn dm_name_is_trial(body: &[u8]) -> Result<bool, String> {
 /// Enumerates `/sys/block/*/dm/name`. Any unreadable or malformed entry, or
 /// the trial name, refuses.
 fn sysfs_dm_name_free() -> Result<(), String> {
+    check_dm_names(std::path::Path::new("/sys/block"))
+}
+
+fn check_dm_names(root: &std::path::Path) -> Result<(), String> {
     use std::io::Read;
-    let dir = std::fs::read_dir("/sys/block").map_err(|_| "cannot read /sys/block")?;
+    let dir = std::fs::read_dir(root).map_err(|_| "cannot read /sys/block")?;
     for entry in dir {
         let entry = entry.map_err(|_| "cannot read /sys/block")?;
         let dm = entry.path().join("dm");
         match std::fs::symlink_metadata(&dm) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            // Non-DM block devices normally lack this directory. For a
+            // dm-* entry its absence leaves the mapping identity unknown.
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && !entry.file_name().as_encoded_bytes().starts_with(b"dm-") =>
+            {
+                continue;
+            }
             Ok(m) if m.file_type().is_dir() => {}
             _ => return Err("cannot read dm directory".into()),
         }
@@ -710,6 +721,26 @@ mod tests {
         };
         assert!(run(&mut f).is_err());
         assert_eq!((f.persists, f.effects), (1, 0));
+    }
+
+    #[test]
+    fn missing_dm_directory_cannot_hide_a_mapping() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("csi-dm-names-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(root.join("vdb")).unwrap();
+        assert_eq!(check_dm_names(&root), Ok(()));
+        let dm = root.join("dm-3");
+        fs::create_dir(&dm).unwrap();
+        assert!(check_dm_names(&root).is_err());
+        fs::create_dir(dm.join("dm")).unwrap();
+        assert!(check_dm_names(&root).is_err());
+        let name = dm.join("dm/name");
+        fs::write(&name, b"csilab-trial\n").unwrap();
+        assert!(check_dm_names(&root).is_err());
+        fs::write(&name, b"csilab-pool\n").unwrap();
+        assert_eq!(check_dm_names(&root), Ok(()));
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
