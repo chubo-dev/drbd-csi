@@ -15,6 +15,15 @@
 //! identity drift, stale result or unexpected scheduler outcome stops
 //! immediately. Any observed pressure makes the final exit nonzero even
 //! after recovery. Nothing is written and no LVM action is taken.
+//!
+//! Each guard also runs the read-only kernel veto in [`kernel`]: one bounded
+//! `dmsetup status --noflush` of the `-tpool` mapping under fixed 64 KiB
+//! chunk fixture assumptions. Full data or metadata, unhealthy or unknown
+//! kernel state, identity drift or command failure stops before the line is
+//! printed, even when `lvs` reported headroom. It never relaxes `lvs`.
+
+#[path = "monitor/kernel.rs"]
+mod kernel;
 
 use crate::create::{META_CHARGE, Mono, POLICY, check_guest, fixed_size};
 use drbd_csi::lvs::PoolIdentity;
@@ -132,9 +141,13 @@ pub fn monitor_pool(
         &mut m,
         samples,
         demand,
-        || match check_guest(vg_uuid, pool_uuid, host)? {
-            b if b == boot => Ok(()),
-            _ => Err("boot changed".into()),
+        || {
+            match check_guest(vg_uuid, pool_uuid, host)? {
+                b if b == boot => {}
+                _ => return Err("boot changed".into()),
+            }
+            // Independent kernel veto on both sides of each poll.
+            kernel::check(vg_uuid, pool_uuid)
         },
         || clock.now(),
         |ms| std::thread::sleep(Duration::from_millis(ms)),
@@ -501,6 +514,65 @@ mod tests {
         assert!(!e.contains(VU) && !e.contains(LU), "no UUIDs in errors");
         assert_eq!(statuses(&lines), ["Held"]);
         assert_eq!(r.script.borrow().len(), 1);
+    }
+
+    /// Guard = kernel veto over scripted framed status and identity reads.
+    fn kernel_guard(
+        f: Rc<RefCell<kernel::fake::Fake>>,
+    ) -> impl FnMut(u32, &Cell<Millis>) -> Result<(), String> {
+        move |_, _| kernel::check_with(&mut *f.borrow_mut(), VU, LU)
+    }
+
+    #[test]
+    fn kernel_veto_passes_good_status_on_both_sides() {
+        use kernel::fake::*;
+        let f = Rc::new(RefCell::new(with_mapper(vec![healthy(); 4])));
+        let mut r = rig(vec![fits(), fits()]);
+        let (res, lines) = go_with(&mut r, 2, kernel_guard(f.clone()));
+        assert_eq!(res, Ok(false));
+        assert_eq!(statuses(&lines), ["Held", "Held"]);
+        assert_eq!(f.borrow().status_calls, 4);
+    }
+
+    #[test]
+    fn kernel_exhaustion_after_good_lvs_prints_no_held() {
+        use kernel::fake::*;
+        let bad = [
+            line("7 2048/2048 400/4096 - rw discard_passdown queue_if_no_space - 1024 "),
+            line("7 100/2048 4096/4096 - rw discard_passdown queue_if_no_space - 1024"),
+            line("7 100/2048 400/4096 - rw discard_passdown queue_if_no_space needs_check 1024 "),
+            line("Fail"),
+            Err("dmsetup failed".into()),
+        ];
+        for b in bad {
+            // Sample 1 good; sample 2 precheck good, postcheck bad.
+            let f = Rc::new(RefCell::new(with_mapper(vec![
+                healthy(),
+                healthy(),
+                healthy(),
+                b.clone(),
+            ])));
+            let mut r = rig(vec![fits(), fits(), fits()]);
+            let (res, lines) = go_with(&mut r, 3, kernel_guard(f.clone()));
+            assert!(res.is_err(), "{b:?}");
+            assert_eq!(statuses(&lines), ["Held"], "{b:?}");
+            assert_eq!(r.script.borrow().len(), 1, "no next poll");
+            assert_eq!(f.borrow().status_calls, 4, "never retried");
+        }
+    }
+
+    #[test]
+    fn kernel_veto_on_first_postcheck_charges_nothing() {
+        use kernel::fake::*;
+        let f = Rc::new(RefCell::new(with_mapper(vec![
+            healthy(),
+            line("7 2048/2048 400/4096 - rw discard_passdown queue_if_no_space - 1024 "),
+        ])));
+        let mut r = rig(vec![fits(), fits()]);
+        let (res, lines) = go_with(&mut r, 2, kernel_guard(f));
+        assert_eq!(res, Err("kernel pool metadata full".into()));
+        assert!(lines.is_empty());
+        assert_eq!(r.m.admit(ID, D), Ok(()), "no charge taken");
     }
 
     #[test]
