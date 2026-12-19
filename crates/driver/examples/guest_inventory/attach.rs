@@ -830,10 +830,8 @@ impl Effects for Live<'_, '_> {
     }
 
     fn joined_allocation(&mut self) -> Result<(u64, u64), String> {
-        if self.held.is_none() {
-            return Err("no held identity".into());
-        }
-        let sectors = crate::users::thin_mapped_sectors()?;
+        let (rdev, dm_uuid, size) = self.held.as_ref().ok_or("no held identity")?;
+        let sectors = crate::users::held_thin_mapped_sectors(*rdev, dm_uuid, size)?;
         Ok((sectors, self.size.data_charge_bytes()))
     }
 }

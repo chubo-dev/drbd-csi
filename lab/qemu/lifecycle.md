@@ -421,8 +421,12 @@ On each side of the disposable connect trial, `await_join` brackets one
 thin measurement between its two consecutive exact joined samples
 (Connected, peer Secondary, Established, peer disk Inconsistent). After the
 first exact joined gate (holder, capacity, all approvals, clock), it
-requires the held identity and reads `users::thin_mapped_sectors` once
-(bounded status, both aliases) against `data_charge_bytes()`. MAPPED * 512,
+requires the held identity and calls `users::held_thin_mapped_sectors`
+once. Both here and for the detached measurement, the held device number
+selects the bounded status request. Before and after it, both aliases must
+resolve to that number and the sysfs device number, DM UUID and size must
+match the held mapping. A change and reversal between reads can escape
+detection. The budget remains `data_charge_bytes()`. MAPPED * 512,
 checked for overflow, must not exceed the budget; only that pair is kept,
 then the clock is checked. Only after the complete second exact joined gate
 (approvals and clock included) is one extra flushed line printed, followed
