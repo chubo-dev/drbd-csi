@@ -17,16 +17,29 @@
 //!
 //! Nothing is written, released, adopted or created; the observation grants
 //! no authority to create. The charges live only in this process.
+//!
+//! Guards also require no `metadata-plan` or `metadata-attempt` and pin the
+//! boot and exact intent bytes read at start.
+//!
+//! `guest_inventory monitor-next VG_UUID POOL_UUID HOSTNAME SAMPLES` repeats
+//! the check periodically with the timing of `monitor-pool`: guards before
+//! and after every poll, 7 admitted once (retried only after the next poll)
+//! then revalidated and never released, and 8 probed only when 7 fits and
+//! released right after both revalidate. Any pressure makes the exit nonzero
+//! even after recovery; any other failure stops immediately.
 
 use crate::create::{META_CHARGE, Mono, POLICY, check_guest, fixed_size};
-use crate::intent::{BINDING, DELETE_ATTEMPT, absent, check_persisted};
+use crate::intent::{
+    BINDING, DELETE_ATTEMPT, INTENT, METADATA_PLAN, absent, check_persisted, read_private,
+};
+use crate::monitor::{MAX_SAMPLES, parse_samples};
 use drbd_csi::lvs::PoolIdentity;
 use drbd_csi::poll::monitor::{PoolMonitor, Tick};
 use drbd_csi::poll::process::LvsRunner;
 use drbd_csi::poll::{Clock, PoolPoller, Runner};
 use drbd_csi::pool::{Demand, Millis, Refusal, ReservationId};
 use std::fmt;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// The outstanding create commitment from the persisted intent.
 pub const OUTSTANDING: ReservationId = ReservationId(7);
@@ -91,15 +104,38 @@ pub fn check<R: Runner, C: Clock>(
     hold_both(m, demand)
 }
 
-fn guards(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<String, String> {
+/// Current boot and exact intent bytes, after the guest, persisted-intent and
+/// marker checks. Any lookup uncertainty on a marker (including a dangling
+/// symlink) counts as present and refuses.
+fn guards(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<(String, String), String> {
     let boot = check_guest(vg_uuid, pool_uuid, host)?;
     check_persisted(host, vg_uuid, pool_uuid, &boot)?;
+    let intent = read_private(INTENT)?;
     absent(DELETE_ATTEMPT)?;
     absent(BINDING)?;
-    Ok(boot)
+    absent(METADATA_PLAN)?;
+    absent(crate::initialize::ATTEMPT)?;
+    Ok((boot, intent))
 }
 
-pub fn check_next(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<(), String> {
+/// Guards equal to the pinned boot and intent bytes.
+fn pinned(
+    vg_uuid: &str,
+    pool_uuid: &str,
+    host: &str,
+    pin: &(String, String),
+) -> Result<(), String> {
+    let now = guards(vg_uuid, pool_uuid, host)?;
+    if now.0 != pin.0 {
+        return Err("boot changed".into());
+    }
+    if now.1 != pin.1 {
+        return Err("persisted intent changed".into());
+    }
+    Ok(())
+}
+
+fn identity<'a>(vg_uuid: &'a str, pool_uuid: &'a str) -> Result<PoolIdentity<'a>, String> {
     let id = PoolIdentity {
         vg_name: "csilab",
         vg_uuid,
@@ -107,21 +143,142 @@ pub fn check_next(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<(), Stri
         lv_uuid: pool_uuid,
     };
     id.validate().map_err(|_| "invalid identity")?;
-    let boot = guards(vg_uuid, pool_uuid, host)?;
-    let demand = Demand {
+    Ok(id)
+}
+
+fn fixed_demand() -> Result<Demand, String> {
+    Ok(Demand {
         data: fixed_size()?.data_charge_bytes(),
         meta: META_CHARGE,
-    };
+    })
+}
+
+pub fn check_next(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<(), String> {
+    let id = identity(vg_uuid, pool_uuid)?;
+    let pin = guards(vg_uuid, pool_uuid, host)?;
+    let demand = fixed_demand()?;
     let start = Instant::now();
     let poller = PoolPoller::new(id, LvsRunner, Mono(start), POLL_TIMEOUT).map_err(|_| "poller")?;
     let mut m = PoolMonitor::new(poller, POLICY, INTERVAL).map_err(|_| "monitor")?;
     check(&mut m, demand).map_err(|e| e.to_string())?;
-    if guards(vg_uuid, pool_uuid, host)? != boot {
-        return Err("boot changed".into());
-    }
+    pinned(vg_uuid, pool_uuid, host, &pin)?;
     // Both charges are dropped with the monitor; nothing is released early.
     drop(m);
     Ok(())
+}
+
+/// Run exactly `samples` due polls holding the outstanding charge 7 and
+/// probing a hypothetical 8 on each. Returns whether any pressure was seen.
+///
+/// `guard` runs immediately before and after every poll; a failure after the
+/// poll emits no line for that sample. 7 is admitted once (retried only after
+/// the next poll if refused) and then revalidated; it is never released. 8 is
+/// probed only when 7 fits and released right after both revalidate.
+pub fn run<R: Runner, C: Clock>(
+    m: &mut PoolMonitor<'_, R, C>,
+    samples: u32,
+    demand: Demand,
+    mut guard: impl FnMut() -> Result<(), String>,
+    mut now: impl FnMut() -> Millis,
+    mut sleep: impl FnMut(Millis),
+    mut out: impl FnMut(String),
+) -> Result<bool, String> {
+    if samples == 0 || samples > MAX_SAMPLES {
+        return Err("invalid sample count".into());
+    }
+    let mut held = false;
+    let mut pressure = false;
+    for i in 1..=samples {
+        if i > 1 {
+            let due = m.next_due().ok_or("monitor halted")?;
+            let t = now();
+            if t < due {
+                sleep(due - t);
+            }
+        }
+        guard()?;
+        let o = match m.tick() {
+            Tick::Polled(Ok(o)) => o,
+            Tick::Polled(Err(e)) => return Err(format!("poll failed: {e:?}")),
+            t => return Err(format!("unexpected tick: {t:?}")),
+        };
+        guard()?;
+        let r = if held {
+            m.revalidate(OUTSTANDING, demand)
+        } else {
+            m.admit(OUTSTANDING, demand)
+        };
+        let status = match r {
+            Ok(()) => {
+                held = true;
+                probe_next(m, demand)?
+            }
+            Err(Refusal::InsufficientData) => "OutstandingData",
+            Err(Refusal::InsufficientMeta) => "OutstandingMeta",
+            Err(e) => return Err(format!("outstanding create: {e:?}")),
+        };
+        if status != "NextAdmissible" {
+            pressure = true;
+        }
+        out(format!(
+            "sample {i} data_total={} data_used={} meta_total={} meta_used={} {status}",
+            o.data_total, o.data_used, o.meta_total, o.meta_used
+        ));
+    }
+    Ok(pressure)
+}
+
+/// With 7 held on the current sample: admit 8, revalidate both, release 8.
+fn probe_next<R: Runner, C: Clock>(
+    m: &mut PoolMonitor<'_, R, C>,
+    demand: Demand,
+) -> Result<&'static str, String> {
+    match m.admit(NEXT, demand) {
+        Ok(()) => {}
+        Err(Refusal::InsufficientData) => return Ok("NextData"),
+        Err(Refusal::InsufficientMeta) => return Ok("NextMeta"),
+        Err(e) => return Err(format!("next volume: {e:?}")),
+    }
+    let both = m
+        .revalidate(OUTSTANDING, demand)
+        .map_err(|e| format!("outstanding create after next: {e:?}"))
+        .and_then(|()| {
+            m.revalidate(NEXT, demand)
+                .map_err(|e| format!("next volume revalidation: {e:?}"))
+        });
+    // Never leave the hypothetical charge behind, even on the abort path.
+    let released = m.release(NEXT);
+    both?;
+    if !released {
+        return Err("next volume release failed".into());
+    }
+    Ok("NextAdmissible")
+}
+
+pub fn monitor_next(
+    vg_uuid: &str,
+    pool_uuid: &str,
+    host: &str,
+    samples: &str,
+) -> Result<bool, String> {
+    let samples = parse_samples(samples)?;
+    let id = identity(vg_uuid, pool_uuid)?;
+    let pin = guards(vg_uuid, pool_uuid, host)?;
+    let demand = fixed_demand()?;
+    let start = Instant::now();
+    let poller = PoolPoller::new(id, LvsRunner, Mono(start), POLL_TIMEOUT).map_err(|_| "poller")?;
+    let mut m = PoolMonitor::new(poller, POLICY, INTERVAL).map_err(|_| "monitor")?;
+    let mut clock = Mono(start);
+    run(
+        &mut m,
+        samples,
+        demand,
+        || pinned(vg_uuid, pool_uuid, host, &pin),
+        || clock.now(),
+        |ms| std::thread::sleep(Duration::from_millis(ms)),
+        |line| println!("{line}"),
+    )
+    // The outstanding charge is dropped with the monitor, never released.
 }
 
 #[cfg(test)]
@@ -276,6 +433,184 @@ mod tests {
                 Refusal::InsufficientData | Refusal::InsufficientMeta
             ))
         ));
+    }
+
+    fn both() -> Result<Vec<u8>, RunError> {
+        report(1024, "10.00", 8, "1.00")
+    }
+    fn next_data() -> Result<Vec<u8>, RunError> {
+        report(256, "10.00", 8, "1.00")
+    }
+    fn next_meta() -> Result<Vec<u8>, RunError> {
+        report(1024, "10.00", 5, "1.00")
+    }
+    fn out_data() -> Result<Vec<u8>, RunError> {
+        report(256, "60.00", 8, "1.00")
+    }
+    fn out_meta() -> Result<Vec<u8>, RunError> {
+        report(1024, "10.00", 4, "1.00")
+    }
+
+    /// Runs `run` with a guard that fails on call `fail_at` (1-based) and
+    /// may advance the clock by `skew` on that call instead. Returns the
+    /// result, lines and number of guard calls.
+    fn go_with(
+        m: &mut PoolMonitor<'static, Fake, Clk>,
+        clk: &Clk,
+        n: u32,
+        fail_at: Option<u32>,
+        skew: Option<(u32, Millis)>,
+    ) -> (Result<bool, String>, Vec<String>, u32) {
+        let mut lines = Vec::new();
+        let calls = Cell::new(0);
+        let (c0, c1, c2) = (clk.0.clone(), clk.0.clone(), clk.0.clone());
+        let res = run(
+            m,
+            n,
+            D,
+            || {
+                calls.set(calls.get() + 1);
+                if let Some((at, ms)) = skew {
+                    if calls.get() == at {
+                        c0.set(c0.get() + ms);
+                    }
+                }
+                if fail_at == Some(calls.get()) {
+                    Err("persisted intent changed".into())
+                } else {
+                    Ok(())
+                }
+            },
+            || c1.get(),
+            |ms| c2.set(c2.get() + ms),
+            |l| lines.push(l),
+        );
+        (res, lines, calls.get())
+    }
+
+    fn statuses(lines: &[String]) -> Vec<&str> {
+        lines
+            .iter()
+            .map(|l| l.rsplit(' ').next().unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn transitions_across_both_charges_and_recovery() {
+        let (mut m, clk, script) = rig(vec![
+            both(),
+            next_data(),
+            next_meta(),
+            out_data(),
+            out_meta(),
+            both(),
+            next_data(),
+        ]);
+        let (res, lines, calls) = go_with(&mut m, &clk, 7, None, None);
+        assert_eq!(res, Ok(true), "pressure is sticky after recovery");
+        assert_eq!(
+            statuses(&lines),
+            [
+                "NextAdmissible",
+                "NextData",
+                "NextMeta",
+                "OutstandingData",
+                "OutstandingMeta",
+                "NextAdmissible",
+                "NextData"
+            ]
+        );
+        assert!(lines[0].starts_with("sample 1 data_total=1073741824 "));
+        assert!(lines[6].starts_with("sample 7 data_total=268435456 "));
+        assert_eq!(calls, 14, "guards at both boundaries of every poll");
+        assert!(script.borrow().is_empty());
+        // 7 still held exactly once (the last sample fit one copy, not two);
+        // no hypothetical 8 left behind.
+        assert_eq!(m.admit(OUTSTANDING, D), Err(Refusal::DuplicateReservation));
+        assert!(!m.release(NEXT));
+        assert_eq!(m.admit(NEXT, D), Err(Refusal::InsufficientData));
+        assert!(m.release(OUTSTANDING));
+        assert!(!m.release(OUTSTANDING));
+    }
+
+    #[test]
+    fn refused_outstanding_admitted_on_later_poll_only() {
+        let (mut m, clk, _) = rig(vec![out_data(), out_meta(), next_data(), both()]);
+        let (res, lines, _) = go_with(&mut m, &clk, 4, None, None);
+        assert_eq!(res, Ok(true));
+        assert_eq!(
+            statuses(&lines),
+            [
+                "OutstandingData",
+                "OutstandingMeta",
+                "NextData",
+                "NextAdmissible"
+            ]
+        );
+        assert_eq!(m.admit(OUTSTANDING, D), Err(Refusal::DuplicateReservation));
+        assert!(!m.release(NEXT));
+    }
+
+    #[test]
+    fn steady_headroom_succeeds_on_schedule() {
+        let (mut m, clk, _) = rig(vec![both(), both(), both()]);
+        let (res, lines, _) = go_with(&mut m, &clk, 3, None, None);
+        assert_eq!(res, Ok(false));
+        assert_eq!(statuses(&lines), ["NextAdmissible"; 3]);
+        assert_eq!(m.next_due(), Some(3_030));
+        assert!(!m.release(NEXT));
+    }
+
+    #[test]
+    fn end_guard_drift_stops_before_output_and_charge() {
+        let (mut m, clk, script) = rig(vec![both(), both()]);
+        let (res, lines, calls) = go_with(&mut m, &clk, 2, Some(2), None);
+        assert_eq!(res, Err("persisted intent changed".into()));
+        assert!(lines.is_empty());
+        assert_eq!(calls, 2);
+        assert_eq!(script.borrow().len(), 1, "no further poll");
+        // Nothing was admitted for the failed sample.
+        assert_eq!(m.admit(OUTSTANDING, D), Ok(()));
+    }
+
+    #[test]
+    fn start_guard_drift_stops_before_poll() {
+        let (mut m, clk, script) = rig(vec![both(), both()]);
+        let (res, lines, _) = go_with(&mut m, &clk, 2, Some(3), None);
+        assert!(res.is_err());
+        assert_eq!(lines.len(), 1);
+        assert_eq!(script.borrow().len(), 1);
+    }
+
+    #[test]
+    fn poll_error_stops_before_output() {
+        let (mut m, clk, script) = rig(vec![both(), Err(RunError::NonZero), both()]);
+        let (res, lines, calls) = go_with(&mut m, &clk, 3, None, None);
+        assert_eq!(res, Err("poll failed: Run(NonZero)".into()));
+        assert_eq!(lines.len(), 1);
+        assert_eq!(calls, 3);
+        assert_eq!(script.borrow().len(), 1);
+    }
+
+    #[test]
+    fn stale_clock_aborts_not_pressure() {
+        let (mut m, clk, _) = rig(vec![both()]);
+        let (res, lines, _) = go_with(&mut m, &clk, 1, None, Some((2, POLICY.max_age + 1)));
+        let e = res.unwrap_err();
+        assert!(e.starts_with("outstanding create: "), "{e}");
+        assert!(lines.is_empty());
+    }
+
+    #[test]
+    fn early_wakeup_is_an_error() {
+        let (mut m, clk, script) = rig(vec![both(), both()]);
+        let c = clk.0.clone();
+        let res = run(&mut m, 2, D, || Ok(()), || c.get(), |_| {}, |_| {});
+        assert_eq!(res, Err("unexpected tick: Idle".into()));
+        assert_eq!(script.borrow().len(), 1);
+        let (mut m, clk, _) = rig(vec![]);
+        assert!(go_with(&mut m, &clk, 0, None, None).0.is_err());
+        assert!(go_with(&mut m, &clk, 61, None, None).0.is_err());
     }
 
     #[test]
