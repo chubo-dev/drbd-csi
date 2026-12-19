@@ -29,6 +29,11 @@ mod plan;
 #[path = "drbd_diskless/live.rs"]
 mod live;
 
+/// #12 lost final `DelResource` acknowledgement evidence; test-only, ignored.
+#[cfg(all(test, target_os = "linux"))]
+#[path = "drbd_diskless/loss.rs"]
+mod loss;
+
 #[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
