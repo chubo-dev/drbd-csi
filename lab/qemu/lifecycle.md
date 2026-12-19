@@ -679,13 +679,14 @@ veto only: it never relaxes `lvs`, grants admission, affects other modes
 or infers production geometry. Preconditions are the exclusive fixture
 above with fixed 64 KiB chunks.
 
-It resolves the `csilab-pool-tpool` mapping from
-`/dev/mapper/csilab-pool-tpool` when that node exists. Otherwise it
+On Alpine with LVM 2.03.35, the mapping name is `csilab-pool`. Only the
+DM UUID ends in `-tpool`. The monitor resolves the mapping from
+`/dev/mapper/csilab-pool` when that node exists. Otherwise it
 searches `/sys/block/dm-*` for exactly one `dm/name` match, because hidden
 pool nodes can be absent. Its sysfs `dev`, `dm/name`, `dm/uuid` (`LVM-`,
 the unhyphenated VG and pool UUIDs, then `-tpool`) and a positive `size`
 must match. It then runs one bounded
-`/sbin/dmsetup status --noflush csilab-pool-tpool` and reads the identity
+`/sbin/dmsetup status --noflush -j MAJ -m MIN` by that device number and reads the identity
 again, which must be unchanged. The output must be exactly one
 `0 SECTORS thin-pool PAYLOAD` line ending in LF. Only a stripped final
 payload space is restored before `drbd_csi::pool::status::decode` runs
@@ -697,12 +698,11 @@ exit nonzero without printing that sample and without retrying, even when
 
 Guest procedure: in the disposable guest, set up the fixture as above.
 Before the run, check `dmsetup info -c -o name,uuid` and
-`dmsetup status --noflush csilab-pool-tpool` by hand. Confirm the target
+`dmsetup status --noflush csilab-pool` by hand. Confirm the target
 name, UUID form and single-line framing. Run
 `monitor-pool` and record the exit status and lines.
 
-Gaps: the target naming, UUID suffix and sysfs layout come from LVM and
-kernel conventions and still need verification in the guest. Physical
+Other naming conventions fail closed. Physical
 metadata exhaustion is not demonstrated: only injected status text is
 tested. The identity reads before and after the status read cannot detect
 ABA changes between them.

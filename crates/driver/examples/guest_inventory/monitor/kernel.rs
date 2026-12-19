@@ -1,10 +1,10 @@
 //! Independent kernel pressure veto for `monitor-pool`. Read-only.
 //!
 //! Under the exclusive fixed 64 KiB-chunk fixture only: one bounded
-//! `/sbin/dmsetup status --noflush csilab-pool-tpool`, bracketed by two
+//! `/sbin/dmsetup status --noflush -j MAJ -m MIN`, bracketed by two
 //! identity reads of the `-tpool` mapping (sysfs `dev`, `dm/name`,
 //! `dm/uuid`, positive `size`) that must agree exactly. The block identity
-//! comes from `/dev/mapper/csilab-pool-tpool` when present, otherwise from a
+//! comes from `/dev/mapper/csilab-pool` when present, otherwise from a
 //! bounded search of `/sys/block/dm-*` requiring one unique name match,
 //! since hidden pool nodes may be absent. The single status line is decoded
 //! with `drbd_csi::pool::status::decode` at 65536-byte chunks. Full data or
@@ -16,8 +16,8 @@ use drbd_csi::pool::status::{PoolStatus, decode};
 use std::io::Read;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
-pub const NAME: &str = "csilab-pool-tpool";
-const MAPPER: &str = "/dev/mapper/csilab-pool-tpool";
+pub const NAME: &str = "csilab-pool";
+const MAPPER: &str = "/dev/mapper/csilab-pool";
 pub const CHUNK_BYTES: u64 = 64 << 10;
 const SYSFS_LIMIT: u64 = 4096;
 const MAX_DM_ENTRIES: usize = 4096;
@@ -189,7 +189,8 @@ fn parse_line(raw: &[u8], sectors: u64) -> Result<PoolStatus, String> {
 pub fn check_with(io: &mut impl Io, vg_uuid: &str, pool_uuid: &str) -> Result<(), String> {
     let uuid = expected_uuid(vg_uuid, pool_uuid);
     let before = identity(io, &uuid)?;
-    let raw = io.dmsetup(&["status", "--noflush", NAME])?;
+    let (major, minor) = before.0.split_once(':').ok_or("missing device number")?;
+    let raw = io.dmsetup(&["status", "--noflush", "-j", major, "-m", minor])?;
     if identity(io, &uuid).map_err(|_| String::from("pool mapping changed"))? != before {
         return Err("pool mapping changed during observation".into());
     }
@@ -241,7 +242,7 @@ pub mod fake {
                 .ok_or_else(|| "cannot read sysfs".into())
         }
         fn dmsetup(&mut self, args: &[&str]) -> Result<Vec<u8>, String> {
-            assert_eq!(args, ["status", "--noflush", NAME]);
+            assert_eq!(args, ["status", "--noflush", "-j", "253", "-m", "4"]);
             self.status_calls += 1;
             self.status.pop_front().expect("scripted status")
         }
@@ -257,7 +258,7 @@ pub mod fake {
         let mut m = HashMap::new();
         let f = |s: &str| s.as_bytes().to_vec();
         m.insert(format!("{base}/dev"), f("253:4\n"));
-        m.insert(format!("{base}/dm/name"), f("csilab-pool-tpool\n"));
+        m.insert(format!("{base}/dm/name"), f("csilab-pool\n"));
         m.insert(
             format!("{base}/dm/uuid"),
             format!("{}\n", expected_uuid(VU, LU)).into_bytes(),
@@ -326,10 +327,8 @@ mod tests {
         assert_eq!(run(&mut f.clone()), Ok(()));
         // A second mapping with the same name is ambiguous.
         f.names.push("dm-9".into());
-        f.files.insert(
-            "/sys/block/dm-9/dm/name".into(),
-            b"csilab-pool-tpool\n".to_vec(),
-        );
+        f.files
+            .insert("/sys/block/dm-9/dm/name".into(), b"csilab-pool\n".to_vec());
         assert_eq!(run(&mut f), Err("pool mapping not unique".into()));
         assert_eq!(f.status_calls, 0);
         let mut f = Fake {
@@ -382,7 +381,7 @@ mod tests {
                 "dm/uuid",
                 format!("{}\n", expected_uuid(VU, LU).replace("-tpool", "-tdata")),
             ),
-            ("dm/name", "csilab-pool\n".into()),
+            ("dm/name", "csilab-pool-tpool\n".into()),
             ("size", "0\n".into()),
             ("size", "018\n".into()),
             ("size", "99999999999999999999\n".into()),
