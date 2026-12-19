@@ -369,7 +369,8 @@ fn continue_attach(
         Some(p) if p.holds() => crate::attach::run_hold(&mut live, c.host, p),
         Some(p) => crate::attach::run_pair(&mut live, c.host, p),
         None => crate::attach::run(&mut live, c.host),
-    }
+    }?;
+    live.finish_allocation()
 }
 
 pub fn init_pair(
