@@ -198,11 +198,11 @@ pub fn check_with(io: &mut impl Io, vg_uuid: &str, pool_uuid: &str) -> Result<()
     if identity(io, &uuid).map_err(|_| String::from("pool mapping changed"))? != before {
         return Err("pool mapping changed during observation".into());
     }
-    veto(&raw, before.1)
+    veto(&raw, before.1).map(|_| ())
 }
 
 /// Decode one status line and refuse full data or metadata.
-fn veto(raw: &[u8], sectors: u64) -> Result<(), String> {
+fn veto(raw: &[u8], sectors: u64) -> Result<PoolStatus, String> {
     let s = parse_line(raw, sectors)?;
     if s.data_used >= s.data_total {
         return Err("kernel pool data full".into());
@@ -210,7 +210,7 @@ fn veto(raw: &[u8], sectors: u64) -> Result<(), String> {
     if s.meta_used >= s.meta_total {
         return Err("kernel pool metadata full".into());
     }
-    Ok(())
+    Ok(s)
 }
 
 pub fn check(vg_uuid: &str, pool_uuid: &str) -> Result<(), String> {
@@ -282,6 +282,13 @@ fn next_identity(io: &mut impl Io, uuid: &str) -> Result<NextIdentity, String> {
 /// number, the same identity (name, dev, size, UUID) again, then decode.
 /// No retry.
 pub fn check_next_with(io: &mut impl Io, vg_uuid: &str, pool_uuid: &str) -> Result<(), String> {
+    let (raw, sectors) = next_read(io, vg_uuid, pool_uuid)?;
+    veto(&raw, sectors).map(|_| ())
+}
+
+/// The one bounded `*-next` status read shared by [`check_next_with`] and
+/// [`check_charge_with`]: identity, status by device number, identity again.
+fn next_read(io: &mut impl Io, vg_uuid: &str, pool_uuid: &str) -> Result<(Vec<u8>, u64), String> {
     let uuid = expected_uuid(vg_uuid, pool_uuid);
     let before = next_identity(io, &uuid)?;
     let (major, minor) = before.dev.split_once(':').ok_or("missing device number")?;
@@ -289,11 +296,67 @@ pub fn check_next_with(io: &mut impl Io, vg_uuid: &str, pool_uuid: &str) -> Resu
     if next_identity(io, &uuid).map_err(|_| String::from("pool mapping changed"))? != before {
         return Err("pool mapping changed during observation".into());
     }
-    veto(&raw, before.size)
+    Ok((raw, before.size))
 }
 
 pub fn check_next(vg_uuid: &str, pool_uuid: &str) -> Result<(), String> {
     check_next_with(&mut Real, vg_uuid, pool_uuid)
+}
+
+/// Outstanding-charge veto for the single create charge: the same read and
+/// checks as [`check_next_with`], then kernel-reported remaining space must
+/// independently cover `create::LV_BYTES + POLICY.data_reserve` data and
+/// `create::META_CHARGE + POLICY.meta_reserve` metadata, in exact bytes
+/// (metadata used already includes the kernel reserve). Equality passes.
+/// This only vetoes: it never grants admission and never changes the
+/// independent `lvs` reservation. No retry.
+pub fn check_charge_with(io: &mut impl Io, vg_uuid: &str, pool_uuid: &str) -> Result<(), String> {
+    let (raw, sectors) = next_read(io, vg_uuid, pool_uuid)?;
+    let s = veto(&raw, sectors)?;
+    use crate::create::{LV_BYTES, META_CHARGE, POLICY};
+    covers(
+        &s,
+        LV_BYTES,
+        POLICY.data_reserve,
+        META_CHARGE,
+        POLICY.meta_reserve,
+    )
+}
+
+pub fn check_charge(vg_uuid: &str, pool_uuid: &str) -> Result<(), String> {
+    check_charge_with(&mut Real, vg_uuid, pool_uuid)
+}
+
+/// Checked: remaining data `>= data + data_reserve` and remaining metadata
+/// `>= meta + meta_reserve`. Any overflow or underflow refuses.
+fn covers(
+    s: &PoolStatus,
+    data: u64,
+    data_reserve: u64,
+    meta: u64,
+    meta_reserve: u64,
+) -> Result<(), String> {
+    let need_data = data
+        .checked_add(data_reserve)
+        .ok_or("kernel charge overflow")?;
+    let need_meta = meta
+        .checked_add(meta_reserve)
+        .ok_or("kernel charge overflow")?;
+    let free_data = s
+        .data_total
+        .checked_sub(s.data_used)
+        .ok_or("kernel pool data accounting invalid")?;
+    let free_meta = s
+        .meta_total
+        .checked_sub(s.meta_used)
+        .ok_or("kernel pool metadata accounting invalid")?;
+    if free_data < need_data {
+        return Err("kernel pool data cannot cover outstanding charge".into());
+    }
+    if free_meta < need_meta {
+        return Err("kernel pool metadata cannot cover outstanding charge".into());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -361,6 +424,40 @@ pub mod fake {
 
     pub fn healthy() -> Result<Vec<u8>, String> {
         line("7 100/2048 400/4096 - rw discard_passdown queue_if_no_space - 1024 ")
+    }
+
+    /// Healthy rw status with `chunks` of 4096 data chunks used.
+    pub fn data_line(chunks: u64) -> Result<Vec<u8>, String> {
+        line(&format!(
+            "7 100/2048 {chunks}/4096 - rw discard_passdown queue_if_no_space - 1024 "
+        ))
+    }
+
+    /// Healthy rw status with `blocks` of 2048 metadata blocks used.
+    pub fn meta_line(blocks: u64) -> Result<Vec<u8>, String> {
+        line(&format!(
+            "7 {blocks}/2048 400/4096 - rw discard_passdown queue_if_no_space - 1024 "
+        ))
+    }
+
+    /// Largest used data chunk count that still covers the charge exactly.
+    pub fn data_edge() -> u64 {
+        use crate::create::{LV_BYTES, POLICY};
+        4096 - (LV_BYTES + POLICY.data_reserve) / CHUNK_BYTES
+    }
+
+    /// Largest used metadata block count that still covers the charge
+    /// exactly, derived through the real decoder (which adds the kernel
+    /// metadata reserve) rather than assumed.
+    pub fn meta_edge() -> u64 {
+        use crate::create::{META_CHARGE, POLICY};
+        let s = parse_line(&meta_line(0).unwrap(), SECTORS).unwrap();
+        let block = s.meta_total / 2048;
+        assert_eq!(block * 2048, s.meta_total);
+        assert_eq!(s.meta_used % block, 0);
+        let need = META_CHARGE + POLICY.meta_reserve;
+        assert_eq!(need % block, 0);
+        2048 - need / block - s.meta_used / block
     }
 
     /// Active `*-next` layout with a thin active: `dm-0` the trial thin,
@@ -548,6 +645,87 @@ mod tests {
         }
         let mut f = Flip(with_mapper(vec![healthy()]), 0);
         assert!(check_with(&mut f, VU, LU).is_err());
+    }
+
+    mod charge {
+        use super::super::fake::*;
+        use super::super::*;
+
+        fn run(f: &mut Fake) -> Result<(), String> {
+            check_charge_with(f, VU, LU)
+        }
+
+        #[test]
+        fn exact_boundaries_in_both_dimensions() {
+            let (d, m) = (data_edge(), meta_edge());
+            assert_eq!(d, 1024);
+            assert!(m > 100 && m < 2048, "{m}");
+            for (s, ok) in [
+                (healthy(), true),
+                (data_line(d), true),
+                (data_line(d + 1), false),
+                (meta_line(m), true),
+                (meta_line(m + 1), false),
+            ] {
+                // The plain next check passes all: healthy, rw, not full.
+                assert_eq!(
+                    check_next_with(&mut active_layout(vec![s.clone()]), VU, LU),
+                    Ok(())
+                );
+                let mut f = active_layout(vec![s]);
+                assert_eq!(run(&mut f).is_ok(), ok);
+                assert_eq!(f.status_calls, 1, "never retried");
+            }
+            let e = run(&mut active_layout(vec![data_line(d + 1)])).unwrap_err();
+            assert!(e.contains("data"), "{e}");
+            let e = run(&mut active_layout(vec![meta_line(m + 1)])).unwrap_err();
+            assert!(e.contains("metadata"), "{e}");
+        }
+
+        #[test]
+        fn prior_vetoes_and_identity_still_apply() {
+            for s in [
+                data_line(4096),
+                meta_line(2048),
+                line("7 100/2048 400/4096 - ro discard_passdown queue_if_no_space - 1024 "),
+                Err("dmsetup failed".into()),
+            ] {
+                let mut f = active_layout(vec![s]);
+                assert!(run(&mut f).is_err());
+                assert_eq!(f.status_calls, 1);
+            }
+            let mut f = active_layout(vec![healthy()]);
+            f.names.retain(|n| n != "dm-4");
+            assert!(run(&mut f).is_err());
+            assert_eq!(f.status_calls, 0);
+            let mut f = active_layout(vec![healthy()]);
+            let q = f.drift.entry("/sys/block/dm-4/size".into()).or_default();
+            q.push_back(b"524288\n".to_vec());
+            q.push_back(b"1048576\n".to_vec());
+            assert!(run(&mut f).is_err());
+            assert_eq!(f.status_calls, 1);
+        }
+
+        #[test]
+        fn checked_arithmetic_refuses_overflow() {
+            let s = PoolStatus {
+                transaction_id: 0,
+                meta_used: 0,
+                meta_total: u64::MAX,
+                data_used: 0,
+                data_total: u64::MAX,
+                metadata_low_water_mark: 0,
+            };
+            assert_eq!(covers(&s, u64::MAX - 1, 1, 0, 0), Ok(()));
+            assert!(covers(&s, u64::MAX, 1, 0, 0).is_err());
+            assert!(covers(&s, 0, 0, u64::MAX, 1).is_err());
+            let bad = PoolStatus {
+                data_used: 2,
+                data_total: 1,
+                ..s
+            };
+            assert!(covers(&bad, 0, 0, 0, 0).is_err());
+        }
     }
 
     mod next {

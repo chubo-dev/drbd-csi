@@ -450,8 +450,10 @@ pub fn recover(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<String, Str
     // inventory must be the live `-tpool` mapping for these UUIDs and must
     // not be failed, read-only, out of space or under pressure. Checked
     // before any reservation is reconstructed and again around every
-    // observation; never retried.
-    let veto = || crate::monitor::kernel::check_next(vg_uuid, pool_uuid);
+    // observation; never retried. Every check also requires kernel-reported
+    // remaining space to cover the full reconstructed outstanding charge
+    // plus reserves (`check_charge`); a veto suppresses the binding.
+    let veto = || crate::monitor::kernel::check_charge(vg_uuid, pool_uuid);
     veto()?;
     // Reconstruct the one outstanding create charge, validated above by the
     // exact v2, v3 or v4 intent, with a fresh single-owner monitor. The full charge is
@@ -682,6 +684,53 @@ mod tests {
         let (r, log, n) = run_v(ok3(), yes3(), vec![e], vec![], Ok(()));
         assert!(r.is_err() && n == 0);
         assert_eq!(log, ["guards", "detached", "veto"]);
+    }
+
+    /// Real `check_charge_with` as the recovery veto: exact equality in both
+    /// dimensions binds; one chunk or metadata block short at any of the
+    /// five positions (healthy, rw, not full) suppresses the binding.
+    #[test]
+    fn charge_veto_exact_boundaries_suppress_binding() {
+        use crate::monitor::kernel::{check_charge_with, fake};
+        let veto_all = |st: Vec<R<Vec<u8>>>| -> Vec<R<()>> {
+            let mut k = fake::active_layout(st);
+            (0..VETOES)
+                .map(|_| check_charge_with(&mut k, fake::VU, fake::LU))
+                .collect()
+        };
+        for edge in [
+            fake::data_line(fake::data_edge()),
+            fake::meta_line(fake::meta_edge()),
+        ] {
+            let (r, _, n) = run_v(
+                ok3(),
+                yes3(),
+                veto_all(vec![edge; VETOES]),
+                vec![u(), u()],
+                Ok(()),
+            );
+            assert_eq!(r, Ok("U".into()));
+            assert_eq!(n, 1);
+        }
+        for short in [
+            fake::data_line(fake::data_edge() + 1),
+            fake::meta_line(fake::meta_edge() + 1),
+        ] {
+            for k in 0..VETOES {
+                let mut st = vec![fake::healthy(); k];
+                st.push(short.clone());
+                st.extend(vec![fake::healthy(); VETOES - k - 1]);
+                let vetoes = veto_all(st);
+                assert!(vetoes[k].is_err(), "{k}");
+                let (r, log, n) = run_v(ok3(), yes3(), vetoes, vec![u(), u()], Ok(()));
+                assert!(
+                    r.unwrap_err().contains("cannot cover outstanding charge"),
+                    "{k}"
+                );
+                assert_eq!(n, 0, "{k}");
+                assert_eq!(log.last(), Some(&"veto"), "{k}");
+            }
+        }
     }
 
     /// A slow final veto can outlive the sample; `require_fresh` inside the

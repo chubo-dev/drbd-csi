@@ -123,6 +123,20 @@ no effect. With a healthy kernel the existing `admit` and `check_create`
 pressure messages are unchanged. A wrong pool UUID refuses at the first
 veto, before any record or LVM effect.
 
+In `apply-create` the first call (before the reservation owner exists) is
+the plain `check_next`, so first-admission `lvs` pressure errors are
+preserved. The four later calls use `monitor::kernel::check_charge`: the
+same single status read, identity bracketing and checks, plus a veto unless
+kernel-reported remaining data covers `LV_BYTES + data_reserve` (192 MiB)
+and remaining metadata (whose used count already includes the kernel
+metadata reserve) covers `META_CHARGE + meta_reserve` (4 MiB), in exact
+bytes with checked arithmetic; equality passes. So healthy, `rw`,
+not-full but nearly full kernel counters refuse even when `lvs` reports
+ample headroom. It only vetoes: it never grants admission or changes the
+independent `lvs` reservation, and the monitor and next-volume charges are
+unchanged. This is a fake-kernel tested guard, not a claim about physical
+exhaustion behaviour.
+
 ### Verified create result
 
 Only after `lvcreate` succeeds, `apply-create` verifies its own result
@@ -362,8 +376,10 @@ in memory only and dies with the process. Production persistence of
 charges, admission during resync and real ENOSPC handling remain open.
 
 Both `recover-binding` and `recover-binding-pair` also run the read-only
-kernel pool veto (`monitor::kernel::check_next`, described under "Kernel
-pool veto on the next-volume paths") so a substituted or unhealthy pool
+kernel pool veto (`monitor::kernel::check_charge`: `check_next`, described
+under "Kernel pool veto on the next-volume paths", plus the outstanding
+create charge coverage described under `apply-create`, at every call) so
+a substituted, unhealthy or nearly full pool
 refuses even when the `lvs` inventory and the create witness (v2, v3 or
 v4 intent) look correct. It runs once after the persisted guards and
 before the charge is reconstructed or admitted, immediately before and
