@@ -595,6 +595,10 @@ fn init(
 #[path = "initialize/stop.rs"]
 mod stop;
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "initialize/loss.rs"]
+mod loss;
+
 /// `init` with the dispatch supplied by the caller. `tool` runs at the exact
 /// former `run_tool` site, inside every last gate. Only `init` passes the
 /// real utility; the guest interruption test passes a refusal-only closure.
