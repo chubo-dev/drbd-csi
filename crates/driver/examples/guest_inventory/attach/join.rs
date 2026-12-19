@@ -324,10 +324,7 @@ fn await_retreat(
         clock.tick(g)?;
         let s = sample(g, 6, host)?;
         clock.tick(g)?;
-        match order.iter().position(|o| *o == s) {
-            Some(i) if i >= at => at = i,
-            _ => return Err("unexpected pair state while the peer disconnects".into()),
-        }
+        at = retreat_step(&order, at, &s)?;
         if at == 3 {
             good += 1;
         }
@@ -340,6 +337,77 @@ fn await_retreat(
         }
     }
     Err("retreat samples exhausted".into())
+}
+
+const RETREAT_PREFIX: &str = "unexpected pair state while the peer disconnects";
+const RETREAT_PHASES: [&str; 4] = ["joined", "teardown", "unconnected", "connecting"];
+/// Upper bound on the whole rejection message.
+const RETREAT_DIAG_MAX: usize = 512;
+
+/// Pure retreat decision: the next accepted index when `s` exactly equals
+/// an `order` entry at or after `at`; otherwise the original error prefix
+/// with a bounded, redacted diagnostic. The diagnostic is built only after
+/// the decision and never feeds back into it.
+fn retreat_step(order: &[Drbd934State; 4], at: usize, s: &Drbd934State) -> Result<usize, String> {
+    match order.iter().position(|o| o == s) {
+        Some(i) if i >= at => Ok(i),
+        found => Err(retreat_diag(order, at, s, found)),
+    }
+}
+
+/// Counts, the four row-group differences against the previous accepted
+/// sample and, only with exactly one row of each kind, fieldless enum
+/// states and booleans. No names, ids, minors or whole-state Debug.
+fn retreat_diag(
+    order: &[Drbd934State; 4],
+    at: usize,
+    s: &Drbd934State,
+    found: Option<usize>,
+) -> String {
+    let prev_name = RETREAT_PHASES.get(at).copied().unwrap_or("?");
+    let kind = match found {
+        Some(i) => format!(
+            "backwards to {}",
+            RETREAT_PHASES.get(i).copied().unwrap_or("?")
+        ),
+        None => "unmatched".to_string(),
+    };
+    let mut out = format!(
+        "{RETREAT_PREFIX} (after {prev_name}, {kind}; rows r={} d={} c={} p={}",
+        s.resources.len(),
+        s.devices.len(),
+        s.connections.len(),
+        s.peer_devices.len()
+    );
+    if let Some(prev) = order.get(at) {
+        out.push_str(&format!(
+            "; differs r={} d={} c={} p={}",
+            prev.resources != s.resources,
+            prev.devices != s.devices,
+            prev.connections != s.connections,
+            prev.peer_devices != s.peer_devices
+        ));
+    }
+    if let ([r], [d], [c], [p]) = (
+        s.resources.as_slice(),
+        s.devices.as_slice(),
+        s.connections.as_slice(),
+        s.peer_devices.as_slice(),
+    ) {
+        out.push_str(&format!(
+            "; conn={:?} peer_role={:?} repl={:?} disk={:?} peer_disk={:?} role={:?} quorum={} open={}",
+            c.state, c.peer_role, p.replication, d.disk, p.peer_disk, r.role, d.quorum, d.open
+        ));
+    }
+    out.push(')');
+    if out.len() > RETREAT_DIAG_MAX {
+        let mut cut = RETREAT_DIAG_MAX;
+        while !out.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out.truncate(cut);
+    }
+    out
 }
 
 /// After Disconnect: exact stage 7 with the retained peer disk, tolerating
@@ -472,4 +540,147 @@ pub(super) fn connected(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn order() -> [Drbd934State; 4] {
+        let p = Pair::new("csi42", "csi42", "csi43").unwrap();
+        [
+            joined_state(&p),
+            retreat_state(&p, ConnectionState::TearDown),
+            retreat_state(&p, ConnectionState::Unconnected),
+            retreat_state(&p, ConnectionState::Connecting),
+        ]
+    }
+
+    fn rejected(at: usize, s: &Drbd934State) -> String {
+        let e = retreat_step(&order(), at, s).unwrap_err();
+        assert!(e.starts_with(RETREAT_PREFIX), "{e}");
+        assert!(e.len() <= RETREAT_DIAG_MAX);
+        e
+    }
+
+    #[test]
+    fn forward_skipped_and_repeats_accepted() {
+        let o = order();
+        for at in 0..4 {
+            for i in at..4 {
+                assert_eq!(retreat_step(&o, at, &o[i]), Ok(i));
+            }
+        }
+        // Skip straight from joined to Connecting, then repeat.
+        assert_eq!(retreat_step(&o, 0, &o[3]), Ok(3));
+        assert_eq!(retreat_step(&o, 3, &o[3]), Ok(3));
+    }
+
+    #[test]
+    fn backwards_rejected_and_reported() {
+        let o = order();
+        for at in 1..4 {
+            for i in 0..at {
+                let e = rejected(at, &o[i]);
+                assert!(e.contains(&format!("after {}", RETREAT_PHASES[at])), "{e}");
+                assert!(
+                    e.contains(&format!("backwards to {}", RETREAT_PHASES[i])),
+                    "{e}"
+                );
+            }
+        }
+        let e = rejected(3, &o[0]);
+        assert!(e.contains("conn=Connected"), "{e}");
+        assert!(e.contains("differs r=false d=false c=true p=true"), "{e}");
+    }
+
+    #[test]
+    fn crossed_rows_rejected() {
+        let o = order();
+        // Connection already Connecting while peer device still Established.
+        let mut s = o[0].clone();
+        s.connections = o[3].connections.clone();
+        let e = rejected(0, &s);
+        assert!(e.contains("unmatched"), "{e}");
+        assert!(e.contains("differs r=false d=false c=true p=false"), "{e}");
+        assert!(e.contains("conn=Connecting"), "{e}");
+        assert!(e.contains("repl=Established"), "{e}");
+        // Peer device Off while connection is still Connected.
+        let mut s = o[0].clone();
+        s.peer_devices = o[1].peer_devices.clone();
+        let e = rejected(0, &s);
+        assert!(e.contains("differs r=false d=false c=false p=true"), "{e}");
+        assert!(e.contains("conn=Connected"), "{e}");
+        assert!(e.contains("repl=Off"), "{e}");
+    }
+
+    #[test]
+    fn profile_primary_quorum_drift_rejected() {
+        let o = order();
+        let mut s = o[3].clone();
+        s.resources[0].role = Role::Primary;
+        let e = rejected(3, &s);
+        assert!(e.contains("role=Primary"), "{e}");
+        assert!(e.contains("differs r=true d=false c=false p=false"), "{e}");
+        let mut s = o[3].clone();
+        s.devices[0].quorum = true;
+        let e = rejected(3, &s);
+        assert!(e.contains("quorum=true"), "{e}");
+        let mut s = o[3].clone();
+        s.connections[0].pair_left_profile = !s.connections[0].pair_left_profile;
+        let e = rejected(3, &s);
+        assert!(e.contains("differs r=false d=false c=true p=false"), "{e}");
+    }
+
+    #[test]
+    fn cardinality_drift_rejected_without_states() {
+        let o = order();
+        let mut extra = o[2].clone();
+        extra.peer_devices.push(extra.peer_devices[0].clone());
+        let e = rejected(2, &extra);
+        assert!(e.contains("p=2"), "{e}");
+        assert!(!e.contains("conn="), "{e}");
+        let mut missing = o[2].clone();
+        missing.connections.clear();
+        let e = rejected(2, &missing);
+        assert!(e.contains("c=0"), "{e}");
+        assert!(!e.contains("conn="), "{e}");
+        let mut empty = o[2].clone();
+        empty.resources.clear();
+        empty.devices.clear();
+        empty.connections.clear();
+        empty.peer_devices.clear();
+        let e = rejected(2, &empty);
+        assert!(e.contains("r=0 d=0 c=0 p=0"), "{e}");
+    }
+
+    #[test]
+    fn foreign_names_redacted_and_bounded() {
+        const CANARY: &str = "canary-7f3e-secret";
+        let o = order();
+        let mut s = o[3].clone();
+        for r in &mut s.resources {
+            r.name = CANARY.repeat(64);
+        }
+        for d in &mut s.devices {
+            d.resource = CANARY.into();
+            d.minor = 987_654;
+        }
+        for c in &mut s.connections {
+            c.resource = CANARY.into();
+            c.peer_node_id = 987_655;
+        }
+        for p in &mut s.peer_devices {
+            p.resource = CANARY.into();
+            p.minor = 987_656;
+        }
+        for rows in [1, 40] {
+            let mut t = s.clone();
+            t.peer_devices = vec![s.peer_devices[0].clone(); rows];
+            let e = rejected(3, &t);
+            assert!(!e.contains("canary"), "{e}");
+            assert!(!e.contains("98765"), "{e}");
+            assert!(!e.contains("csi4"), "{e}");
+        }
+    }
 }
