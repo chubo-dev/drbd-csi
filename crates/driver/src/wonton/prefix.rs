@@ -29,7 +29,7 @@ use super::{
 
 mod session;
 
-pub use session::PrefixSession;
+pub use session::{PrefixSession, VisibleRecord};
 
 /// Most metadata rows accepted in one list reply.
 pub const MAX_PREFIX_ROWS: usize = 128;
