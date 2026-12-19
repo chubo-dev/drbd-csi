@@ -25,7 +25,7 @@ use super::super::{Observation, SCRATCH_PREFIX, Transport, Variables, encode_rev
 use super::{Gap, PrefixCursor, PrefixStep};
 
 const EPOCH_KEY: &str = "meta/epoch";
-const EPOCH_PATH: &str = "drbd-csi-scratch/meta/epoch";
+pub(super) const EPOCH_PATH: &str = "drbd-csi-scratch/meta/epoch";
 
 /// Bounded read-only session pinned to one scratch epoch. Not authoritative.
 pub struct PrefixSession<'a, T> {
@@ -188,7 +188,7 @@ impl fmt::Debug for VisibleRecord {
 }
 
 /// Reads the epoch; requires exact bytes and, if given, the same revision.
-fn read_epoch<T: Transport>(
+pub(super) fn read_epoch<T: Transport>(
     vars: &Variables<T>,
     expected: &[u8; 16],
     pinned: Option<&Revision>,

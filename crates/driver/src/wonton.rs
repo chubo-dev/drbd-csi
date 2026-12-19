@@ -66,8 +66,11 @@ impl Request {
     }
 
     /// Absolute URL path: `/v1/var/<path>`, or `/v1/vars` for the prefix
-    /// list. A list reply with any nonempty `X-Nomad-NextToken` header must
-    /// be returned as a [`TransportFailure`], never as a partial page.
+    /// list. For a list request without `per_page`, a reply with any
+    /// `X-Nomad-NextToken` header must be returned as a [`TransportFailure`],
+    /// never as a partial page. A request carrying `per_page` must be
+    /// answered with [`Reply::paged`]; every other request with
+    /// [`Reply::new`] or [`Reply::indexed`].
     pub fn path(&self) -> &str {
         &self.path
     }
@@ -98,6 +101,8 @@ pub struct Reply {
     status: u16,
     body: Vec<u8>,
     index: Option<u64>,
+    paged: bool,
+    next: Option<String>,
 }
 
 impl Reply {
@@ -107,6 +112,24 @@ impl Reply {
             status,
             body,
             index: None,
+            paged: false,
+            next: None,
+        }
+    }
+
+    /// Wraps an indexed reply to a paged list request (one carrying
+    /// `per_page`). `next` is the untrusted `X-Nomad-NextToken` value, `None`
+    /// when the header was absent. Transports must reject duplicate, empty or
+    /// malformed index or continuation headers as a [`TransportFailure`].
+    /// Every caller except [`Variables::scan_visible`] rejects paged replies.
+    /// The continuation is never logged or shown by `Debug`.
+    pub fn paged(status: u16, body: Vec<u8>, index: u64, next: Option<String>) -> Self {
+        Self {
+            status,
+            body,
+            index: Some(index),
+            paged: true,
+            next,
         }
     }
 
@@ -119,6 +142,8 @@ impl Reply {
             status,
             body,
             index: Some(index),
+            paged: false,
+            next: None,
         }
     }
 }
@@ -129,7 +154,8 @@ impl fmt::Debug for Reply {
             .field("status", &self.status)
             .field("body_len", &self.body.len())
             .field("index", &self.index)
-            .finish()
+            .field("paged", &self.paged)
+            .finish_non_exhaustive()
     }
 }
 
@@ -248,6 +274,9 @@ impl<T: Transport> Variables<T> {
             .transport
             .send(&request)
             .map_err(|_| ReadError::Unavailable)?;
+        if reply.paged {
+            return Err(ReadError::Unavailable);
+        }
         match reply.status {
             200 => {
                 let (record, index) =
@@ -320,6 +349,9 @@ impl<T: Transport> Variables<T> {
             .transport
             .send(&request)
             .map_err(|_| WriteError::Ambiguous)?;
+        if reply.paged {
+            return Err(WriteError::Ambiguous);
+        }
         match reply.status {
             200 => {
                 let (stored, index) =
@@ -495,7 +527,10 @@ fn hex_decode(text: &str) -> Option<Vec<u8>> {
 mod prefix;
 mod watch;
 
-pub use prefix::{MAX_PREFIX_ROWS, PrefixCursor, PrefixSession, PrefixStep, VisibleRecord};
+pub use prefix::{
+    MAX_PREFIX_ROWS, MAX_SCAN_PAGES, MAX_SCAN_ROWS, PrefixCursor, PrefixSession, PrefixStep,
+    SCAN_PAGE_ROWS, VisibleRecord, VisibleScan,
+};
 pub use watch::{Gap, WatchCursor, WatchStep};
 
 #[cfg(test)]

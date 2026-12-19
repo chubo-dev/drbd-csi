@@ -106,6 +106,9 @@ impl<T: Transport> Variables<T> {
             .transport
             .send(&request)
             .map_err(|_| Gap::Interrupted)?;
+        if reply.paged {
+            return Err(Gap::Unavailable);
+        }
         match reply.status {
             200 => {}
             404 => return Err(Gap::Missing),

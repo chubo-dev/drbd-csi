@@ -27,8 +27,10 @@ use super::{
     MAX_REPLY_BYTES, Method, Request, SCRATCH_PREFIX, Transport, Variables, object, var_path,
 };
 
+mod scan;
 mod session;
 
+pub use scan::{MAX_SCAN_PAGES, MAX_SCAN_ROWS, SCAN_PAGE_ROWS, VisibleScan};
 pub use session::{PrefixSession, VisibleRecord};
 
 /// Most metadata rows accepted in one list reply.
@@ -87,16 +89,35 @@ impl<'de> Deserialize<'de> for ObjRow {
 type Rows = BTreeMap<String, (NonZeroU64, NonZeroU64)>;
 
 fn parse_rows(body: &[u8], namespace: &str, header: NonZeroU64) -> Option<Rows> {
+    let mut out = BTreeMap::new();
+    for (path, create, modify) in parse_row_list(body, namespace, header, MAX_PREFIX_ROWS)? {
+        if out.insert(path, (create, modify)).is_some() {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// Strictly parses one list body into rows in wire order. Checks the body
+/// cap, `max` rows, unlocked rows without items, the exact namespace, a
+/// canonical scratch path and `0 < CreateIndex <= ModifyIndex <= header`.
+/// Does not check ordering or duplicates.
+fn parse_row_list(
+    body: &[u8],
+    namespace: &str,
+    header: NonZeroU64,
+    max: usize,
+) -> Option<Vec<(String, NonZeroU64, NonZeroU64)>> {
     if body.len() > MAX_REPLY_BYTES {
         return None;
     }
     let mut de = serde_json::Deserializer::from_slice(body);
     let rows: Vec<ObjRow> = Deserialize::deserialize(&mut de).ok()?;
     de.end().ok()?;
-    if rows.len() > MAX_PREFIX_ROWS {
+    if rows.len() > max {
         return None;
     }
-    let mut out = BTreeMap::new();
+    let mut out = Vec::with_capacity(rows.len());
     for ObjRow(row) in rows {
         if row.lock.is_some() || row.items.is_some() || row.namespace != namespace {
             return None;
@@ -110,9 +131,7 @@ fn parse_rows(body: &[u8], namespace: &str, header: NonZeroU64) -> Option<Rows> 
         if create > modify || modify > header {
             return None;
         }
-        if out.insert(row.path, (create, modify)).is_some() {
-            return None;
-        }
+        out.push((row.path, create, modify));
     }
     Some(out)
 }
@@ -143,7 +162,7 @@ impl<T: Transport> Variables<T> {
             .transport
             .send(&request)
             .map_err(|_| Gap::Interrupted)?;
-        if reply.status != 200 {
+        if reply.paged || reply.status != 200 {
             return Err(Gap::Unavailable);
         }
         let index = reply

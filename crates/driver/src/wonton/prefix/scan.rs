@@ -1,0 +1,613 @@
+//! Bounded, epoch-pinned, multi-page relist of visible scratch metadata.
+//!
+//! [`Variables::scan_visible`] reads the pinned epoch, sends
+//! `GET /v1/vars?namespace=<ns>&prefix=drbd-csi-scratch/&per_page=100`, then
+//! follows each continuation with `&next_token=<token>`, and finally reads the
+//! epoch again. Every page must report the same `X-Nomad-Index`. Either all
+//! visible rows are returned at that one table index or the whole scan fails.
+//!
+//! On OpenWonton e1d97117a the continuation is `<namespace>.<full path>` of
+//! the first row of the next page. The token is untrusted: it must name this
+//! namespace and a canonical scratch path strictly after the last returned
+//! row, and the next page must start with exactly that row. Only the token
+//! rebuilt from the validated path is sent back, never the raw value.
+//!
+//! This is not a snapshot and not authoritative. Pages are separate requests;
+//! an insertion before the continuation can be missed when a later page
+//! reports a matching index that the service did not advance for it. Rows hidden by ACLs
+//! are simply absent, so a successful scan never proves absence or ACL
+//! completeness. No stale reads, no values, no writes and no retries.
+
+use std::fmt;
+use std::num::NonZeroU64;
+
+use drbd_csi_store::Revision;
+
+use super::super::{
+    Method, Request, SCRATCH_PREFIX, Transport, Variables, encode_revision, var_path,
+};
+use super::session::{EPOCH_PATH, read_epoch};
+use super::{Gap, parse_row_list};
+
+/// Rows requested and accepted per page.
+pub const SCAN_PAGE_ROWS: usize = 100;
+/// Most list pages requested by one scan.
+pub const MAX_SCAN_PAGES: usize = 128;
+/// Most rows accepted by one scan, including the epoch row.
+pub const MAX_SCAN_ROWS: usize = 12545;
+
+/// Every visible non-epoch scratch row at one table index, sorted by key.
+/// Read-only, opaque and redacted. Not authoritative.
+pub struct VisibleScan {
+    entries: Vec<(String, Revision)>,
+    // Reserved for a future watch handoff.
+    #[allow(dead_code)]
+    index: NonZeroU64,
+}
+
+impl VisibleScan {
+    /// Number of non-epoch rows.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Whether no non-epoch row was visible. Never proves absence.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// Keys relative to the scratch prefix, in sorted order, with revisions
+    /// bound to this namespace and path.
+    pub fn entries(&self) -> impl ExactSizeIterator<Item = (&str, &Revision)> + '_ {
+        self.entries.iter().map(|(k, r)| (k.as_str(), r))
+    }
+}
+
+impl fmt::Debug for VisibleScan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VisibleScan")
+            .field("len", &self.entries.len())
+            .finish_non_exhaustive()
+    }
+}
+
+type Row = (String, NonZeroU64, NonZeroU64);
+
+impl<T: Transport> Variables<T> {
+    /// Lists every visible row under the scratch prefix at one table index,
+    /// pinned to the caller's nonzero epoch. Sends an epoch `get`, between one
+    /// and [`MAX_SCAN_PAGES`] list pages and a final epoch `get`, in that
+    /// order, and stops at the first error. The visible epoch row must appear
+    /// exactly once as an untouched create at the revision first read.
+    ///
+    /// Errors: [`Gap::Invalid`] for a zero epoch (no I/O),
+    /// [`Gap::Interrupted`] for a failed list request, [`Gap::Rollback`] for a
+    /// lower index on a later page, [`Gap::Replaced`] or [`Gap::Missing`] for
+    /// epoch changes or masking, and [`Gap::Unavailable`] otherwise. Partial
+    /// results are discarded. Nothing is retried.
+    pub fn scan_visible(&self, expected: [u8; 16]) -> Result<VisibleScan, Gap> {
+        if expected == [0; 16] {
+            return Err(Gap::Invalid);
+        }
+        let revision = read_epoch(self, &expected, None)?;
+        let (index, rows) = self.list_pages()?;
+        let mut epoch = false;
+        let mut entries = Vec::with_capacity(rows.len().saturating_sub(1));
+        for (path, create, modify) in rows {
+            if path == EPOCH_PATH {
+                if epoch {
+                    return Err(Gap::Unavailable);
+                }
+                if create != modify || encode_revision(&self.namespace, &path, modify) != revision {
+                    return Err(Gap::Replaced);
+                }
+                epoch = true;
+                continue;
+            }
+            let key = path
+                .strip_prefix(SCRATCH_PREFIX)
+                .and_then(|rest| rest.strip_prefix('/'))
+                .ok_or(Gap::Unavailable)?
+                .to_owned();
+            let rev = encode_revision(&self.namespace, &path, modify);
+            entries.push((key, rev));
+        }
+        // A hidden epoch row is not proof of deletion.
+        if !epoch {
+            return Err(Gap::Unavailable);
+        }
+        read_epoch(self, &expected, Some(&revision))?;
+        Ok(VisibleScan { entries, index })
+    }
+
+    /// All pages in wire order, strictly increasing by path, at one index.
+    fn list_pages(&self) -> Result<(NonZeroU64, Vec<Row>), Gap> {
+        let mut header: Option<NonZeroU64> = None;
+        let mut rows: Vec<Row> = Vec::new();
+        let mut after: Option<String> = None;
+        for _ in 0..MAX_SCAN_PAGES {
+            let mut query = vec![
+                ("namespace", self.namespace.clone()),
+                ("prefix", format!("{SCRATCH_PREFIX}/")),
+                ("per_page", SCAN_PAGE_ROWS.to_string()),
+            ];
+            if let Some(path) = &after {
+                query.push(("next_token", format!("{}.{path}", self.namespace)));
+            }
+            let request = Request {
+                method: Method::Get,
+                path: "/v1/vars".to_owned(),
+                query,
+                body: None,
+            };
+            let reply = self
+                .transport
+                .send(&request)
+                .map_err(|_| Gap::Interrupted)?;
+            if !reply.paged || reply.status != 200 {
+                return Err(Gap::Unavailable);
+            }
+            let index = reply
+                .index
+                .and_then(NonZeroU64::new)
+                .ok_or(Gap::Unavailable)?;
+            match header {
+                None => header = Some(index),
+                Some(h) if index < h => return Err(Gap::Rollback),
+                Some(h) if index != h => return Err(Gap::Unavailable),
+                Some(_) => {}
+            }
+            let page = parse_row_list(&reply.body, &self.namespace, index, SCAN_PAGE_ROWS)
+                .ok_or(Gap::Unavailable)?;
+            if let Some(first) = &after
+                && page.first().map(|r| &r.0) != Some(first)
+            {
+                return Err(Gap::Unavailable);
+            }
+            if page.windows(2).any(|w| w[0].0 >= w[1].0) {
+                return Err(Gap::Unavailable);
+            }
+            if let (Some(last), Some(first)) = (rows.last(), page.first())
+                && first.0 <= last.0
+            {
+                return Err(Gap::Unavailable);
+            }
+            if rows.len() + page.len() > MAX_SCAN_ROWS {
+                return Err(Gap::Unavailable);
+            }
+            let Some(raw) = reply.next.as_deref() else {
+                rows.extend(page);
+                return Ok((index, rows));
+            };
+            let last = &page.last().ok_or(Gap::Unavailable)?.0;
+            let next = check_token(raw, &self.namespace, last).ok_or(Gap::Unavailable)?;
+            rows.extend(page);
+            after = Some(next);
+        }
+        Err(Gap::Unavailable)
+    }
+}
+
+/// Accepts only `<namespace>.<canonical scratch path>` strictly after `last`.
+fn check_token(raw: &str, namespace: &str, last: &str) -> Option<String> {
+    if raw.len() > namespace.len() + 1 + SCRATCH_PREFIX.len() + 1 + super::super::MAX_KEY_BYTES {
+        return None;
+    }
+    let path = raw.strip_prefix(namespace)?.strip_prefix('.')?;
+    let key = path.strip_prefix(SCRATCH_PREFIX)?.strip_prefix('/')?;
+    if var_path(key)? != path || path <= last {
+        return None;
+    }
+    Some(path.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+
+    use super::super::super::{
+        Observation, ReadError, Reply, TransportFailure, WriteError, hex_encode,
+    };
+    use super::super::PrefixStep;
+    use super::*;
+
+    const NS: &str = "scratch";
+    const EPOCH: [u8; 16] = *b"epoch-CANARY-000";
+
+    type Shape = (String, Vec<(&'static str, String)>);
+
+    #[derive(Default)]
+    struct Script {
+        replies: RefCell<VecDeque<Result<Reply, TransportFailure>>>,
+        sent: RefCell<Vec<Request>>,
+    }
+
+    impl Script {
+        fn push(&self, r: Result<Reply, TransportFailure>) {
+            self.replies.borrow_mut().push_back(r);
+        }
+        fn count(&self) -> usize {
+            self.sent.borrow().len()
+        }
+        fn shapes(&self) -> Vec<Shape> {
+            self.sent
+                .borrow()
+                .iter()
+                .map(|r| (r.path().to_owned(), r.query().to_vec()))
+                .collect()
+        }
+    }
+
+    impl Transport for Script {
+        fn send(&self, request: &Request) -> Result<Reply, TransportFailure> {
+            self.sent.borrow_mut().push(request.clone());
+            self.replies
+                .borrow_mut()
+                .pop_front()
+                .expect("unscripted send")
+        }
+    }
+
+    fn epoch_var(record: &[u8], create: u64, modify: u64) -> Result<Reply, TransportFailure> {
+        Ok(Reply::indexed(
+            200,
+            format!(
+                r#"{{"Namespace":"{NS}","Path":"{EPOCH_PATH}","CreateIndex":{create},"ModifyIndex":{modify},"Items":{{"record":"{}"}}}}"#,
+                hex_encode(record)
+            )
+            .into_bytes(),
+            modify,
+        ))
+    }
+
+    fn row(path: &str, create: u64, modify: u64) -> String {
+        format!(
+            r#"{{"Namespace":"{NS}","Path":"{path}","CreateIndex":{create},"ModifyIndex":{modify}}}"#
+        )
+    }
+
+    fn page(rows: &[String], index: u64, next: Option<&str>) -> Result<Reply, TransportFailure> {
+        Ok(Reply::paged(
+            200,
+            format!("[{}]", rows.join(",")).into_bytes(),
+            index,
+            next.map(str::to_owned),
+        ))
+    }
+
+    fn path(i: usize) -> String {
+        format!("drbd-csi-scratch/k{i:05}")
+    }
+
+    fn get_shape() -> Shape {
+        (
+            format!("/v1/var/{EPOCH_PATH}"),
+            vec![("namespace", NS.to_owned())],
+        )
+    }
+
+    fn list_shape(token: Option<&str>) -> Shape {
+        let mut q = vec![
+            ("namespace", NS.to_owned()),
+            ("prefix", "drbd-csi-scratch/".to_owned()),
+            ("per_page", "100".to_owned()),
+        ];
+        if let Some(t) = token {
+            q.push(("next_token", t.to_owned()));
+        }
+        ("/v1/vars".to_owned(), q)
+    }
+
+    /// Paths of `n` non-epoch keys plus the epoch, sorted, split into pages
+    /// of `per` with observed-format tokens.
+    fn pages(
+        n: usize,
+        per: usize,
+        index: u64,
+    ) -> (Vec<Result<Reply, TransportFailure>>, Vec<String>) {
+        let mut paths: Vec<String> = (0..n).map(path).collect();
+        paths.push(EPOCH_PATH.to_owned());
+        paths.sort();
+        let chunks: Vec<&[String]> = paths.chunks(per).collect();
+        let mut out = Vec::new();
+        let mut tokens = Vec::new();
+        for (i, chunk) in chunks.iter().enumerate() {
+            let rows: Vec<String> = chunk
+                .iter()
+                .map(|p| {
+                    if p == EPOCH_PATH {
+                        row(p, 5, 5)
+                    } else {
+                        row(p, 3, 7)
+                    }
+                })
+                .collect();
+            let next = chunks.get(i + 1).map(|c| format!("{NS}.{}", c[0]));
+            if let Some(t) = &next {
+                tokens.push(t.clone());
+            }
+            out.push(page(&rows, index, next.as_deref()));
+        }
+        (out, tokens)
+    }
+
+    fn run(replies: Vec<Result<Reply, TransportFailure>>) -> (Result<VisibleScan, Gap>, Script) {
+        let s = Script::default();
+        for r in replies {
+            s.push(r);
+        }
+        let vars = Variables::new(NS, &s).unwrap();
+        let got = vars.scan_visible(EPOCH);
+        (got, s)
+    }
+
+    fn fails(replies: Vec<Result<Reply, TransportFailure>>, gap: Gap) {
+        let n = replies.len();
+        let (got, s) = run(replies);
+        assert_eq!(got.err(), Some(gap));
+        assert_eq!(s.count(), n, "request count");
+        assert!(s.replies.borrow().is_empty());
+    }
+
+    #[test]
+    fn eleven_pages_exact_requests_sorted_and_redacted() {
+        let (list, tokens) = pages(1001, 100, 40);
+        assert_eq!(list.len(), 11);
+        let mut replies = vec![epoch_var(&EPOCH, 5, 5)];
+        replies.extend(list);
+        replies.push(epoch_var(&EPOCH, 5, 5));
+        let (got, s) = run(replies);
+        let scan = got.expect("scan");
+        assert_eq!(scan.len(), 1001);
+        assert_eq!(scan.entries().len(), 1001);
+        for (i, (key, rev)) in scan.entries().enumerate() {
+            assert_eq!(key, format!("k{i:05}"));
+            assert_eq!(
+                *rev,
+                encode_revision(NS, &path(i), NonZeroU64::new(7).unwrap())
+            );
+        }
+        assert_eq!(scan.index.get(), 40);
+        let mut want = vec![get_shape(), list_shape(None)];
+        want.extend(tokens.iter().map(|t| list_shape(Some(t))));
+        want.push(get_shape());
+        assert_eq!(s.shapes(), want);
+        assert_eq!(tokens[0], format!("{NS}.drbd-csi-scratch/k00100"));
+        assert!(
+            s.sent
+                .borrow()
+                .iter()
+                .all(|r| r.method() == Method::Get && r.body().is_none())
+        );
+
+        let reply = Reply::paged(200, b"[]".to_vec(), 9, Some("scratch.CANARY".into()));
+        let dbg = format!("{scan:?} {reply:?} {:?}", s.sent.borrow());
+        for needle in ["CANARY", NS, "k00", "drbd-csi", "epoch"] {
+            assert!(!dbg.contains(needle), "{needle} leaked: {dbg}");
+        }
+    }
+
+    #[test]
+    fn single_page_and_epoch_only() {
+        let (list, _) = pages(0, 100, 9);
+        let mut replies = vec![epoch_var(&EPOCH, 5, 5)];
+        replies.extend(list);
+        replies.push(epoch_var(&EPOCH, 5, 5));
+        let (got, s) = run(replies);
+        assert!(got.expect("scan").is_empty());
+        assert_eq!(s.shapes(), vec![get_shape(), list_shape(None), get_shape()]);
+    }
+
+    #[test]
+    fn zero_epoch_rejected_before_io() {
+        let s = Script::default();
+        let vars = Variables::new(NS, &s).unwrap();
+        assert_eq!(vars.scan_visible([0; 16]).err(), Some(Gap::Invalid));
+        assert_eq!(s.count(), 0);
+    }
+
+    fn two_pages(index2: u64, second_first: &str) -> Vec<Result<Reply, TransportFailure>> {
+        vec![
+            epoch_var(&EPOCH, 5, 5),
+            page(
+                &[row(&path(0), 1, 2)],
+                9,
+                Some(&format!("{NS}.{}", path(1))),
+            ),
+            page(
+                &[row(second_first, 1, 2), row(EPOCH_PATH, 5, 5)],
+                index2,
+                None,
+            ),
+        ]
+    }
+
+    #[test]
+    fn epoch_failures() {
+        let other = *b"epoch-OTHER-0000";
+        let ok = || page(&[row(EPOCH_PATH, 5, 5)], 9, None);
+        fails(vec![epoch_var(&other, 5, 5)], Gap::Replaced);
+        fails(vec![Ok(Reply::indexed(404, Vec::new(), 9))], Gap::Missing);
+        fails(
+            vec![Ok(Reply::indexed(403, b"denied".to_vec(), 9))],
+            Gap::Unavailable,
+        );
+        // ACL-masked or missing epoch row is not absence.
+        fails(
+            vec![epoch_var(&EPOCH, 5, 5), page(&[], 9, None)],
+            Gap::Unavailable,
+        );
+        // Mutated or recreated epoch row.
+        fails(
+            vec![
+                epoch_var(&EPOCH, 5, 5),
+                page(&[row(EPOCH_PATH, 5, 6)], 9, None),
+            ],
+            Gap::Replaced,
+        );
+        fails(
+            vec![
+                epoch_var(&EPOCH, 5, 5),
+                page(&[row(EPOCH_PATH, 8, 8)], 9, None),
+            ],
+            Gap::Replaced,
+        );
+        // Recreated or changed by the final read.
+        fails(
+            vec![epoch_var(&EPOCH, 5, 5), ok(), epoch_var(&EPOCH, 10, 10)],
+            Gap::Replaced,
+        );
+        fails(
+            vec![epoch_var(&EPOCH, 5, 5), ok(), epoch_var(&other, 5, 5)],
+            Gap::Replaced,
+        );
+        fails(
+            vec![
+                epoch_var(&EPOCH, 5, 5),
+                ok(),
+                Ok(Reply::indexed(404, Vec::new(), 9)),
+            ],
+            Gap::Missing,
+        );
+    }
+
+    #[test]
+    fn index_change_and_wrong_next_row() {
+        let mut r = two_pages(9, &path(1));
+        r.push(epoch_var(&EPOCH, 5, 5));
+        assert_eq!(run(r).0.expect("ok").len(), 2);
+        fails(two_pages(10, &path(1)), Gap::Unavailable);
+        fails(two_pages(8, &path(1)), Gap::Rollback);
+        fails(two_pages(9, &path(2)), Gap::Unavailable);
+        // Next page repeats the last returned row.
+        let mut r = two_pages(9, &path(1));
+        r[2] = page(&[row(&path(1), 1, 2), row(&path(1), 1, 2)], 9, None);
+        fails(r, Gap::Unavailable);
+        // Timeout on a follow-up page.
+        let mut r = two_pages(9, &path(1));
+        r[2] = Err(TransportFailure);
+        fails(r, Gap::Interrupted);
+    }
+
+    #[test]
+    fn rejected_tokens_send_nothing_more() {
+        let first = [row(&path(0), 1, 2), row(&path(2), 1, 2)];
+        let bad = [
+            String::new(),
+            "scratch.".into(),
+            format!("other.{}", path(3)),
+            format!("{NS}{}", path(3)),
+            format!("{NS}.{}", path(0)),
+            format!("{NS}.{}", path(2)),
+            format!("{NS}.{}", path(1)),
+            format!("{NS}.drbd-csi-scratch//k9"),
+            format!("{NS}.drbd-csi-scratch/K9"),
+            format!("{NS}.drbd-csi-scratch2/k9"),
+            format!("{NS}.drbd-csi-scratch/k9&namespace=other"),
+            format!("{NS}.drbd-csi-scratch/k9%2f"),
+            format!("{NS}.{}", "drbd-csi-scratch/k9").repeat(9),
+        ];
+        for t in bad {
+            fails(
+                vec![epoch_var(&EPOCH, 5, 5), page(&first, 9, Some(&t))],
+                Gap::Unavailable,
+            );
+        }
+        // Non-final empty page.
+        fails(
+            vec![
+                epoch_var(&EPOCH, 5, 5),
+                page(&[], 9, Some(&format!("{NS}.{}", path(1)))),
+            ],
+            Gap::Unavailable,
+        );
+    }
+
+    #[test]
+    fn malformed_pages() {
+        let e = || epoch_var(&EPOCH, 5, 5);
+        let over: Vec<String> = (0..=SCAN_PAGE_ROWS).map(|i| row(&path(i), 1, 1)).collect();
+        let cases = vec![
+            page(&over, 9, None),
+            Ok(Reply::paged(200, vec![b' '; super::super::super::MAX_REPLY_BYTES + 1], 9, None)),
+            page(&[row(&path(1), 1, 1), row(&path(0), 1, 1)], 9, None),
+            page(&[row(&path(0), 1, 10)], 9, None),
+            page(&[row(&path(0), 3, 2)], 9, None),
+            page(&[row("drbd-csi-scratch2/a", 1, 1)], 9, None),
+            page(
+                &[r#"{"Namespace":"scratch","Path":"drbd-csi-scratch/a","CreateIndex":1,"ModifyIndex":1,"Lock":{}}"#.into()],
+                9,
+                None,
+            ),
+            page(
+                &[r#"{"Namespace":"other","Path":"drbd-csi-scratch/a","CreateIndex":1,"ModifyIndex":1}"#.into()],
+                9,
+                None,
+            ),
+            page(&[], 0, None),
+            Ok(Reply::paged(403, b"denied".to_vec(), 9, None)),
+            // Unpaged reply to a paged request.
+            Ok(Reply::indexed(200, b"[]".to_vec(), 9)),
+            Ok(Reply::new(200, b"[]".to_vec())),
+        ];
+        for c in cases {
+            fails(vec![e(), c], Gap::Unavailable);
+        }
+        fails(vec![e(), Err(TransportFailure)], Gap::Interrupted);
+    }
+
+    #[test]
+    fn page_and_row_caps() {
+        // MAX_SCAN_PAGES pages, each still advertising more: stops without
+        // a further request.
+        let (list, _) = pages(MAX_SCAN_PAGES + 5, 1, 9);
+        let mut r = vec![epoch_var(&EPOCH, 5, 5)];
+        r.extend(list.into_iter().take(MAX_SCAN_PAGES));
+        fails(r, Gap::Unavailable);
+        // Total row cap, including the epoch row.
+        let (list, _) = pages(MAX_SCAN_ROWS + 50, 100, 9);
+        let take = MAX_SCAN_ROWS / 100 + 1;
+        let mut r = vec![epoch_var(&EPOCH, 5, 5)];
+        r.extend(list.into_iter().take(take));
+        fails(r, Gap::Unavailable);
+    }
+
+    #[test]
+    fn legacy_callers_reject_paged_replies() {
+        let s = Script::default();
+        let vars = Variables::new(NS, &s).unwrap();
+        let body = format!(
+            r#"{{"Namespace":"{NS}","Path":"drbd-csi-scratch/a","CreateIndex":1,"ModifyIndex":1,"Items":{{"record":"{}"}}}}"#,
+            hex_encode(b"x")
+        );
+        let paged = |b: &str| Ok(Reply::paged(200, b.as_bytes().to_vec(), 1, None));
+        s.push(paged(&body));
+        assert_eq!(vars.get("a"), Err(ReadError::Unavailable));
+        s.push(paged(&body));
+        assert_eq!(vars.create("a", b"x"), Err(WriteError::Ambiguous));
+        s.push(paged(&body));
+        assert_eq!(vars.watch_key("a", None), Err(Gap::Unavailable));
+        s.push(paged(&format!("[{}]", row("drbd-csi-scratch/a", 1, 1))));
+        assert_eq!(vars.watch_prefix(None), Err(Gap::Unavailable));
+        assert_eq!(s.count(), 4);
+        // Unpaged forms still work.
+        s.push(Ok(Reply::indexed(200, body.into_bytes(), 1)));
+        assert!(matches!(vars.get("a"), Ok(Observation::Found { .. })));
+        s.push(Ok(Reply::indexed(
+            200,
+            format!("[{}]", row("drbd-csi-scratch/a", 1, 1)).into_bytes(),
+            1,
+        )));
+        assert!(matches!(
+            vars.watch_prefix(None),
+            Ok(PrefixStep::Baseline(_))
+        ));
+        assert!(
+            s.sent
+                .borrow()
+                .iter()
+                .all(|r| r.query().iter().all(|(k, _)| *k != "per_page"))
+        );
+    }
+}
