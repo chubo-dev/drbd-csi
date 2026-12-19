@@ -30,7 +30,15 @@
 //! cleared or replaced. Reconciliation assumes the prior invocation is known
 //! drained (reboot, or its wrapper exited with no children).
 //!
-//! The boot, saved boot, binding and canonical intent bytes are pinned once;
+//! The private create witness (`/root/lifecycle/create-observed`) is pinned
+//! once before the attempt is read: if present it must byte-match
+//! `observed-v1 BINDING INTENT`, so a swapped binding naming a matching
+//! tagged replacement refuses before any attempt or removal. Every recheck
+//! requires the same inode identity, metadata and bytes, or continued
+//! absence. Absence infers no identity; it keeps the no-witness path for
+//! uncertain create recovery under trusted exclusive fixture ownership.
+//!
+//! The boot, saved boot, binding, witness and canonical intent bytes are pinned once;
 //! a read-only recheck (also requiring `metadata-plan` absent) must
 //! reproduce them with the expected attempt presence before and after every
 //! observation, after the marker sync, immediately before dispatch and after
@@ -418,6 +426,9 @@ struct Pinned {
     original: String,
     intent_line: String,
     uuid: String,
+    /// Private create witness pinned once (`None` only on `NotFound`),
+    /// validated against `uuid` and `intent_line` before any action.
+    witness: Option<crate::intent::Witness>,
 }
 
 /// One read-only snapshot of the persisted authority.
@@ -426,6 +437,7 @@ struct Snapshot {
     original: String,
     intent_line: String,
     binding: String,
+    witness: Option<crate::intent::Witness>,
     prior: bool,
 }
 
@@ -443,6 +455,11 @@ fn same_authority(p: &Pinned, s: &Snapshot, expected: bool) -> Result<(), String
     }
     if s.binding != p.uuid {
         return Err("binding changed".into());
+    }
+    // Exact inode identity, metadata and bytes, or continued absence. A
+    // witness appearing or disappearing after the pin refuses.
+    if s.witness != p.witness {
+        return Err("create witness changed".into());
     }
     if s.prior != expected {
         return Err(if expected {
@@ -522,6 +539,7 @@ impl Live<'_> {
             original: crate::create::saved_line(SAVED_BOOT)?,
             intent_line: crate::intent::read_private(crate::intent::INTENT)?,
             binding: crate::create::saved_line(crate::intent::BINDING)?,
+            witness: crate::intent::pin_witness()?,
             prior: prior_attempt(self.attempt)?,
         })
     }
@@ -650,6 +668,11 @@ fn pin_and_run(vg_uuid: &str, pool_uuid: &str, host: &str, mode: Mode) -> Result
     if !valid_uuid(&uuid) || uuid == pool_uuid || uuid == vg_uuid {
         return Err("malformed binding".into());
     }
+    // Pin the create witness once and require it, if present, to name this
+    // binding for this canonical intent before reading the attempt or acting.
+    // Absence grants nothing; it only keeps the existing no-witness path.
+    let witness = crate::intent::pin_witness()?;
+    crate::intent::witness_binds(&witness, &uuid, &intent_line)?;
     let attempt = attempt_line(&uuid, &intent_line)?;
     let prior = prior_attempt(&attempt)?;
     let pinned = Pinned {
@@ -657,6 +680,7 @@ fn pin_and_run(vg_uuid: &str, pool_uuid: &str, host: &str, mode: Mode) -> Result
         original,
         intent_line,
         uuid,
+        witness,
     };
 
     let mut intent = crate::create::fixed_intent(vg_uuid, pool_uuid);
@@ -1207,6 +1231,7 @@ mod tests {
             original: BOOT.into(),
             intent_line: intent_line("host"),
             uuid: LV.into(),
+            witness: None,
         }
     }
 
@@ -1216,7 +1241,234 @@ mod tests {
             original: p.original.clone(),
             intent_line: p.intent_line.clone(),
             binding: p.uuid.clone(),
+            witness: p.witness.clone(),
             prior,
+        }
+    }
+
+    use crate::intent::{Witness, observed_line, test_witness, witness_binds};
+
+    /// Replacement LV that carries the same tag and size but a new UUID.
+    const NEW: &str = "Nw0123-4567-89ab-cdef-ghij-klmn-opqrst";
+
+    fn original_witness(ino: u64) -> Witness {
+        test_witness(&observed_line(LV, &intent_line("host")).unwrap(), ino)
+    }
+
+    fn witnessed() -> Pinned {
+        Pinned {
+            witness: Some(original_witness(7)),
+            ..pinned()
+        }
+    }
+
+    #[test]
+    fn pin_rejects_swapped_binding_with_original_witness() {
+        let l = intent_line("host");
+        let w = Some(original_witness(7));
+        assert_eq!(witness_binds(&w, LV, &l), Ok(()));
+        assert_eq!(witness_binds(&None, NEW, &l), Ok(()));
+        // Binding swapped to a matching tagged replacement: refused at pin,
+        // before the attempt is read, persisted or any removal.
+        let e = witness_binds(&w, NEW, &l).unwrap_err();
+        assert!(!e.contains(LV) && !e.contains(NEW), "{e}");
+        // Witness for another intent (foreign host or boot) refuses.
+        assert!(witness_binds(&w, LV, &intent_line("host0")).is_err());
+        let other = crate::intent::canonical("host", VG, POOL, &BOOT.replace('0', "1"));
+        assert!(witness_binds(&w, LV, &other.unwrap()).is_err());
+        // Malformed witness bodies refuse.
+        for body in ["", "observed-v1 \n", l.as_str()] {
+            assert!(witness_binds(&Some(test_witness(body, 7)), LV, &l).is_err());
+        }
+    }
+
+    #[test]
+    fn recheck_requires_unchanged_witness_or_continued_absence() {
+        let p = witnessed();
+        assert_eq!(same_authority(&p, &snap(&p, false), false), Ok(()));
+        let same_bytes = original_witness(8);
+        let edits: Vec<Box<dyn Fn(&mut Snapshot)>> = vec![
+            // Disappears after the pin.
+            Box::new(|s| s.witness = None),
+            // Substituted with the same bytes (new inode).
+            Box::new(move |s| s.witness = Some(same_bytes.clone())),
+            // Rewritten for the replacement.
+            Box::new(|s| {
+                s.witness = Some(test_witness(
+                    &observed_line(NEW, &intent_line("host")).unwrap(),
+                    7,
+                ))
+            }),
+        ];
+        for edit in edits {
+            let mut s = snap(&p, false);
+            edit(&mut s);
+            assert_eq!(
+                same_authority(&p, &s, false),
+                Err("create witness changed".into())
+            );
+        }
+        // Appears after an absent pin.
+        let p = pinned();
+        let mut s = snap(&p, true);
+        s.witness = Some(original_witness(7));
+        assert!(same_authority(&p, &s, true).is_err());
+        // Matching witness with a swapped binding still refuses.
+        let p = witnessed();
+        let mut s = snap(&p, true);
+        s.binding = NEW.into();
+        assert!(same_authority(&p, &s, true).is_err());
+    }
+
+    /// Drives `same_authority` from the real orchestration, injecting witness
+    /// drift at recheck `drift` (0-based).
+    struct Drift {
+        s: Script,
+        p: Pinned,
+        drift: Option<usize>,
+        to: Option<Witness>,
+    }
+
+    impl Effects for Drift {
+        fn recheck(&mut self, expected: bool) -> Result<(), String> {
+            let i = self.s.rechecks.len();
+            self.s.recheck(expected)?;
+            let mut snap = snap(&self.p, expected);
+            if self.drift.is_some_and(|d| i >= d) {
+                snap.witness = self.to.clone();
+            }
+            same_authority(&self.p, &snap, expected)
+        }
+        fn observe(&mut self) -> Result<Seen, String> {
+            self.s.observe()
+        }
+        fn absence(&mut self) -> Result<(), String> {
+            self.s.absence()
+        }
+        fn persist(&mut self) -> Result<(), String> {
+            self.s.persist()
+        }
+        fn remove(&mut self) -> Result<(), String> {
+            self.s.remove()
+        }
+    }
+
+    impl Measure for Drift {
+        fn measure(&mut self) -> Result<u64, String> {
+            self.s.log.push("measure".into());
+            Ok(128)
+        }
+    }
+
+    fn drifts(p: &Pinned) -> Vec<Option<Witness>> {
+        let mut v = vec![Some(original_witness(9))];
+        if p.witness.is_some() {
+            v.push(None);
+        } else {
+            v.push(Some(original_witness(7)));
+        }
+        v
+    }
+
+    fn drift(
+        p: Pinned,
+        observes: Vec<Result<bool, String>>,
+        at: Option<usize>,
+        to: Option<Witness>,
+    ) -> Drift {
+        Drift {
+            s: script(observes),
+            p,
+            drift: at,
+            to,
+        }
+    }
+
+    #[test]
+    fn matching_and_absent_witness_paths_succeed() {
+        for p in [witnessed, pinned] {
+            let mut d = drift(p(), vec![Ok(true), Ok(true), Ok(false)], None, None);
+            assert_eq!(run(&mut d, false), Ok(()));
+            assert_eq!((d.s.persists, d.s.removes), (1, 1));
+            for prior in [false, true] {
+                let mut d = drift(p(), vec![Ok(false)], None, None);
+                assert_eq!(run(&mut d, prior), Ok(()));
+            }
+            let mut d = drift(p(), vec![Ok(true), Ok(true)], None, None);
+            assert_eq!(allocation(&mut d, false, BUDGET), Ok(128 * 512));
+        }
+    }
+
+    #[test]
+    fn witness_drift_before_dispatch_prevents_removal() {
+        for p in [witnessed, pinned] {
+            for to in drifts(&p()) {
+                for at in 0..4 {
+                    let mut d = drift(p(), vec![Ok(true), Ok(true)], Some(at), to.clone());
+                    let e = run(&mut d, false).unwrap_err();
+                    assert_eq!(e, "create witness changed");
+                    assert_eq!(d.s.removes, 0);
+                    assert_eq!(d.s.persists, usize::from(at >= 2));
+                    assert_eq!(d.s.rechecks.len(), at + 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn witness_drift_on_prior_and_absent_paths_refuses() {
+        for p in [witnessed, pinned] {
+            for to in drifts(&p()) {
+                for prior in [false, true] {
+                    for at in 0..3 {
+                        let mut d = drift(p(), vec![Ok(false)], Some(at), to.clone());
+                        assert!(run(&mut d, prior).is_err());
+                        assert_eq!((d.s.persists, d.s.removes), (0, 0));
+                        assert_eq!(d.s.rechecks.len(), at + 1);
+                        assert_eq!(d.s.absences, usize::from(at >= 2));
+                    }
+                }
+                // Prior attempt with a present LV still refuses unchanged.
+                let mut d = drift(p(), vec![Ok(true)], Some(1), to.clone());
+                assert!(run(&mut d, true).is_err());
+                assert_eq!((d.s.persists, d.s.removes), (0, 0));
+            }
+        }
+    }
+
+    #[test]
+    fn witness_drift_after_dispatch_is_uncertain_and_spent() {
+        for p in [witnessed, pinned] {
+            for to in drifts(&p()) {
+                for at in 4..7 {
+                    let mut d = drift(
+                        p(),
+                        vec![Ok(true), Ok(true), Ok(false)],
+                        Some(at),
+                        to.clone(),
+                    );
+                    let e = run(&mut d, false).unwrap_err();
+                    assert!(e.contains("outcome unknown, do not retry"), "{e}");
+                    assert_eq!((d.s.persists, d.s.removes), (1, 1));
+                    assert_eq!(d.s.rechecks.len(), at + 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn witness_drift_around_allocation_refuses() {
+        for p in [witnessed, pinned] {
+            for to in drifts(&p()) {
+                for at in 0..4 {
+                    let mut d = drift(p(), vec![Ok(true), Ok(true)], Some(at), to.clone());
+                    assert!(allocation(&mut d, false, BUDGET).is_err());
+                    assert_eq!(d.s.rechecks.len(), at + 1);
+                    assert_eq!((d.s.persists, d.s.removes, d.s.absences), (0, 0, 0));
+                    let measured = d.s.log.iter().filter(|l| *l == "measure").count();
+                    assert_eq!(measured, usize::from(at >= 2));
+                }
+            }
         }
     }
 
