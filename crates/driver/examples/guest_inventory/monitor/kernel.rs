@@ -447,8 +447,9 @@ pub mod fake {
     }
 
     /// Largest used metadata block count that still covers the charge
-    /// exactly, derived through the real decoder (which adds the kernel
-    /// metadata reserve) rather than assumed.
+    /// exactly, derived through the real decoder rather than assumed. The
+    /// kernel-reported metadata used count already includes its reserve;
+    /// nothing is added on top.
     pub fn meta_edge() -> u64 {
         use crate::create::{META_CHARGE, POLICY};
         let s = parse_line(&meta_line(0).unwrap(), SECTORS).unwrap();
