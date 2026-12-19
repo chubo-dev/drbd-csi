@@ -28,13 +28,33 @@ def plan_for(run, hosts=HOSTS, head="agree2 "):
     )
 
 
+VMS = ("vm-a/disk-1", "vm-b/disk-2")
+PRE = [(VMS[0], HOSTS[0], B[0], lid("a"), lid("b")), (VMS[1], HOSTS[1], B[2], lid("d"), lid("e"))]
+MADE = [PRE[0] + (lid("c"),), PRE[1] + (lid("f"),)]
+
+
+def inspect(i):
+    return PRE[i]
+
+
+def create(i, run):
+    return MADE[i]
+
+
+def provisioned(d):
+    t = Trial(d, HOSTS)
+    t.provision(0, inspect, create)
+    t.provision(1, inspect, create)
+    return t
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.d = os.path.join(self.tmp.name, "run")
         os.mkdir(self.d, 0o700)
         os.chmod(self.d, 0o700)
-        self.t = Trial(self.d, HOSTS)
+        self.t = provisioned(self.d)
         self.plan = plan_for(self.t.run)
         self.log = []
 
@@ -44,7 +64,7 @@ class Base(unittest.TestCase):
 
     def observe(self, i):
         self.log.append(("observe", i))
-        return (IDS[i], self.plan, "Joined csi42 csi43 %d\n" % i)
+        return (VMS[i], IDS[i], self.plan, "Joined csi42 csi43 %d\n" % i)
 
     def send(self, i, body):
         self.log.append(("send", i, body))
@@ -129,7 +149,7 @@ class Adverse(Base):
         ]
         for k, case in enumerate(cases):
             with self.subTest(case=k):
-                t = Trial(self.d, HOSTS)
+                t = provisioned(self.d)
                 try:
                     with self.assertRaises(RelayError):
                         t.relay(case(t.run), IDS, self.observe, self.send)
@@ -148,11 +168,33 @@ class Adverse(Base):
         self.refuses(spent=False, observe=observe)
 
     def test_wrong_process_identity(self):
-        self.refuses(spent=False, observe=lambda i: ("other", self.plan, "Joined csi42 csi43 %d\n" % i))
+        self.refuses(spent=False, observe=lambda i: (VMS[i], "other", self.plan, "Joined csi42 csi43 %d\n" % i))
+
+    def test_swapped_vm(self):
+        self.refuses(spent=False, observe=lambda i: (VMS[1 - i], IDS[i], self.plan, "Joined csi42 csi43 %d\n" % i))
+
+    def test_old_plan_fresh_run(self):
+        # Well-formed for this run but not the witnessed creates.
+        for old in (lid("c"), B[0]):
+            with self.subTest(old=old):
+                self.tearDown()
+                self.setUp()
+                self.plan = plan_for(self.t.run).replace(old, old.replace(old[0], "9", 1))
+                self.refuses(spent=False)
+
+    def test_pin_tampered_between_sends(self):
+        p = os.path.join(self.d, "made-%s-1" % self.t.run)
+
+        def send(i, body):
+            self.log.append(("send", i, body))
+            os.chmod(p, 0o640)
+            return True
+
+        self.refuses(spent=True, nsends=1, send=send)
 
     def test_peer_runs_other_plan(self):
         other = self.plan.replace(B[0], "a" + B[0][1:])
-        self.refuses(spent=False, observe=lambda i: (IDS[i], other, "Joined csi42 csi43 %d\n" % i))
+        self.refuses(spent=False, observe=lambda i: (VMS[i], IDS[i], other, "Joined csi42 csi43 %d\n" % i))
 
     def test_stale_between_deliveries(self):
         calls = []
@@ -180,7 +222,7 @@ class Adverse(Base):
         for result in (False, None, 1, RuntimeError):
             with self.subTest(result=result):
                 self.log.clear()
-                t = Trial(self.d, HOSTS)
+                t = provisioned(self.d)
                 self.plan = plan_for(t.run)
 
                 def send(i, body, result=result):
@@ -257,6 +299,139 @@ class Adverse(Base):
             self.refuses(spent=False)
 
 
+class Provision(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        os.chmod(self.tmp.name, 0o700)
+        self.d = self.tmp.name
+        self.t = Trial(self.d, HOSTS)
+        self.calls = []
+
+    def tearDown(self):
+        os.close(self.t._dfd)
+        self.tmp.cleanup()
+
+    def create(self, i, run):
+        pre = os.path.join(self.d, "pre-%s-%d" % (run, i))
+        with open(pre) as f:
+            self.calls.append((i, f.read(), os.stat(pre).st_mode & 0o777))
+        return MADE[i]
+
+    def dead(self, sends=None):
+        """Poisoned: no further provision callbacks and no relay sends."""
+        n = len(self.calls)
+        for i in (0, 1):
+            with self.assertRaises(RelayError):
+                self.t.provision(i, inspect, self.create)
+        log = []
+        with self.assertRaises(RelayError):
+            self.t.relay(plan_for(self.t.run), IDS, lambda i: log.append(i), lambda i, b: log.append(b))
+        self.assertEqual((len(self.calls), log), (n, []))
+
+    def test_pre_record_at_create_and_order(self):
+        self.t.provision(0, inspect, self.create)
+        self.t.provision(1, inspect, self.create)
+        r = self.t.run
+        self.assertEqual(
+            self.calls,
+            [(i, "pre-v1 %s %d %s\n" % (r, i, " ".join(PRE[i])), 0o600) for i in (0, 1)],
+        )
+        for i in (0, 1):
+            with open(os.path.join(self.d, "made-%s-%d" % (r, i))) as f:
+                self.assertEqual(f.read(), "made-v1 %s %d %s\n" % (r, i, " ".join(MADE[i])))
+        with self.assertRaises(RelayError):
+            self.t.provision(1, inspect, self.create)  # no second create
+        self.assertEqual(len(self.calls), 2)
+
+    def test_missing_witness(self):
+        with self.assertRaises(RelayError):
+            self.t.provision(1, inspect, self.create)  # out of order
+        self.dead()
+
+    def test_relay_before_second_create(self):
+        self.t.provision(0, inspect, self.create)
+        with self.assertRaisesRegex(RelayError, "missing create witness"):
+            self.t.relay(plan_for(self.t.run), IDS, None, None)
+        self.dead()
+
+    def test_bad_results(self):
+        bad = [
+            lambda i, r: MADE[i][:2] + (B[1],) + MADE[i][3:],  # boot changed
+            lambda i, r: (VMS[1 - i],) + MADE[i][1:],  # VM swapped
+            lambda i, r: MADE[i][:5] + (MADE[i][3],),  # lv duplicates vg
+            lambda i, r: None,  # uncertain
+            lambda i, r: list(MADE[i]),
+        ]
+        for k, fn in enumerate(bad):
+            with self.subTest(k=k):
+                self.tearDown()
+                self.setUp()
+                with self.assertRaises(RelayError):
+                    self.t.provision(0, inspect, fn)
+                self.dead()
+
+    def test_bad_inspections(self):
+        for k, pre1 in enumerate([
+            (VMS[0],) + PRE[1][1:],  # duplicate VM
+            PRE[1][:2] + (B[0],) + PRE[1][3:],  # duplicate boot
+            PRE[1][:3] + (lid("a"), lid("e")),  # duplicate vg
+            (VMS[1], HOSTS[0]) + PRE[1][2:],  # wrong host
+        ]):
+            with self.subTest(k=k):
+                self.tearDown()
+                self.setUp()
+                self.t.provision(0, inspect, self.create)
+                with self.assertRaises(RelayError):
+                    self.t.provision(1, lambda i: pre1, self.create)
+                self.assertEqual(len(self.calls), 1)  # create never called
+                self.dead()
+
+    def test_callback_raises_after_create(self):
+        def create(i, run):
+            self.calls.append(i)
+            raise TimeoutError
+
+        with self.assertRaises(RelayError) as cm:
+            self.t.provision(0, inspect, create)
+        self.assertNotIn(self.t.run, str(cm.exception))
+        self.dead()
+
+    def test_reentrancy(self):
+        def create(i, run):
+            self.t.relay(plan_for(run), IDS, None, None)
+
+        with self.assertRaises(RelayError):
+            self.t.provision(0, inspect, create)
+        self.dead()
+
+    def test_suppressed_reentrancy_stops_before_create(self):
+        def nested(i):
+            with self.assertRaises(RelayError):
+                self.t.provision(i, inspect, self.create)
+            return inspect(i)
+
+        with self.assertRaises(RelayError):
+            self.t.provision(0, nested, self.create)
+        self.assertEqual(self.calls, [])
+        self.dead()
+
+    def test_pre_record_tampered_during_create(self):
+        def create(i, run):
+            os.unlink(os.path.join(self.d, "pre-%s-0" % run))
+            return MADE[i]
+
+        with self.assertRaises(RelayError):
+            self.t.provision(0, inspect, create)
+        self.dead()
+
+    def test_fsync_failure(self):
+        with mock.patch.object(initial, "_fsync", mock.Mock(side_effect=OSError)):
+            with self.assertRaises(RelayError):
+                self.t.provision(0, inspect, self.create)
+        self.assertEqual(self.calls, [])
+        self.dead()
+
+
 class Construction(unittest.TestCase):
     def test_directory_and_collision(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -285,13 +460,13 @@ class Construction(unittest.TestCase):
     def test_concurrent_reuse(self):
         with tempfile.TemporaryDirectory() as tmp:
             os.chmod(tmp, 0o700)
-            t = Trial(tmp, HOSTS)
+            t = provisioned(tmp)
             plan = plan_for(t.run)
             sends, errs = [], []
             gate = threading.Barrier(8)
 
             def obs(i):
-                return (IDS[i], plan, "Joined csi42 csi43 %d\n" % i)
+                return (VMS[i], IDS[i], plan, "Joined csi42 csi43 %d\n" % i)
 
             def go():
                 gate.wait()
