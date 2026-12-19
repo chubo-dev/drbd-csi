@@ -1,7 +1,13 @@
 //! Interruption immediately before `drbdmeta` on the real guest first-use
 //! path. The dispatch is a refusal-only closure at the exact `run_tool` site
-//! inside every last gate; nothing here can reach the real utility. See
+//! inside every last gate; `stop_before_drbdmeta` cannot reach the real
+//! utility. See
 //! `lab/qemu/metadata.md` ("Interruption before drbdmeta").
+//!
+//! A separate ignored test, `lost_drbdmeta_success`, runs the real utility
+//! exactly once at the same site and suppresses its success with a fixed
+//! error, so the caller never learns of it. See `lab/qemu/metadata.md`
+//! ("Lost drbdmeta success").
 
 use super::*;
 use std::cell::Cell;
@@ -9,6 +15,9 @@ use std::cell::Cell;
 /// Unique fixed refusal returned in place of the utility.
 const STOP: &str = "stop-before-drbdmeta: refused by test closure";
 const OPT_IN: &str = "DRBD_CSI_STOP_METADATA";
+/// Unique fixed error returned in place of a real utility success.
+const LOST: &str = "lost-drbdmeta-success: success suppressed by test closure";
+const LOST_OPT_IN: &str = "DRBD_CSI_LOST_METADATA";
 
 #[derive(Debug, PartialEq, Eq)]
 struct Inputs {
@@ -26,7 +35,13 @@ fn valid_host(h: &str) -> bool {
 /// Pure input check. The opt-in must be exactly `YES`; every UUID must be
 /// well formed. Errors never echo values.
 fn inputs(get: impl Fn(&str) -> Option<String>) -> Result<Inputs, String> {
-    if get(OPT_IN).as_deref() != Some("YES") {
+    inputs_for(OPT_IN, get)
+}
+
+/// As `inputs`, gated on one specific opt-in. Each test has its own key; no
+/// opt-in enables another test.
+fn inputs_for(opt_in: &str, get: impl Fn(&str) -> Option<String>) -> Result<Inputs, String> {
+    if get(opt_in).as_deref() != Some("YES") {
         return Err("explicit opt-in missing".into());
     }
     let need = |k: &str| {
@@ -79,6 +94,35 @@ fn refusal<'a>(calls: &'a Cell<u32>) -> impl FnOnce() -> Result<(), String> + 'a
     move || {
         calls.set(calls.get() + 1);
         Err(STOP.to_owned())
+    }
+}
+
+/// Runs `run` (the real utility in the guest) exactly once. Only on its
+/// success does it count `ok` and return the fixed `LOST` error; a utility
+/// failure propagates unchanged and is never counted. Never returns `Ok`.
+fn lose_success<'a>(
+    calls: &'a Cell<u32>,
+    ok: &'a Cell<u32>,
+    run: impl FnOnce() -> Result<(), String> + 'a,
+) -> impl FnOnce() -> Result<(), String> + 'a {
+    move || {
+        calls.set(calls.get() + 1);
+        run()?;
+        ok.set(ok.get() + 1);
+        Err(LOST.to_owned())
+    }
+}
+
+/// The only accepted lost success: the exact propagated spent `LOST` error
+/// after exactly one dispatch whose real utility succeeded. A utility
+/// failure, preflight refusal, other error or wrong count is rejected.
+fn lost(r: &Result<FreshStructure, String>, calls: u32, ok: u32) -> Result<(), String> {
+    match r {
+        Ok(_) => Err("unexpected success".into()),
+        Err(_) if calls != 1 => Err("dispatch count is not exactly one".into()),
+        Err(_) if ok != 1 => Err("utility did not succeed".into()),
+        Err(e) if *e == format!("{LOST}; attempt spent, discard guest") => Ok(()),
+        Err(_) => Err("wrong lost-success error".into()),
     }
 }
 
@@ -153,6 +197,85 @@ fn only_the_exact_interruption_is_accepted() {
     assert!(refused_spent(&spent, 0).is_err());
 }
 
+fn lost_good() -> Vec<(&'static str, &'static str)> {
+    good()
+        .into_iter()
+        .map(|(k, v)| (if k == OPT_IN { LOST_OPT_IN } else { k }, v))
+        .collect()
+}
+
+#[test]
+fn lost_opt_in_is_exact_and_isolated() {
+    assert!(inputs_for(LOST_OPT_IN, env_of(&lost_good())).is_ok());
+    // Neither opt-in enables the other test.
+    assert!(inputs(env_of(&lost_good())).is_err());
+    assert!(inputs_for(LOST_OPT_IN, env_of(&good())).is_err());
+    for bad in ["yes", "YES\n", "1", ""] {
+        let e: Vec<_> = lost_good()
+            .into_iter()
+            .map(|(a, v)| (a, if a == LOST_OPT_IN { bad } else { v }))
+            .collect();
+        assert!(inputs_for(LOST_OPT_IN, env_of(&e)).is_err(), "{bad:?}");
+    }
+    for (k, bad) in [
+        ("VG_UUID", "x"),
+        ("POOL_UUID", ""),
+        ("HOSTNAME", "node1"),
+        ("LV_UUID", "Lv0123456789abcdefghijklmnopqrst"),
+    ] {
+        let e: Vec<_> = lost_good()
+            .into_iter()
+            .map(|(a, v)| (a, if a == k { bad } else { v }))
+            .collect();
+        let err = inputs_for(LOST_OPT_IN, env_of(&e)).unwrap_err();
+        assert!(bad.is_empty() || !err.contains(bad), "{err}");
+    }
+}
+
+#[test]
+fn lost_closure_suppresses_only_verified_success() {
+    // Successful fake utility: counted once, fixed error, never Ok.
+    let (calls, ok, ran) = (Cell::new(0), Cell::new(0), Cell::new(0));
+    let r = lose_success(&calls, &ok, || {
+        ran.set(ran.get() + 1);
+        Ok(())
+    })();
+    assert_eq!(r, Err(LOST.to_owned()));
+    assert_eq!((calls.get(), ok.get(), ran.get()), (1, 1, 1));
+
+    // Failed fake utility: its own error propagates, success not counted.
+    let (calls, ok) = (Cell::new(0), Cell::new(0));
+    let r = lose_success(&calls, &ok, || Err("utility failed".into()))();
+    assert_eq!(r, Err("utility failed".to_owned()));
+    assert_eq!((calls.get(), ok.get()), (1, 0));
+}
+
+#[test]
+fn only_the_exact_lost_success_is_accepted() {
+    let spent = Err(format!("{LOST}; attempt spent, discard guest"));
+    assert_eq!(lost(&spent, 1, 1), Ok(()));
+    // Wrong counts.
+    assert!(lost(&spent, 0, 0).is_err());
+    assert!(lost(&spent, 1, 0).is_err());
+    assert!(lost(&spent, 2, 1).is_err());
+    assert!(lost(&spent, 2, 2).is_err());
+    // A real failure cannot masquerade as suppressed success.
+    let failed = Err("utility failed; attempt spent, discard guest".to_owned());
+    assert!(lost(&failed, 1, 0).is_err());
+    assert!(lost(&failed, 1, 1).is_err());
+    // Unsuffixed, refusal, preflight and ambiguous errors.
+    assert!(lost(&Err(LOST.to_owned()), 1, 1).is_err());
+    assert!(lost(&Err(format!("{STOP}; attempt spent, discard guest")), 1, 1).is_err());
+    assert!(lost(&Err("not dispatched: X".into()), 0, 0).is_err());
+    assert!(lost(&Err("attempt marker uncertain; discard guest".into()), 0, 0).is_err());
+    let post = Err("post-CAS revalidation failed (guards); attempt spent, discard guest".into());
+    assert!(lost(&post, 0, 0).is_err());
+    // The stop verdict does not accept a lost success, nor the reverse.
+    assert!(interrupted(&spent, 1).is_err());
+    let stop = Err(format!("{STOP}; attempt spent, discard guest"));
+    assert!(lost(&stop, 1, 0).is_err());
+}
+
 /// Real guest trial. Linux root in one dedicated disposable QEMU guest only,
 /// after `recover-binding` and the private plan, with the v2 create witness.
 #[test]
@@ -182,6 +305,55 @@ fn stop_before_drbdmeta() {
 
     // Same-boot refusal with the same non-dispatching closure. No deletion,
     // resume or cleanup.
+    let again = Cell::new(0);
+    let r = init_with(vg, pool, host, true, None, refusal(&again));
+    refused_spent(&r, again.get()).unwrap();
+    assert_eq!(intent::read_private(ATTEMPT).unwrap(), line);
+    proof.check(host, vg, pool, &boot).unwrap();
+    check_drbd_idle().unwrap();
+}
+
+/// Real guest trial of a lost utility success. Same preparation as
+/// `stop_before_drbdmeta`, in a different new disposable guest. The real
+/// `drbdmeta` runs exactly once; the caller only sees the fixed error.
+#[test]
+#[ignore = "disposable guest only; spends the metadata attempt and writes metadata"]
+fn lost_drbdmeta_success() {
+    let i = inputs_for(LOST_OPT_IN, |k| std::env::var(k).ok()).unwrap();
+    let (vg, pool, host) = (i.vg.as_str(), i.pool.as_str(), i.host.as_str());
+    // Independent preconditions; every real init guard still runs after.
+    assert!(crate::placement::installed().is_none(), "single mode only");
+    intent::absent(ATTEMPT).unwrap();
+    let boot = crate::create::check_guest(vg, pool, host).unwrap();
+    let proof = CreateProof::pin(host, vg, pool, &boot).unwrap();
+    assert!(proof.witnessed(), "mandatory v2 create witness missing");
+    assert_eq!(proof.binding(), i.lv, "binding differs from LV_UUID");
+    assert_eq!(crate::create::saved_line(BINDING).unwrap(), i.lv);
+    let line = plan_line(host, vg, pool, &i.lv, &boot);
+    assert_eq!(intent::read_private(PLAN).unwrap(), line, "stale plan");
+
+    // The one spend and the one real utility call: attach=true, pair=None
+    // for the full outer charge. Success is suppressed, so no readback or
+    // attach follows.
+    let (calls, ok) = (Cell::new(0), Cell::new(0));
+    let r = init_with(
+        vg,
+        pool,
+        host,
+        true,
+        None,
+        lose_success(&calls, &ok, || {
+            crate::create::run_tool(DRBDMETA, &DRBDMETA_ARGS)
+        }),
+    );
+    lost(&r, calls.get(), ok.get()).unwrap();
+    assert_eq!(intent::read_private(ATTEMPT).unwrap(), line);
+    assert_eq!(crate::create::saved_line(BINDING).unwrap(), i.lv);
+    proof.check(host, vg, pool, &boot).unwrap();
+    check_drbd_idle().unwrap();
+
+    // Same-boot refusal with the refusal-only closure; never a second real
+    // utility call. No deletion, resume or cleanup.
     let again = Cell::new(0);
     let r = init_with(vg, pool, host, true, None, refusal(&again));
     refused_spent(&r, again.get()).unwrap();
