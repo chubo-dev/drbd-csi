@@ -4,7 +4,9 @@
 //!
 //! One real [`PoolMonitor`] under the create lab policy polls every 1000 ms
 //! (5000 ms poll timeout). Before each due poll the guest identity is
-//! rechecked with the same boot ID. The first tick runs immediately; later
+//! rechecked with the same boot ID, and again after each successful poll
+//! before admission, so a reported sample is bracketed by the same guest,
+//! boot and pool. The first tick runs immediately; later
 //! ticks sleep until `next_due` measured from the same monotonic start.
 //! After each successful poll one hypothetical full create charge
 //! (`ReservationId(1)`, 128 MiB data, 1 MiB metadata) is admitted once and
@@ -51,7 +53,7 @@ pub fn run<R: Runner, C: Clock>(
     mut guard: impl FnMut() -> Result<(), String>,
     mut now: impl FnMut() -> Millis,
     mut sleep: impl FnMut(Millis),
-    mut out: impl FnMut(String),
+    mut out: impl FnMut(String) -> Result<(), String>,
 ) -> Result<bool, String> {
     if samples == 0 || samples > MAX_SAMPLES {
         return Err("invalid sample count".into());
@@ -72,6 +74,9 @@ pub fn run<R: Runner, C: Clock>(
             Tick::Polled(Err(e)) => return Err(format!("poll failed: {e:?}")),
             t => return Err(format!("unexpected tick: {t:?}")),
         };
+        // Bracket the sample: the same guest, boot and pool after `lvs`.
+        // Time spent here counts toward freshness in admit/revalidate.
+        guard()?;
         let r = if held {
             m.revalidate(ID, demand)
         } else {
@@ -95,7 +100,7 @@ pub fn run<R: Runner, C: Clock>(
         out(format!(
             "sample {i} data_total={} data_used={} meta_total={} meta_used={} {status}",
             o.data_total, o.data_used, o.meta_total, o.meta_used
-        ));
+        ))?;
     }
     Ok(pressure)
 }
@@ -133,7 +138,13 @@ pub fn monitor_pool(
         },
         || clock.now(),
         |ms| std::thread::sleep(Duration::from_millis(ms)),
-        |line| println!("{line}"),
+        |line| {
+            use std::io::Write;
+            let mut so = std::io::stdout().lock();
+            writeln!(so, "{line}")
+                .and_then(|()| so.flush())
+                .map_err(|_| "output failed".to_string())
+        },
     )
 }
 
@@ -193,9 +204,19 @@ mod tests {
         meta_mib: u64,
         meta_pct: &str,
     ) -> Result<Vec<u8>, RunError> {
+        report_attr("twi-aotz--", data_mib, data_pct, meta_mib, meta_pct)
+    }
+
+    fn report_attr(
+        attr: &str,
+        data_mib: u64,
+        data_pct: &str,
+        meta_mib: u64,
+        meta_pct: &str,
+    ) -> Result<Vec<u8>, RunError> {
         Ok(serde_json::json!({"report": [{"lv": [{
             "vg_name": "csilab", "vg_uuid": VU, "lv_name": "pool", "lv_uuid": LU,
-            "lv_attr": "twi-aotz--",
+            "lv_attr": attr,
             "lv_size": (data_mib * MIB).to_string(),
             "lv_metadata_size": (meta_mib * MIB).to_string(),
             "data_percent": data_pct, "metadata_percent": meta_pct
@@ -236,18 +257,45 @@ mod tests {
     }
 
     fn go(r: &mut Rig, n: u32) -> (Result<bool, String>, Vec<String>) {
+        go_with(r, n, |_, _| Ok(()))
+    }
+
+    /// `guard(call, clock)` sees its 1-based call number: sample `s` checks
+    /// at call `2s - 1` before the poll and `2s` after it.
+    fn go_with(
+        r: &mut Rig,
+        n: u32,
+        mut guard: impl FnMut(u32, &Cell<Millis>) -> Result<(), String>,
+    ) -> (Result<bool, String>, Vec<String>) {
         let mut lines = Vec::new();
-        let (c1, c2) = (r.clk.0.clone(), r.clk.0.clone());
+        let (c0, c1, c2) = (r.clk.0.clone(), r.clk.0.clone(), r.clk.0.clone());
+        let mut k = 0;
         let res = run(
             &mut r.m,
             n,
             D,
-            || Ok(()),
+            || {
+                k += 1;
+                guard(k, &c0)
+            },
             || c1.get(),
             |ms| c2.set(c2.get() + ms),
-            |l| lines.push(l),
+            |l| {
+                lines.push(l);
+                Ok(())
+            },
         );
         (res, lines)
+    }
+
+    fn fail_at(at: u32) -> impl FnMut(u32, &Cell<Millis>) -> Result<(), String> {
+        move |k, _| {
+            if k == at {
+                Err("boot changed".into())
+            } else {
+                Ok(())
+            }
+        }
     }
 
     fn statuses(lines: &[String]) -> Vec<&str> {
@@ -330,25 +378,128 @@ mod tests {
     #[test]
     fn guard_failure_stops_before_polling() {
         let mut r = rig(vec![fits(), fits()]);
-        let mut n = 0;
+        // Call 3 is the pre-poll check of sample 2.
+        let (res, lines) = go_with(&mut r, 2, fail_at(3));
+        assert_eq!(res, Err("boot changed".into()));
+        assert_eq!(statuses(&lines), ["Held"]);
+        assert_eq!(r.script.borrow().len(), 1);
+    }
+
+    #[test]
+    fn guard_failure_after_first_poll_reports_nothing_and_charges_nothing() {
+        let mut r = rig(vec![fits(), fits()]);
+        let (res, lines) = go_with(&mut r, 2, fail_at(2));
+        assert_eq!(res, Err("boot changed".into()));
+        assert!(lines.is_empty());
+        assert_eq!(r.script.borrow().len(), 1, "no next poll");
+        // No charge was taken: the single full charge still fits.
+        assert_eq!(r.m.admit(ID, D), Ok(()));
+    }
+
+    #[test]
+    fn guard_failure_after_pressure_sample_reports_nothing() {
+        let mut r = rig(vec![fits(), short_data(), fits()]);
+        let (res, lines) = go_with(&mut r, 3, fail_at(4));
+        assert_eq!(res, Err("boot changed".into()));
+        assert_eq!(statuses(&lines), ["Held"]);
+        assert_eq!(r.script.borrow().len(), 1, "no next poll");
+        assert!(r.m.release(ID));
+        assert!(!r.m.release(ID), "exactly one charge");
+    }
+
+    #[test]
+    fn guard_failure_during_recovery_reports_nothing() {
+        let mut r = rig(vec![fits(), short_data(), fits(), fits()]);
+        let (res, lines) = go_with(&mut r, 4, fail_at(6));
+        assert_eq!(res, Err("boot changed".into()));
+        assert_eq!(statuses(&lines), ["Held", "InsufficientData"]);
+        assert_eq!(r.script.borrow().len(), 1, "no next poll");
+        assert!(r.m.release(ID));
+        assert!(!r.m.release(ID), "exactly one charge");
+    }
+
+    #[test]
+    fn slow_postcheck_makes_the_sample_stale() {
+        for at in [2, 4] {
+            let mut r = rig(vec![fits(), short_data(), fits()]);
+            let (res, lines) = go_with(&mut r, 3, |k, c| {
+                if k == at {
+                    c.set(c.get() + POLICY.max_age + 1);
+                }
+                Ok(())
+            });
+            assert_eq!(res, Err("capacity: Stale".into()), "call {at}");
+            assert_eq!(lines.len() as u32, at / 2 - 1);
+            assert_eq!(r.script.borrow().len() as u32, 3 - at / 2);
+        }
+    }
+
+    #[test]
+    fn regressed_clock_during_postcheck_is_refused() {
+        let mut r = rig(vec![fits(), fits()]);
+        let (res, lines) = go_with(&mut r, 2, |k, c| {
+            if k == 2 {
+                c.set(c.get() - 1);
+            }
+            Ok(())
+        });
+        assert_eq!(res, Err("capacity: Future".into()));
+        assert!(lines.is_empty());
+        assert_eq!(r.script.borrow().len(), 1);
+    }
+
+    #[test]
+    fn output_failure_stops_without_further_polls() {
+        let mut r = rig(vec![fits(), fits(), fits()]);
         let c = r.clk.0.clone();
         let res = run(
             &mut r.m,
-            2,
+            3,
             D,
-            || {
-                n += 1;
-                if n == 2 {
-                    Err("boot changed".into())
-                } else {
-                    Ok(())
-                }
-            },
+            || Ok(()),
             || c.get(),
             |ms| c.set(c.get() + ms),
-            |_| {},
+            |_| Err("output failed".into()),
         );
-        assert_eq!(res, Err("boot changed".into()));
+        assert_eq!(res, Err("output failed".into()));
+        assert_eq!(r.script.borrow().len(), 2, "no later poll");
+    }
+
+    #[test]
+    fn full_data_then_full_metadata_then_recovery() {
+        let mut r = rig(vec![
+            fits(),
+            report(256, "100.00", 8, "1.00"),
+            report(256, "10.00", 8, "100.00"),
+            fits(),
+        ]);
+        let (res, lines) = go(&mut r, 4);
+        assert_eq!(res, Ok(true), "pressure is sticky after recovery");
+        assert_eq!(
+            statuses(&lines),
+            ["Held", "InsufficientData", "InsufficientMeta", "Held"]
+        );
+        assert_eq!(r.m.admit(ID, D), Err(Refusal::DuplicateReservation));
+        assert_eq!(
+            r.m.admit(ReservationId(2), D),
+            Err(Refusal::InsufficientData)
+        );
+        assert!(r.m.release(ID));
+        assert!(!r.m.release(ID), "exactly one charge");
+    }
+
+    #[test]
+    fn unhealthy_pool_attr_fails_closed() {
+        let mut r = rig(vec![
+            fits(),
+            report_attr("twi-aotzF-", 256, "10.00", 8, "1.00"),
+            fits(),
+        ]);
+        let (res, lines) = go(&mut r, 3);
+        let e = res.unwrap_err();
+        assert!(e.starts_with("poll failed"), "{e}");
+        assert!(!e.contains(VU) && !e.contains(LU), "no UUIDs in errors");
+        assert_eq!(statuses(&lines), ["Held"]);
         assert_eq!(r.script.borrow().len(), 1);
     }
 
@@ -357,7 +508,7 @@ mod tests {
         // A sleep that does not advance leaves the tick Idle.
         let mut r = rig(vec![fits(), fits()]);
         let c = r.clk.0.clone();
-        let res = run(&mut r.m, 2, D, || Ok(()), || c.get(), |_| {}, |_| {});
+        let res = run(&mut r.m, 2, D, || Ok(()), || c.get(), |_| {}, |_| Ok(()));
         assert_eq!(res, Err("unexpected tick: Idle".into()));
         assert_eq!(r.script.borrow().len(), 1);
     }

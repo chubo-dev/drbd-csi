@@ -559,8 +559,13 @@ metadata use.
 
 `guest_inventory monitor-pool VG_UUID POOL_UUID HOSTNAME SAMPLES` is
 read-only and independent of create and delete. `SAMPLES` must be a
-canonical decimal from 1 to 60. Before each due poll it repeats the
-`check_guest` identity checks and requires the boot ID seen at start. One
+canonical decimal from 1 to 60. Before each due poll, and again after each
+successful poll before admission, it repeats the `check_guest` identity
+checks and requires the boot ID seen at start, so every reported sample is
+bracketed by the same verified guest, boot and pool. A sample whose
+post-check fails, or that ages past the 5000 ms policy freshness (or sees
+time regress) during that check, prints no line, takes no charge and stops
+before the next poll. One
 `PoolMonitor` under the create lab policy polls `csilab/pool` immediately,
 then every 1000 ms from poll completion (5000 ms poll timeout), sleeping
 to `next_due` on the same monotonic origin. After each successful poll it
@@ -572,7 +577,12 @@ after pressure means room for one full copy again.
 
 Each sample prints one line:
 `sample N data_total=B data_used=B meta_total=B meta_used=B STATUS` with
-`Held`, `InsufficientData` or `InsufficientMeta`. A poll error, identity
+`Held`, `InsufficientData` or `InsufficientMeta`, written to locked
+standard output and flushed per line; a write or flush failure exits
+nonzero without further polls. A pool at 100 percent data or metadata
+reports pressure, and an unhealthy pool attribute fails the poll; neither
+reports `Held`. Run it only in the disposable guest, with stdout to a
+terminal or file that stays writable for the whole run. A poll error, identity
 or boot drift, stale or other refusal, timer overflow or unexpected tick
 exits nonzero immediately without further polls. If any sample showed
 pressure, the final exit is nonzero even when later samples recovered.
