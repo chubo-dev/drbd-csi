@@ -55,19 +55,27 @@ is spent even on failure. The trial checks the original files, boot,
 helper-disabled profile and four kernel dumps before and after each request.
 It creates a Secondary resource with explicit promotion, majority quorum and
 minimum redundancy one, adds volume 0 at minor 100, attaches the trial LV
-with flexible internal metadata, then configures and removes one pathless
-peer (node 1, `probepeer1`, protocol C, two primaries off) while the trial
-LV stays attached. It then detaches normally and removes the minor and
-resource. The peer has no path or network, so no connection, replication
-or data authority results. There are no writes through the DRBD device.
+with flexible internal metadata, then configures one peer (node 1,
+`probepeer1`, protocol C, two primaries off) while the trial LV stays
+attached. On that peer it adds and removes exactly one fixed loopback path
+(local 127.0.0.1:7788, remote 127.0.0.2:7788, IPv4) with native NewPath
+and DelPath, then removes the peer. It then detaches normally and removes
+the minor and resource. There is no Connect, listener, promotion or
+network peer, so no connection, replication or data authority results.
+There are no writes through the DRBD device. This does not show
+connectivity, synchronization or fencing.
 
 While the peer is configured the trial requires exactly one StandAlone
-connection with the expected profile, unknown peer role and disk, and a
-peer device in replication Off without suspension flags. The local disk
-must stay Inconsistent on the same backing. A missing, extra or changed
-peer, any connection or replication start, or local drift stops before the
-next request. A failed or uncertain peer request may leave the resource,
-attached minor or peer configured; do not retry or remove it manually.
+connection, unknown peer role and disk, and a peer device in replication
+Off without suspension flags. Before NewPath and again before DelPeer the
+connection must have no path. While the path exists the dump must show
+exactly that one pair, byte for byte, with the same protocol profile; a
+missing, swapped, duplicate, extra or different path stops the trial. The
+local disk must stay Inconsistent on the same backing. A missing, extra or
+changed peer, any connection or replication start, or local drift stops
+before the next request. A failed or uncertain peer or path request may
+leave the resource, attached minor, peer or path configured; do not retry
+or remove it manually.
 
 Expect `AttachedThenDetached` only after a return to empty kernel state
 and a closed LV with the original identity. Attachment requires an
