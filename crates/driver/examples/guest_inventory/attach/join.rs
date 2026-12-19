@@ -617,7 +617,7 @@ fn await_disconnected(
 }
 
 /// The exact approval bodies: `connect1` keeps the legacy `-v1` bodies;
-/// `agree1` only in agreement mode, with `-v2 N` naming the local node.
+/// `agree1` or `agree2 RUN` in agreement mode, with `-v2 N` naming the local node.
 fn approvals_for(pair: &Pair, line: &str) -> Result<Approvals, String> {
     if !pair.agree {
         if !line.starts_with("connect1 ") || !line.ends_with('\n') {
@@ -631,9 +631,15 @@ fn approvals_for(pair: &Pair, line: &str) -> Result<Approvals, String> {
             initial: None,
         });
     }
-    if !line.starts_with("agree1 ") || !line.ends_with('\n') {
-        return Err("not an agreement plan".into());
-    }
+    agreement_approvals(
+        pair,
+        line,
+        crate::placement::installed().and_then(|p| p.run()),
+    )
+}
+
+fn agreement_approvals(pair: &Pair, line: &str, run: Option<&str>) -> Result<Approvals, String> {
+    agree_head(run, line)?;
     let n = pair.side.local();
     let peer = match pair.side {
         super::plan::Side::Left => 1,
@@ -652,6 +658,71 @@ fn approvals_for(pair: &Pair, line: &str) -> Result<Approvals, String> {
         }
     }
     Ok(ap)
+}
+
+/// The approved line's head for the installed run: `agree1 ` without a run,
+/// exactly `agree2 RUN ` with one. Every approval, `Initial` included,
+/// carries the whole line, so the run is bound through all of them.
+fn agree_head(run: Option<&str>, line: &str) -> Result<(), String> {
+    let ok = match run {
+        None => line.starts_with("agree1 "),
+        Some(r) => line
+            .strip_prefix("agree2 ")
+            .and_then(|t| t.strip_prefix(r))
+            .is_some_and(|t| t.starts_with(' ')),
+    };
+    if !ok || !line.ends_with('\n') {
+        return Err("not an agreement plan".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod agree_run_tests {
+    use super::*;
+
+    const RUN: &str = "0123456789abcdef0123456789abcdef";
+    const L2: &str =
+        "agree2 0123456789abcdef0123456789abcdef 1 42 1 134217728 2 262056 0 a x 1 b y\n";
+    const L1: &str = "agree1 1 42 1 134217728 2 262056 0 a x 1 b y\n";
+
+    #[test]
+    fn approvals_carry_the_exact_run() {
+        agree_head(Some(RUN), L2).unwrap();
+        agree_head(None, L1).unwrap();
+        // No downgrade or upgrade; another run or a truncated run refuses.
+        assert!(agree_head(Some(RUN), L1).is_err());
+        assert!(agree_head(None, L2).is_err());
+        assert!(agree_head(Some("1123456789abcdef0123456789abcdef"), L2).is_err());
+        assert!(agree_head(Some(&RUN[..31]), L2).is_err());
+        assert!(agree_head(Some(RUN), L2.trim_end()).is_err());
+        let agree = Pair::new_agree("csi42", "csi42", "csi43").unwrap();
+        assert!(approvals_for(&agree, L2).is_err());
+        let ap = agreement_approvals(&agree, L2, Some(RUN)).unwrap();
+        assert_eq!(ap.initial, Some(format!("initial-v1 1 {L2}")));
+        let other = "1123456789abcdef0123456789abcdef";
+        let stale = agreement_approvals(&agree, &L2.replace(RUN, other), Some(other)).unwrap();
+        for w in ALL {
+            assert!(ap.body(w).ends_with(L2));
+            assert_ne!(ap.body(w), stale.body(w));
+        }
+    }
+
+    #[test]
+    fn longest_agree2_approval_fits_512() {
+        // Longest supported hosts (19 bytes) and 38-byte identities.
+        let id = "x".repeat(38);
+        let boot = "b".repeat(36);
+        let h = "h".repeat(19);
+        let tuple = |n: u8| format!("{n} {h} {boot} {boot} {id} {id} {id}");
+        let line = format!(
+            "agree2 {RUN} 1 42 1 134217728 2 262056 {} {}\n",
+            tuple(0),
+            tuple(1)
+        );
+        agree_head(Some(RUN), &line).unwrap();
+        assert!(format!("disconnect-v2 0 {line}").len() <= 512);
+    }
 }
 
 #[cfg(test)]

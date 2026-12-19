@@ -222,6 +222,8 @@ fn with_live(
                 pool,
                 lv,
                 witnessed: proof.witnessed(),
+                // Exact installed run: the audit refuses any other or none.
+                run: crate::placement::installed().and_then(|p| p.run()),
             };
             expected_agree_plan(&pair, external, &geometry, &local)?
         }
@@ -359,6 +361,25 @@ mod tests {
             pool: &ids[3 * k + 1],
             lv: &ids[3 * k + 2],
             witnessed: true,
+            run: None,
+        }
+    }
+
+    #[test]
+    fn agree2_audit_requires_the_exact_run() {
+        const RUN: &str = "0123456789abcdef0123456789abcdef";
+        let ids = ['a', 'b', 'c', 'd', 'e', 'f'].map(aid);
+        let e2 = ext().replacen("agree1 ", &format!("agree2 {RUN} "), 1);
+        for (n, h) in [(0, "csi42"), (1, "csi43")] {
+            let mut s = side(n, &ids);
+            s.run = Some(RUN);
+            let l = expected_agree_plan(&agree(h), &e2, GEO, &s).unwrap();
+            assert_eq!(l, format!("{e2}\n"));
+            // Legacy line under a run, or agree2 without/with another run.
+            assert!(expected_agree_plan(&agree(h), &ext(), GEO, &s).is_err());
+            assert!(expected_agree_plan(&agree(h), &e2, GEO, &side(n, &ids)).is_err());
+            s.run = Some("1123456789abcdef0123456789abcdef");
+            assert!(expected_agree_plan(&agree(h), &e2, GEO, &s).is_err());
         }
     }
 

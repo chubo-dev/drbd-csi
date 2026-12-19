@@ -392,6 +392,29 @@ or charge change, output failure or timeout stops the trial. Leave any
 spent attempt in place without retries or blind cleanup. Do not log the
 relay or plan records.
 
+### Binding one paired trial to a run
+
+For a fresh disposable pair, the external coordinator can generate one
+nonzero 128-bit identifier before creation. Pass `--run RUN` immediately
+after the mode and before the VG UUID on both guests, using the same
+32 lowercase hexadecimal digits throughout. Supported modes are
+`apply-create-pair`, `recover-binding-pair`, `monitor-next-pair`,
+`monitor-pending-pair`, `init-pair-agree`, `audit-pair-agree` and
+`diagnose-pair-agree`. The v4 intent begins with
+`drbd-csi-intent v4 run=RUN left=LEFT right=RIGHT` and is included in
+the create witness. Omitting the flag selects v3 and cannot recover v4.
+
+Use `agree2 RUN` in place of `agree1` in the plan, every approval
+including Initial, and the external audit argument. Keep the same ordered
+tuples, geometry, marker rules and 512-byte limit. A mismatch stops the
+trial. After either side spends its attempt, never replay it.
+
+Each side verifies only its own tuple. Require independent coordinator
+history and both live process identities before relaying approvals.
+Restoring both guests and reusing a run could reproduce these markers.
+This identifier alone cannot fence writers, prove first use, select a
+source or authorize promotion.
+
 ### Read-only inspection after `init-pair-agree`
 
 After a completed `init-pair-agree` run, a new process (for example after

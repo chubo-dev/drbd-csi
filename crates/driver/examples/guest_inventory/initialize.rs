@@ -665,6 +665,8 @@ fn init_with(
                 pool,
                 lv: &uuid,
                 witnessed: proof.witnessed(),
+                // Exact installed `--run`: agree2 only with it, agree1 only without.
+                run: crate::placement::installed().and_then(|p| p.run()),
             };
             agreement::validate(&planned, &geometry, p.left(), p.right(), &local)?;
             planned
