@@ -56,7 +56,7 @@ pub use adopt::adopt_pair;
 pub(super) mod sweep;
 pub use sweep::sweep_orphan;
 pub(super) mod recover;
-pub use recover::{recover_swept_pair, recover_unmoved_pair};
+pub use recover::{recover_split_pair, recover_swept_pair, recover_unmoved_pair};
 
 /// How far one attempt's publication got, as seen by [`inspect_pair`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

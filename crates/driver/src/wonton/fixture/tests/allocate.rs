@@ -22,6 +22,7 @@ const OPS: [Id; 6] = [31, 32, 33, 34, 35, 36];
 
 mod adopt;
 mod recover;
+mod split;
 mod sweep;
 mod unmoved;
 
