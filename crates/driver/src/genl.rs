@@ -19,7 +19,10 @@ pub use resources::{
 };
 pub use resources::{Lineage934, UuidClass};
 #[cfg(target_os = "linux")]
-pub use resources::{dump_drbd_934_lineage, dump_drbd_934_resource_names, dump_drbd_934_state};
+pub use resources::{
+    check_drbd_934_initial, dump_drbd_934_lineage, dump_drbd_934_resource_names,
+    dump_drbd_934_state,
+};
 
 use std::io::{self, ErrorKind};
 

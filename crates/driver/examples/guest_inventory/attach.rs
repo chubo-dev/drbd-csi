@@ -169,6 +169,11 @@ trait Effects {
     /// held identity; one bounded thin status read of the held LV. Returns
     /// (mapped sectors, data budget bytes). Read-only, no authority.
     fn joined_allocation(&mut self) -> Result<(u64, u64), String>;
+    /// Connect mode only, between the two exact joined gates and before
+    /// `joined_allocation`. Requires the held identity; refuses unless the
+    /// joined device shows exactly `expected` with first-use generation and
+    /// the fixed profile's effective size. Read-only, no authority.
+    fn joined_initial(&mut self, expected: &Drbd934State) -> Result<(), String>;
 }
 
 /// Fixture-only approval for the right only, written by the harness only
@@ -834,6 +839,24 @@ impl Effects for Live<'_, '_> {
         let sectors = crate::users::held_thin_mapped_sectors(*rdev, dm_uuid, size)?;
         Ok((sectors, self.size.data_charge_bytes()))
     }
+
+    fn joined_initial(&mut self, expected: &Drbd934State) -> Result<(), String> {
+        use crate::create::LV_BYTES;
+        use crate::initialize::PEER_SLOTS;
+        use drbd_csi::metadata::sizing::{Profile, capacity_bound};
+        self.held.as_ref().ok_or("no held identity")?;
+        if self.size.lv_bytes() != LV_BYTES || self.size.data_charge_bytes() != LV_BYTES {
+            return Err("held charge does not match the fixed profile".into());
+        }
+        let bound = capacity_bound(Profile::Drbd934FlexInternalV09, LV_BYTES, PEER_SLOTS)
+            .map_err(|e| format!("sizing: {e:?}"))?;
+        let bytes = bound.data_upper_bound_bytes();
+        if bytes == 0 || bytes % 512 != 0 {
+            return Err("unexpected profile capacity".into());
+        }
+        drbd_csi::genl::check_drbd_934_initial(expected, bytes / 512)
+            .map_err(|e| format!("first-use lineage: {:?}", e.kind()))
+    }
 }
 
 /// Exact private contents and (dev, ino); `None` only when absent.
@@ -1166,6 +1189,9 @@ mod tests {
             self.alloc_nows = self.nows;
             self.hit("allocation")?;
             Ok(self.allocation.unwrap_or((8, FAKE_BUDGET)))
+        }
+        fn joined_initial(&mut self, _expected: &Drbd934State) -> Result<(), String> {
+            self.hit("initial")
         }
     }
 
@@ -1579,6 +1605,14 @@ mod tests {
             let a = nth_call(&ok, "allocation", 0);
             let caps = ok.calls[..a].iter().filter(|c| **c == "capacity").count();
             let states = ok.calls[..a].iter().filter(|c| **c == "state").count();
+            // First-use check runs once, immediately before the measurement.
+            assert_eq!(count(&ok, "initial"), 1);
+            assert_eq!(ok.calls[a - 1], "initial");
+            // First-use refusal: spent, no allocation, no joined output.
+            let mut f = connect_fake(host);
+            f.fail_named = Some(("initial", 0));
+            stops(&mut f, 0, "initial", "initial");
+            assert_eq!(f.readies.len(), 1);
             // Read failure.
             let mut f = connect_fake(host);
             f.fail_named = Some(("allocation", 0));
