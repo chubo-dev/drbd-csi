@@ -242,6 +242,30 @@ pub fn watch_drbd_934_state() -> io::Result<(Drbd934State, Refresh)> {
     events::watch(&mut events::Live::default())
 }
 
+/// Lab-only, read-only two-phase variant of [`watch_drbd_934_state`] whose
+/// single subscription spans the caller's guarded interval. `begin`
+/// verifies the family and `events` group, subscribes once with a 1024-byte
+/// receive buffer on this socket only, and drops a complete baseline
+/// bracketed by the profile checks. `finish` consumes the watch, waits once
+/// on that exact socket and returns four fresh dumps bracketed by the
+/// original group checks. Event bytes are never interpreted; a wake is
+/// never an acknowledgement. Not Clone, never resumed; authorizes nothing.
+#[cfg(target_os = "linux")]
+pub struct Drbd934TrialWatch(events::Trial<events::Live>);
+
+#[cfg(target_os = "linux")]
+impl Drbd934TrialWatch {
+    /// Subscribe once and discard a complete, profile-checked baseline.
+    pub fn begin() -> io::Result<Self> {
+        events::Trial::begin(events::Live::starved()).map(Self)
+    }
+
+    /// Wait once, then refresh all four dumps against the original profile.
+    pub fn finish(self) -> io::Result<(Drbd934State, Refresh)> {
+        self.0.finish()
+    }
+}
+
 /// Lab-only: full fresh resnapshot after an uncertain command outcome,
 /// without waiting. Never issues or replays any command.
 #[cfg(target_os = "linux")]

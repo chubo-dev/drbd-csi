@@ -274,6 +274,7 @@ fn with_live(
         outer: &mut outer,
         size,
         held: None,
+        watch: None,
     };
     f(&mut live, &pair)
 }
