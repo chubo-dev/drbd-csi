@@ -82,10 +82,35 @@ fn main() -> std::process::ExitCode {
         | "diagnose-pair"
         | "audit-pair-agree"
         | "diagnose-pair-agree"
-        | "monitor-next-pair"),
+        | "monitor-next-pair"
+        | "monitor-pending-pair"),
     ) = std::env::args().nth(1).as_deref()
     {
         let args: Vec<String> = std::env::args().skip(2).collect();
+        // Read-only pending observer for a v3 create with no witness at all.
+        if mode == "monitor-pending-pair" {
+            let [vg, pool, host, left, right, samples] = args.as_slice() else {
+                eprintln!(
+                    "guest_inventory: usage: {mode} VG_UUID POOL_UUID HOST LEFT RIGHT SAMPLES"
+                );
+                return std::process::ExitCode::FAILURE;
+            };
+            if let Err(e) = placement::install(host, left, right) {
+                eprintln!("guest_inventory: {mode} refused: {e}");
+                return std::process::ExitCode::FAILURE;
+            }
+            return match next::monitor_pending_pair(vg, pool, host, samples) {
+                Ok(false) => std::process::ExitCode::SUCCESS,
+                Ok(true) => {
+                    eprintln!("guest_inventory: {mode} observed capacity pressure");
+                    std::process::ExitCode::FAILURE
+                }
+                Err(e) => {
+                    eprintln!("guest_inventory: {mode} failed: {e}");
+                    std::process::ExitCode::FAILURE
+                }
+            };
+        }
         // The agree audits take LV_UUID INIT_BOOT EXPECTED_PLAN; the last is
         // the external `agree1` line without LF. Never inferred from markers.
         if matches!(mode, "audit-pair-agree" | "diagnose-pair-agree") {

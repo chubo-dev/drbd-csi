@@ -248,8 +248,33 @@ Do not print the intent or any identifiers.
 5. `recover-binding-pair VG_UUID POOL_UUID HOST LEFT RIGHT` refuses and
    writes no binding.
 6. Repeat checks 1 to 3.
+7. Optionally, observe that the full outstanding charge is still counted
+   (read-only, as root in the guest), then repeat checks 1 to 3:
+
+   ```
+   guest_inventory monitor-pending-pair VG_UUID POOL_UUID HOST LEFT RIGHT SAMPLES
+   ```
 
 Discard the guest and its disks afterwards. Do not clean up in place.
+
+`monitor-pending-pair` takes exactly six arguments (`SAMPLES` as for
+`monitor-next`) and installs the pair placement first. It behaves like
+`monitor-next-pair` (same timing, output, full `ReservationId(7)` held and
+never released, transient `ReservationId(8)` released each sample, sticky
+pressure exit) but requires `create-observed` to be completely absent: any
+entry, even a dangling symlink or a malformed file, refuses. It needs no
+`LV_UUID` and counts the full charge whether or not an LV exists. Before
+starting and before and after every poll it reruns the guest, changed
+boot, persisted intent and marker guards, requires the exact pinned v3
+intent for the installed `LEFT RIGHT` order and witness absence. A missing
+or reversed placement, a v2 intent, boot or intent drift, a marker or a
+witness appearing refuses or stops nonzero; a failure after a poll prints
+no line for that sample. It performs no discovery, inventory, adoption,
+release of the outstanding charge or storage write and grants no
+authority. As with `check-next`, the charges are in memory only and any
+allocated space is double counted; it says nothing about physical
+exhaustion. `monitor-next-pair` is unchanged and still requires its
+witness.
 
 #### Simulated result loss after a real `lvremove`
 

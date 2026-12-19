@@ -30,8 +30,8 @@
 
 use crate::create::{META_CHARGE, Mono, POLICY, check_guest, fixed_size};
 use crate::intent::{
-    BINDING, DELETE_ATTEMPT, INTENT, METADATA_PLAN, Witness, absent, check_persisted, pin_witness,
-    read_private, witness_binds_for,
+    BINDING, CREATE_OBSERVED, DELETE_ATTEMPT, INTENT, METADATA_PLAN, Witness, absent,
+    check_persisted, pin_witness, read_private, witness_binds_for,
 };
 use crate::monitor::{MAX_SAMPLES, parse_samples};
 use drbd_csi::lvs::PoolIdentity;
@@ -314,6 +314,20 @@ fn pair_check(
     now_w: &Option<Witness>,
     lv_uuid: &str,
 ) -> Result<(), String> {
+    pair_intent(placement, pin, now)?;
+    if now_w != pinned_w {
+        return Err("create witness changed".into());
+    }
+    witness_binds_for(placement, pinned_w, lv_uuid, &pin.1)
+}
+
+/// Shared paired part: a pair placement, unchanged boot and intent bytes and
+/// a canonical v3 intent for exactly that ordered placement.
+fn pair_intent(
+    placement: Option<&crate::placement::Placement>,
+    pin: &(String, String),
+    now: &(String, String),
+) -> Result<(), String> {
     let pair = placement.ok_or("pair placement not installed")?;
     if now.0 != pin.0 {
         return Err("boot changed".into());
@@ -333,10 +347,44 @@ fn pair_check(
     if !pin.1.starts_with(&prefix) {
         return Err("pair placement changed".into());
     }
-    if now_w != pinned_w {
-        return Err("create witness changed".into());
+    Ok(())
+}
+
+/// Pure pending recheck: [`pair_intent`], then `witness_absent` (the result
+/// of `absent(CREATE_OBSERVED)`, where any entry, even dangling or
+/// malformed, is present).
+fn pending_check(
+    placement: Option<&crate::placement::Placement>,
+    pin: &(String, String),
+    now: &(String, String),
+    witness_absent: Result<(), String>,
+) -> Result<(), String> {
+    pair_intent(placement, pin, now)?;
+    witness_absent.map_err(|_| "create witness present".to_string())
+}
+
+/// `monitor-pending-pair`: [`monitor_next`] for a paired guest whose v3
+/// create stopped without any create witness (for example before dispatch).
+/// The full outstanding charge is counted whether or not an LV exists.
+/// Read-only; the witnessed `monitor-next-pair` path is separate.
+pub fn monitor_pending_pair(
+    vg_uuid: &str,
+    pool_uuid: &str,
+    host: &str,
+    samples: &str,
+) -> Result<bool, String> {
+    let placement = crate::placement::installed();
+    if placement.is_none() {
+        return Err("pair placement not installed".into());
     }
-    witness_binds_for(placement, pinned_w, lv_uuid, &pin.1)
+    let samples = parse_samples(samples)?;
+    let id = identity(vg_uuid, pool_uuid)?;
+    let pin = guards(vg_uuid, pool_uuid, host)?;
+    pending_check(placement, &pin, &pin, absent(CREATE_OBSERVED))?;
+    monitor_common(id, samples, || {
+        let now = guards(vg_uuid, pool_uuid, host)?;
+        pending_check(placement, &pin, &now, absent(CREATE_OBSERVED))
+    })
 }
 
 /// `monitor-next-pair`: [`monitor_next`] for a paired guest after the
@@ -813,6 +861,187 @@ mod tests {
             assert_eq!(res, Ok(true));
             assert_eq!(m.admit(OUTSTANDING, D), Err(Refusal::DuplicateReservation));
             assert!(!m.release(NEXT));
+        }
+    }
+
+    mod pending {
+        use super::*;
+        use crate::intent::{canonical_for, observed_line, test_witness};
+        use crate::placement::Placement;
+
+        const BOOT: &str = "0123abcd-0123-4567-89ab-0123456789ab";
+        const NEWBOOT: &str = "fedcba98-0123-4567-89ab-0123456789ab";
+        const LV: &str = "HHHHHH-BBBB-CCCC-DDDD-EEEE-FFFF-GGGGGG";
+
+        fn fx() -> (Placement, (String, String)) {
+            let p = Placement::new("csi42", "csi42", "csi43").unwrap();
+            let intent = canonical_for(Some(&p), "csi42", VU, LU, BOOT).unwrap();
+            (p, (NEWBOOT.into(), intent))
+        }
+
+        fn present() -> Result<(), String> {
+            Err(format!("{CREATE_OBSERVED} already exists"))
+        }
+
+        #[test]
+        fn absent_witness_accepted() {
+            let (p, pin) = fx();
+            assert_eq!(pending_check(Some(&p), &pin, &pin, Ok(())), Ok(()));
+        }
+
+        #[test]
+        fn refusals() {
+            let (p, pin) = fx();
+            assert_eq!(
+                pending_check(None, &pin, &pin, Ok(())),
+                Err("pair placement not installed".into())
+            );
+            let swapped = Placement::new("csi42", "csi43", "csi42").unwrap();
+            assert_eq!(
+                pending_check(Some(&swapped), &pin, &pin, Ok(())),
+                Err("pair placement changed".into())
+            );
+            let v2 = canonical_for(None, "csi42", VU, LU, BOOT).unwrap();
+            let v2pin = (NEWBOOT.to_owned(), v2);
+            assert_eq!(
+                pending_check(Some(&p), &v2pin, &v2pin, Ok(())),
+                Err("persisted intent is not v3".into())
+            );
+            let boot = (BOOT.to_owned(), pin.1.clone());
+            assert_eq!(
+                pending_check(Some(&p), &pin, &boot, Ok(())),
+                Err("boot changed".into())
+            );
+            let changed = (pin.0.clone(), pin.1.replace("csi43", "csi44"));
+            assert_eq!(
+                pending_check(Some(&p), &pin, &changed, Ok(())),
+                Err("persisted intent changed".into())
+            );
+            // Any witness entry (valid, dangling or malformed) refuses.
+            assert_eq!(
+                pending_check(Some(&p), &pin, &pin, present()),
+                Err("create witness present".into())
+            );
+        }
+
+        #[test]
+        fn separate_from_witnessed_path() {
+            let (p, pin) = fx();
+            // The witnessed path still refuses a missing witness ...
+            assert_eq!(
+                pair_check(Some(&p), &pin, &None, &pin, &None, LV),
+                Err("pair create witness missing".into())
+            );
+            // ... and still accepts its exact witness, which pending refuses.
+            let w = Some(test_witness(&observed_line(LV, &pin.1).unwrap(), 9));
+            assert_eq!(pair_check(Some(&p), &pin, &w, &pin, &w, LV), Ok(()));
+            assert!(pending_check(Some(&p), &pin, &pin, present()).is_err());
+        }
+
+        /// Runs `run` with the pending guard; `now_at(call)` and
+        /// `witness_at(call)` give the live state at each guard call.
+        fn go(
+            outs: Vec<Result<Vec<u8>, RunError>>,
+            n: u32,
+            now_at: impl Fn(u32) -> (String, String),
+            witness_at: impl Fn(u32) -> bool,
+        ) -> (
+            Result<bool, String>,
+            Vec<String>,
+            usize,
+            PoolMonitor<'static, Fake, Clk>,
+        ) {
+            let (p, pin) = fx();
+            let (mut m, clk, script) = rig(outs);
+            let c = clk.0.clone();
+            let calls = Cell::new(0);
+            let mut lines = Vec::new();
+            let res = run(
+                &mut m,
+                n,
+                D,
+                || {
+                    calls.set(calls.get() + 1);
+                    let k = calls.get();
+                    let w = if witness_at(k) { present() } else { Ok(()) };
+                    pending_check(Some(&p), &pin, &now_at(k), w)
+                },
+                || c.get(),
+                |ms| c.set(c.get() + ms),
+                |l| lines.push(l),
+            );
+            let left = script.borrow().len();
+            (res, lines, left, m)
+        }
+
+        #[test]
+        fn pressure_and_recovery_sticky() {
+            let (_, pin) = fx();
+            let (res, lines, left, mut m) = go(
+                vec![both(), next_data(), out_meta(), both()],
+                4,
+                |_| pin.clone(),
+                |_| false,
+            );
+            assert_eq!(res, Ok(true), "pressure is sticky after recovery");
+            assert_eq!(
+                statuses(&lines),
+                [
+                    "NextAdmissible",
+                    "NextData",
+                    "OutstandingMeta",
+                    "NextAdmissible"
+                ]
+            );
+            assert_eq!(left, 0);
+            // 7 held in full exactly once; no transient 8 left behind.
+            assert_eq!(m.admit(OUTSTANDING, D), Err(Refusal::DuplicateReservation));
+            assert!(!m.release(NEXT));
+        }
+
+        #[test]
+        fn witness_appearing_during_poll_suppresses_line() {
+            // Appears between the opening and closing guard of sample 2.
+            let (_, pin) = fx();
+            let (res, lines, left, _) =
+                go(vec![both(), both(), both()], 3, |_| pin.clone(), |k| k >= 4);
+            assert_eq!(res, Err("create witness present".into()));
+            assert_eq!(lines.len(), 1);
+            assert_eq!(left, 1, "no further poll");
+        }
+
+        #[test]
+        fn intent_or_boot_change_during_poll_suppresses_line() {
+            let (_, pin) = fx();
+            let changed = (pin.0.clone(), pin.1.replace("csi43", "csi44"));
+            let (res, lines, _, mut m) = go(
+                vec![both(), both()],
+                2,
+                |k| if k == 2 { changed.clone() } else { pin.clone() },
+                |_| false,
+            );
+            assert_eq!(res, Err("persisted intent changed".into()));
+            assert!(lines.is_empty());
+            // Nothing admitted for the suppressed sample.
+            assert_eq!(m.admit(OUTSTANDING, D), Ok(()));
+            let boot = (BOOT.to_owned(), pin.1.clone());
+            let (res, lines, _, _) = go(
+                vec![both(), both()],
+                2,
+                |k| if k == 3 { boot.clone() } else { pin.clone() },
+                |_| false,
+            );
+            assert_eq!(res, Err("boot changed".into()));
+            assert_eq!(lines.len(), 1);
+        }
+
+        #[test]
+        fn strict_samples() {
+            let (res, _, _, _) = go(vec![], 0, |_| fx().1, |_| false);
+            assert!(res.is_err());
+            assert!(parse_samples("0").is_err());
+            assert!(parse_samples("61").is_err());
+            assert!(parse_samples("+1").is_err());
         }
     }
 
