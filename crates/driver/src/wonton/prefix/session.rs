@@ -8,8 +8,11 @@
 //!
 //! This is scratch reset detection only: it notices epoch replacement, a
 //! masked or hidden epoch and Variables table rollback across observations.
-//! It proves nothing about ACL completeness, continuity between calls,
-//! restore fencing or production authority. Any error permanently poisons the
+//! Each watch also requires every previously observed row to remain visible
+//! as the same incarnation (scratch-only no-delete lifetime rule), so a
+//! permission change or external deletion poisons the session even when the
+//! table index advances. It proves nothing about rows never visible,
+//! atomicity, ACL completeness, restore fencing or production authority. Any error permanently poisons the
 //! session; the caller must verify the store externally and open a new one.
 //! Nothing is written and nothing is retried.
 
@@ -65,7 +68,10 @@ impl<T: Transport> Variables<T> {
 }
 
 impl<T: Transport> PrefixSession<'_, T> {
-    /// One prefix watch, then a visible-row check and an epoch `get`. Returns
+    /// One prefix watch, then a visible-row check, a continuity check of every
+    /// previously observed row (missing is [`Gap::Missing`], a new
+    /// `CreateIndex` is [`Gap::Replaced`], a lower `ModifyIndex` is
+    /// [`Gap::Rollback`]; no further I/O on failure) and an epoch `get`. Returns
     /// [`PrefixStep::Quiet`] or [`PrefixStep::Dirty`] and adopts the new
     /// cursor. Any error poisons the session; later calls fail with
     /// [`Gap::Invalid`] without I/O.
@@ -80,6 +86,7 @@ impl<T: Transport> PrefixSession<'_, T> {
             PrefixStep::Baseline(_) => return Err(Gap::Unavailable),
         };
         check_row(self.vars, &cursor, &self.revision)?;
+        check_continuity(&self.cursor, &cursor)?;
         read_epoch(self.vars, &self.expected, Some(&self.revision))?;
         self.cursor = cursor;
         self.poisoned = false;
@@ -197,6 +204,25 @@ fn read_epoch<T: Transport>(
         Ok(Observation::MissingUnverified) => Err(Gap::Missing),
         Err(_) => Err(Gap::Unavailable),
     }
+}
+
+/// Scratch lifetime rule from the no-delete contract: every row seen by the
+/// session, including the epoch, must stay visible as the same incarnation.
+/// A missing row is [`Gap::Missing`] (deletion or ACL masking, never
+/// absence), a changed `CreateIndex` is [`Gap::Replaced`] even if
+/// `ModifyIndex` grew, and a lower `ModifyIndex` is [`Gap::Rollback`].
+/// Additions cannot compensate losses. Says nothing about rows never seen.
+fn check_continuity(old: &PrefixCursor, new: &PrefixCursor) -> Result<(), Gap> {
+    for (path, (create, modify)) in &old.rows {
+        let (c, m) = new.rows.get(path).ok_or(Gap::Missing)?;
+        if c != create {
+            return Err(Gap::Replaced);
+        }
+        if m < modify {
+            return Err(Gap::Rollback);
+        }
+    }
+    Ok(())
 }
 
 /// The visible epoch row must be an untouched checked create at `revision`.
@@ -483,15 +509,147 @@ mod tests {
     fn epoch_recreation() {
         watch_case(vec![list(&[row(EPOCH_PATH, 12, 12)], 12)], Gap::Replaced);
         // Row unchanged but value read reveals a recreation.
+        watch_case(vec![list(&same(), 12), var(&EPOCH, 12, 12)], Gap::Replaced);
         watch_case(
-            vec![list(&[row(EPOCH_PATH, 5, 5)], 12), var(&EPOCH, 12, 12)],
+            vec![list(&same(), 12), var(b"epoch-OTHER-0000", 5, 5)],
             Gap::Replaced,
         );
+    }
+
+    fn same() -> Vec<String> {
+        vec![row(EPOCH_PATH, 5, 5), row("drbd-csi-scratch/a", 3, 7)]
+    }
+
+    #[test]
+    fn known_row_hidden_after_advance() {
+        // Epoch still visible, unrelated addition, table index advanced.
         watch_case(
-            vec![
-                list(&[row(EPOCH_PATH, 5, 5)], 12),
-                var(b"epoch-OTHER-0000", 5, 5),
-            ],
+            vec![list(
+                &[row(EPOCH_PATH, 5, 5), row("drbd-csi-scratch/z", 12, 12)],
+                12,
+            )],
+            Gap::Missing,
+        );
+    }
+
+    #[test]
+    fn known_row_recreated() {
+        // Same path, new CreateIndex, higher ModifyIndex.
+        watch_case(
+            vec![list(
+                &[row(EPOCH_PATH, 5, 5), row("drbd-csi-scratch/a", 12, 12)],
+                12,
+            )],
+            Gap::Replaced,
+        );
+    }
+
+    #[test]
+    fn known_row_modify_decreased() {
+        watch_case(
+            vec![list(
+                &[row(EPOCH_PATH, 5, 5), row("drbd-csi-scratch/a", 3, 6)],
+                12,
+            )],
+            Gap::Rollback,
+        );
+    }
+
+    #[test]
+    fn addition_lost_on_second_wake() {
+        let s = Script::default();
+        let vars = Variables::new(NS, &s).unwrap();
+        let mut sess = open(&vars, &s);
+        let mut rows = same();
+        rows.push(row("drbd-csi-scratch/b", 10, 10));
+        s.push(list(&rows, 10));
+        s.push(var(&EPOCH, 5, 5));
+        assert!(matches!(sess.watch(), Ok(PrefixStep::Dirty(_))));
+        // b hidden while another key appears and the index advances.
+        let mut rows = same();
+        rows.push(row("drbd-csi-scratch/c", 13, 13));
+        s.push(list(&rows, 13));
+        let n = s.count() + 1;
+        assert_eq!(sess.watch(), Err(Gap::Missing));
+        assert_eq!(s.count(), n);
+        assert!(s.replies.borrow().is_empty());
+        assert_eq!(sess.read_visible().err(), Some(Gap::Invalid));
+        assert_poisoned(&mut sess, &s);
+        assert_eq!(
+            s.shapes()[3..],
+            [list_shape(Some(9)), get_shape(), list_shape(Some(10))]
+        );
+    }
+
+    #[test]
+    fn in_place_update_then_read() {
+        let s = Script::default();
+        let vars = Variables::new(NS, &s).unwrap();
+        let mut sess = open(&vars, &s);
+        s.push(list(
+            &[row(EPOCH_PATH, 5, 5), row("drbd-csi-scratch/a", 3, 11)],
+            11,
+        ));
+        s.push(var(&EPOCH, 5, 5));
+        assert!(matches!(sess.watch(), Ok(PrefixStep::Dirty(_))));
+        s.push(var(&EPOCH, 5, 5));
+        s.push(var_at("drbd-csi-scratch/a", b"rec-a2", 11));
+        s.push(var(&EPOCH, 5, 5));
+        let got = sess.read_visible().expect("read");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].record(), b"rec-a2");
+        assert_eq!(
+            s.shapes()[3..],
+            [
+                list_shape(Some(9)),
+                get_shape(),
+                get_shape(),
+                key_shape("drbd-csi-scratch/a"),
+                get_shape(),
+            ]
+        );
+    }
+
+    #[test]
+    fn permission_or_namespace_error_after_session_poisons() {
+        watch_case(
+            vec![Ok(Reply::indexed(403, b"denied".to_vec(), 12))],
+            Gap::Unavailable,
+        );
+        watch_case(
+            vec![list(
+                &[
+                    format!(
+                        r#"{{"Namespace":"other","Path":"{EPOCH_PATH}","CreateIndex":5,"ModifyIndex":5}}"#
+                    ),
+                    row("drbd-csi-scratch/a", 3, 7),
+                ],
+                12,
+            )],
+            Gap::Unavailable,
+        );
+    }
+
+    #[test]
+    fn empty_initial_epoch_only_allows_additions() {
+        let s = Script::default();
+        let vars = Variables::new(NS, &s).unwrap();
+        s.push(var(&EPOCH, 5, 5));
+        s.push(list(&[row(EPOCH_PATH, 5, 5)], 9));
+        s.push(var(&EPOCH, 5, 5));
+        let mut sess = vars.prefix_session(EPOCH).expect("session");
+        s.push(list(
+            &[row(EPOCH_PATH, 5, 5), row("drbd-csi-scratch/n", 10, 10)],
+            10,
+        ));
+        s.push(var(&EPOCH, 5, 5));
+        assert!(matches!(sess.watch(), Ok(PrefixStep::Dirty(_))));
+    }
+
+    #[test]
+    fn epoch_value_checks_kept() {
+        watch_case(
+            vec![list(&same(), 12), var(b"epoch-OTHER-0000", 5, 5)],
             Gap::Replaced,
         );
     }
@@ -508,16 +666,13 @@ mod tests {
         // Value read denied or masked.
         watch_case(
             vec![
-                list(&[row(EPOCH_PATH, 5, 5)], 12),
+                list(&same(), 12),
                 Ok(Reply::indexed(403, b"denied".to_vec(), 9)),
             ],
             Gap::Unavailable,
         );
         watch_case(
-            vec![
-                list(&[row(EPOCH_PATH, 5, 5)], 12),
-                Ok(Reply::indexed(404, Vec::new(), 9)),
-            ],
+            vec![list(&same(), 12), Ok(Reply::indexed(404, Vec::new(), 9))],
             Gap::Missing,
         );
     }
@@ -526,7 +681,7 @@ mod tests {
     fn interruption_and_timeout() {
         watch_case(vec![Err(TransportFailure)], Gap::Interrupted);
         watch_case(
-            vec![list(&[row(EPOCH_PATH, 5, 5)], 12), Err(TransportFailure)],
+            vec![list(&same(), 12), Err(TransportFailure)],
             Gap::Unavailable,
         );
     }
