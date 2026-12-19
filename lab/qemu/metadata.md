@@ -59,15 +59,31 @@ with flexible internal metadata, then configures one peer (node 1,
 `probepeer1`, protocol C, two primaries off) while the trial LV stays
 attached. On that peer it adds and removes exactly one fixed loopback path
 (local 127.0.0.1:7788, remote 127.0.0.2:7788, IPv4) with native NewPath
-and DelPath, then removes the peer. It then detaches normally and removes
-the minor and resource. There is no Connect, listener, promotion or
-network peer, so no connection, replication or data authority results.
-There are no writes through the DRBD device. This does not show
-connectivity, synchronization or fencing.
+and DelPath. Between them it sends one native Connect toward the absent
+loopback peer, requires exactly Connecting, then sends one ordinary
+Disconnect and requires StandAlone again before DelPath. It then removes
+the peer, detaches normally and removes the minor and resource. Nothing
+listens at 127.0.0.2:7788, so no connection, replication, promotion or
+data authority results. There are no writes through the DRBD device. This
+does not show connectivity, synchronization or fencing. Connect can dirty
+the bitmap even when it fails; there is no force, discard, tentative or
+recovery request.
 
-While the peer is configured the trial requires exactly one StandAlone
-connection, unknown peer role and disk, and a peer device in replication
-Off without suspension flags. Before NewPath and again before DelPeer the
+Isolation: immediately before Connect the trial binds TCP 127.0.0.1:7788
+and 127.0.0.2:7788 at the same time and drops both at once without
+accepting; an occupied port stops before Connect. This is only a snapshot,
+so run the trial only in a dedicated disposable guest with no other
+service on those ports and no concurrent DRBD, network or LVM changes.
+After Connect, and after Disconnect, at most 20 fresh full observations
+50 ms apart may show only the otherwise exact Unconnected, respectively
+Disconnecting, state; anything else, including Connected, or no settled
+state by the twentieth sample, stops without retry or cleanup. Every
+preflight is exact.
+
+While the peer is configured the trial requires exactly one connection
+(StandAlone, or Connecting only after Connect), unknown peer role and
+disk, and a peer device in replication Off without suspension flags and
+without quorum. Before NewPath and again before DelPeer the
 connection must have no path. While the path exists the dump must show
 exactly that one pair, byte for byte, with the same protocol profile; a
 missing, swapped, duplicate, extra or different path stops the trial. The
