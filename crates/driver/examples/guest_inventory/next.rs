@@ -29,11 +29,14 @@
 //! even after recovery; any other failure stops immediately.
 //!
 //! Every path here (`check-next`, `monitor-next` and both paired monitors)
-//! also runs [`kernel::check_next`] immediately before and after each poll:
+//! also runs [`kernel::check_two`] immediately before and after each poll:
 //! a read-only kernel pool veto that resolves the unique `-tpool` UUID by a
 //! bounded `/sys/block/dm-N` scan, since a linear `csilab-pool` alias may
-//! sit over a hidden `csilab-pool-tpool` while a thin is active. It only
-//! refuses and never relaxes `lvs`.
+//! sit over a hidden `csilab-pool-tpool` while a thin is active, and then
+//! requires kernel-reported free space for both charges (twice `LV_BYTES`
+//! and twice `META_CHARGE`) plus the policy reserves once. A healthy pool
+//! short of that is a terminal kernel veto like a full pool: no sample line
+//! and no admission. It only refuses and never relaxes `lvs`.
 
 use crate::create::{META_CHARGE, Mono, POLICY, check_guest, fixed_size};
 use crate::intent::{
@@ -182,7 +185,7 @@ pub fn check_next(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<(), Stri
     let start = Instant::now();
     let poller = PoolPoller::new(id, LvsRunner, Mono(start), POLL_TIMEOUT).map_err(|_| "poller")?;
     let mut m = PoolMonitor::new(poller, POLICY, INTERVAL).map_err(|_| "monitor")?;
-    check(&mut m, demand, || kernel::check_next(vg_uuid, pool_uuid)).map_err(|e| e.to_string())?;
+    check(&mut m, demand, || kernel::check_two(vg_uuid, pool_uuid)).map_err(|e| e.to_string())?;
     pinned(vg_uuid, pool_uuid, host, &pin)?;
     // Both charges are dropped with the monitor; nothing is released early.
     drop(m);
@@ -297,8 +300,9 @@ pub fn monitor_next(
 /// timing, printed lines. The outstanding charge is dropped with the
 /// monitor, never released.
 ///
-/// The kernel veto ([`kernel::check_next`]) runs after `guard` on both
-/// sides of every poll, so kernel uncertainty stops before any line.
+/// The two-charge kernel veto ([`kernel::check_two`]) runs after `guard` on
+/// both sides of every poll, so kernel uncertainty or shortfall stops before
+/// any line.
 fn monitor_common(
     id: PoolIdentity<'_>,
     samples: u32,
@@ -307,7 +311,7 @@ fn monitor_common(
     let (vg_uuid, pool_uuid) = (id.vg_uuid, id.lv_uuid);
     let guard = move || {
         guard()?;
-        kernel::check_next(vg_uuid, pool_uuid)
+        kernel::check_two(vg_uuid, pool_uuid)
     };
     let demand = fixed_demand()?;
     let start = Instant::now();
@@ -1090,16 +1094,96 @@ mod tests {
 
     mod kernel_veto {
         use super::*;
-        use crate::monitor::kernel::check_next_with;
         use crate::monitor::kernel::fake::{
-            Fake as KFake, VU as KVU, active_layout, healthy, line,
+            Fake as KFake, VU as KVU, big_healthy as healthy, big_layout as active_layout,
+            big_line, big_raw, two_data_edge, two_meta_edge,
         };
+        use crate::monitor::kernel::{TWO_DATA_SHORT, TWO_META_SHORT, check_two_with};
 
         fn full_meta() -> Result<Vec<u8>, String> {
-            line("7 2048/2048 400/4096 - rw discard_passdown queue_if_no_space - 1024 ")
+            big_raw("7 2048/2048 400/8192 - rw discard_passdown queue_if_no_space - 1024 ")
         }
         fn full_data() -> Result<Vec<u8>, String> {
-            line("7 100/2048 4096/4096 - rw discard_passdown queue_if_no_space - 1024 ")
+            big_raw("7 100/2048 8192/8192 - rw discard_passdown queue_if_no_space - 1024 ")
+        }
+        /// One data chunk or one metadata block short of both charges.
+        fn shortfalls() -> [(Result<Vec<u8>, String>, &'static str); 2] {
+            [
+                (big_line(two_data_edge() + 1, 100), TWO_DATA_SHORT),
+                (big_line(400, two_meta_edge() + 1), TWO_META_SHORT),
+            ]
+        }
+
+        #[test]
+        fn equality_on_both_sides_admits() {
+            for s in [
+                big_line(two_data_edge(), 100),
+                big_line(400, two_meta_edge()),
+            ] {
+                let (res, lines, _, script, k) =
+                    go(vec![both(), both()], 2, active_layout(vec![s; 4]));
+                assert_eq!(res, Ok(false));
+                assert_eq!(statuses(&lines), ["NextAdmissible"; 2]);
+                assert!(script.borrow().is_empty());
+                assert_eq!(k.borrow().status_calls, 4);
+            }
+        }
+
+        #[test]
+        fn shortfall_before_poll_refuses_without_poll_or_line() {
+            for (s, e) in shortfalls() {
+                let (res, lines, mut m, script, k) = go(vec![both()], 1, active_layout(vec![s]));
+                assert_eq!(res, Err(e.into()));
+                assert!(lines.is_empty());
+                assert_eq!(script.borrow().len(), 1, "no poll");
+                assert_eq!(k.borrow().status_calls, 1, "never retried");
+                assert_eq!(m.admit(OUTSTANDING, D), Err(Refusal::Missing));
+                assert!(!m.release(OUTSTANDING));
+                assert!(!m.release(NEXT));
+            }
+        }
+
+        #[test]
+        fn shortfall_after_poll_or_after_drift_prints_no_further_line() {
+            for (s, e) in shortfalls() {
+                let (res, lines, mut m, script, k) = go(
+                    vec![both(), both()],
+                    2,
+                    active_layout(vec![healthy(), s.clone()]),
+                );
+                assert_eq!(res, Err(e.into()));
+                assert!(lines.is_empty());
+                assert_eq!(script.borrow().len(), 1, "no further poll");
+                assert_eq!(k.borrow().status_calls, 2, "never retried");
+                assert_eq!(m.admit(OUTSTANDING, D), Ok(()), "nothing charged");
+                // A successful line, then drift: no further NextAdmissible.
+                let (res, lines, _, _, k) = go(
+                    vec![both(), both(), both()],
+                    3,
+                    active_layout(vec![healthy(), healthy(), healthy(), s]),
+                );
+                assert_eq!(res, Err(e.into()));
+                assert_eq!(statuses(&lines), ["NextAdmissible"]);
+                assert_eq!(k.borrow().status_calls, 4);
+            }
+        }
+
+        #[test]
+        fn check_next_refuses_shortfall_on_either_side_of_its_poll() {
+            for (s, e) in shortfalls() {
+                let k = Rc::new(RefCell::new(active_layout(vec![s.clone()])));
+                let (mut m, _, script) = rig(vec![both()]);
+                let r = check(&mut m, D, || check_two_with(&mut *k.borrow_mut(), VU, LU));
+                assert_eq!(r, Err(CheckError::Poll(format!("kernel: {e}"))));
+                assert_eq!(script.borrow().len(), 1, "no poll");
+                let k = Rc::new(RefCell::new(active_layout(vec![healthy(), s])));
+                let (mut m, _, script) = rig(vec![both()]);
+                let r = check(&mut m, D, || check_two_with(&mut *k.borrow_mut(), VU, LU));
+                assert_eq!(r, Err(CheckError::Poll(format!("kernel: {e}"))));
+                assert!(script.borrow().is_empty());
+                assert_eq!(k.borrow().status_calls, 2);
+                assert_eq!(m.admit(OUTSTANDING, D), Ok(()), "nothing charged");
+            }
         }
 
         #[test]
@@ -1129,7 +1213,7 @@ mod tests {
                 &mut m,
                 n,
                 D,
-                || check_next_with(&mut *kk.borrow_mut(), VU, LU),
+                || check_two_with(&mut *kk.borrow_mut(), VU, LU),
                 || c.get(),
                 |ms| c.set(c.get() + ms),
                 |l| lines.push(l),
@@ -1201,7 +1285,7 @@ mod tests {
             let k = Rc::new(RefCell::new(active_layout(vec![healthy(), healthy()])));
             let (mut m, _, script) = rig(vec![both()]);
             assert_eq!(
-                check(&mut m, D, || check_next_with(&mut *k.borrow_mut(), VU, LU)),
+                check(&mut m, D, || check_two_with(&mut *k.borrow_mut(), VU, LU)),
                 Ok(())
             );
             assert_eq!(k.borrow().status_calls, 2);
@@ -1209,7 +1293,7 @@ mod tests {
             // Post-poll exhaustion: no charge, kernel error.
             let k = Rc::new(RefCell::new(active_layout(vec![healthy(), full_meta()])));
             let (mut m, _, _) = rig(vec![both()]);
-            let r = check(&mut m, D, || check_next_with(&mut *k.borrow_mut(), VU, LU));
+            let r = check(&mut m, D, || check_two_with(&mut *k.borrow_mut(), VU, LU));
             assert_eq!(
                 r,
                 Err(CheckError::Poll("kernel: kernel pool metadata full".into()))
@@ -1220,7 +1304,7 @@ mod tests {
             kf.names.push("dm-9".into());
             let k = Rc::new(RefCell::new(kf));
             let (mut m, _, script) = rig(vec![both()]);
-            assert!(check(&mut m, D, || check_next_with(&mut *k.borrow_mut(), VU, LU)).is_err());
+            assert!(check(&mut m, D, || check_two_with(&mut *k.borrow_mut(), VU, LU)).is_err());
             assert_eq!(script.borrow().len(), 1);
         }
     }

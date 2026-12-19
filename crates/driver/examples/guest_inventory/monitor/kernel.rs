@@ -327,6 +327,69 @@ pub fn check_charge(vg_uuid: &str, pool_uuid: &str) -> Result<(), String> {
     check_charge_with(&mut Real, vg_uuid, pool_uuid)
 }
 
+/// Two-charge veto for the `*-next` observers (`check-next`, `monitor-next`
+/// and both paired monitors): the same single read and checks as
+/// [`check_next_with`], then kernel-reported remaining space must cover the
+/// outstanding create and the hypothetical next volume together:
+/// `2 * create::LV_BYTES + POLICY.data_reserve` data and
+/// `2 * create::META_CHARGE + POLICY.meta_reserve` metadata in exact bytes,
+/// reserves counted once. Equality passes. Shortfalls carry fixed two-charge
+/// errors; full, unhealthy, identity and command errors are unchanged. This
+/// only vetoes and never grants admission. No retry.
+pub fn check_two_with(io: &mut impl Io, vg_uuid: &str, pool_uuid: &str) -> Result<(), String> {
+    let (raw, sectors) = next_read(io, vg_uuid, pool_uuid)?;
+    let s = veto(&raw, sectors)?;
+    use crate::create::{LV_BYTES, META_CHARGE, POLICY};
+    covers_two(
+        &s,
+        LV_BYTES,
+        POLICY.data_reserve,
+        META_CHARGE,
+        POLICY.meta_reserve,
+    )
+}
+
+pub fn check_two(vg_uuid: &str, pool_uuid: &str) -> Result<(), String> {
+    check_two_with(&mut Real, vg_uuid, pool_uuid)
+}
+
+pub const TWO_DATA_SHORT: &str = "kernel pool data cannot cover outstanding and next charges";
+pub const TWO_META_SHORT: &str = "kernel pool metadata cannot cover outstanding and next charges";
+
+/// Checked: remaining data `>= 2 * data + data_reserve` and remaining
+/// metadata `>= 2 * meta + meta_reserve`. Any overflow or underflow refuses.
+fn covers_two(
+    s: &PoolStatus,
+    data: u64,
+    data_reserve: u64,
+    meta: u64,
+    meta_reserve: u64,
+) -> Result<(), String> {
+    let need_data = data
+        .checked_mul(2)
+        .and_then(|d| d.checked_add(data_reserve))
+        .ok_or("kernel charge overflow")?;
+    let need_meta = meta
+        .checked_mul(2)
+        .and_then(|m| m.checked_add(meta_reserve))
+        .ok_or("kernel charge overflow")?;
+    let free_data = s
+        .data_total
+        .checked_sub(s.data_used)
+        .ok_or("kernel pool data accounting invalid")?;
+    let free_meta = s
+        .meta_total
+        .checked_sub(s.meta_used)
+        .ok_or("kernel pool metadata accounting invalid")?;
+    if free_data < need_data {
+        return Err(TWO_DATA_SHORT.into());
+    }
+    if free_meta < need_meta {
+        return Err(TWO_META_SHORT.into());
+    }
+    Ok(())
+}
+
 /// Checked: remaining data `>= data + data_reserve` and remaining metadata
 /// `>= meta + meta_reserve`. Any overflow or underflow refuses.
 fn covers(
@@ -487,6 +550,60 @@ pub mod fake {
             status: status.into(),
             ..Fake::default()
         }
+    }
+
+    /// 512 MiB pool for the two-charge veto: 8192 chunks of 64 KiB, large
+    /// enough that a healthy status covers both charges plus reserves.
+    pub const BIG_SECTORS: u64 = 1_048_576;
+
+    /// Healthy rw status on the big pool with the given used data chunks
+    /// (of 8192) and used metadata blocks (of 2048).
+    pub fn big_line(chunks: u64, blocks: u64) -> Result<Vec<u8>, String> {
+        Ok(format!(
+            "0 {BIG_SECTORS} thin-pool 7 {blocks}/2048 {chunks}/8192 - rw discard_passdown queue_if_no_space - 1024 \n"
+        )
+        .into_bytes())
+    }
+
+    /// Big-pool status with arbitrary payload (full, unhealthy, ...).
+    pub fn big_raw(payload: &str) -> Result<Vec<u8>, String> {
+        Ok(format!("0 {BIG_SECTORS} thin-pool {payload}\n").into_bytes())
+    }
+
+    pub fn big_healthy() -> Result<Vec<u8>, String> {
+        big_line(400, 100)
+    }
+
+    /// [`active_layout`] over the big pool.
+    pub fn big_layout(status: Vec<Result<Vec<u8>, String>>) -> Fake {
+        let mut f = active_layout(status);
+        f.files.insert(
+            "/sys/block/dm-4/size".into(),
+            format!("{BIG_SECTORS}\n").into_bytes(),
+        );
+        f
+    }
+
+    /// Largest used data chunk count (of 8192) still covering both charges
+    /// plus the data reserve once, exactly.
+    pub fn two_data_edge() -> u64 {
+        use crate::create::{LV_BYTES, POLICY};
+        let need = 2 * LV_BYTES + POLICY.data_reserve;
+        assert_eq!(need % CHUNK_BYTES, 0);
+        8192 - need / CHUNK_BYTES
+    }
+
+    /// Largest used metadata block count still covering both metadata
+    /// charges plus the reserve once, derived through the real decoder.
+    pub fn two_meta_edge() -> u64 {
+        use crate::create::{META_CHARGE, POLICY};
+        let s = parse_line(&big_line(0, 0).unwrap(), BIG_SECTORS).unwrap();
+        let block = s.meta_total / 2048;
+        assert_eq!(block * 2048, s.meta_total);
+        assert_eq!(s.meta_used % block, 0);
+        let need = 2 * META_CHARGE + POLICY.meta_reserve;
+        assert_eq!(need % block, 0);
+        2048 - need / block - s.meta_used / block
     }
 
     /// Mapper node present, identity good, statuses as given.
@@ -726,6 +843,97 @@ mod tests {
                 ..s
             };
             assert!(covers(&bad, 0, 0, 0, 0).is_err());
+        }
+    }
+
+    mod two {
+        use super::super::fake::*;
+        use super::super::*;
+
+        fn run(f: &mut Fake) -> Result<(), String> {
+            check_two_with(f, VU, LU)
+        }
+
+        #[test]
+        fn edges_are_320_mib_data_and_5_mib_metadata() {
+            use crate::create::{LV_BYTES, META_CHARGE, POLICY};
+            assert_eq!(2 * LV_BYTES + POLICY.data_reserve, 320 << 20);
+            assert_eq!(2 * META_CHARGE + POLICY.meta_reserve, 5 << 20);
+            assert_eq!(two_data_edge(), 8192 - 5120);
+        }
+
+        #[test]
+        fn exact_boundaries_on_either_side() {
+            let (d, m) = (two_data_edge(), two_meta_edge());
+            for (s, want) in [
+                (big_healthy(), Ok(())),
+                (big_line(d, 100), Ok(())),
+                (big_line(d + 1, 100), Err(TWO_DATA_SHORT)),
+                (big_line(400, m), Ok(())),
+                (big_line(400, m + 1), Err(TWO_META_SHORT)),
+                (big_line(d, m), Ok(())),
+            ] {
+                // Each shortfall still covers the single charge and passes
+                // the plain next check: healthy, rw, not full.
+                assert_eq!(
+                    check_next_with(&mut big_layout(vec![s.clone()]), VU, LU),
+                    Ok(())
+                );
+                assert_eq!(
+                    check_charge_with(&mut big_layout(vec![s.clone()]), VU, LU),
+                    Ok(())
+                );
+                let mut f = big_layout(vec![s]);
+                assert_eq!(run(&mut f), want.map_err(String::from));
+                assert_eq!(f.status_calls, 1, "never retried");
+            }
+            // The 256 MiB fixture cannot hold two charges at all.
+            assert_eq!(
+                run(&mut active_layout(vec![healthy()])),
+                Err(TWO_DATA_SHORT.into())
+            );
+        }
+
+        #[test]
+        fn prior_vetoes_and_identity_errors_survive() {
+            for (s, e) in [
+                (big_line(8192, 100), "kernel pool data full"),
+                (big_line(400, 2048), "kernel pool metadata full"),
+            ] {
+                let mut f = big_layout(vec![s]);
+                assert_eq!(run(&mut f), Err(e.into()));
+                assert_eq!(f.status_calls, 1);
+            }
+            for s in [
+                big_raw("7 100/2048 400/8192 - ro discard_passdown queue_if_no_space - 1024 "),
+                big_raw("Fail"),
+                Err("dmsetup failed".into()),
+            ] {
+                let mut f = big_layout(vec![s]);
+                let e = run(&mut f).unwrap_err();
+                assert!(e != TWO_DATA_SHORT && e != TWO_META_SHORT, "{e}");
+                assert_eq!(f.status_calls, 1);
+            }
+            let mut f = big_layout(vec![big_healthy()]);
+            f.names.retain(|n| n != "dm-4");
+            assert_eq!(run(&mut f), Err("pool mapping not found".into()));
+            assert_eq!(f.status_calls, 0);
+        }
+
+        #[test]
+        fn checked_arithmetic_refuses_overflow() {
+            let s = PoolStatus {
+                transaction_id: 0,
+                meta_used: 0,
+                meta_total: u64::MAX,
+                data_used: 0,
+                data_total: u64::MAX,
+                metadata_low_water_mark: 0,
+            };
+            assert_eq!(covers_two(&s, u64::MAX / 2, 1, 0, 0), Ok(()));
+            assert!(covers_two(&s, u64::MAX / 2 + 1, 0, 0, 0).is_err());
+            assert!(covers_two(&s, u64::MAX / 2, 2, 0, 0).is_err());
+            assert!(covers_two(&s, 0, 0, u64::MAX / 2 + 1, 0).is_err());
         }
     }
 
