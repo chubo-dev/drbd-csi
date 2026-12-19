@@ -280,7 +280,7 @@ fn await_join(
     ];
     let mut good = 0;
     let mut measured: Option<(u64, u64)> = None;
-    for _ in 0..HOLD_SAMPLES {
+    for n in 0..HOLD_SAMPLES {
         g.hold_pause();
         clock.tick(g)?;
         let s = sample(g, 6, host)?;
@@ -288,7 +288,7 @@ fn await_join(
         if s == joined {
             good += 1;
         } else if good > 0 || !waiting.contains(&s) {
-            return Err("unexpected pair state while joining".into());
+            return Err(join_diag(&joined, &s, n + 1, good > 0));
         }
         g.attached()?;
         g.capacity()?;
@@ -312,6 +312,92 @@ fn await_join(
         }
     }
     Err("join samples exhausted".into())
+}
+
+pub(super) const JOIN_PREFIX: &str = "unexpected pair state while joining";
+/// Upper bound on the whole join rejection message.
+pub(super) const JOIN_DIAG_MAX: usize = 1024;
+
+/// Built only after the join decision refused `s` and never feeds back.
+/// 1-based attempt, whether an exact joined sample already passed, row
+/// counts and, only with exactly one row per table, allowlisted fieldless
+/// enums, booleans and boolean identity/profile matches against `joined`.
+/// No names, ids, minors, volumes, paths or whole-row Debug.
+fn join_diag(joined: &Drbd934State, s: &Drbd934State, attempt: usize, prior: bool) -> String {
+    let mut out = format!(
+        "{JOIN_PREFIX} (attempt {attempt}, prior_joined={prior}; rows r={} d={} c={} p={}",
+        s.resources.len(),
+        s.devices.len(),
+        s.connections.len(),
+        s.peer_devices.len()
+    );
+    if let (([r], [d], [c], [p]), ([jr], [jd], [jc], [jp])) = (
+        (
+            s.resources.as_slice(),
+            s.devices.as_slice(),
+            s.connections.as_slice(),
+            s.peer_devices.as_slice(),
+        ),
+        (
+            joined.resources.as_slice(),
+            joined.devices.as_slice(),
+            joined.connections.as_slice(),
+            joined.peer_devices.as_slice(),
+        ),
+    ) {
+        out.push_str(&format!(
+            "; role={:?} susp={} susp_nod={} susp_fen={} susp_quo={} fail_io={} \
+             disk={:?} diskless={} open={} quorum={} backing={:?} \
+             conn={:?} peer_role={:?} repl={:?} peer_disk={:?} \
+             rs_user={} rs_peer={} rs_dep={} rs_maxp={} peer_diskless={}",
+            r.role,
+            r.suspended,
+            r.suspended_no_data,
+            r.suspended_fencing,
+            r.suspended_quorum,
+            r.fail_io,
+            d.disk,
+            d.intentional_diskless,
+            d.open,
+            d.quorum,
+            d.backing,
+            c.state,
+            c.peer_role,
+            p.replication,
+            p.peer_disk,
+            p.resync_susp_user,
+            p.resync_susp_peer,
+            p.resync_susp_dependency,
+            p.resync_susp_max_parallel,
+            p.peer_intentional_diskless,
+        ));
+        out.push_str(&format!(
+            "; match name={} minor={} volume={} peer_id={} policy={} policy1={} \
+             standalone={} loopback={} left={} right={}",
+            r.name == jr.name
+                && d.resource == jd.resource
+                && c.resource == jc.resource
+                && p.resource == jp.resource,
+            d.minor == jd.minor && p.minor == jp.minor,
+            d.volume == jd.volume && p.volume == jp.volume,
+            c.peer_node_id == jc.peer_node_id && p.peer_node_id == jp.peer_node_id,
+            r.lab_policy == jr.lab_policy,
+            r.lab_policy_node1 == jr.lab_policy_node1,
+            c.standalone_profile == jc.standalone_profile,
+            c.loopback_profile == jc.loopback_profile,
+            c.pair_left_profile == jc.pair_left_profile,
+            c.pair_right_profile == jc.pair_right_profile,
+        ));
+    }
+    out.push(')');
+    if out.len() > JOIN_DIAG_MAX {
+        let mut cut = JOIN_DIAG_MAX;
+        while !out.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out.truncate(cut);
+    }
+    out
 }
 
 /// One point-in-time thin measurement while Established: mapped bytes of
