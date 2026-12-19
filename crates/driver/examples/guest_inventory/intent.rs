@@ -29,6 +29,8 @@ pub const INTENT: &str = "/root/lifecycle/intent";
 pub const BINDING: &str = "/root/lifecycle/binding";
 /// One-shot delete attempt marker written by `apply-delete`.
 pub const DELETE_ATTEMPT: &str = "/root/lifecycle/delete-attempt";
+/// Metadata plan written by `init-metadata`, only ever after a binding.
+pub const METADATA_PLAN: &str = crate::initialize::PLAN;
 /// Upper bound on any persisted file; the canonical v2 intent is under
 /// 450 bytes even with a 64-byte host.
 pub const MAX: u64 = 512;
@@ -185,6 +187,8 @@ pub fn recover(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<String, Str
         absent(BINDING)?;
         // A prior delete attempt may have removed or partly removed the LV.
         absent(DELETE_ATTEMPT)?;
+        // A metadata plan can only follow a binding, so it is stale here.
+        absent(METADATA_PLAN)?;
         // A metadata handoff attempt may have attached DRBD to the LV.
         absent(crate::delete::METADATA_ATTEMPT)
     };
@@ -430,6 +434,15 @@ mod tests {
         let (r, _, n) = run(ok3(), yes3(), vec![u(), u()], Err("outcome unknown".into()));
         assert_eq!(r, Err("outcome unknown".into()));
         assert_eq!(n, 1);
+    }
+
+    #[test]
+    fn shared_marker_paths_are_the_lifecycle_records() {
+        assert_eq!(METADATA_PLAN, "/root/lifecycle/metadata-plan");
+        assert_eq!(
+            crate::delete::METADATA_ATTEMPT,
+            "/root/lifecycle/metadata-attempt"
+        );
     }
 
     #[test]

@@ -77,6 +77,32 @@ file or any changed constant fails the byte match.
 An existing intent or binding refuses creation. A failed write or sync
 is final. Discard the guest and never retry.
 
+`apply-create` enforces a fresh guest itself, so a direct CLI call without
+the script is held to the same setup. It pins the boot ID read first and,
+before admission, before persisting the intent and after its sync, repeats
+the guest identity checks, requires that boot and the saved boot, and
+requires that `oracle`, `binding`, `delete-attempt`, `metadata-plan` and
+`metadata-attempt` do not exist even as dangling symlinks. The intent must
+be absent before persistence and byte-match the canonical line after it.
+Each check also requires the real DRBD detachment evidence used by delete
+(an error or `false` refuses; a nonempty dump or wrong helper refuses),
+that `/dev/csilab/trial` and `/dev/mapper/csilab-trial` are absent even as
+dangling links, and that no `/sys/block/*/dm/name` is `csilab-trial`. Each
+name read is bounded to 128 bytes and must be one printable line; any
+unreadable entry refuses. Detachment is evidence only, not fencing. After
+the last check a second fresh inventory must still hold only the pool, and
+the same reservation owner polls if due and repeats `check_create` for the
+same intent with that inventory. Only then does the one `lvcreate` run. A
+failure before persistence leaves no intent; a later failure leaves the
+spent intent and the guest must be discarded. Recovery also refuses an
+existing `metadata-plan`, which can only follow a binding.
+
+Fresh-guest refusals are exercised in unit tests with injected
+observations at every gate. In a guest they can be checked without host
+devices by running `apply-create` under `unshare --mount` with a private
+tmpfs over `/root/lifecycle` holding a planted marker, then confirming the
+refusal and that no intent and no LV were created.
+
 After the reboot, `recover-binding VG_UUID POOL_UUID HOSTNAME` repeats
 the guest identity checks and requires a changed boot ID. It requires a
 private, single-link intent of at most 512 bytes that byte-matches the
