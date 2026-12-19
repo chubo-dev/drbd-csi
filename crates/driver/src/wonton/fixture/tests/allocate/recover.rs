@@ -16,13 +16,13 @@ use super::adopt::{FIRST, FRESH, both_held, clock, free, held2, path, ready2, se
 use super::{EPOCH_KEY, Env, MINOR, OPS, PORT, VOL, foreign, full, owner, pending};
 
 const FREE: Id = 71;
-const THIRD: [Id; 4] = [81, 82, 83, 84];
+pub(super) const THIRD: [Id; 4] = [81, 82, 83, 84];
 
-fn ordinal(env: &Env) -> usize {
+pub(super) fn ordinal(env: &Env) -> usize {
     env.hook().puts.load(Ordering::SeqCst)
 }
 
-fn takeover3(op: Id) -> Vec<u8> {
+pub(super) fn takeover3(op: Id) -> Vec<u8> {
     encode_volume(&Volume {
         op,
         pair: Some(SCRATCH_PAIR),
@@ -32,7 +32,7 @@ fn takeover3(op: Id) -> Vec<u8> {
     .into_bytes()
 }
 
-fn ready3() -> Vec<u8> {
+pub(super) fn ready3() -> Vec<u8> {
     encode_volume(&Volume {
         op: THIRD[3],
         pair: Some(SCRATCH_PAIR),
@@ -43,7 +43,7 @@ fn ready3() -> Vec<u8> {
     .into_bytes()
 }
 
-fn held3(op: Id) -> Vec<u8> {
+pub(super) fn held3(op: Id) -> Vec<u8> {
     encode(&Slot {
         op,
         hold: Some(Hold {
