@@ -40,6 +40,9 @@
 //! [`recover_unmoved_pair`] covers the other interruption: the attempt 2
 //! takeover applied but neither slot moved. Step 2 instead observes the
 //! exact attempt 1 minor and port holds; every other step is shared.
+//! [`recover_split_pair`] covers the takeover plus moved minor with the
+//! attempt 1 port still held: step 2 observes the attempt 2 minor hold and
+//! the exact attempt 1 port hold.
 
 use drbd_csi_store::Revision;
 use drbd_csi_store::allocator::{Id, Slot, SlotKind, Volume};
@@ -78,7 +81,15 @@ pub(in super::super) fn recover_with(
     third: [Id; 4],
     clock: &impl Clock,
 ) -> Result<Revision, HoldError> {
-    recover_from(store, pending, ops, fresh, Some(free_op), third, clock)
+    recover_from(
+        store,
+        pending,
+        ops,
+        fresh,
+        Shape::Swept(free_op),
+        third,
+        clock,
+    )
 }
 
 /// Takes over the attempt 2 of `pending` (started by
@@ -107,24 +118,65 @@ pub(in super::super) fn recover_unmoved_with(
     third: [Id; 4],
     clock: &impl Clock,
 ) -> Result<Revision, HoldError> {
-    recover_from(store, pending, ops, fresh, None, third, clock)
+    recover_from(store, pending, ops, fresh, Shape::Unmoved, third, clock)
+}
+
+/// Takes over the attempt 2 of `pending` (started by
+/// [`adopt_pair`](super::adopt_pair) with `ops` and `fresh`) that recorded
+/// its takeover and moved only the minor, so the exact attempt 1 port hold
+/// remains. Publishes ready attempt 3 through the same conditional sequence
+/// as [`recover_swept_pair`], with the minor CAS from the observed attempt 2
+/// hold and the port CAS from the observed attempt 1 hold. `third` are
+/// `[takeover, minor held, port held, ready]`. Returns the ready revision.
+/// Never resumes attempt 2, releases or retries.
+pub fn recover_split_pair(
+    store: &FixtureStore<'_, impl Transport>,
+    pending: &Volume,
+    ops: [Id; 6],
+    fresh: [Id; 4],
+    third: [Id; 4],
+) -> Result<Revision, HoldError> {
+    recover_split_with(store, pending, ops, fresh, third, &RealClock)
+}
+
+pub(in super::super) fn recover_split_with(
+    store: &FixtureStore<'_, impl Transport>,
+    pending: &Volume,
+    ops: [Id; 6],
+    fresh: [Id; 4],
+    third: [Id; 4],
+    clock: &impl Clock,
+) -> Result<Revision, HoldError> {
+    recover_from(store, pending, ops, fresh, Shape::Split, third, clock)
+}
+
+/// The single interruption the caller expects; never a fallback.
+enum Shape {
+    /// Minor moved to attempt 2, port freed by this sweep operation.
+    Swept(Id),
+    /// Takeover recorded, both attempt 1 holds intact.
+    Unmoved,
+    /// Takeover recorded, minor moved to attempt 2, attempt 1 port held.
+    Split,
 }
 
 /// The caller specifies exactly one expected interruption, never a fallback.
-/// A swept port must have the given free operation and a moved minor.
-/// Without a sweep both original holds must still be intact.
 fn recover_from(
     store: &FixtureStore<'_, impl Transport>,
     pending: &Volume,
     ops: [Id; 6],
     fresh: [Id; 4],
-    swept_port: Option<Id>,
+    shape: Shape,
     third: [Id; 4],
     clock: &impl Clock,
 ) -> Result<Revision, HoldError> {
     let (old, second) = adoption(pending, &ops, &fresh)?;
     let mut used = old_ids(pending, &ops);
     used.extend(fresh);
+    let swept_port = match shape {
+        Shape::Swept(op) => Some(op),
+        Shape::Unmoved | Shape::Split => None,
+    };
     for id in swept_port.into_iter().chain(third) {
         if id == 0 || used.contains(&id) {
             return Err(HoldError::Invalid);
@@ -132,9 +184,10 @@ fn recover_from(
         used.push(id);
     }
     let next = attempt_records(pending, &old.owner, 3, &third)?;
-    let (minor_hold, port_state) = match swept_port {
-        Some(op) => (second.minor_new, encode(&Slot { op, hold: None })),
-        None => (old.minor_held, old.port_held),
+    let (minor_hold, port_state) = match shape {
+        Shape::Swept(op) => (second.minor_new, encode(&Slot { op, hold: None })),
+        Shape::Unmoved => (old.minor_held, old.port_held),
+        Shape::Split => (second.minor_new, old.port_held),
     };
 
     let observe = || -> Result<Observed, HoldError> {
