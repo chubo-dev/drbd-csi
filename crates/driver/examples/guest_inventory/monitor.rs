@@ -23,7 +23,7 @@
 //! printed, even when `lvs` reported headroom. It never relaxes `lvs`.
 
 #[path = "monitor/kernel.rs"]
-mod kernel;
+pub(crate) mod kernel;
 
 use crate::create::{META_CHARGE, Mono, POLICY, check_guest, fixed_size};
 use drbd_csi::lvs::PoolIdentity;

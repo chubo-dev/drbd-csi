@@ -732,8 +732,8 @@ not enough: it refuses even when no LV is visible.
 
 Limitations: this is a single-intent reboot fixture. Both charges exist
 only in this process and are never released early, adopted or used to
-authorize a create. Nothing is written and no LVM command other than the
-`lvs` poll runs. Durable multi-owner accounting, real resync, production
+authorize a create. Nothing is written and no LVM or device-mapper command
+other than the `lvs` poll and the read-only kernel veto below runs. Durable multi-owner accounting, real resync, production
 use and Chubo remain open.
 
 ### Periodic next-volume headroom
@@ -765,6 +765,47 @@ Limitations: as for `check-next`, the charges are in memory only, already
 allocated space is double counted, and the output grants no authority to
 create. Pool pressure here is accounting headroom; physical exhaustion
 (ENOSPC) and resync are distinct and untested.
+
+### Kernel pool veto on the next-volume paths
+
+`check-next`, `monitor-next`, `monitor-pending-pair` and
+`monitor-next-pair` run a read-only kernel veto immediately before and
+after every `lvs` poll, after the existing boot, intent, witness and
+placement guards. It reuses the `monitor-pool` status decoding (one
+bounded `/sbin/dmsetup status --noflush -j MAJ -m MIN`, exactly one
+`0 SECTORS thin-pool PAYLOAD` line, 65536-byte chunks) but resolves the
+mapping differently, because a thin such as `trial` may be active after
+the reboot. Then LVM may expose `csilab-pool` as a linear alias with its
+own UUID over a hidden `csilab-pool-tpool` mapping.
+
+`/dev/mapper` is ignored. A bounded scan of `/sys/block` (at most 4096
+entries) reads `dm/uuid` of every `dm-*` entry. Each must be a canonical
+`dm-N` with a readable UUID. Exactly one may equal `LVM-`, the unhyphenated
+VG and pool UUIDs, then `-tpool`; a second match refuses even under a
+foreign name. That entry's `dev` must be a canonical `MAJ:MIN` with minor
+`N`, its `dm/name` exactly `csilab-pool` or `csilab-pool-tpool`, its UUID
+unchanged on reread and its `size` positive. After the status read the
+same scan must give the same name, device number, size and UUID; a change
+between the two allowed names also refuses.
+
+Full data or metadata, any unhealthy or unknown status, a missing,
+ambiguous or unreadable mapping, a malformed device number, drift or a
+command failure exits nonzero without retrying. A failure before the poll
+takes no poll; a failure after it prints no sample line and, for
+`check-next`, admits no charge. Errors carry no identifiers or raw status.
+`monitor-pool` keeps its own resolution unchanged. The veto only refuses;
+it never relaxes `lvs`, grants admission or authorizes a create.
+
+Guest procedure: in the disposable guest after the reboot, with `trial`
+in whatever activation state the run left it, record
+`dmsetup info -c -o name,uuid,major,minor` and
+`ls /sys/block` by hand to confirm which name carries the `-tpool` UUID,
+then run `check-next` and `monitor-next` and record exits and lines.
+
+Limitations: only scripted status text and sysfs layouts are tested; the
+actual active naming must be confirmed on a fresh Linux trial. Physical
+exhaustion and resync are not demonstrated. The identity reads around the
+status read cannot detect ABA changes between them.
 
 On either real paired guest, after its `apply-create-pair` reboot and
 before `recover-binding-pair`, run (read-only, as root in the guest):
