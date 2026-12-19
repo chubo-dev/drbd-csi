@@ -12,6 +12,8 @@ use super::super::{
 };
 use super::{EPOCH_KEY, FixtureError, FixtureStore, MAX_FIXTURE_SLOTS};
 
+mod restart;
+
 const NS: &str = "fixture-ns";
 const EPOCH: [u8; 16] = *b"epoch-0123456789";
 const ID: [u8; 16] = *b"fixture-id-00001";

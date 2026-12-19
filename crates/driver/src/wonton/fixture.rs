@@ -172,6 +172,87 @@ impl<'a, T: Transport> FixtureStore<'a, T> {
         })
     }
 
+    /// Returns every slot's high-water revision in key order after a full
+    /// pinned scan bracketed by epoch checks. Fails closed, and poisons, on
+    /// any drift. Sends no write.
+    ///
+    /// The result is restart evidence only under the [`reopen`] contract:
+    /// the caller must have quiesced every writer first and must retain the
+    /// result durably and atomically outside the service.
+    ///
+    /// [`reopen`]: Self::reopen
+    pub fn checkpoint(&self) -> Result<Vec<(String, Revision)>, Unavailable> {
+        let mut st = self.lock();
+        self.scan(&mut st, "").map_err(|()| Unavailable)?;
+        st.slots
+            .iter()
+            .map(|(key, slot)| {
+                let path = var_path(key).ok_or(Unavailable)?;
+                Ok((
+                    key.clone(),
+                    encode_revision(&self.vars.namespace, &path, slot.high),
+                ))
+            })
+            .collect()
+    }
+
+    /// Reopens a fixture in a fresh process. Inputs are those of [`new`],
+    /// with the independently trusted original manifest pins, plus `floors`:
+    /// the latest retained [`checkpoint`] taken after a clean stop.
+    /// `fixture_id` must be fresh and unique; it is what makes every cursor
+    /// and watch token of the previous instance stale.
+    ///
+    /// Requires exactly one in-scope floor at or above the original pin for
+    /// every manifest key, installs the floors as high-water marks before
+    /// any slot is read, then requires the epoch, a complete pinned scan and
+    /// the epoch again. A slot below its floor, including one rolled back to
+    /// its empty original seed, fails closed. Sends no write.
+    ///
+    /// # Limits
+    ///
+    /// A separate operator restore fence remains mandatory. This does not
+    /// detect a lost checkpoint, a stale checkpoint or manifest, writes after
+    /// the checkpoint, or a restore that reuses Raft indexes. Counterexample:
+    /// a slot checkpointed at index 7 then written at 9; the service is
+    /// restored to a snapshot holding the index-7 value and replays an
+    /// unrelated write that reassigns index 9 to that slot with different
+    /// bytes. Reopening from either the old or new checkpoint accepts it,
+    /// because only the index is compared.
+    ///
+    /// [`new`]: Self::new
+    /// [`checkpoint`]: Self::checkpoint
+    pub fn reopen(
+        vars: &'a Variables<T>,
+        epoch: [u8; 16],
+        epoch_revision: Revision,
+        fixture_id: [u8; 16],
+        slots: Vec<(String, Revision)>,
+        floors: Vec<(String, Revision)>,
+    ) -> Result<Self, Unavailable> {
+        let store =
+            Self::new(vars, epoch, epoch_revision, fixture_id, slots).map_err(|_| Unavailable)?;
+        {
+            let mut st = store.lock();
+            let mut seen = BTreeMap::new();
+            for (key, revision) in &floors {
+                let path = var_path(key).ok_or(Unavailable)?;
+                let slot = st.slots.get(key).ok_or(Unavailable)?;
+                let floor = decode_revision(revision, &vars.namespace, &path).ok_or(Unavailable)?;
+                if floor < slot.created || seen.insert(key.as_str(), floor).is_some() {
+                    return Err(Unavailable);
+                }
+            }
+            if seen.len() != st.slots.len() {
+                return Err(Unavailable);
+            }
+            for (key, floor) in seen {
+                st.slots.get_mut(key).ok_or(Unavailable)?.high = floor;
+            }
+            store.scan(&mut st, "").map_err(|()| Unavailable)?;
+        }
+        Ok(store)
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         // A panic mid-call leaves unknown state: treat it as poisoned.
         match self.state.lock() {
