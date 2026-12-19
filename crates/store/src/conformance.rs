@@ -78,52 +78,121 @@ pub fn record_size_limit<S: StateStore + ?Sized>(s: &S, prefix: &str) {
 /// Paging returns every key under the prefix exactly once, in order, in
 /// pages of at most [`MAX_PAGE_ITEMS`]. `prefix` must end in `/`.
 pub fn list_pages_every_key<S: StateStore + ?Sized>(s: &S, prefix: &str) {
-    let n = 2 * MAX_PAGE_ITEMS + 1;
-    let mut want: Vec<String> = (0..n).map(|i| format!("{prefix}k{i:05}")).collect();
-    for key in &want {
-        s.create(key, key.as_bytes()).expect("create");
-    }
-    let outside = format!("{}~outside", prefix.trim_end_matches('/'));
-    s.create(&outside, b"x").expect("create outside");
-    want.sort();
-    let mut got = Vec::new();
-    let mut cursor: Option<Cursor> = None;
-    for page_no in 0.. {
-        assert!(page_no <= n, "paging did not terminate");
-        let page = s.list(prefix, cursor.as_ref()).expect("list");
-        assert!(page.items.len() <= MAX_PAGE_ITEMS);
-        assert_eq!(
-            page.token.is_some(),
-            page_no == 0,
-            "token on first page only"
-        );
-        for item in page.items {
-            assert_eq!(item.record, item.key.as_bytes());
-            got.push(item.key);
-        }
-        match page.next {
-            Some(next) => cursor = Some(next),
-            None => break,
-        }
-    }
-    assert_eq!(got, want);
+    let result = pages_probe(
+        prefix,
+        |key, record| s.create(key, record).ok(),
+        |cursor| s.list(prefix, cursor).ok(),
+    );
+    assert_eq!(result, Ok(()), "list_pages_every_key");
 }
 
 /// Changes made after the first page are reported by a watch from its token.
 pub fn snapshot_to_watch_handoff<S: StateStore + ?Sized>(s: &S, prefix: &str) {
+    let result = handoff_probe(
+        prefix,
+        |key, record| s.create(key, record).ok(),
+        |key, record, expected| s.update(key, record, expected).ok(),
+        |cursor| s.list(prefix, cursor).ok(),
+        |token| s.watch(prefix, token).ok(),
+    );
+    assert_eq!(result, Ok(()), "snapshot_to_watch_handoff");
+}
+
+/// Sibling key just outside `prefix` (which must end in `/`). Uses `-` so it
+/// fits both the memory and the OpenWonton key grammars.
+fn sibling(prefix: &str) -> String {
+    format!("{}-outside", prefix.trim_end_matches('/'))
+}
+
+/// Fallible body of [`list_pages_every_key`].
+///
+/// Creates `2 * MAX_PAGE_ITEMS + 1` keys `{prefix}kNNNNN` (record = key
+/// bytes) and the sibling `{prefix-without-slash}-outside`, then pages from
+/// `list(None)` following each `next`. Requires at most [`MAX_PAGE_ITEMS`]
+/// per page, a token on the first page only, every record equal to its key,
+/// termination within `n + 1` pages and exactly the created keys in sorted
+/// order. `list` is bound to `prefix` by the caller. Any write or list
+/// failure, or any unexpected observation, fails immediately with no further
+/// calls, retries or cleanup. The error carries no data.
+pub fn pages_probe<C, L>(prefix: &str, create: C, list: L) -> Result<(), SlotProbeFailed>
+where
+    C: Fn(&str, &[u8]) -> Option<Revision>,
+    L: Fn(Option<&Cursor>) -> Option<crate::Page>,
+{
+    let n = 2 * MAX_PAGE_ITEMS + 1;
+    let mut want: Vec<String> = (0..n).map(|i| format!("{prefix}k{i:05}")).collect();
+    for key in &want {
+        create(key, key.as_bytes()).ok_or(SlotProbeFailed)?;
+    }
+    create(&sibling(prefix), b"x").ok_or(SlotProbeFailed)?;
+    want.sort();
+    let mut got = Vec::with_capacity(n);
+    let mut cursor: Option<Cursor> = None;
+    for page_no in 0..=n {
+        let page = list(cursor.as_ref()).ok_or(SlotProbeFailed)?;
+        if page.items.len() > MAX_PAGE_ITEMS || page.token.is_some() != (page_no == 0) {
+            return Err(SlotProbeFailed);
+        }
+        for item in page.items {
+            if item.record != item.key.as_bytes() {
+                return Err(SlotProbeFailed);
+            }
+            got.push(item.key);
+        }
+        match page.next {
+            Some(next) => cursor = Some(next),
+            None => {
+                return if got == want {
+                    Ok(())
+                } else {
+                    Err(SlotProbeFailed)
+                };
+            }
+        }
+    }
+    Err(SlotProbeFailed)
+}
+
+/// Fallible body of [`snapshot_to_watch_handoff`].
+///
+/// In order: create `{prefix}a`; first `list(None)`, which must carry a
+/// token; CAS `a` from its create revision; create `{prefix}b`; watch from
+/// the token, which must report both `a` and `b`; create the sibling; watch
+/// from the new token, which must not report the sibling. `list` and `watch`
+/// are bound to `prefix` by the caller. Fails at the first error or
+/// unexpected observation with no further calls, retries or cleanup. The
+/// error carries no data.
+pub fn handoff_probe<C, U, L, W>(
+    prefix: &str,
+    create: C,
+    update: U,
+    list: L,
+    watch: W,
+) -> Result<(), SlotProbeFailed>
+where
+    C: Fn(&str, &[u8]) -> Option<Revision>,
+    U: Fn(&str, &[u8], &Revision) -> Option<Revision>,
+    L: Fn(Option<&Cursor>) -> Option<crate::Page>,
+    W: Fn(&WatchToken) -> Option<crate::Changes>,
+{
     let a = format!("{prefix}a");
     let b = format!("{prefix}b");
-    let ra = s.create(&a, b"a1").expect("create");
-    let page = s.list(prefix, None).expect("list");
-    let token = page.token.expect("first page token");
-    s.update(&a, b"a2", &ra).expect("update");
-    s.create(&b, b"b1").expect("create");
-    let changes = s.watch(prefix, &token).expect("watch");
-    assert!(changes.dirty.contains(&a) && changes.dirty.contains(&b));
-    let outside = format!("{}~outside", prefix.trim_end_matches('/'));
-    s.create(&outside, b"x").expect("create outside");
-    let later = s.watch(prefix, &changes.token).expect("watch");
-    assert!(!later.dirty.contains(&outside));
+    let ra = create(&a, b"a1").ok_or(SlotProbeFailed)?;
+    let page = list(None).ok_or(SlotProbeFailed)?;
+    let token = page.token.ok_or(SlotProbeFailed)?;
+    update(&a, b"a2", &ra).ok_or(SlotProbeFailed)?;
+    create(&b, b"b1").ok_or(SlotProbeFailed)?;
+    let changes = watch(&token).ok_or(SlotProbeFailed)?;
+    if !(changes.dirty.contains(&a) && changes.dirty.contains(&b)) {
+        return Err(SlotProbeFailed);
+    }
+    let outside = sibling(prefix);
+    create(&outside, b"x").ok_or(SlotProbeFailed)?;
+    let later = watch(&changes.token).ok_or(SlotProbeFailed)?;
+    if later.dirty.contains(&outside) {
+        return Err(SlotProbeFailed);
+    }
+    Ok(())
 }
 
 /// Tokens and cursors the backend never issued are refused.
@@ -855,6 +924,183 @@ mod takeover_tests {
         assert_eq!(read(&s, TAKEOVER_VOLUME).0, takeover_volume(2, "pending"));
         assert_eq!(read(&s, TAKEOVER_MINOR).0, takeover_hold("minor", 2));
         assert_eq!(read(&s, TAKEOVER_PORT).0, TAKEOVER_PORT_FREE);
+    }
+}
+
+#[cfg(test)]
+mod probe_tests {
+    use std::cell::Cell;
+
+    use super::*;
+    use crate::memory::MemoryStore;
+    use crate::{Changes, Page};
+
+    const P: &str = "probe/";
+
+    fn pages_with(s: &MemoryStore, edit: impl Fn(usize, &mut Page)) -> Result<(), SlotProbeFailed> {
+        let calls = Cell::new(0);
+        pages_probe(
+            P,
+            |k, r| s.create(k, r).ok(),
+            |c| {
+                let n = calls.get();
+                calls.set(n + 1);
+                let mut page = s.list(P, c).ok()?;
+                edit(n, &mut page);
+                Some(page)
+            },
+        )
+    }
+
+    #[test]
+    fn memory_store_passes_probes() {
+        assert_eq!(pages_with(&MemoryStore::default(), |_, _| {}), Ok(()));
+        let s = MemoryStore::default();
+        assert_eq!(
+            handoff_probe(
+                P,
+                |k, r| s.create(k, r).ok(),
+                |k, r, e| s.update(k, r, e).ok(),
+                |c| s.list(P, c).ok(),
+                |t| s.watch(P, t).ok(),
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn broken_pages_fail() {
+        let s = MemoryStore::default();
+        // Interrupted: the second page is lost.
+        let interrupted = Cell::new(0);
+        let result = pages_probe(
+            P,
+            |k, r| s.create(k, r).ok(),
+            |c| {
+                interrupted.set(interrupted.get() + 1);
+                if c.is_some() { None } else { s.list(P, c).ok() }
+            },
+        );
+        assert_eq!(result, Err(SlotProbeFailed));
+        assert_eq!(interrupted.get(), 2);
+        // Missing first token, repeated token, dropped item, wrong record,
+        // sibling leak and early termination.
+        let bad: [fn(usize, &mut Page); 6] = [
+            |n, p| {
+                if n == 0 {
+                    p.token = None
+                }
+            },
+            |n, p| {
+                if n == 1 {
+                    p.token = Some(WatchToken::from_bytes(vec![1]))
+                }
+            },
+            |n, p| {
+                if n == 1 {
+                    p.items.pop();
+                }
+            },
+            |n, p| {
+                if n == 0 {
+                    p.items[0].record = b"x".to_vec()
+                }
+            },
+            |n, p| {
+                if p.next.is_none() && n > 0 {
+                    let mut extra = p.items[0].clone();
+                    extra.key = "probe-outside".into();
+                    extra.record = extra.key.clone().into_bytes();
+                    p.items.push(extra);
+                }
+            },
+            |_, p| p.next = None,
+        ];
+        for edit in bad {
+            assert_eq!(
+                pages_with(&MemoryStore::default(), edit),
+                Err(SlotProbeFailed)
+            );
+        }
+    }
+
+    #[test]
+    fn refused_write_fails_before_list() {
+        let s = MemoryStore::default();
+        s.create("probe/k00000", b"pre").expect("preexisting");
+        let listed = Cell::new(false);
+        let result = pages_probe(
+            P,
+            |k, r| s.create(k, r).ok(),
+            |_| {
+                listed.set(true);
+                None
+            },
+        );
+        assert_eq!(result, Err(SlotProbeFailed));
+        assert!(!listed.get());
+    }
+
+    fn handoff_with(
+        update_ok: bool,
+        edit: impl Fn(usize, &mut Changes),
+        drop_token: bool,
+    ) -> (Result<(), SlotProbeFailed>, usize) {
+        let s = MemoryStore::default();
+        let watches = Cell::new(0);
+        let result = handoff_probe(
+            P,
+            |k, r| s.create(k, r).ok(),
+            |k, r, e| {
+                if update_ok {
+                    s.update(k, r, e).ok()
+                } else {
+                    None
+                }
+            },
+            |c| {
+                let mut page = s.list(P, c).ok()?;
+                if drop_token {
+                    page.token = None;
+                }
+                Some(page)
+            },
+            |t| {
+                let n = watches.get();
+                watches.set(n + 1);
+                let mut changes = s.watch(P, t).ok()?;
+                edit(n, &mut changes);
+                Some(changes)
+            },
+        );
+        (result, watches.get())
+    }
+
+    #[test]
+    fn broken_watch_fails() {
+        // Missing token or failed CAS: no watch at all.
+        assert_eq!(
+            handoff_with(true, |_, _| {}, true),
+            (Err(SlotProbeFailed), 0)
+        );
+        assert_eq!(
+            handoff_with(false, |_, _| {}, false),
+            (Err(SlotProbeFailed), 0)
+        );
+        // Stale first watch: stops without a second watch.
+        let stale = |n: usize, c: &mut Changes| {
+            if n == 0 {
+                c.dirty.retain(|k| k != "probe/b");
+            }
+        };
+        assert_eq!(handoff_with(true, stale, false), (Err(SlotProbeFailed), 1));
+        // Sibling reported by the next poll.
+        let leak = |n: usize, c: &mut Changes| {
+            if n == 1 {
+                c.dirty.push("probe-outside".into());
+            }
+        };
+        assert_eq!(handoff_with(true, leak, false), (Err(SlotProbeFailed), 2));
     }
 }
 
