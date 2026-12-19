@@ -16,12 +16,22 @@ case "${host#csi}" in *[!0-9]*) exit 1 ;; esac
 # if, while, !, && or || context, and never inline a command inside [ ].
 nl='
 '
+# One line only: a sentinel preserves trailing extra rows, and only the
+# single final newline is removed before the exact comparison.
 require_output() {
     expected=$1
     shift
-    output=$("$@")
+    output=$("$@" && printf .)
+    output=${output%.}
+    output=${output%"$nl"}
     [ -n "$output" ]
     [ "$output" = "$expected" ]
+}
+# An empty report: no output or exactly one empty line, nothing else.
+require_empty() {
+    output=$("$@" && printf .)
+    output=${output%.}
+    case "$output" in ''|"$nl") ;; *) false ;; esac
 }
 vdb_node() {
     [ -b /dev/vdb ]
@@ -40,7 +50,8 @@ pv_row() {
     row=${row%"${row##*[! ]}"}
     [ "$row" = /dev/vdb:csilab ]
 }
-guest_identity() {
+# Shared read-only identity of this guest and its fixture disk.
+device_identity() {
     require_output 0 id -u
     require_output QEMU cat /sys/class/dmi/id/sys_vendor
     require_output "$host" hostname
@@ -48,7 +59,27 @@ guest_identity() {
     require_output 253:16 cat /sys/block/vdb/dev
     require_output 4194304 cat /sys/block/vdb/size
     vdb_node
+}
+guest_identity() {
+    device_identity
     pv_row
+}
+# Preflight before provisioning: the identified disk is blank, unused and
+# unpartitioned, no PV, VG or lifecycle state exists (even a dangling
+# link), and the trusted step 3 setup and the inventory binary are present.
+blank_device() {
+    device_identity
+    require_output 253:16 lsblk -dnro MAJ:MIN /dev/vdb
+    require_output vdb lsblk -nro NAME /dev/vdb
+    require_empty ls -A /sys/block/vdb/holders
+    require_empty lsblk -nro MOUNTPOINTS /dev/vdb
+    require_empty wipefs -n --noheadings --output TYPE /dev/vdb
+    require_empty pvs --noheadings -o pv_name
+    require_empty vgs --noheadings -o vg_name
+    [ ! -e lifecycle ]
+    [ ! -L lifecycle ]
+    [ -x ./guest_inventory ]
+    [ -s "$LVM_SYSTEM_DIR/lvm.conf" ]
 }
 # The marker is exactly the prefix followed by the intent file bytes,
 # including its newline. A failed read fails the pipeline.
@@ -63,6 +94,26 @@ marker_matches() {
         cmp -s - lifecycle/delete-attempt
 }
 # END read-only guards
+
+# Fresh disposable guest only, first boot, never retried: any failure here
+# means the guest and its disks are discarded. Each effect runs only after
+# its gate, then falls through to the matching create action.
+case "$1" in
+provision)
+    blank_device
+    vgcreate csilab /dev/vdb
+    guest_identity
+    lvcreate --type thin-pool -L 768M --poolmetadatasize 8M --chunksize 64K -n pool csilab
+    set -- create "$host"
+    ;;
+provision-pressure)
+    blank_device
+    vgcreate csilab /dev/vdb
+    guest_identity
+    lvcreate --type thin-pool -L 160M --poolmetadatasize 4M --chunksize 64K -n pool csilab
+    set -- create-pressure "$host"
+    ;;
+esac
 
 guest_identity
 [ -x ./guest_inventory ]
