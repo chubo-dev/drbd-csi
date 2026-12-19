@@ -33,6 +33,7 @@ use super::{Gap, WATCH_WAIT, parse_row_list};
 
 mod hints;
 mod missing;
+mod seeded;
 
 pub use hints::HintStream;
 
