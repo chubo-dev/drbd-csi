@@ -23,7 +23,8 @@ fn main() -> std::io::Result<()> {
             print!("{out}");
         } else if arg == "--state-934" {
             // All four dumps complete and join before anything is printed.
-            // Lab observation only; the backing path is never printed.
+            // Lab observation only; backing paths and metadata index are
+            // never printed, only the redacted backing classification.
             print_state(drbd_csi::genl::dump_drbd_934_state()?);
         } else if arg == "--watch-934" {
             // One bounded wait, then a full fresh resnapshot. Event bytes are
@@ -66,8 +67,16 @@ fn print_state(state: drbd_csi::genl::Drbd934State) {
     }
     for d in state.devices {
         out.push_str(&format!(
-            "device {}/{} minor={} disk={:?} intentional_diskless={} quorum={} open={}\n",
-            d.resource, d.volume, d.minor, d.disk, d.intentional_diskless, d.quorum, d.open
+            "device {}/{} minor={} disk={:?} intentional_diskless={} quorum={} open={} \
+             backing={:?}\n",
+            d.resource,
+            d.volume,
+            d.minor,
+            d.disk,
+            d.intentional_diskless,
+            d.quorum,
+            d.open,
+            d.backing
         ));
     }
     // Names, IDs and decoded state only: never the connection name,

@@ -38,3 +38,31 @@ example cannot prevent concurrent remaps or prove that a restored
 guest is fresh. It does not record Initialized, recover an identity,
 attach, start replication, prove power-loss durability or enable
 production effects.
+
+## Optional first-use attach trial
+
+For this variant start with another new guest and follow the same procedure
+through creation of the private metadata plan. Also require an unused
+`drbd100` minor and a hostname of `csi` followed by 1 to 16 digits. Load
+the matching transport module for the [native profile](README.md).
+Choose `guest_inventory init-attach VG_UUID POOL_UUID HOSTNAME` in place
+of `init-metadata`. Never run it on a previously initialized device.
+
+The trial holds an additional full reservation from before initialization
+through the last check. Only a successful utility return and fresh readback
+in that invocation lead to native requests. The synced metadata attempt
+is spent even on failure. The trial checks the original files, boot,
+helper-disabled profile and four kernel dumps before and after each request.
+It creates a Secondary resource with explicit promotion, majority quorum and
+minimum redundancy one, adds volume 0 at minor 100, attaches the trial LV
+with flexible internal metadata, detaches normally and removes the minor
+and resource. There are no peers or writes through the DRBD device.
+
+Expect `AttachedThenDetached` only after a return to empty kernel state
+and a closed LV with the original identity. Attachment requires an
+Inconsistent disk without quorum, exact backing configuration, the sole
+drbd100 holder and a matching reverse link. The ordinary user and delete
+checks must reject that state. Any unexpected result stops the sequence.
+Never retry or attempt cleanup commands against uncertain storage.
+Shut down the disposable guest and verify exit before discarding it.
+A successful trial still supplies no recovery or promotion authority.

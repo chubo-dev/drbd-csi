@@ -33,6 +33,76 @@ pub struct Evidence {
     pub size: Vec<u8>,
     pub unmounted: bool,
     pub open: u32,
+    /// The shared alias rdev, re-read at the end.
+    pub rdev: u64,
+}
+
+/// The only holder name accepted while the trial LV is attached.
+pub const DRBD_HOLDER: &str = "drbd100";
+
+/// Read-only evidence while DRBD minor 100 holds the LV by design: both
+/// aliases still name `rdev`, the sysfs `dev`, raw `dm/uuid` and `size`
+/// equal the held values, no mount names it, its only holder is `drbd100`
+/// and that holder's only slave is this device (canonical sysfs paths).
+/// Not a clear-users observation and never fed to `lv::decide`.
+pub fn attached(rdev: u64, dm_uuid: &[u8], size: &[u8]) -> Result<(), String> {
+    if alias_device()? != rdev {
+        return Err("device changed".into());
+    }
+    let (maj, min) = split(rdev);
+    let base = format!("/sys/dev/block/{maj}:{min}");
+    if bounded(&format!("{base}/dev"), SYSFS_LIMIT)? != format!("{maj}:{min}\n").as_bytes() {
+        return Err("sysfs dev mismatch".into());
+    }
+    if bounded(&format!("{base}/dm/uuid"), SYSFS_LIMIT)? != dm_uuid
+        || bounded(&format!("{base}/size"), SYSFS_LIMIT)? != size
+    {
+        return Err("attached mapping changed".into());
+    }
+    let canon =
+        |p: &str| std::fs::canonicalize(p).map_err(|_| String::from("cannot resolve sysfs"));
+    let dev = canon(&base)?;
+    let holder = sole_entry(&format!("{base}/holders"))?;
+    if holder != DRBD_HOLDER {
+        return Err("unexpected holder".into());
+    }
+    let drbd = canon(&format!("{base}/holders/{DRBD_HOLDER}"))?;
+    if drbd != canon("/sys/block/drbd100")? {
+        return Err("holder identity mismatch".into());
+    }
+    let drbd = drbd.to_str().ok_or("non-UTF-8 sysfs path")?.to_owned();
+    let slave = sole_entry(&format!("{drbd}/slaves"))?;
+    if canon(&format!("{drbd}/slaves/{slave}"))? != dev {
+        return Err("holder slave mismatch".into());
+    }
+    let info = bounded("/proc/self/mountinfo", MOUNTINFO_LIMIT)?;
+    if mounted(&info, maj, min).map_err(|e| format!("mountinfo: {e}"))? {
+        return Err("device is mounted".into());
+    }
+    if alias_device()? != rdev {
+        return Err("device changed during observation".into());
+    }
+    Ok(())
+}
+
+/// The name of the only entry of a directory.
+fn sole_entry(dir: &str) -> Result<String, String> {
+    let names = std::fs::read_dir(dir)
+        .map_err(|_| "cannot read sysfs directory")?
+        .map(|e| {
+            e.ok()
+                .and_then(|e| e.file_name().into_string().ok())
+                .ok_or("unreadable sysfs entry")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    only(names)
+}
+
+fn only(mut names: Vec<String>) -> Result<String, String> {
+    match (names.pop(), names.is_empty()) {
+        (Some(n), true) => Ok(n),
+        _ => Err("expected exactly one sysfs entry".into()),
+    }
 }
 
 pub fn collect() -> Result<Evidence, String> {
@@ -60,6 +130,7 @@ pub fn collect() -> Result<Evidence, String> {
         size,
         unmounted: !mounted,
         open,
+        rdev,
     })
 }
 
@@ -226,6 +297,13 @@ mod tests {
 
     const LINE: &[u8] =
         b"36 35 253:3 / /root/lifecycle/mnt rw,relatime - ext4 /dev/mapper/csilab-trial rw\n";
+
+    #[test]
+    fn requires_exactly_one_entry() {
+        assert_eq!(only(vec!["drbd100".into()]), Ok("drbd100".into()));
+        assert!(only(vec![]).is_err());
+        assert!(only(vec!["drbd100".into(), "dm-4".into()]).is_err());
+    }
 
     #[test]
     fn splits_dev_t() {

@@ -26,6 +26,7 @@
 
 use crate::create::{LV_BYTES, META_CHARGE, Mono};
 use crate::intent::{self, BINDING, DELETE_ATTEMPT};
+use drbd_csi::lv::reservation::CreateReservations;
 use drbd_csi::lv::{self, Binding, Decision, Intent, Observation, Users};
 use drbd_csi::lvs::PoolIdentity;
 use drbd_csi::metadata::readback::{FreshStructure, check_fresh_structure};
@@ -116,7 +117,7 @@ pub fn check_zero<R: Read>(mut r: R, expected: u64) -> Result<(), String> {
     Ok(())
 }
 
-fn sys_line(path: &str) -> Result<String, String> {
+pub fn sys_line(path: &str) -> Result<String, String> {
     let mut s = String::new();
     File::open(path)
         .and_then(|f| f.take(256).read_to_string(&mut s))
@@ -299,7 +300,7 @@ fn cas(line: &str, expected: &u64, new: MIntent, b: DeviceBinding) -> CasOutcome
     }
 }
 
-fn readback(bound: &CapacityBound) -> Result<FreshStructure, String> {
+pub fn readback(bound: &CapacityBound) -> Result<FreshStructure, String> {
     let dev = File::open(DEVICE).map_err(|_| "cannot reopen device")?;
     dev.sync_all().map_err(|_| "device sync failed")?;
     let mut block = vec![0u8; SUPERBLOCK as usize];
@@ -310,6 +311,45 @@ fn readback(bound: &CapacityBound) -> Result<FreshStructure, String> {
 }
 
 pub fn init_metadata(vg: &str, pool: &str, host: &str) -> Result<FreshStructure, String> {
+    init(vg, pool, host, false)
+}
+
+/// `init-attach`: the whole `init-metadata` path under one outer admission
+/// held through every effect, then, only after a successful dispatch and
+/// readback on this same stack, one guarded native Attach and Detach
+/// sequence (`guest_inventory/attach.rs`). The synced attempt marker stays
+/// the one-shot guard for both; nothing is resumed from a later invocation.
+pub fn init_attach(vg: &str, pool: &str, host: &str) -> Result<FreshStructure, String> {
+    init(vg, pool, host, true)
+}
+
+/// Continue with the attach sequence on the original context, request,
+/// bound, clock origin and outer reservation.
+fn continue_attach(
+    c: &Ctx<'_>,
+    request: &Intent<'_>,
+    bound: &CapacityBound,
+    start: Instant,
+    outer: &mut CreateReservations<'_, LvsRunner, Mono>,
+) -> Result<(), String> {
+    let mut live = crate::attach::Live {
+        vg: c.vg,
+        pool: c.pool,
+        host: c.host,
+        boot: c.boot,
+        uuid: c.uuid,
+        line: c.line,
+        request,
+        bound,
+        start,
+        outer,
+        size: crate::create::fixed_size()?,
+        held: None,
+    };
+    crate::attach::run(&mut live, c.host)
+}
+
+fn init(vg: &str, pool: &str, host: &str, attach: bool) -> Result<FreshStructure, String> {
     let id = PoolIdentity {
         vg_name: "csilab",
         vg_uuid: vg,
@@ -346,6 +386,18 @@ pub fn init_metadata(vg: &str, pool: &str, host: &str) -> Result<FreshStructure,
         .map_err(|e| format!("sizing: {e:?}"))?;
     let planned = snapshot(1, MIntent::InitPlanned(b), b);
 
+    // init-attach only: one fresh outer admission held through all effects.
+    let start = Instant::now();
+    let mut outer = None;
+    if attach {
+        let mut r = crate::create::fresh_reservations(id, start)?;
+        let mut unbound = crate::create::fixed_intent(vg, pool);
+        unbound.key.boot = BootId(2);
+        r.admit(&unbound, &crate::create::fixed_size()?, META_CHARGE)
+            .map_err(|e| format!("outer admit: {e:?}"))?;
+        outer = Some(r);
+    }
+
     let mut post_err: Option<String> = None;
     let handoff = stage(&c, &request, |pre| {
         let plan = Plan {
@@ -375,7 +427,14 @@ pub fn init_metadata(vg: &str, pool: &str, host: &str) -> Result<FreshStructure,
         )
     })?;
     match handoff {
-        Handoff::Dispatched(Ok(())) => readback(&bound),
+        Handoff::Dispatched(Ok(())) => {
+            let fresh = readback(&bound)?;
+            if let Some(r) = outer.as_mut() {
+                continue_attach(&c, &request, &bound, start, r)
+                    .map_err(|e| format!("attach: {e}; attempt spent, discard guest"))?;
+            }
+            Ok(fresh)
+        }
         Handoff::Dispatched(Err(e)) => Err(format!("{e}; attempt spent, discard guest")),
         Handoff::RevalidationFailed => Err(format!(
             "post-CAS revalidation failed ({}); attempt spent, discard guest",

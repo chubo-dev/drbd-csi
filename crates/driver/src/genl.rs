@@ -14,8 +14,8 @@ mod resources;
 
 pub use events::Refresh;
 pub use resources::{
-    ConnectionState, DeviceState, DiskState, Drbd934State, PeerConnection, PeerDevice,
-    ReplicationState, ResourceState, Role,
+    BackingEvidence, ConnectionState, DeviceState, DiskState, Drbd934State, PeerConnection,
+    PeerDevice, ReplicationState, ResourceState, Role,
 };
 #[cfg(target_os = "linux")]
 pub use resources::{dump_drbd_934_resource_names, dump_drbd_934_state};

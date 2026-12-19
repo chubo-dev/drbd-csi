@@ -1,8 +1,8 @@
 //! Portable sequence, wire encoding and reply checks for `drbd_diskless`.
 
 use drbd_csi::genl::{
-    ConnectionState, DeviceState, DiskState, Drbd934State, PeerConnection, PeerDevice,
-    ReplicationState, ResourceState, Role,
+    BackingEvidence, ConnectionState, DeviceState, DiskState, Drbd934State, PeerConnection,
+    PeerDevice, ReplicationState, ResourceState, Role,
 };
 use std::io::{self, ErrorKind};
 
@@ -76,6 +76,9 @@ pub fn expected(done: usize, host: &str) -> Drbd934State {
         // minor alone nor a pathless peer supplies a data replica.
         quorum: false,
         open: false,
+        // A diskless minor must carry no disk_conf and an empty path; any
+        // backing observation halts before the next effect.
+        backing: BackingEvidence::NoBacking,
     };
     let connection = PeerConnection {
         resource: host.into(),
@@ -257,6 +260,8 @@ mod tests {
         at_stage3: Option<fn(&mut Drbd934State)>,
         policy_off_at: Option<usize>,
         policy_off_after_reads: Option<usize>,
+        /// (stage, reads before it applies, observed backing)
+        backing_at: Option<(usize, usize, BackingEvidence)>,
         reads: (usize, usize),
     }
 
@@ -296,6 +301,14 @@ mod tests {
             {
                 for r in &mut s.resources {
                     r.lab_policy = false;
+                }
+            }
+            if let Some((stage, after, backing)) = self.backing_at
+                && stage == self.done
+                && prior >= after
+            {
+                for d in &mut s.devices {
+                    d.backing = backing;
                 }
             }
             Ok(s)
@@ -674,6 +687,38 @@ mod tests {
         assert_eq!(sends(&f).len(), 3);
         for done in 1..=5 {
             assert!(expected(done, HOST).resources[0].lab_policy);
+        }
+    }
+
+    #[test]
+    fn backing_observation_halts_before_next_effect() {
+        for backing in [BackingEvidence::Other, BackingEvidence::TrialFlexInternal] {
+            // At the postcheck of every device-bearing stage.
+            for stage in 2..=4 {
+                let mut f = Fake {
+                    backing_at: Some((stage, 0, backing)),
+                    ..Fake::default()
+                };
+                assert!(run(&mut f, HOST).is_err(), "stage {stage}");
+                assert_eq!(f.done, stage);
+                assert_eq!(sends(&f).len(), stage + 1);
+                assert!(!f.calls.iter().any(|c| c == "recover"));
+            }
+            // Between postcheck and the next preflight: no next send.
+            let mut f = Fake {
+                backing_at: Some((2, 1, backing)),
+                ..Fake::default()
+            };
+            assert!(run(&mut f, HOST).is_err());
+            assert_eq!(f.done, 2);
+            assert_eq!(sends(&f), ["claim", "send 7", "send 5"]);
+            assert_eq!(f.calls.last().unwrap(), "state");
+        }
+        for done in 2..=4 {
+            assert_eq!(
+                expected(done, HOST).devices[0].backing,
+                BackingEvidence::NoBacking
+            );
         }
     }
 

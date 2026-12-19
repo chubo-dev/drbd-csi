@@ -412,8 +412,8 @@ pub(super) fn join_peers(
 #[cfg(test)]
 mod tests {
     use super::super::{
-        DeviceState, Dump, FAMILY_VERSION, NLM_F_MULTI, NLMSG_DONE, NO_ERROR, ResourceState, SEQ,
-        join,
+        BackingEvidence, DeviceState, Dump, FAMILY_VERSION, NLM_F_MULTI, NLMSG_DONE, NO_ERROR,
+        ResourceState, SEQ, join,
     };
     use super::*;
 
@@ -559,6 +559,8 @@ mod tests {
                 intentional_diskless: false,
                 quorum: true,
                 open: false,
+                // Arbitrary fixture backing; peers never inspect it.
+                backing: BackingEvidence::Other,
             })
             .collect();
         join(resources, devices).unwrap()
