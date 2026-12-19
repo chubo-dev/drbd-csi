@@ -233,6 +233,35 @@ any failed recheck, observation or proof reports an uncertain outcome
 (`outcome unknown, do not retry`); the marker is kept. This assumes a
 trusted single writer and settled effects; it is not fencing.
 
+### Thin allocation check
+
+`guest_inventory check-allocation VG_UUID POOL_UUID HOSTNAME` is
+read-only and uses the same pinning as `apply-delete`. Any existing
+delete attempt refuses before observation. It then requires a recheck
+(attempt absent, `metadata-plan` and `metadata-attempt` absent), a full
+observation classified `Delete` (used only as evidence that the LV is
+present, detached, unmounted, unopened and correctly mapped; nothing is
+dispatched) and another recheck. It measures once with a fixed, bounded
+`/sbin/dmsetup status --noflush -j MAJ -m MIN` for the rdev shared by both
+aliases, compares the aliases again, and repeats all three checks.
+
+Only the single Linux thin target line `0 262144 thin MAPPED HIGHEST` is
+accepted (sectors; HIGHEST is the inclusive highest mapped sector or `-`
+when empty), in canonical unsigned ASCII with no prefix, sign or extra
+field. With 64 KiB chunks MAPPED must be a multiple of 128 and at most
+262144; `-` iff MAPPED is 0; otherwise HIGHEST is below 262144 and
+HIGHEST+1 is chunk-aligned and at least MAPPED. `Fail`, multiple targets,
+overflow and any other form refuse. MAPPED in bytes must not exceed
+`fixed_size()?.data_charge_bytes()`. Success prints only
+`mapped_bytes=N budget_bytes=B`.
+
+Absent, foreign, mounted or open LVs, DM drift, attached DRBD, any
+attempt, a metadata plan, or a changed binding, boot or intent refuse with
+no result. No path persists, removes or writes anything. The value is a
+point in time for a detached idle LV in the single-writer fixture; it
+releases no charge and excludes pool metadata and other users. Live
+resync and physical metadata exhaustion are not covered.
+
 Recovery precondition: the earlier invocation is known drained, by a guest
 reboot or because the lab wrapper that ran it exited with no remaining
 children. There is no concurrency, no fault injection in the binary and no

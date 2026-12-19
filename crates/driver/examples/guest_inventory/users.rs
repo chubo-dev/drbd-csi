@@ -10,6 +10,11 @@
 //! arguments and a cleared environment. Both aliases are re-read at the end
 //! and must still name the same rdev. Any error or malformed output fails.
 //!
+//! `thin_mapped_sectors` (for `check-allocation`) runs the same bounded
+//! runner once with fixed `status --noflush -j MAJ -m MIN` for the alias
+//! rdev and accepts only the single-target thin line described at
+//! `parse_thin`; both aliases are compared again afterwards.
+//!
 //! Limits: these are point-in-time reads, not a pin. A single mount
 //! namespace, no DRBD (detached), and no concurrent writers, openers or
 //! remaps between the reads and any later effect are fixture assumptions.
@@ -230,20 +235,90 @@ fn parse_open(raw: &[u8]) -> Option<u32> {
 
 /// One bounded `dmsetup info` by device number. No retry.
 fn dmsetup_open(maj: u32, min: u32) -> Result<u32, String> {
-    let deadline = Instant::now() + DMSETUP_TIMEOUT;
     let (maj, min) = (maj.to_string(), min.to_string());
+    let buf = dmsetup(&[
+        "info",
+        "-c",
+        "--noheadings",
+        "-o",
+        "open",
+        "-j",
+        &maj,
+        "-m",
+        &min,
+    ])?;
+    parse_open(&buf).ok_or_else(|| "malformed dmsetup output".into())
+}
+
+/// Fixed geometry of the trial LV: 128 MiB in 512-byte sectors.
+const TRIAL_SECTORS: u64 = 262_144;
+/// Required pool chunk: 64 KiB in sectors.
+const CHUNK_SECTORS: u64 = 128;
+
+/// Mapped sectors of the bound trial thin LV from one fixed, bounded
+/// `dmsetup status --noflush` by the alias rdev. Both aliases must name the
+/// same rdev before and after. Point in time; read-only; no retry.
+pub fn thin_mapped_sectors() -> Result<u64, String> {
+    let rdev = alias_device()?;
+    let (maj, min) = split(rdev);
+    let (maj, min) = (maj.to_string(), min.to_string());
+    let buf = dmsetup(&["status", "--noflush", "-j", &maj, "-m", &min])?;
+    let mapped = parse_thin(&buf).ok_or("malformed or impossible thin status")?;
+    if alias_device()? != rdev {
+        return Err("device changed during observation".into());
+    }
+    Ok(mapped)
+}
+
+/// Canonical decimal `u64`: ASCII digits only, no sign or leading zero
+/// (except `0`), no overflow.
+fn dec64(b: &[u8]) -> Option<u64> {
+    if b.is_empty() || (b.len() > 1 && b[0] == b'0') {
+        return None;
+    }
+    b.iter().try_fold(0u64, |n, &c| {
+        c.is_ascii_digit().then_some(())?;
+        n.checked_mul(10)?.checked_add(u64::from(c - b'0'))
+    })
+}
+
+/// Exactly `0 262144 thin MAPPED HIGHEST\n` (Linux thin target status, in
+/// sectors; HIGHEST is the inclusive highest mapped sector or `-` when
+/// nothing is mapped). Requires 64 KiB chunks: MAPPED is a multiple of 128
+/// and at most the LV length; `-` iff MAPPED is 0; otherwise HIGHEST is
+/// inside the LV, HIGHEST+1 is chunk-aligned and covers MAPPED. `Fail`,
+/// multiple targets, extra fields or any other form is rejected.
+fn parse_thin(raw: &[u8]) -> Option<u64> {
+    let line = raw.strip_suffix(b"\n")?;
+    if line.contains(&b'\n') {
+        return None;
+    }
+    let rest = line.strip_prefix(b"0 262144 thin ")?;
+    let mut f = rest.split(|&c| c == b' ');
+    let (m, h) = (f.next()?, f.next()?);
+    if f.next().is_some() {
+        return None;
+    }
+    let mapped = dec64(m)?;
+    if mapped % CHUNK_SECTORS != 0 || mapped > TRIAL_SECTORS {
+        return None;
+    }
+    if h == b"-" {
+        return (mapped == 0).then_some(0);
+    }
+    let end = dec64(h)?.checked_add(1)?;
+    if mapped == 0 || end > TRIAL_SECTORS || end % CHUNK_SECTORS != 0 || end < mapped {
+        return None;
+    }
+    Some(mapped)
+}
+
+/// One bounded `/sbin/dmsetup` run with fixed arguments and a cleared
+/// environment. Returns raw stdout. No retry.
+fn dmsetup(args: &[&str]) -> Result<Vec<u8>, String> {
+    let deadline = Instant::now() + DMSETUP_TIMEOUT;
     let mut child = Command::new("/sbin/dmsetup")
-        .args([
-            "info",
-            "-c",
-            "--noheadings",
-            "-o",
-            "open",
-            "-j",
-            &maj,
-            "-m",
-            &min,
-        ])
+        .args(args)
         .env_clear()
         .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
         .env("LC_ALL", "C")
@@ -288,7 +363,7 @@ fn dmsetup_open(maj: u32, min: u32) -> Result<u32, String> {
     if Instant::now() >= deadline || buf.len() as u64 > DMSETUP_LIMIT {
         return Err("late or oversized dmsetup output".into());
     }
-    parse_open(&buf).ok_or_else(|| "malformed dmsetup output".into())
+    Ok(buf)
 }
 
 #[cfg(test)]
@@ -384,6 +459,78 @@ mod tests {
             b"Device does not exist.\n",
         ] {
             assert_eq!(parse_open(bad), None, "{:?}", String::from_utf8_lossy(bad));
+        }
+    }
+
+    #[test]
+    fn parses_thin_status() {
+        assert_eq!(parse_thin(b"0 262144 thin 0 -\n"), Some(0));
+        assert_eq!(parse_thin(b"0 262144 thin 128 127\n"), Some(128));
+        // Sparse: one chunk near the end.
+        assert_eq!(parse_thin(b"0 262144 thin 128 262143\n"), Some(128));
+        assert_eq!(parse_thin(b"0 262144 thin 1024 131071\n"), Some(1024));
+        // Full.
+        assert_eq!(parse_thin(b"0 262144 thin 262144 262143\n"), Some(262_144));
+    }
+
+    #[test]
+    fn rejects_adverse_thin_status() {
+        for bad in [
+            &b""[..],
+            b"\n",
+            b"0 262144 thin 0 -",
+            b"0 262144 thin 0 -\n\n",
+            b"0 262144 thin 0 -\n0 262144 thin 0 -\n",
+            b"0 131072 thin 0 -\n0 131072 thin 0 -\n",
+            b"0 262144 thin Fail\n",
+            b"0 262144 thin\n",
+            b"0 262144 thin \n",
+            b"0 262144 thin 0\n",
+            b"0 262144 thin 0 - x\n",
+            b"0 262144 thin 0  -\n",
+            b"0 262144 thin 0 -\0\n",
+            b" 0 262144 thin 0 -\n",
+            b"0 262144 thin-pool 0 -\n",
+            b"0 262144 linear 0 -\n",
+            b"0 262143 thin 0 -\n",
+            b"0 262144 thin\t0 -\n",
+            b"trial: 0 262144 thin 0 -\n",
+            b"0 262144 thin +128 127\n",
+            b"0 262144 thin -128 127\n",
+            b"0 262144 thin 0128 127\n",
+            b"0 262144 thin 128 0127\n",
+            b"0 262144 thin 18446744073709551616 127\n",
+            b"0 262144 thin 128 18446744073709551615\n",
+            // Unaligned or impossible.
+            b"0 262144 thin 64 127\n",
+            b"0 262144 thin 128 126\n",
+            b"0 262144 thin 128 128\n",
+            b"0 262144 thin 256 127\n",
+            b"0 262144 thin 262272 262143\n",
+            b"0 262144 thin 128 262271\n",
+            b"0 262144 thin 128 -\n",
+            b"0 262144 thin 0 127\n",
+            b"0 262144 thin 0 0\n",
+        ] {
+            assert_eq!(parse_thin(bad), None, "{:?}", String::from_utf8_lossy(bad));
+        }
+    }
+
+    #[test]
+    fn canonical_u64() {
+        assert_eq!(dec64(b"0"), Some(0));
+        assert_eq!(dec64(b"18446744073709551615"), Some(u64::MAX));
+        for bad in [
+            &b""[..],
+            b"00",
+            b"01",
+            b"+1",
+            b"-1",
+            b" 1",
+            b"1a",
+            b"18446744073709551616",
+        ] {
+            assert_eq!(dec64(bad), None);
         }
     }
 }
