@@ -32,6 +32,7 @@ use super::session::{EPOCH_PATH, VisibleRecord, read_at, read_epoch};
 use super::{Gap, WATCH_WAIT, parse_row_list};
 
 mod hints;
+mod missing;
 
 pub use hints::HintStream;
 
