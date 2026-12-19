@@ -137,6 +137,119 @@ pub fn foreign_positions_rejected<S: StateStore + ?Sized>(s: &S, prefix: &str) {
     );
 }
 
+/// Concurrent writers in [`single_slot_race`].
+pub const SLOT_RACE_CONTENDERS: usize = 8;
+
+/// A single-slot race probe did not produce clean evidence. Carries no data,
+/// so it never leaks records or revisions into diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlotProbeFailed;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Gate {
+    Wait,
+    Go,
+    Abort,
+}
+
+/// Races [`SLOT_RACE_CONTENDERS`] conditional updates of one slot, all from
+/// the same `free` revision, and checks that exactly one wins.
+///
+/// The caller must already have created the fixed key as free at `free`, in
+/// a never-deleted scratch location. `update` writes the key conditionally;
+/// `read` returns its current bytes and revision, or `None` if unreadable.
+/// Each contender writes a distinct small synthetic payload holding its
+/// contender number. Passing requires one `Ok` with a revision distinct from
+/// `free`, every other result exactly `Conflict`, a further update from the
+/// stale `free` revision to conflict, and `read` to return exactly the
+/// winner's bytes and revision. Nothing is retried, and nothing more is
+/// written once a failure is observed. All started calls finish before this
+/// returns. This is synthetic contention evidence only, never slot authority.
+pub fn single_slot_race(
+    free: &Revision,
+    update: impl Fn(&[u8], &Revision) -> Result<Revision, WriteError> + Sync,
+    read: impl FnOnce() -> Option<(Vec<u8>, Revision)>,
+) -> Result<(), SlotProbeFailed> {
+    use std::sync::{Condvar, Mutex, PoisonError};
+    use std::thread;
+
+    let payloads: Vec<Vec<u8>> = (0..SLOT_RACE_CONTENDERS)
+        .map(|i| format!("held:{i}").into_bytes())
+        .collect();
+    let gate = (Mutex::new(Gate::Wait), Condvar::new());
+    let outcome = thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(payloads.len());
+        let mut spawned_all = true;
+        for payload in &payloads {
+            let (gate, update) = (&gate, &update);
+            let spawned = thread::Builder::new().spawn_scoped(scope, move || {
+                let (lock, ready) = gate;
+                let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                while *state == Gate::Wait {
+                    state = ready.wait(state).unwrap_or_else(PoisonError::into_inner);
+                }
+                let go = *state == Gate::Go;
+                drop(state);
+                go.then(|| update(payload, free))
+            });
+            match spawned {
+                Ok(handle) => handles.push(handle),
+                Err(_) => {
+                    spawned_all = false;
+                    break;
+                }
+            }
+        }
+        // Always release waiters, so a failed spawn cannot hang the others.
+        *gate.0.lock().unwrap_or_else(PoisonError::into_inner) =
+            if spawned_all { Gate::Go } else { Gate::Abort };
+        gate.1.notify_all();
+        let joined: Vec<_> = handles.into_iter().map(|h| h.join()).collect();
+        if !spawned_all {
+            return None;
+        }
+        joined
+            .into_iter()
+            .map(|r| r.ok().flatten())
+            .collect::<Option<Vec<_>>>()
+    });
+    let results = outcome.ok_or(SlotProbeFailed)?;
+
+    let mut winner = None;
+    for (i, result) in results.into_iter().enumerate() {
+        match result {
+            Ok(revision) if winner.is_none() && revision != *free => {
+                winner = Some((i, revision));
+            }
+            Err(WriteError::Conflict) => {}
+            _ => return Err(SlotProbeFailed),
+        }
+    }
+    let (index, revision) = winner.ok_or(SlotProbeFailed)?;
+    if update(b"stale", free) != Err(WriteError::Conflict) {
+        return Err(SlotProbeFailed);
+    }
+    match read() {
+        Some((bytes, current)) if bytes == payloads[index] && current == revision => Ok(()),
+        _ => Err(SlotProbeFailed),
+    }
+}
+
+/// Creates `key` as free exactly once, then runs [`single_slot_race`] on it
+/// through `s`. `key` must be fresh; a preexisting key fails. Any lookup
+/// other than `Found` fails the read.
+pub fn concurrent_slot<S: StateStore + Sync>(s: &S, key: &str) -> Result<(), SlotProbeFailed> {
+    let free = s.create(key, b"free").map_err(|_| SlotProbeFailed)?;
+    single_slot_race(
+        &free,
+        |record, expected| s.update(key, record, expected),
+        || match s.get(key) {
+            Ok(Lookup::Found { record, revision }) => Some((record, revision)),
+            _ => None,
+        },
+    )
+}
+
 /// Why [`Mirror::sync`] did not converge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SyncError {
@@ -244,5 +357,120 @@ impl Mirror {
             }
         }
         Err(SyncError::Exhausted)
+    }
+}
+
+#[cfg(test)]
+mod slot_race_tests {
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::memory::{Fault, MemoryStore};
+
+    #[test]
+    fn memory_store_passes_concurrent_slot() {
+        let s = MemoryStore::default();
+        assert_eq!(concurrent_slot(&s, "scratch/slots/minor/1000"), Ok(()));
+        // A second invocation on the same key sees it preexisting and fails.
+        assert_eq!(
+            concurrent_slot(&s, "scratch/slots/minor/1000"),
+            Err(SlotProbeFailed)
+        );
+    }
+
+    #[test]
+    fn ambiguous_contender_fails_without_follow_up() {
+        let s = MemoryStore::default();
+        let key = "scratch/slots/minor/1000";
+        let free = s.create(key, b"free").expect("create");
+        s.inject(Fault::AmbiguousApplied);
+        let calls = Mutex::new(0usize);
+        let mut read = false;
+        let result = single_slot_race(
+            &free,
+            |r, e| {
+                *calls.lock().unwrap() += 1;
+                s.update(key, r, e)
+            },
+            || {
+                read = true;
+                None
+            },
+        );
+        assert_eq!(result, Err(SlotProbeFailed));
+        assert_eq!(*calls.lock().unwrap(), SLOT_RACE_CONTENDERS);
+        assert!(!read);
+    }
+
+    #[test]
+    fn wrong_readback_fails() {
+        let s = MemoryStore::default();
+        let key = "k";
+        let free = s.create(key, b"free").expect("create");
+        let wrong_bytes = single_slot_race(
+            &free,
+            |r, e| s.update(key, r, e),
+            || match s.get(key) {
+                Ok(Lookup::Found { revision, .. }) => Some((b"held:9".to_vec(), revision)),
+                _ => None,
+            },
+        );
+        assert_eq!(wrong_bytes, Err(SlotProbeFailed));
+
+        let s = MemoryStore::default();
+        let free = s.create(key, b"free").expect("create");
+        let wrong_revision = single_slot_race(
+            &free,
+            |r, e| s.update(key, r, e),
+            || match s.get(key) {
+                Ok(Lookup::Found { record, .. }) => Some((record, free.clone())),
+                _ => None,
+            },
+        );
+        assert_eq!(wrong_revision, Err(SlotProbeFailed));
+
+        let s = MemoryStore::default();
+        let free = s.create(key, b"free").expect("create");
+        assert_eq!(
+            single_slot_race(&free, |r, e| s.update(key, r, e), || None),
+            Err(SlotProbeFailed)
+        );
+    }
+
+    /// Scripted outcomes by call order; the stale check is call 8.
+    fn scripted(
+        wins: &'static [usize],
+    ) -> impl Fn(&[u8], &Revision) -> Result<Revision, WriteError> + Sync {
+        let n = Mutex::new(0usize);
+        move |_, _| {
+            let mut n = n.lock().unwrap();
+            let i = *n;
+            *n += 1;
+            if wins.contains(&i) {
+                Ok(Revision::from_bytes(vec![1, i as u8]))
+            } else {
+                Err(WriteError::Conflict)
+            }
+        }
+    }
+
+    #[test]
+    fn bad_race_shapes_fail() {
+        let free = Revision::from_bytes(vec![0]);
+        let any = || Some((Vec::new(), Revision::from_bytes(vec![9])));
+        assert_eq!(
+            single_slot_race(&free, scripted(&[]), any),
+            Err(SlotProbeFailed)
+        );
+        assert_eq!(
+            single_slot_race(&free, scripted(&[0, 1]), any),
+            Err(SlotProbeFailed)
+        );
+        assert_eq!(
+            single_slot_race(&free, scripted(&[0, 8]), any),
+            Err(SlotProbeFailed)
+        );
+        let same = |_: &[u8], r: &Revision| Ok(r.clone());
+        assert_eq!(single_slot_race(&free, same, any), Err(SlotProbeFailed));
     }
 }
