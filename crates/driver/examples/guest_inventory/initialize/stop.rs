@@ -313,6 +313,42 @@ fn stop_before_drbdmeta() {
     check_drbd_idle().unwrap();
 }
 
+// A successful create-md on the pinned version leaves the last-known
+// backing device file. This is post-effect evidence only. Neither this
+// file nor its contents authorize initialization, attachment or a retry.
+fn check_lkbd(name: &std::ffi::OsStr, file: bool, uid: u32, links: u64) -> Result<(), String> {
+    if name != "drbd-minor-100.lkbd" || !file || uid != 0 || links != 1 {
+        return Err("unexpected utility state after create-md".into());
+    }
+    Ok(())
+}
+
+fn idle_after_success() -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    intent::absent(DRBD_MINOR)?;
+    let bad = "cannot verify single utility file";
+    let mut entries = std::fs::read_dir("/var/lib/drbd").map_err(|_| bad)?;
+    let entry = entries.next().ok_or(bad)?.map_err(|_| bad)?;
+    if entries.next().is_some() {
+        return Err(bad.into());
+    }
+    let m = std::fs::symlink_metadata(entry.path()).map_err(|_| bad)?;
+    check_lkbd(&entry.file_name(), m.is_file(), m.uid(), m.nlink())?;
+    check_idle_profile()
+}
+
+#[test]
+fn post_success_requires_our_regular_single_link_utility_file() {
+    let name = std::ffi::OsStr::new("drbd-minor-100.lkbd");
+    assert!(check_lkbd(name, true, 0, 1).is_ok());
+    for other in ["node_id", "drbd-minor-101.lkbd", "drbd-minor-100.lkbd.bak"] {
+        assert!(check_lkbd(other.as_ref(), true, 0, 1).is_err());
+    }
+    assert!(check_lkbd(name, false, 0, 1).is_err());
+    assert!(check_lkbd(name, true, 1, 1).is_err());
+    assert!(check_lkbd(name, true, 0, 2).is_err());
+}
+
 /// Real guest trial of a lost utility success. Same preparation as
 /// `stop_before_drbdmeta`, in a different new disposable guest. The real
 /// `drbdmeta` runs exactly once; the caller only sees the fixed error.
@@ -350,7 +386,7 @@ fn lost_drbdmeta_success() {
     assert_eq!(intent::read_private(ATTEMPT).unwrap(), line);
     assert_eq!(crate::create::saved_line(BINDING).unwrap(), i.lv);
     proof.check(host, vg, pool, &boot).unwrap();
-    check_drbd_idle().unwrap();
+    idle_after_success().unwrap();
 
     // Same-boot refusal with the refusal-only closure; never a second real
     // utility call. No deletion, resume or cleanup.
@@ -359,5 +395,5 @@ fn lost_drbdmeta_success() {
     refused_spent(&r, again.get()).unwrap();
     assert_eq!(intent::read_private(ATTEMPT).unwrap(), line);
     proof.check(host, vg, pool, &boot).unwrap();
-    check_drbd_idle().unwrap();
+    idle_after_success().unwrap();
 }

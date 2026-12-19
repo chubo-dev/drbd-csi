@@ -176,7 +176,12 @@ The test requires exactly one call, one counted success and the exact
 error with `; attempt spent, discard guest` appended. A real failure,
 preflight refusal, other error or wrong count fails the test. It then
 requires an attempt marker equal to the original plan, an unchanged binding
-and witness, and idle kernel state. Nothing is read back, attached or
+and witness, and idle kernel state. Before dispatch the utility directory
+must still be empty. After success the pinned utility leaves exactly one
+root-owned regular single-link file, `/var/lib/drbd/drbd-minor-100.lkbd`.
+The test checks that shape without reading its contents. The minor must
+remain absent, the helper disabled and the full DRBD dump empty.
+No backing data is read back by the test after dispatch, attached or
 re-created. Same-boot refusal is checked only with the refusal-only
 closure at the absent attempt check, with zero calls. There is never a
 second real utility call. Any uncertain result leaves the attempt spent.
@@ -186,7 +191,7 @@ independently for a fresh v09 structure, the bitmap, the prior data outside
 the metadata area and the LV identity. Repeat after a reboot and confirm
 the attempt is still present. Do not log raw device bytes. Never retry a
 mutation to check refusal. This does not cover an interruption during the
-write, restoring fencing, `AL_CLEAN` or reattachment. Discard the guest.
+write, restore fencing, `AL_CLEAN` or reattachment. Discard the guest.
 
 ## Lost final DelResource acknowledgement
 

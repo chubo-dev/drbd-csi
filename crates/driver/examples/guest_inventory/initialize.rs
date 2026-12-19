@@ -139,6 +139,10 @@ fn check_drbd_idle() -> Result<(), String> {
     if d.next().is_some() {
         return Err("/var/lib/drbd is not empty".into());
     }
+    check_idle_profile()
+}
+
+fn check_idle_profile() -> Result<(), String> {
     if sys_line("/sys/module/drbd/version")? != "9.3.4" {
         return Err("unexpected drbd module".into());
     }
