@@ -22,6 +22,8 @@
 //! periodically (`guest_inventory/monitor.rs`). The read-only
 //! `check-next VG_UUID POOL_UUID HOSTNAME` mode checks after a reboot that
 //! the outstanding create plus one more volume fit (`guest_inventory/next.rs`).
+//! `init-metadata` writes DRBD metadata once in the separate
+//! [first-use fixture](../../../lab/qemu/metadata.md).
 //! See `guest_inventory/create.rs`,
 //! `guest_inventory/delete.rs`, `guest_inventory/intent.rs` and
 //! `lab/qemu/lifecycle.md`.
@@ -32,6 +34,9 @@ mod create;
 #[cfg(target_os = "linux")]
 #[path = "guest_inventory/delete.rs"]
 mod delete;
+#[cfg(target_os = "linux")]
+#[path = "guest_inventory/initialize.rs"]
+mod initialize;
 #[cfg(target_os = "linux")]
 #[path = "guest_inventory/intent.rs"]
 mod intent;
@@ -47,6 +52,23 @@ mod users;
 
 #[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
+    if std::env::args().nth(1).as_deref() == Some("init-metadata") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        let [vg, pool, host] = args.as_slice() else {
+            eprintln!("guest_inventory: usage: init-metadata VG_UUID POOL_UUID HOSTNAME");
+            return std::process::ExitCode::FAILURE;
+        };
+        return match initialize::init_metadata(vg, pool, host) {
+            Ok(_) => {
+                println!("FreshStructure");
+                std::process::ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("guest_inventory: init-metadata refused: {e}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
     if std::env::args().nth(1).as_deref() == Some("monitor-pool") {
         let args: Vec<String> = std::env::args().skip(2).collect();
         let [vg, pool, host, samples] = args.as_slice() else {

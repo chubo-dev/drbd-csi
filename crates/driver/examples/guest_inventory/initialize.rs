@@ -1,0 +1,538 @@
+//! `guest_inventory init-metadata VG_UUID POOL_UUID HOSTNAME`: drive
+//! `drbd_csi::metadata::first_use_handoff` through one real single-shot
+//! `drbdmeta create-md` on the newly bound trial LV. Lab use only, in one
+//! dedicated disposable single-writer QEMU guest after `recover-binding`.
+//! Production is unaffected. See `lab/qemu/metadata.md`.
+//!
+//! The fixture must pre-provision `/root/lifecycle/metadata-plan` immediately
+//! after the binding with exactly
+//! `v1 HOST VG POOL LV CURRENT_BOOT 134217728 2\n`. Writing it asserts that
+//! the LV is new, never used and that drbd-utils 9.34.0-r0 is installed.
+//! That assertion is the only source of `BlankProof::Proven`.
+//!
+//! Each stage (before the CAS and again after it) rechecks the guest, the
+//! persisted intent, binding and plan, the pinned boot, no delete attempt,
+//! no `/dev/drbd100`, an empty `/var/lib/drbd`, the DRBD 9.3.4 module with
+//! `usermode_helper` disabled, an empty DRBD 9.3.4 genl state, a fresh full
+//! admission, users, `check_record`, mapping, then that the whole LV reads
+//! as exactly 128 MiB of zeros, then users and mapping again.
+//!
+//! The CAS is the exclusive creation of `/root/lifecycle/metadata-attempt`
+//! with the same plan line. Any CAS error is uncertain: nothing dispatches.
+//! The marker is never removed; any later failure leaves it spent and the
+//! guest must be discarded. On success the last 4096 bytes are read back and
+//! must pass `check_fresh_structure`. Nothing is marked initialized, retried,
+//! reused or deleted. Never prints device contents.
+
+use crate::create::{LV_BYTES, META_CHARGE, Mono};
+use crate::intent::{self, BINDING, DELETE_ATTEMPT};
+use drbd_csi::lv::{self, Binding, Decision, Intent, Observation, Users};
+use drbd_csi::lvs::PoolIdentity;
+use drbd_csi::metadata::readback::{FreshStructure, check_fresh_structure};
+use drbd_csi::metadata::sizing::{CapacityBound, Profile, capacity_bound};
+use drbd_csi::metadata::{
+    self, BlankProof, CasOutcome, DeviceBinding, Fresh, Handoff, IdentityRead, Intent as MIntent,
+    Observation as MObs, Plan, PriorWork, Snapshot, preflight,
+};
+use drbd_csi::poll::inventory::InventoryReader;
+use drbd_csi::poll::process::LvsRunner;
+use drbd_csi_core::{BootId, Incarnation};
+use std::fs::File;
+use std::io::Read;
+use std::os::unix::fs::FileExt;
+use std::time::Instant;
+
+pub const PLAN: &str = "/root/lifecycle/metadata-plan";
+pub const ATTEMPT: &str = "/root/lifecycle/metadata-attempt";
+const DEVICE: &str = "/dev/csilab/trial";
+const DRBD_MINOR: &str = "/dev/drbd100";
+const PEER_SLOTS: u8 = 2;
+const CHUNK: usize = 1 << 20;
+const SUPERBLOCK: u64 = 4096;
+const DRBDMETA: &str = "/usr/sbin/drbdmeta";
+const DRBDMETA_ARGS: [&str; 6] = [
+    "/dev/drbd100",
+    "v09",
+    DEVICE,
+    "flex-internal",
+    "create-md",
+    "2",
+];
+
+/// The only accepted plan line.
+pub fn plan_line(host: &str, vg: &str, pool: &str, lv: &str, boot: &str) -> String {
+    format!("v1 {host} {vg} {pool} {lv} {boot} {LV_BYTES} {PEER_SLOTS}\n")
+}
+
+/// The 32 ID bytes of a dashed LVM UUID: exactly six dashes, otherwise ASCII
+/// alphanumeric.
+pub fn binding_uuid(uuid: &str) -> Result<[u8; 32], String> {
+    if uuid.len() != 38
+        || uuid
+            .bytes()
+            .enumerate()
+            .any(|(i, b)| matches!(i, 6 | 11 | 16 | 21 | 26 | 31) != (b == b'-'))
+    {
+        return Err("malformed binding".into());
+    }
+    let mut out = [0u8; 32];
+    let mut n = 0;
+    for b in uuid.bytes().filter(|&b| b != b'-') {
+        if !b.is_ascii_alphanumeric() || n == out.len() {
+            return Err("malformed binding".into());
+        }
+        out[n] = b;
+        n += 1;
+    }
+    if n != out.len() {
+        return Err("malformed binding".into());
+    }
+    Ok(out)
+}
+
+/// Read `r` to EOF in bounded chunks and require exactly `expected` zero
+/// bytes. Errors carry no content.
+pub fn check_zero<R: Read>(mut r: R, expected: u64) -> Result<(), String> {
+    let mut buf = vec![0u8; CHUNK];
+    let mut total: u64 = 0;
+    loop {
+        let n = match r.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return Err("device read failed".into()),
+        };
+        total = total.checked_add(n as u64).ok_or("device read overflow")?;
+        if total > expected {
+            return Err("device larger than planned".into());
+        }
+        if buf[..n].iter().any(|&b| b != 0) {
+            return Err("device is not blank".into());
+        }
+    }
+    if total != expected {
+        return Err("short device read".into());
+    }
+    Ok(())
+}
+
+fn sys_line(path: &str) -> Result<String, String> {
+    let mut s = String::new();
+    File::open(path)
+        .and_then(|f| f.take(256).read_to_string(&mut s))
+        .map_err(|_| format!("cannot read {path}"))?;
+    if s.len() == 256 {
+        return Err("oversized sysfs value".into());
+    }
+    match s.strip_suffix('\n') {
+        Some(l) if !l.contains('\n') => Ok(l.to_owned()),
+        None if !s.contains('\n') => Ok(s),
+        _ => Err(format!("malformed {path}")),
+    }
+}
+
+/// Exact module and kernel-state guards. No fallback.
+fn check_drbd_idle() -> Result<(), String> {
+    intent::absent(DRBD_MINOR)?;
+    let mut d = std::fs::read_dir("/var/lib/drbd").map_err(|_| "cannot read /var/lib/drbd")?;
+    if d.next().is_some() {
+        return Err("/var/lib/drbd is not empty".into());
+    }
+    if sys_line("/sys/module/drbd/version")? != "9.3.4" {
+        return Err("unexpected drbd module".into());
+    }
+    if sys_line("/sys/module/drbd/parameters/usermode_helper")? != "disabled" {
+        return Err("usermode_helper not disabled".into());
+    }
+    let s = drbd_csi::genl::dump_drbd_934_state().map_err(|_| "genl state unavailable")?;
+    if !(s.resources.is_empty()
+        && s.devices.is_empty()
+        && s.connections.is_empty()
+        && s.peer_devices.is_empty())
+    {
+        return Err("drbd state is not empty".into());
+    }
+    Ok(())
+}
+
+struct Ctx<'a> {
+    vg: &'a str,
+    pool: &'a str,
+    host: &'a str,
+    boot: &'a str,
+    uuid: &'a str,
+    line: &'a str,
+}
+
+/// Every persisted and kernel guard shared by both stages.
+fn check_fixture(c: &Ctx<'_>) -> Result<(), String> {
+    let boot = crate::create::check_guest(c.vg, c.pool, c.host)?;
+    if boot != c.boot {
+        return Err("boot changed".into());
+    }
+    intent::check_persisted(c.host, c.vg, c.pool, &boot)?;
+    if crate::create::saved_line(BINDING)? != c.uuid {
+        return Err("binding changed".into());
+    }
+    if intent::read_private(PLAN)? != c.line {
+        return Err("metadata plan mismatch".into());
+    }
+    intent::absent(DELETE_ATTEMPT)?;
+    check_drbd_idle()
+}
+
+/// One full stage of fresh evidence. `f` receives preflight evidence built
+/// from a fresh admission, inventory, users, record and mapping check, and a
+/// whole-device zero read bracketed by user and mapping checks.
+fn stage<T>(
+    c: &Ctx<'_>,
+    request: &Intent<'_>,
+    f: impl FnOnce(&preflight::Evidence<'_>) -> T,
+) -> Result<T, String> {
+    check_fixture(c)?;
+    let id = PoolIdentity {
+        vg_name: "csilab",
+        vg_uuid: c.vg,
+        lv_name: "pool",
+        lv_uuid: c.pool,
+    };
+    let size = crate::create::fixed_size()?;
+    let start = Instant::now();
+    let mut reservations = crate::create::fresh_reservations(id, start)?;
+    let mut reader =
+        InventoryReader::new(id, LvsRunner, Mono(start), 5_000).map_err(|_| "reader")?;
+    let rows = reader.read().map_err(|e| format!("read failed: {e:?}"))?;
+    if rows.len() != 2
+        || !rows.iter().any(|r| r.name == "pool" && r.uuid == c.pool)
+        || !rows.iter().any(|r| r.name == "trial" && r.uuid == c.uuid)
+    {
+        return Err("unexpected VG inventory".into());
+    }
+    let mut unbound = crate::create::fixed_intent(c.vg, c.pool);
+    unbound.key.boot = BootId(2);
+    reservations
+        .admit(&unbound, &size, META_CHARGE)
+        .map_err(|e| format!("admit: {e:?}"))?;
+    let observe = || {
+        let ev = crate::users::collect().map_err(|e| format!("user evidence: {e}"))?;
+        let obs = Observation {
+            key: unbound.key,
+            settled: true,
+            vg_uuid: c.vg,
+            pool_uuid: c.pool,
+            inventory: Some(&rows),
+            reservation: None,
+            users: Users {
+                detached: Some(true),
+                unmounted: Some(ev.unmounted),
+                open: Some(ev.open),
+            },
+        };
+        if !obs.users.clear() {
+            return Err(String::from("device is in use"));
+        }
+        Ok::<_, String>((obs, ev))
+    };
+    let (obs, ev) = observe()?;
+    let uuid = reservations
+        .check_record(&unbound, &unbound, &obs, &size, META_CHARGE)
+        .map_err(|e| format!("check_record: {e:?}"))?;
+    if uuid != c.uuid
+        || *request
+            != (Intent {
+                binding: Binding::Bound(uuid),
+                ..unbound
+            })
+    {
+        return Err("record does not match binding".into());
+    }
+    if lv::decide(request, request, &obs) != Decision::Present {
+        return Err("binding not present".into());
+    }
+    lv::mapping::check(request, request, &obs, &ev.dm_uuid, &ev.size)
+        .map_err(|e| format!("mapping evidence: {e:?}"))?;
+    let dev = File::open(DEVICE).map_err(|_| "cannot open device")?;
+    check_zero(&dev, LV_BYTES)?;
+    drop(dev);
+    let (obs, ev) = observe()?;
+    lv::mapping::check(request, request, &obs, &ev.dm_uuid, &ev.size)
+        .map_err(|e| format!("mapping evidence: {e:?}"))?;
+    if reservations.check_record(&unbound, &unbound, &obs, &size, META_CHARGE) != Ok(c.uuid) {
+        return Err("stale admission".into());
+    }
+    let evidence = preflight::Evidence {
+        intent: request,
+        request,
+        obs: &obs,
+        dm_uuid: &ev.dm_uuid,
+        size: &ev.size,
+    };
+    let out = f(&evidence);
+    drop(reservations);
+    Ok(out)
+}
+
+fn snapshot(revision: u64, intent: MIntent, b: DeviceBinding) -> Snapshot<u64> {
+    Snapshot {
+        revision,
+        observation: MObs {
+            expected: b,
+            device_lv_uuid: b.lv_uuid,
+            intent,
+            prior: PriorWork::None,
+            identity: IdentityRead::Absent,
+            blank: BlankProof::Proven(b),
+            attach_failed: false,
+        },
+    }
+}
+
+/// The CAS: exclusive synced creation of the attempt marker. Only a
+/// completed create confirms; every error is uncertain.
+fn cas(line: &str, expected: &u64, new: MIntent, b: DeviceBinding) -> CasOutcome<u64> {
+    if *expected != 1 || new != MIntent::InitAttempted(b) {
+        return CasOutcome::Conflict;
+    }
+    match intent::create_once(ATTEMPT, line) {
+        Ok(()) => CasOutcome::Confirmed(2),
+        Err(_) => CasOutcome::Ambiguous,
+    }
+}
+
+fn readback(bound: &CapacityBound) -> Result<FreshStructure, String> {
+    let dev = File::open(DEVICE).map_err(|_| "cannot reopen device")?;
+    dev.sync_all().map_err(|_| "device sync failed")?;
+    let mut block = vec![0u8; SUPERBLOCK as usize];
+    let offset = LV_BYTES - SUPERBLOCK;
+    dev.read_exact_at(&mut block, offset)
+        .map_err(|_| "superblock read failed")?;
+    check_fresh_structure(bound, LV_BYTES, offset, &block).map_err(|e| format!("readback: {e:?}"))
+}
+
+pub fn init_metadata(vg: &str, pool: &str, host: &str) -> Result<FreshStructure, String> {
+    let id = PoolIdentity {
+        vg_name: "csilab",
+        vg_uuid: vg,
+        lv_name: "pool",
+        lv_uuid: pool,
+    };
+    id.validate().map_err(|_| "invalid identity")?;
+    let boot = crate::create::check_guest(vg, pool, host)?;
+    intent::absent(ATTEMPT)?;
+    let uuid = crate::create::saved_line(BINDING)?;
+    let b = DeviceBinding {
+        lv_uuid: binding_uuid(&uuid)?,
+        incarnation: Incarnation(42),
+    };
+    let line = plan_line(host, vg, pool, &uuid, &boot);
+    let c = Ctx {
+        vg,
+        pool,
+        host,
+        boot: &boot,
+        uuid: &uuid,
+        line: &line,
+    };
+    let mut request = crate::create::fixed_intent(vg, pool);
+    request.key.boot = BootId(2);
+    let request = Intent {
+        binding: Binding::Bound(&uuid),
+        ..request
+    };
+    if request.key.incarnation != b.incarnation {
+        return Err("incarnation mismatch".into());
+    }
+    let bound = capacity_bound(Profile::Drbd934FlexInternalV09, LV_BYTES, PEER_SLOTS)
+        .map_err(|e| format!("sizing: {e:?}"))?;
+    let planned = snapshot(1, MIntent::InitPlanned(b), b);
+
+    let mut post_err: Option<String> = None;
+    let handoff = stage(&c, &request, |pre| {
+        let plan = Plan {
+            snapshot: &planned,
+            request: &request,
+            bound: &bound,
+            evidence: pre,
+        };
+        metadata::first_use_handoff(
+            &plan,
+            |e: &u64, n| cas(&line, e, n, b),
+            |fresh: Fresh<'_, u64>| {
+                let r = (|| {
+                    if intent::read_private(ATTEMPT)? != line {
+                        return Err("attempt marker mismatch".to_owned());
+                    }
+                    stage(&c, &request, |post| {
+                        let attempted = snapshot(2, MIntent::InitAttempted(b), b);
+                        fresh.submit(&attempted, post, &bound);
+                    })
+                })();
+                if let Err(e) = r {
+                    post_err = Some(e);
+                }
+            },
+            |_| crate::create::run_tool(DRBDMETA, &DRBDMETA_ARGS),
+        )
+    })?;
+    match handoff {
+        Handoff::Dispatched(Ok(())) => readback(&bound),
+        Handoff::Dispatched(Err(e)) => Err(format!("{e}; attempt spent, discard guest")),
+        Handoff::RevalidationFailed => Err(format!(
+            "post-CAS revalidation failed ({}); attempt spent, discard guest",
+            post_err.as_deref().unwrap_or("guards")
+        )),
+        Handoff::CasAmbiguous => Err("attempt marker uncertain; discard guest".into()),
+        h => Err(format!("not dispatched: {h:?}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VG: &str = "aaaaaa-bbbb-cccc-dddd-eeee-ffff-gggggg";
+    const POOL: &str = "AAAAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGGGG";
+    const LV: &str = "Lv0123-4567-89ab-cdef-ghij-klmn-opqrst";
+    const BOOT: &str = "0123abcd-0123-4567-89ab-0123456789ab";
+
+    #[test]
+    fn canonical_plan_is_exact() {
+        let l = plan_line("csi1", VG, POOL, LV, BOOT);
+        assert_eq!(l, format!("v1 csi1 {VG} {POOL} {LV} {BOOT} 134217728 2\n"));
+        assert_eq!(l.matches('\n').count(), 1);
+        for bad in [
+            l.replacen("v1 ", "v2 ", 1),
+            l.replace(" 2\n", " 1\n"),
+            l.replace("134217728", "134217729"),
+            l.trim_end().to_owned(),
+            format!("{l}\n"),
+            l.replace('\n', "\r\n"),
+        ] {
+            assert_ne!(bad, l);
+        }
+        assert_ne!(plan_line("csi2", VG, POOL, LV, BOOT), l);
+        assert_ne!(
+            plan_line("csi1", VG, POOL, LV, "1123abcd-0123-4567-89ab-0123456789ab"),
+            l
+        );
+        assert_ne!(
+            plan_line(
+                "csi1",
+                VG,
+                POOL,
+                "Lv0123-4567-89ab-cdef-ghij-klmn-opqrsT",
+                BOOT
+            ),
+            l
+        );
+    }
+
+    #[test]
+    fn binding_uuid_requires_dashless_alphanumeric_32() {
+        assert_eq!(
+            &binding_uuid(LV).unwrap(),
+            b"Lv0123456789abcdefghijklmnopqrst"
+        );
+        for bad in [
+            "Lv0123456789abcdefghijklmnopqrst",
+            "Lv0123-4567-89ab-cdef-ghij-klmn-opqrstu",
+            "Lv0123-4567-89ab-cdef-ghij-klmn-opqrs",
+            "Lv0123-4567-89ab-cdef-ghij-klmn-opqrs_",
+            "Lv0123-4567-89ab-cdef-ghij-klmn-opq\nst",
+            "",
+        ] {
+            assert!(binding_uuid(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// Reader yielding at most `step` bytes per call, optionally failing.
+    struct Src {
+        data: Vec<u8>,
+        pos: usize,
+        step: usize,
+        fail_at: Option<usize>,
+    }
+    impl Read for Src {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.fail_at.is_some_and(|f| self.pos >= f) {
+                return Err(std::io::Error::other("x"));
+            }
+            let n = buf.len().min(self.step).min(self.data.len() - self.pos);
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+    }
+    fn src(data: Vec<u8>, step: usize, fail_at: Option<usize>) -> Src {
+        Src {
+            data,
+            pos: 0,
+            step,
+            fail_at,
+        }
+    }
+
+    #[test]
+    fn zero_read_accepts_exact_size_in_partial_reads() {
+        let n = 3 * CHUNK + 17;
+        assert!(check_zero(src(vec![0; n], CHUNK, None), n as u64).is_ok());
+        assert!(check_zero(src(vec![0; n], 4093, None), n as u64).is_ok());
+    }
+
+    #[test]
+    fn short_long_dirty_and_failed_reads_refused() {
+        let n = 2 * CHUNK;
+        assert!(check_zero(src(vec![0; n - 1], CHUNK, None), n as u64).is_err());
+        assert!(check_zero(src(vec![0; n + 1], CHUNK, None), n as u64).is_err());
+        assert!(check_zero(src(vec![], CHUNK, None), n as u64).is_err());
+        for at in [0, 1, CHUNK, n - 1] {
+            let mut d = vec![0; n];
+            d[at] = 1;
+            let e = check_zero(src(d, CHUNK, None), n as u64).unwrap_err();
+            assert_eq!(e, "device is not blank");
+        }
+        assert!(check_zero(src(vec![0; n], CHUNK, Some(CHUNK)), n as u64).is_err());
+    }
+
+    #[test]
+    fn cas_refuses_wrong_revision_or_intent_without_writing() {
+        let b = DeviceBinding {
+            lv_uuid: binding_uuid(LV).unwrap(),
+            incarnation: Incarnation(42),
+        };
+        let other = DeviceBinding {
+            incarnation: Incarnation(43),
+            ..b
+        };
+        assert_eq!(
+            cas("x", &2, MIntent::InitAttempted(b), b),
+            CasOutcome::Conflict
+        );
+        assert_eq!(
+            cas("x", &1, MIntent::InitPlanned(b), b),
+            CasOutcome::Conflict
+        );
+        assert_eq!(
+            cas("x", &1, MIntent::InitAttempted(other), b),
+            CasOutcome::Conflict
+        );
+    }
+
+    #[test]
+    fn spent_planned_snapshot_never_reaches_cas() {
+        let b = DeviceBinding {
+            lv_uuid: binding_uuid(LV).unwrap(),
+            incarnation: Incarnation(42),
+        };
+        let s = snapshot(1, MIntent::InitPlanned(b), b);
+        assert_eq!(
+            metadata::decide(&s.observation),
+            metadata::Decision::ProposeAttempt(b)
+        );
+        let spent = snapshot(2, MIntent::InitAttempted(b), b);
+        assert_eq!(
+            metadata::decide(&spent.observation),
+            metadata::Decision::Reject(metadata::Reject::AttemptSpent)
+        );
+    }
+}

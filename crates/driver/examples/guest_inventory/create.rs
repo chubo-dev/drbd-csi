@@ -176,8 +176,13 @@ fn lvcreate() -> Result<(), String> {
 /// a 60-second bound. A timeout kills and reaps the child; a late or failed
 /// result is an unknown outcome. Shared by `lvcreate` and `lvremove`.
 pub fn run_lvm(cmd: &str, args: &[&str]) -> Result<(), String> {
+    run_tool(&format!("/sbin/{cmd}"), args)
+}
+
+/// Shared bounded invocation for fixed lab executables.
+pub fn run_tool(cmd: &str, args: &[&str]) -> Result<(), String> {
     let deadline = Instant::now() + LVCREATE_TIMEOUT;
-    let mut child = Command::new(format!("/sbin/{cmd}"))
+    let mut child = Command::new(cmd)
         .args(args)
         .env_clear()
         .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
