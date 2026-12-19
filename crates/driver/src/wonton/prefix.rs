@@ -31,8 +31,8 @@ mod scan;
 mod session;
 
 pub use scan::{
-    MAX_SCAN_PAGES, MAX_SCAN_ROWS, READ_BATCH_ROWS, SCAN_PAGE_ROWS, ScanReader, ScanSession,
-    ScanStep, VisibleScan,
+    MAX_SCAN_PAGES, MAX_SCAN_ROWS, READ_BATCH_ROWS, SCAN_PAGE_ROWS, ScanChanges, ScanReader,
+    ScanSession, ScanStep, VisibleScan,
 };
 pub use session::{PrefixSession, VisibleRecord};
 
