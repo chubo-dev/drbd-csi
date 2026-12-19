@@ -152,6 +152,8 @@ impl fmt::Display for Lineage934 {
 /// Raw device lineage. Deliberately not Debug.
 #[derive(Clone, Eq, PartialEq)]
 struct DeviceRaw {
+    /// Field 1: effective size in 512-byte sectors (9.3.4 get_capacity).
+    dev_size: u64,
     exposed: u64,
     current: u64,
     flags: u32,
@@ -213,6 +215,7 @@ fn device_stats(stats: &[u8]) -> io::Result<DeviceRaw> {
         flag(b)?;
     }
     Ok(DeviceRaw {
+        dev_size: u64_of(v[0])?,
         exposed: u64_of(v[10])?,
         current: u64_of(v[11])?,
         flags: u32_field(v[12])?,
@@ -381,6 +384,42 @@ fn summary(a: &Sample, b: &Sample) -> io::Result<Lineage934> {
         out_of_sync_sectors: a.peer.out_of_sync,
         resync_failed: a.peer.failed,
     })
+}
+
+/// First-use gate: two equal samples, the exact expected joined state, a
+/// nonzero effective size equal to `sectors` and to the peer out-of-sync
+/// count, no failed resync, current UUID exactly UUID_JUST_CREATED and
+/// exposed, history and bitmap UUID all zero. Authorizes nothing.
+fn check_initial(a: &Sample, b: &Sample, expected: &Drbd934State, sectors: u64) -> io::Result<()> {
+    summary(a, b)?;
+    let (d, p) = (&a.device, &a.peer);
+    if a.state != *expected
+        || sectors == 0
+        || d.dev_size != sectors
+        || p.out_of_sync != sectors
+        || p.failed != 0
+        || d.current != UUID_JUST_CREATED
+        || d.exposed != 0
+        || d.history.iter().any(|&x| x != 0)
+        || p.bitmap != 0
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected DRBD first-use lineage",
+        ));
+    }
+    Ok(())
+}
+
+/// Lab-only: refuse unless the joined pair trial shows exactly the expected
+/// first-use generation and effective size `sectors`. Fresh discovery, two
+/// complete samples, no mutation, no retry.
+#[cfg(target_os = "linux")]
+pub fn check_drbd_934_initial(expected: &Drbd934State, sectors: u64) -> io::Result<()> {
+    let id = super::super::fresh_drbd_934_id()?;
+    let first = sample(id)?;
+    let second = sample(id)?;
+    check_initial(&first, &second, expected, sectors)
 }
 
 #[cfg(target_os = "linux")]
@@ -715,6 +754,54 @@ mod tests {
         s.connections[0].pair_right_profile = true;
         s.peer_devices[0].peer_node_id = 0;
         assert_eq!(joined(&s).unwrap(), 0);
+    }
+
+    fn initial_sample(size: u64, oos: u64) -> Sample {
+        let mut e = dev_entries(0, UUID_JUST_CREATED, 0);
+        e[0].1 = size.to_ne_bytes().to_vec();
+        let d = device_lineage(&device_payload(enc(&e))).unwrap();
+        let p = peer_lineage(&peer_payload(enc(&peer_entries(oos, 0)))).unwrap();
+        assemble(vec![resource()], vec![d], vec![connection()], vec![p]).unwrap()
+    }
+
+    #[test]
+    fn initial_check_matches_and_refuses_drift() {
+        const N: u64 = 260_000;
+        let a = initial_sample(N, N);
+        let exp = a.state.clone();
+        assert_eq!(a.device.dev_size, N);
+        check_initial(&a, &a.clone(), &exp, N).unwrap();
+        // Off by one, zero, size or OOS drift.
+        assert!(check_initial(&a, &a, &exp, N - 1).is_err());
+        assert!(check_initial(&a, &a, &exp, N + 1).is_err());
+        let z = initial_sample(0, 0);
+        assert!(check_initial(&z, &z, &z.state, 0).is_err());
+        let s = initial_sample(N, N - 1);
+        assert!(check_initial(&s, &s, &exp, N).is_err());
+        let s = initial_sample(N + 1, N);
+        assert!(check_initial(&s, &s, &exp, N).is_err());
+        // Unstable size across samples.
+        let mut b = a.clone();
+        b.device.dev_size += 1;
+        assert!(check_initial(&a, &b, &exp, N).is_err());
+        // Wrong side expected.
+        let mut other = exp.clone();
+        other.resources[0].lab_policy = false;
+        other.resources[0].lab_policy_node1 = true;
+        assert!(check_initial(&a, &a, &other, N).is_err());
+        let raw: Vec<fn(&mut Sample)> = vec![
+            |s: &mut Sample| s.peer.failed = 1,
+            |s: &mut Sample| s.peer.bitmap = 1,
+            |s: &mut Sample| s.device.current = 5,
+            |s: &mut Sample| s.device.current = 0,
+            |s: &mut Sample| s.device.exposed = 4,
+            |s: &mut Sample| s.device.history[0] = 1,
+        ];
+        for (i, f) in raw.iter().enumerate() {
+            let mut s = a.clone();
+            f(&mut s);
+            assert!(check_initial(&s, &s.clone(), &exp, N).is_err(), "raw {i}");
+        }
     }
 
     #[test]

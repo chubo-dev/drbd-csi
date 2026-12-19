@@ -30,9 +30,9 @@ use super::invalid;
 mod lineage;
 mod peers;
 
-#[cfg(target_os = "linux")]
-pub use lineage::dump_drbd_934_lineage;
 pub use lineage::{Lineage934, UuidClass};
+#[cfg(target_os = "linux")]
+pub use lineage::{check_drbd_934_initial, dump_drbd_934_lineage};
 pub use peers::{ConnectionState, PeerConnection, PeerDevice, ReplicationState};
 
 const GET_RESOURCES: u8 = 30;

@@ -295,7 +295,10 @@ fn await_join(
         approvals(g, ap, m)?;
         clock.tick(g)?;
         if good == 1 {
-            // Bracketed by the two consecutive exact joined gates.
+            // Bracketed by the two consecutive exact joined gates. First-use
+            // generation and effective size are refused before any read.
+            g.joined_initial(&joined)
+                .map_err(|e| format!("joined initial: {e}"))?;
             measured = Some(joined_allocation(g)?);
             clock.tick(g)?;
         }
