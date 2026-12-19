@@ -385,6 +385,28 @@ later writes. Any absent identity, nonempty dump, drift on either side,
 malformed status, overflow, excess or output error stops with the attempt
 spent, no success line and no further storage effect.
 
+### Joined allocation point (`init-pair-connect`)
+
+On each side of the disposable connect trial, `await_join` brackets one
+thin measurement between its two consecutive exact joined samples
+(Connected, peer Secondary, Established, peer disk Inconsistent). After the
+first exact joined gate (holder, capacity, all approvals, clock), it
+requires the held identity and reads `users::thin_mapped_sectors` once
+(bounded status, both aliases) against `data_charge_bytes()`. MAPPED * 512,
+checked for overflow, must not exceed the budget; only that pair is kept,
+then the clock is checked. Only after the complete second exact joined gate
+(approvals and clock included) is one extra flushed line printed, followed
+by a clock check, before the unchanged `Joined` line:
+`WhileJoined mapped_bytes=N budget_bytes=B`.
+
+This is the local backing LV's point-in-time thin usage while Established.
+It is not resync progress or completion, and not physical pool exhaustion
+or free space. No threshold, new approval, transition, mutation or
+authority. Missing identity, read failure, overflow, excess, expired or
+regressed clock, a late approval, state drift or an output failure on the
+second gate stops spent before `Joined` with no further command and no
+cleanup; a second-gate failure reports no allocation.
+
 Recovery precondition: the earlier invocation is known drained, by a guest
 reboot or because the lab wrapper that ran it exited with no remaining
 children. There is no concurrency, no fault injection in the binary and no
