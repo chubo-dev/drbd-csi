@@ -213,6 +213,26 @@ counts as no attempt; with no attempt and the LV already absent the full
 absence proof is still required. Refusals before the effect (mounted LV,
 wrong identity, bad binding) do not create the attempt.
 
+### Pinned authority
+
+At start `apply-delete` pins the current boot from the guest checks, the
+binding UUID and the canonical intent line for the saved original boot
+(which `check_persisted` must match exactly), and derives exactly one
+attempt line from them. A read-only recheck repeats the guest checks with
+the same boot, `check_persisted`, the exact intent bytes, the same saved
+boot and private binding, requires `metadata-plan` and `metadata-attempt`
+absent (even dangling) and requires the attempt presence to be exactly as
+expected. It runs before the first observation, after it before the
+attempt is persisted or absence is reported, after the marker sync and
+before the second observation, immediately before `lvremove`, after
+`lvremove` around the post observation, and after the absence proof on
+every successful path, including the lost-result reconciliation. A changed
+binding, boot or intent, a planted plan, or a marker missing or changed
+after sync refuses before removal with no further effect. After dispatch
+any failed recheck, observation or proof reports an uncertain outcome
+(`outcome unknown, do not retry`); the marker is kept. This assumes a
+trusted single writer and settled effects; it is not fencing.
+
 Recovery precondition: the earlier invocation is known drained, by a guest
 reboot or because the lab wrapper that ran it exited with no remaining
 children. There is no concurrency, no fault injection in the binary and no
