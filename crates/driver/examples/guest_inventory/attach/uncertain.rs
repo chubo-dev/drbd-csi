@@ -135,6 +135,233 @@ mod tests {
         }
     }
 
+    mod transport {
+        use super::super::super::{live, plan};
+        use super::*;
+        use nix::errno::Errno;
+        use nix::sys::socket::NetlinkAddr;
+        use std::cell::RefCell;
+
+        const FAMILY: u16 = 30;
+        const PORT: u32 = 77;
+        const HOST: &str = "csi42";
+        const NO_ERROR: i32 = 101;
+
+        type Reply = io::Result<(Vec<u8>, Option<NetlinkAddr>)>;
+
+        /// Same fixture shape as plan.rs: header echo plus code.
+        fn reply(sent: &[u8], family: u16, code: i32, extra: &[u8]) -> Vec<u8> {
+            let mut r = ((28 + extra.len()) as u32).to_ne_bytes().to_vec();
+            r.extend(family.to_ne_bytes());
+            r.extend([0, 0]);
+            r.extend(&sent[8..24]);
+            r.extend(code.to_ne_bytes());
+            r.extend(extra);
+            r
+        }
+
+        fn kernel() -> Option<NetlinkAddr> {
+            Some(NetlinkAddr::new(0, 0))
+        }
+
+        #[derive(Debug, Eq, PartialEq)]
+        struct Counts {
+            sends: usize,
+            recvs: usize,
+            checks: usize,
+            dumps: usize,
+        }
+
+        /// The last paired command, DelResource, through the real request,
+        /// datagram and reply validation path inside `guarded`. The fake
+        /// kernel accepts delivery (or a short send) and then answers via
+        /// `answer`. Exactly one send is the no-resend/no-replay evidence.
+        fn del_resource(
+            short: bool,
+            answer: impl FnOnce(&[u8]) -> Reply,
+            dump: io::Result<Drbd934State>,
+        ) -> (Result<(), String>, Counts) {
+            let sent = RefCell::new(Vec::new());
+            let (sends, recvs, checks, dumps) =
+                (Cell::new(0), Cell::new(0), Cell::new(0), Cell::new(0));
+            let mut answer = Some(answer);
+            let mut dump = Some(dump);
+            let result = guarded(
+                || {
+                    live::datagram(
+                        FAMILY,
+                        PORT,
+                        |f, p| plan::request_for(plan::Cmd::DelResource, f, p, HOST, None),
+                        |d| {
+                            sends.set(sends.get() + 1);
+                            *sent.borrow_mut() = d.to_vec();
+                            Ok(if short { d.len() - 1 } else { d.len() })
+                        },
+                        |buf| {
+                            recvs.set(recvs.get() + 1);
+                            let (data, from) = (answer.take().unwrap())(&sent.borrow())?;
+                            // Datagram truncation at the buffer size.
+                            let n = data.len().min(buf.len());
+                            buf[..n].copy_from_slice(&data[..n]);
+                            Ok((n, from))
+                        },
+                        |data, s, f| {
+                            checks.set(checks.get() + 1);
+                            plan::check_reply(plan::Cmd::DelResource, data, s, f)
+                        },
+                    )
+                },
+                || {
+                    dumps.set(dumps.get() + 1);
+                    dump.take().unwrap().map(|s| (s, Refresh::Recovery))
+                },
+            );
+            let counts = Counts {
+                sends: sends.get(),
+                recvs: recvs.get(),
+                checks: checks.get(),
+                dumps: dumps.get(),
+            };
+            (result, counts)
+        }
+
+        fn counts(sends: usize, recvs: usize, checks: usize, dumps: usize) -> Counts {
+            Counts {
+                sends,
+                recvs,
+                checks,
+                dumps,
+            }
+        }
+
+        fn terminal(r: Result<(), String>, kind: &str) {
+            let e = r.unwrap_err();
+            assert!(e.contains(kind) && e.contains("attempt stopped"), "{e}");
+            assert!(!e.contains(HOST) && !e.contains("secret"), "{e}");
+        }
+
+        #[test]
+        fn valid_correlated_reply_succeeds_without_refresh() {
+            let (r, c) = del_resource(
+                false,
+                |s| Ok((reply(s, FAMILY, NO_ERROR, &[]), kernel())),
+                Ok(empty()),
+            );
+            r.unwrap();
+            assert_eq!(c, counts(1, 1, 1, 0));
+        }
+
+        #[test]
+        fn lost_reply_after_delivery_recovers_once_even_if_empty_matches() {
+            for (err, kind) in [
+                (io::Error::new(ErrorKind::TimedOut, "secret"), "TimedOut"),
+                (ErrorKind::WouldBlock.into(), "WouldBlock"),
+                (Errno::EAGAIN.into(), "WouldBlock"),
+                (Errno::ENOBUFS.into(), "("),
+            ] {
+                let mut err = Some(err);
+                let (r, c) = del_resource(false, |_| Err(err.take().unwrap()), Ok(empty()));
+                assert_eq!(c, counts(1, 1, 0, 1));
+                let e = r.as_ref().unwrap_err().clone();
+                assert!(e.contains("Recovery resources=0 devices=0"), "{e}");
+                terminal(r, kind);
+            }
+        }
+
+        #[test]
+        fn short_send_never_receives() {
+            let (r, c) = del_resource(true, |_| unreachable!(), Ok(empty()));
+            assert_eq!(c, counts(1, 0, 0, 1));
+            terminal(r, "InvalidData");
+        }
+
+        #[test]
+        fn foreign_sender_is_never_parsed() {
+            for from in [
+                None,
+                Some(NetlinkAddr::new(1, 0)),
+                Some(NetlinkAddr::new(0, 1)),
+            ] {
+                let (r, c) = del_resource(
+                    false,
+                    move |s| Ok((reply(s, FAMILY, NO_ERROR, &[]), from)),
+                    Ok(empty()),
+                );
+                assert_eq!(c, counts(1, 1, 0, 1));
+                terminal(r, "InvalidData");
+            }
+        }
+
+        #[test]
+        fn oversize_is_rejected_before_check() {
+            let (r, c) = del_resource(
+                false,
+                |s| {
+                    let extra = vec![0; plan::MAX_REPLY - 27];
+                    Ok((reply(s, FAMILY, NO_ERROR, &extra), kernel()))
+                },
+                Ok(empty()),
+            );
+            assert_eq!(c, counts(1, 1, 0, 1));
+            terminal(r, "InvalidData");
+        }
+
+        #[test]
+        fn malformed_or_foreign_reply_is_terminal() {
+            type Make = fn(&[u8]) -> Vec<u8>;
+            let cases: [(Make, &str); 6] = [
+                (
+                    |s| reply(s, FAMILY, NO_ERROR, &[])[..27].to_vec(),
+                    "InvalidData",
+                ),
+                (|s| reply(s, FAMILY + 1, NO_ERROR, &[]), "InvalidData"),
+                (
+                    |s| {
+                        let mut r = reply(s, FAMILY, NO_ERROR, &[]);
+                        r[8] ^= 1; // foreign sequence
+                        r
+                    },
+                    "InvalidData",
+                ),
+                (
+                    |s| {
+                        let mut r = reply(s, FAMILY, NO_ERROR, &[]);
+                        r[12] ^= 1; // foreign port
+                        r
+                    },
+                    "InvalidData",
+                ),
+                (
+                    |s| {
+                        let mut r = reply(s, FAMILY, NO_ERROR, &[0; 4]);
+                        r[0..4].copy_from_slice(&28u32.to_ne_bytes());
+                        r
+                    },
+                    "InvalidData",
+                ),
+                (|s| reply(s, FAMILY, 1, &[]), "Other"),
+            ];
+            for (make, kind) in cases {
+                let (r, c) = del_resource(false, |s| Ok((make(s), kernel())), Ok(empty()));
+                assert_eq!(c, counts(1, 1, 1, 1));
+                terminal(r, kind);
+            }
+        }
+
+        #[test]
+        fn failed_recovery_after_lost_reply_is_terminal() {
+            let (r, c) = del_resource(
+                false,
+                |_| Err(ErrorKind::TimedOut.into()),
+                Err(ErrorKind::InvalidData.into()),
+            );
+            assert_eq!(c, counts(1, 1, 0, 1));
+            let e = r.as_ref().unwrap_err().clone();
+            assert!(e.contains("unavailable (InvalidData)"), "{e}");
+            terminal(r, "TimedOut");
+        }
+    }
+
     #[test]
     fn pre_send_error_still_resnapshots_once() {
         let dumps = Cell::new(0);
