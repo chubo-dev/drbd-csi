@@ -86,7 +86,12 @@ pub fn canonical_for(
             if i.key.node.get() != p.node() {
                 return Err("local node differs from installed pair placement".into());
             }
-            format!("v3 left={} right={} ", p.left(), p.right())
+            match p.run() {
+                None => format!("v3 left={} right={} ", p.left(), p.right()),
+                // Opt-in `--run`: v4 leads with the external attempt identity,
+                // so v3 and v4 records can never be consumed as each other.
+                Some(run) => format!("v4 run={run} left={} right={} ", p.left(), p.right()),
+            }
         }
     };
     let size = crate::create::fixed_size()?;
@@ -854,6 +859,55 @@ mod tests {
         assert!(l.len() as u64 + WITNESS_PREFIX <= MAX);
         assert!(observed_line(U1, &l).unwrap().len() as u64 <= MAX);
         assert!(Placement::new(&format!("{h}1"), &format!("{h}1"), &r).is_err());
+    }
+
+    const RUN: &str = "0123456789abcdef0123456789abcdef";
+    const RUN2: &str = "1123456789abcdef0123456789abcdef";
+
+    fn plr(host: &str, run: &str) -> Placement {
+        Placement::with_run(host, "csi42", "csi43", run).unwrap()
+    }
+
+    #[test]
+    fn run_canonical_is_v4_and_isolated_from_v3() {
+        for (host, node) in [("csi42", 0), ("csi43", 1)] {
+            let v3 = canonical_for(Some(&pl(host)), host, VG, POOL, BOOT).unwrap();
+            let v4 = canonical_for(Some(&plr(host, RUN)), host, VG, POOL, BOOT).unwrap();
+            assert_eq!(
+                v4,
+                v3.replacen(
+                    "drbd-csi-intent v3 left=",
+                    &format!("drbd-csi-intent v4 run={RUN} left="),
+                    1
+                )
+            );
+            assert!(v4.contains(&format!(" node={node} ")));
+            let other = canonical_for(Some(&plr(host, RUN2)), host, VG, POOL, BOOT).unwrap();
+            assert_ne!(other, v4);
+            // Witness embeds the v4 intent; v3, other-run or legacy never bind.
+            let p = plr(host, RUN);
+            let good = observed_line(U1, &v4).unwrap();
+            assert_eq!(witness_binds_for(Some(&p), &wit(&good), U1, &v4), Ok(()));
+            assert!(witness_binds_for(Some(&p), &None, U1, &v4).is_err());
+            for stale in [&v3, &other] {
+                let w = observed_line(U1, stale).unwrap();
+                assert!(witness_binds_for(Some(&p), &wit(&w), U1, &v4).is_err());
+                assert!(witness_binds_for(Some(&pl(host)), &wit(&good), U1, stale).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn longest_run_pair_and_witness_fit_the_cap() {
+        let (h, r) = (
+            format!("csi{}", "1".repeat(16)),
+            format!("csi{}", "2".repeat(16)),
+        );
+        let p = Placement::with_run(&r, &h, &r, RUN).unwrap();
+        let l = canonical_for(Some(&p), &r, VG, POOL, BOOT).unwrap();
+        assert!(l.starts_with("drbd-csi-intent v4 "));
+        assert!(l.len() as u64 + WITNESS_PREFIX <= MAX);
+        assert!(observed_line(U1, &l).unwrap().len() as u64 <= MAX);
     }
 
     #[test]

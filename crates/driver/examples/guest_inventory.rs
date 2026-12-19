@@ -86,16 +86,25 @@ fn main() -> std::process::ExitCode {
         | "monitor-pending-pair"),
     ) = std::env::args().nth(1).as_deref()
     {
-        let args: Vec<String> = std::env::args().skip(2).collect();
-        // Read-only pending observer for a v3 create with no witness at all.
+        let all: Vec<String> = std::env::args().skip(2).collect();
+        // Opt-in leading `--run RUN` (supported modes only), validated
+        // before any I/O and installed with the placement. Absent: legacy.
+        let (run, args) = match placement::split_run(mode, &all) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                eprintln!("guest_inventory: {mode} refused: {e}");
+                return std::process::ExitCode::FAILURE;
+            }
+        };
+        // Read-only pending observer for a paired create with no witness at all.
         if mode == "monitor-pending-pair" {
-            let [vg, pool, host, left, right, samples] = args.as_slice() else {
+            let [vg, pool, host, left, right, samples] = args else {
                 eprintln!(
                     "guest_inventory: usage: {mode} VG_UUID POOL_UUID HOST LEFT RIGHT SAMPLES"
                 );
                 return std::process::ExitCode::FAILURE;
             };
-            if let Err(e) = placement::install(host, left, right) {
+            if let Err(e) = placement::install_run(host, left, right, run) {
                 eprintln!("guest_inventory: {mode} refused: {e}");
                 return std::process::ExitCode::FAILURE;
             }
@@ -112,15 +121,15 @@ fn main() -> std::process::ExitCode {
             };
         }
         // The agree audits take LV_UUID INIT_BOOT EXPECTED_PLAN; the last is
-        // the external `agree1` line without LF. Never inferred from markers.
+        // the external agreement line without LF. Never inferred from markers.
         if matches!(mode, "audit-pair-agree" | "diagnose-pair-agree") {
-            let [vg, pool, host, left, right, lv, init_boot, plan] = args.as_slice() else {
+            let [vg, pool, host, left, right, lv, init_boot, plan] = args else {
                 eprintln!(
                     "guest_inventory: usage: {mode} VG_UUID POOL_UUID HOST LEFT RIGHT LV_UUID INIT_BOOT EXPECTED_PLAN"
                 );
                 return std::process::ExitCode::FAILURE;
             };
-            if let Err(e) = placement::install(host, left, right) {
+            if let Err(e) = placement::install_run(host, left, right, run) {
                 eprintln!("guest_inventory: {mode} refused: {e}");
                 return std::process::ExitCode::FAILURE;
             }
@@ -154,13 +163,13 @@ fn main() -> std::process::ExitCode {
             }
             args.split_at(5)
         } else {
-            (args.as_slice(), &[][..])
+            (args, &[][..])
         };
         let [vg, pool, host, left, right] = base else {
             eprintln!("guest_inventory: usage: {mode} VG_UUID POOL_UUID HOST LEFT RIGHT");
             return std::process::ExitCode::FAILURE;
         };
-        if let Err(e) = placement::install(host, left, right) {
+        if let Err(e) = placement::install_run(host, left, right, run) {
             eprintln!("guest_inventory: {mode} refused: {e}");
             return std::process::ExitCode::FAILURE;
         }
@@ -192,6 +201,10 @@ fn main() -> std::process::ExitCode {
             };
         }
         let pair_result = match mode {
+            "init-pair-agree" => Some(
+                initialize::init_pair_agree(vg, pool, host, left, right)
+                    .map(|_| "PairAgreedConnectedThenDisconnected".to_owned()),
+            ),
             "apply-create-pair" => {
                 Some(create::apply_create(vg, pool, host).map(|()| "Created".to_owned()))
             }
@@ -245,23 +258,6 @@ fn main() -> std::process::ExitCode {
             }
             Err(e) => {
                 eprintln!("guest_inventory: init-pair-connect refused: {e}");
-                std::process::ExitCode::FAILURE
-            }
-        };
-    }
-    if std::env::args().nth(1).as_deref() == Some("init-pair-agree") {
-        let args: Vec<_> = std::env::args().skip(2).collect();
-        let [vg, pool, host, left, right] = args.as_slice() else {
-            eprintln!("guest_inventory: usage: init-pair-agree VG_UUID POOL_UUID HOST LEFT RIGHT");
-            return std::process::ExitCode::FAILURE;
-        };
-        return match initialize::init_pair_agree(vg, pool, host, left, right) {
-            Ok(_) => {
-                println!("PairAgreedConnectedThenDisconnected");
-                std::process::ExitCode::SUCCESS
-            }
-            Err(e) => {
-                eprintln!("guest_inventory: init-pair-agree refused: {e}");
                 std::process::ExitCode::FAILURE
             }
         };

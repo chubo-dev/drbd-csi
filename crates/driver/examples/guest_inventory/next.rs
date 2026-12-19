@@ -326,7 +326,7 @@ fn monitor_common(
 }
 
 /// Pure paired recheck: a pair placement, unchanged boot and intent bytes,
-/// a canonical v3 intent, the exact pinned witness (inode and metadata
+/// a canonical v3 or v4 intent, the exact pinned witness (inode and metadata
 /// included) and that witness binding `lv_uuid` to the pinned intent.
 fn pair_check(
     placement: Option<&crate::placement::Placement>,
@@ -344,7 +344,7 @@ fn pair_check(
 }
 
 /// Shared paired part: a pair placement, unchanged boot and intent bytes and
-/// a canonical v3 intent for exactly that ordered placement.
+/// a canonical v3 or v4 intent for exactly that ordered placement.
 fn pair_intent(
     placement: Option<&crate::placement::Placement>,
     pin: &(String, String),
@@ -357,11 +357,15 @@ fn pair_intent(
     if now.1 != pin.1 {
         return Err("persisted intent changed".into());
     }
-    if !pin.1.starts_with("drbd-csi-intent v3 ") {
+    let version = match pair.run() {
+        Some(run) => format!("v4 run={run}"),
+        None => "v3".to_owned(),
+    };
+    if pair.run().is_none() && !pin.1.starts_with("drbd-csi-intent v3 ") {
         return Err("persisted intent is not v3".into());
     }
     let prefix = format!(
-        "drbd-csi-intent v3 left={} right={} host={} ",
+        "drbd-csi-intent {version} left={} right={} host={} ",
         pair.left(),
         pair.right(),
         pair.host()
@@ -789,6 +793,23 @@ mod tests {
             let intent = canonical_for(Some(&p), "csi42", VU, LU, BOOT).unwrap();
             let w = Some(test_witness(&observed_line(LV, &intent).unwrap(), 9));
             (p, (NEWBOOT.into(), intent), w)
+        }
+
+        #[test]
+        fn run_is_pinned_before_paired_polls() {
+            let (legacy, old, _) = fx();
+            let make = |run: &str| Placement::with_run("csi42", "csi42", "csi43", run).unwrap();
+            let p = make("0123456789abcdef0123456789abcdef");
+            let other = make("1123456789abcdef0123456789abcdef");
+            let line = canonical_for(Some(&p), p.host(), VU, LU, BOOT).unwrap();
+            let w = Some(test_witness(&observed_line(LV, &line).unwrap(), 9));
+            let pin = (NEWBOOT.into(), line);
+            pair_check(Some(&p), &pin, &w, &pin, &w, LV).unwrap();
+            assert!(pair_intent(Some(&p), &old, &old).is_err());
+            for wrong in [&legacy, &other] {
+                assert!(pair_check(Some(wrong), &pin, &w, &pin, &w, LV).is_err());
+                assert!(pair_intent(Some(wrong), &pin, &pin).is_err());
+            }
         }
 
         #[test]

@@ -24,6 +24,8 @@ pub(super) struct Local<'a> {
     pub pool: &'a str,
     pub lv: &'a str,
     pub witnessed: bool,
+    /// The installed `--run RUN`, if any: selects `agree2` exclusively.
+    pub run: Option<&'a str>,
 }
 
 /// The actual fixed header fields, `VOLUME INCARNATION GENERATION LV_BYTES
@@ -68,8 +70,19 @@ pub(super) fn validate(
     if body.bytes().any(|b| b.is_ascii_control()) {
         return Err(bad());
     }
-    let f: Vec<&str> = body.split(' ').collect();
-    if f.len() != 21 || f.iter().any(|s| s.is_empty()) || f[0] != "agree1" {
+    let all: Vec<&str> = body.split(' ').collect();
+    // `agree2 RUN` then exactly the `agree1` header and tuples, only for the
+    // exact installed run; a legacy process accepts only `agree1`. One run
+    // binds both tuples. No downgrade or upgrade in either direction.
+    let f: Vec<&str> = match (local.run, all.first().copied()) {
+        (None, Some("agree1")) => all.clone(),
+        (Some(run), Some("agree2")) if all.get(1) == Some(&run) => std::iter::once("agree1")
+            .chain(all[2..].iter().copied())
+            .collect(),
+        (Some(_), Some("agree2")) => return Err("agreement run mismatch".into()),
+        _ => return Err(bad()),
+    };
+    if f.len() != 21 || all.iter().any(|s| s.is_empty()) {
         return Err(bad());
     }
     if f[1..7].join(" ") != geometry {
@@ -154,7 +167,68 @@ mod tests {
             pool: &ids[3 * k + 1],
             lv: &ids[3 * k + 2],
             witnessed: true,
+            run: None,
         }
+    }
+
+    const RUN: &str = "0123456789abcdef0123456789abcdef";
+    const RUN2: &str = "1123456789abcdef0123456789abcdef";
+
+    fn line2(run: &str, l: &str, r: &str) -> String {
+        line(l, r).replacen("agree1 ", &format!("agree2 {run} "), 1)
+    }
+
+    #[test]
+    fn agree2_binds_one_run_on_both_sides() {
+        let ids = ids();
+        let l = line2(RUN, "csi42", "csi43");
+        for (n, h) in [(0, "csi42"), (1, "csi43")] {
+            let mut lo = local(n, h, &ids);
+            lo.run = Some(RUN);
+            validate(&l, GEO, "csi42", "csi43", &lo).unwrap();
+            // Downgrade to agree1, another run, swapped order or a drifted
+            // header under the same identities all refuse.
+            for bad in [
+                line("csi42", "csi43"),
+                line2(RUN2, "csi42", "csi43"),
+                line2(RUN, "csi43", "csi42"),
+                line2(&RUN.to_uppercase(), "csi42", "csi43"),
+                line2(&"0".repeat(32), "csi42", "csi43"),
+                l.replacen(&format!("agree2 {RUN} "), "agree2 ", 1),
+                l.replacen(
+                    &format!("agree2 {RUN} "),
+                    &format!("agree2 {RUN} {RUN} "),
+                    1,
+                ),
+                l.replacen("agree2", "agree1", 1),
+                l.replace(" 262056 ", " 262057 "),
+            ] {
+                assert!(
+                    validate(&bad, GEO, "csi42", "csi43", &lo).is_err(),
+                    "{bad:?}"
+                );
+            }
+            // A legacy process never consumes agree2.
+            assert!(validate(&l, GEO, "csi42", "csi43", &local(n, h, &ids)).is_err());
+        }
+        let mut lo = local(0, "csi42", &ids);
+        lo.run = Some(RUN);
+        let e = validate(&line2(RUN2, "csi42", "csi43"), GEO, "csi42", "csi43", &lo).unwrap_err();
+        assert!(!e.contains(RUN) && !e.contains(RUN2));
+    }
+
+    #[test]
+    fn longest_supported_agree2_fits() {
+        let ids = ids();
+        let (ln, rn) = (
+            format!("csi{}", "1".repeat(16)),
+            format!("csi{}", "2".repeat(16)),
+        );
+        let l = line2(RUN, &ln, &rn);
+        assert!(l.len() <= LINE_MAX);
+        let mut lo = local(1, &rn, &ids);
+        lo.run = Some(RUN);
+        validate(&l, GEO, &ln, &rn, &lo).unwrap();
     }
     fn ids() -> [String; 6] {
         ['a', 'b', 'c', 'd', 'e', 'f'].map(id)
