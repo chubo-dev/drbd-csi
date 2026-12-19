@@ -2,7 +2,9 @@
 //! [`drbd_csi_store::conformance::handoff_probe`] against Variables scratch
 //! writes and one [`HintStream`], and
 //! [`drbd_csi_store::conformance::revisions_probe`] against the real
-//! Variables writes and reads (no stream; see [`Variables::probe_revisions`]).
+//! Variables writes and reads (no stream; see [`Variables::probe_revisions`]),
+//! as are [`drbd_csi_store::conformance::create_get_update_probe`] and
+//! [`drbd_csi_store::conformance::size_probe`].
 //!
 //! Synthetic evidence only: not a `StateStore`, no authority, no proof of
 //! absence (404 stays unverified and is never consulted). The caller must
@@ -30,7 +32,8 @@ use std::cell::RefCell;
 
 use drbd_csi_store::WriteError as StoreWriteError;
 use drbd_csi_store::conformance::{
-    SlotProbeFailed, handoff_probe, pages_probe, positions_probe, revisions_probe, size_probe,
+    SlotProbeFailed, create_get_update_probe, handoff_probe, pages_probe, positions_probe,
+    revisions_probe, size_probe,
 };
 use drbd_csi_store::{Changes, Cursor, Item, ListError, Page, Revision, WatchError, WatchToken};
 
@@ -46,6 +49,8 @@ pub const PROBE_REVISIONS_PREFIX: &str = "probe-revisions/";
 pub const PROBE_POSITIONS_PREFIX: &str = "probe-positions/";
 /// Relative prefix used by [`Variables::probe_size`].
 pub const PROBE_SIZE_PREFIX: &str = "probe-size/";
+/// Relative prefix used by [`Variables::probe_create_get_update`].
+pub const PROBE_CREATE_PREFIX: &str = "probe-create/";
 /// Sentinel created on the rejected key by [`Variables::probe_size`].
 const SIZE_SENTINEL: &[u8] = b"control";
 
@@ -145,6 +150,41 @@ impl<T: Transport> Variables<T> {
         };
         revisions_probe(
             PROBE_REVISIONS_PREFIX,
+            |key, record| map(self.create(key, record)),
+            |key, record, expected| map(self.update(key, record, expected)),
+            |key| match self.get(key) {
+                Ok(Observation::Found { record, revision }) => Some((record, revision)),
+                _ => None,
+            },
+        )?;
+        session.poll_dirty().map_err(|_| SlotProbeFailed)?;
+        Ok(())
+    }
+
+    /// Runs [`create_get_update_probe`] under [`PROBE_CREATE_PREFIX`] with
+    /// the real [`Variables::create`], [`Variables::update`] and
+    /// [`Variables::get`].
+    ///
+    /// Same zero-epoch refusal, preflight scan session and closing pinned
+    /// [`ScanSession::poll_dirty`] as [`Variables::probe_revisions`]. Only a
+    /// service `409` maps to `Conflict` (so the duplicate create must be a
+    /// real 409); every other failure is ambiguous. Only a decoded `Found` is
+    /// a readback. Unlike the `StateStore` wrapper, no absence is checked: a
+    /// 404 or a wrong-key revision rejection is never proof of absence.
+    /// Nothing is retried or cleaned up; a failure can leave scratch rows
+    /// behind. Synthetic evidence only.
+    pub fn probe_create_get_update(&self, epoch: [u8; 16]) -> Result<(), SlotProbeFailed> {
+        if epoch == [0; 16] {
+            return Err(SlotProbeFailed);
+        }
+        let mut session = self.scan_session(epoch).map_err(|_| SlotProbeFailed)?;
+        let map = |r: Result<Revision, WriteError>| match r {
+            Ok(revision) => Ok(revision),
+            Err(WriteError::Conflict) => Err(StoreWriteError::Conflict),
+            Err(_) => Err(StoreWriteError::Ambiguous),
+        };
+        create_get_update_probe(
+            PROBE_CREATE_PREFIX,
             |key, record| map(self.create(key, record)),
             |key, record, expected| map(self.update(key, record, expected)),
             |key| match self.get(key) {
@@ -813,6 +853,147 @@ mod tests {
             let (result, sent) = run_size(size_full(case()));
             assert_eq!(result, Err(SlotProbeFailed));
             assert_eq!(sent.iter().filter(|(m, _)| *m == Method::Put).count(), 2);
+        }
+    }
+
+    const CGU_KEY: &str = "probe-create/a";
+
+    fn cgu_var(record: &[u8], index: u64) -> R {
+        Ok(Reply::new(
+            200,
+            format!(
+                r#"{{"Namespace":"{NS}","Path":"drbd-csi-scratch/{CGU_KEY}","CreateIndex":10,"ModifyIndex":{index},"CreateTime":1,"ModifyTime":2,"Items":{{"record":"{}"}}}}"#,
+                hex_encode(record)
+            )
+            .into_bytes(),
+        ))
+    }
+
+    fn cgu_page(index: u64) -> R {
+        Ok(Reply::paged(
+            200,
+            format!(
+                r#"[{{"Namespace":"{NS}","Path":"{EPOCH_PATH}","CreateIndex":5,"ModifyIndex":5}},{{"Namespace":"{NS}","Path":"drbd-csi-scratch/{CGU_KEY}","CreateIndex":10,"ModifyIndex":{index}}}]"#
+            )
+            .into_bytes(),
+            index,
+            None,
+        ))
+    }
+
+    /// Preflight, create at 10, readback, duplicate 409, CAS to 11, readback.
+    fn cgu_writes() -> Vec<R> {
+        let mut s = preflight();
+        s.extend([
+            cgu_var(b"one", 10),
+            cgu_var(b"one", 10),
+            conflict(),
+            cgu_var(b"two", 11),
+            cgu_var(b"two", 11),
+        ]);
+        s
+    }
+
+    fn run_cgu(script: Vec<R>) -> (Result<(), SlotProbeFailed>, Vec<(Method, String)>) {
+        let n = script.len();
+        let v = Variables::new(NS, Script::with(script)).expect("ns");
+        let result = v.probe_create_get_update(EPOCH);
+        let sent = v.transport().sent.borrow().clone();
+        assert_eq!(
+            sent.len(),
+            n,
+            "every scripted reply consumed, nothing extra"
+        );
+        (result, sent)
+    }
+
+    #[test]
+    fn cgu_passes_with_exact_sequence() {
+        let mut s = cgu_writes();
+        s.extend([epoch(), cgu_page(11), epoch()]);
+        let (result, sent) = run_cgu(s);
+        assert_eq!(result, Ok(()));
+        let key = format!("/v1/var/drbd-csi-scratch/{CGU_KEY}");
+        let body: Vec<(Method, &str)> = sent[3..8].iter().map(|(m, p)| (*m, p.as_str())).collect();
+        let (g, p) = (Method::Get, Method::Put);
+        assert_eq!(
+            body,
+            [
+                (p, key.as_str()),
+                (g, key.as_str()),
+                (p, key.as_str()),
+                (p, key.as_str()),
+                (g, key.as_str())
+            ]
+        );
+        assert_eq!(sent.len(), 3 + 5 + 3);
+    }
+
+    #[test]
+    fn cgu_zero_epoch_and_failed_preflight_send_no_put() {
+        let v = Variables::new(NS, Script::default()).expect("ns");
+        assert_eq!(v.probe_create_get_update([0; 16]), Err(SlotProbeFailed));
+        assert!(v.transport().sent.borrow().is_empty());
+        let cases: Vec<fn() -> Vec<R>> = vec![
+            || vec![epoch_bytes_at(&WRONG, 5, 5)],
+            || vec![Ok(Reply::new(403, Vec::new()))],
+            || vec![Ok(Reply::new(404, Vec::new()))],
+            || vec![epoch(), Err(TransportFailure)],
+            || vec![epoch(), page(), epoch_bytes_at(&EPOCH, 9, 9)],
+        ];
+        for case in cases {
+            let (result, sent) = run_cgu(case());
+            assert_eq!(result, Err(SlotProbeFailed));
+            assert!(sent.iter().all(|(m, _)| *m != Method::Put));
+        }
+    }
+
+    /// Each step's bad reply stops the probe right there: lost create reply,
+    /// 404 or wrong readback, duplicate accepted or ambiguous (not a real
+    /// 409), lost update reply, and a 404 or stale final readback.
+    #[test]
+    fn cgu_steps_fail_closed() {
+        let cases: Vec<(usize, fn() -> R)> = vec![
+            (3, || Err(TransportFailure)),
+            (3, conflict),
+            (4, || Ok(Reply::new(404, Vec::new()))),
+            (4, || cgu_var(b"one", 11)),
+            (4, || cgu_var(b"uno", 10)),
+            (5, || cgu_var(b"again", 12)),
+            (5, || Ok(Reply::new(500, Vec::new()))),
+            (5, || Ok(Reply::new(404, Vec::new()))),
+            (5, || Err(TransportFailure)),
+            (6, || Err(TransportFailure)),
+            (6, || Ok(Reply::new(500, Vec::new()))),
+            (6, conflict),
+            (7, || Ok(Reply::new(404, Vec::new()))),
+            (7, || cgu_var(b"two", 10)),
+            (7, || cgu_var(b"one", 11)),
+        ];
+        for (at, make) in cases {
+            let mut s = cgu_writes();
+            s.truncate(at);
+            s.push(make());
+            let (result, sent) = run_cgu(s);
+            assert_eq!((result, sent.len()), (Err(SlotProbeFailed), at + 1), "{at}");
+        }
+    }
+
+    /// Epoch replaced with identical bytes, masked or unlistable after the
+    /// writes fails at the final relist with no retry or cleanup.
+    #[test]
+    fn cgu_final_epoch_drift_fails() {
+        let cases: Vec<fn() -> Vec<R>> = vec![
+            || vec![epoch_bytes_at(&EPOCH, 12, 12)],
+            || vec![Ok(Reply::new(404, Vec::new()))],
+            || vec![epoch(), Err(TransportFailure)],
+        ];
+        for case in cases {
+            let mut s = cgu_writes();
+            s.extend(case());
+            let (result, sent) = run_cgu(s);
+            assert_eq!(result, Err(SlotProbeFailed));
+            assert_eq!(sent.iter().filter(|(m, _)| *m == Method::Put).count(), 3);
         }
     }
 
