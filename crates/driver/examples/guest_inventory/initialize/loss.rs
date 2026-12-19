@@ -1,0 +1,209 @@
+//! Lost acknowledgement of the final DelResource on the real single-guest
+//! diskful `init-attach` path. The scoped `attach::loss` observer replaces a
+//! verified successful final reply with `TimedOut` inside the real
+//! `uncertain::guarded`, which runs the real recovery resnapshot. This is
+//! suppression after verified success, not real packet loss. See
+//! `lab/qemu/metadata.md` ("Lost final DelResource acknowledgement").
+
+use super::*;
+use crate::attach::loss::{Arm, Record};
+
+const OPT_IN: &str = "DRBD_CSI_LOST_ACK";
+
+/// The exact propagated terminal error after the injected loss.
+const TERMINAL: &str = "attach: Admin(DelResource) uncertain (uncertain native exchange \
+     (TimedOut); refresh Recovery resources=0 devices=0 connections=0 peer_devices=0; \
+     attempt stopped); stopped without recovery; attempt spent, discard guest";
+
+#[derive(Debug, PartialEq, Eq)]
+struct Inputs {
+    vg: String,
+    pool: String,
+    host: String,
+    lv: String,
+}
+
+/// Pure input check; only `DRBD_CSI_LOST_ACK=YES` opts in. Errors never
+/// echo values.
+fn inputs(get: impl Fn(&str) -> Option<String>) -> Result<Inputs, String> {
+    if get(OPT_IN).as_deref() != Some("YES") {
+        return Err("explicit opt-in missing".into());
+    }
+    let need = |k: &str| {
+        get(k)
+            .filter(|v| !v.is_empty())
+            .ok_or(format!("{k} missing"))
+    };
+    let i = Inputs {
+        vg: need("VG_UUID")?,
+        pool: need("POOL_UUID")?,
+        host: need("HOSTNAME")?,
+        lv: need("LV_UUID")?,
+    };
+    PoolIdentity {
+        vg_name: "csilab",
+        vg_uuid: &i.vg,
+        lv_name: "pool",
+        lv_uuid: &i.pool,
+    }
+    .validate()
+    .map_err(|_| "invalid identity")?;
+    let digits = i.host.strip_prefix("csi").unwrap_or("");
+    if !(1..=16).contains(&digits.len()) || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("invalid hostname".into());
+    }
+    binding_uuid(&i.lv)?;
+    Ok(i)
+}
+
+/// The only accepted outcome: the exact terminal error and the exact
+/// observer record. Unexpected success or any other error fails.
+fn verdict(r: &Result<FreshStructure, String>, rec: &Record) -> Result<(), String> {
+    match r {
+        Ok(_) => return Err("unexpected success".into()),
+        Err(e) if e != TERMINAL => return Err("wrong terminal error".into()),
+        Err(_) => {}
+    }
+    rec.exact()
+}
+
+const VG: &str = "aaaaaa-bbbb-cccc-dddd-eeee-ffff-gggggg";
+const POOL: &str = "AAAAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGGGG";
+const LV: &str = "Lv0123-4567-89ab-cdef-ghij-klmn-opqrst";
+
+fn env_of(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+    let v: Vec<(String, String)> = pairs
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    move |k| v.iter().find(|(a, _)| a == k).map(|(_, b)| b.clone())
+}
+
+fn good() -> Vec<(&'static str, &'static str)> {
+    vec![
+        (OPT_IN, "YES"),
+        ("VG_UUID", VG),
+        ("POOL_UUID", POOL),
+        ("HOSTNAME", "csi42"),
+        ("LV_UUID", LV),
+    ]
+}
+
+#[test]
+fn opt_in_is_separate_and_inputs_are_exact() {
+    assert!(inputs(env_of(&good())).is_ok());
+    // The metadata interruption opt-in does not enable this trial.
+    let other: Vec<_> = good()
+        .into_iter()
+        .map(|(k, v)| {
+            (
+                if k == OPT_IN {
+                    "DRBD_CSI_STOP_METADATA"
+                } else {
+                    k
+                },
+                v,
+            )
+        })
+        .collect();
+    assert_eq!(
+        inputs(env_of(&other)),
+        Err("explicit opt-in missing".into())
+    );
+    for (k, bad) in [
+        (OPT_IN, "yes"),
+        (OPT_IN, "YES\n"),
+        ("VG_UUID", "x"),
+        ("HOSTNAME", "node1"),
+        ("LV_UUID", "Lv0123456789abcdefghijklmnopqrst"),
+    ] {
+        let e: Vec<_> = good()
+            .into_iter()
+            .map(|(a, v)| (a, if a == k { bad } else { v }))
+            .collect();
+        let err = inputs(env_of(&e)).unwrap_err();
+        assert!(!err.contains(bad.trim()), "{err}");
+    }
+}
+
+fn exact_record() -> Record {
+    use crate::attach::loss::{feed_verified_sequence, recovered};
+    let arm = Arm::new().unwrap();
+    // Twelve verified successes through the observer; only the 12th is replaced.
+    assert_eq!(feed_verified_sequence(), 1);
+    let empty = drbd_csi::genl::Drbd934State {
+        resources: vec![],
+        devices: vec![],
+        connections: vec![],
+        peer_devices: vec![],
+    };
+    let _ = recovered(Ok((empty, drbd_csi::genl::Refresh::Recovery)));
+    arm.finish()
+}
+
+#[test]
+fn only_exact_terminal_and_record_pass() {
+    let rec = exact_record();
+    assert_eq!(rec.exact(), Ok(()));
+    assert_eq!(verdict(&Err(TERMINAL.into()), &rec), Ok(()));
+    let bads: [String; 6] = [
+        "attach: Admin(DelPeer) uncertain (x); stopped without recovery; attempt spent, discard guest".into(),
+        "attempt marker uncertain; discard guest".into(),
+        TERMINAL.replace("resources=0", "resources=1"),
+        TERMINAL.replace("Recovery", "Event"),
+        TERMINAL.replace("TimedOut", "InvalidData"),
+        TERMINAL.replace("; attempt spent, discard guest", ""),
+    ];
+    for bad in bads {
+        assert!(verdict(&Err(bad.clone()), &rec).is_err(), "{bad}");
+    }
+    let mut short = rec.clone();
+    crate::attach::loss::truncate(&mut short);
+    assert!(verdict(&Err(TERMINAL.into()), &short).is_err());
+    let mut twice = rec.clone();
+    twice.injected = 2;
+    assert!(verdict(&Err(TERMINAL.into()), &twice).is_err());
+    assert!(verdict(&Err(TERMINAL.into()), &Record::default()).is_err());
+}
+
+/// Real guest trial. Linux root in one dedicated disposable QEMU guest only,
+/// after `recover-binding` and the private plan, with the v2 create witness.
+/// Calls `init_attach` exactly once; never retries, repairs or cleans up.
+#[test]
+#[ignore = "disposable guest only; spends the metadata attempt"]
+fn lost_final_del_resource_ack() {
+    let i = inputs(|k| std::env::var(k).ok()).unwrap();
+    let (vg, pool, host) = (i.vg.as_str(), i.pool.as_str(), i.host.as_str());
+    // Independent preconditions, all before any dispatch.
+    assert!(crate::placement::installed().is_none(), "single mode only");
+    intent::absent(ATTEMPT).unwrap();
+    check_drbd_idle().unwrap();
+    let boot = crate::create::check_guest(vg, pool, host).unwrap();
+    let proof = CreateProof::pin(host, vg, pool, &boot).unwrap();
+    assert!(proof.witnessed(), "mandatory v2 create witness missing");
+    assert_eq!(proof.binding(), i.lv, "binding differs from LV_UUID");
+    assert_eq!(crate::create::saved_line(BINDING).unwrap(), i.lv);
+    let line = plan_line(host, vg, pool, &i.lv, &boot);
+    assert_eq!(intent::read_private(PLAN).unwrap(), line, "stale plan");
+
+    // The one spend.
+    let arm = Arm::new().unwrap();
+    let r = init_attach(vg, pool, host);
+    let rec = arm.finish();
+    verdict(&r, &rec).unwrap();
+
+    // Independent rechecks: empty native state, spent intent and binding.
+    let s = drbd_csi::genl::dump_drbd_934_state().expect("genl state");
+    assert!(
+        s.resources.is_empty()
+            && s.devices.is_empty()
+            && s.connections.is_empty()
+            && s.peer_devices.is_empty(),
+        "residual native state"
+    );
+    intent::absent(DRBD_MINOR).unwrap();
+    assert_eq!(intent::read_private(ATTEMPT).unwrap(), line);
+    assert_eq!(intent::read_private(PLAN).unwrap(), line);
+    assert_eq!(crate::create::saved_line(BINDING).unwrap(), i.lv);
+    proof.check(host, vg, pool, &boot).unwrap();
+}

@@ -143,6 +143,53 @@ present. Never retry a mutation to check refusal. This does not cover an
 interruption inside the utility, power loss, or reattachment. Discard the
 guest.
 
+## Lost final DelResource acknowledgement
+
+This ignored Linux test shows how the real single-guest diskful
+`init-attach` path handles an ambiguous reply after the last DelResource.
+Prepare one new disposable single v2 guest exactly as for the interruption
+test above (private plan, create witness, absent attempt, idle DRBD). Never
+reuse a guest. Then, as root in the guest:
+
+```sh
+DRBD_CSI_LOST_ACK=YES VG_UUID=... POOL_UUID=... HOSTNAME=csiN \
+LV_UUID=... cargo test -p drbd-csi --example guest_inventory -- \
+  --ignored --exact initialize::loss::lost_final_del_resource_ack
+```
+
+`DRBD_CSI_STOP_METADATA` does not enable this test. It refuses before
+dispatch on a missing or inexact opt-in, malformed inputs, a paired
+placement, an existing attempt, non-idle DRBD state, a binding other than
+`LV_UUID`, a missing witness or a stale plan. It then calls `init_attach`
+once, with the real `drbdmeta` and every real guard.
+
+A test-only, thread-local observer in `Live::send` (`attach/loss.rs`,
+compiled only under `cfg(test)`) records each send. All existing checks,
+the real exchange and reply validation still run. Only after the 12th
+send, a DelResource with no pair side, returns a **verified success** does
+the observer replace that result with `TimedOut` inside
+`uncertain::guarded`. The kernel did apply the command, so this is a
+suppressed acknowledgement, not real packet loss. The real
+`recover_drbd_934_state` then runs once, and its result is recorded
+(reason and counts only) without change. The observer blocks any send
+after the injection.
+
+The test passes only with all of these: the exact ordered 12 steps, one
+injection, no blocked sends, one `Recovery` resnapshot showing four empty
+tables, and the exact propagated error
+`attach: Admin(DelResource) uncertain (uncertain native exchange (TimedOut);
+refresh Recovery resources=0 devices=0 connections=0 peer_devices=0;
+attempt stopped); stopped without recovery; attempt spent, discard guest`.
+It then independently checks for empty native state and an absent minor
+100, and that the attempt and plan still equal the original line, the
+binding is unchanged and the witness holds. It never retries, repairs,
+promotes or cleans up, and it logs no bytes or identities.
+
+Limits: this does not cover lost replies at other steps, delivery failure,
+a kernel that did not apply the command, or recovery dump failure on a
+real guest (the last two are covered only by non-device tests).
+`/var/lib/drbd` keeps the utility files. Discard the guest.
+
 ## Paired creation and binding
 
 Use this setup for each path, hold or connect trial. Start each trial on

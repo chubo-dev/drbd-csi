@@ -49,6 +49,11 @@ mod join;
 #[path = "attach/uncertain.rs"]
 mod uncertain;
 
+/// Test-only lost-ACK observer; see `attach/loss.rs`.
+#[cfg(test)]
+#[path = "attach/loss.rs"]
+pub mod loss;
+
 use drbd_csi::genl::{BackingEvidence, ConnectionState, DiskState, Drbd934State};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -794,23 +799,40 @@ impl Effects for Live<'_, '_> {
         std::thread::sleep(SAMPLE_GAP);
     }
 
+    // Without cfg(test) the observer lines vanish and `r` is returned as is.
+    #[cfg_attr(not(test), allow(clippy::let_and_return))]
     fn send(&mut self, step: Step, host: &str, side: Option<plan::Side>) -> Result<(), String> {
         // Immediately before each dispatch; any drift refuses (spent).
         self.proof.check(self.host, self.vg, self.pool, self.boot)?;
         self.markers.check_both(self.line)?;
         // Any exchange error: one fresh full resnapshot, then stop (spent).
+        // Under cfg(test) only, the scoped `loss` observer may block a send
+        // after its injection and may replace a verified final DelResource
+        // success; unarmed it is a pass-through. Production is unchanged.
         uncertain::guarded(
-            || match step {
-                Step::Admin(cmd) => live::exchange_with(
-                    |family, port| plan::request_for(cmd, family, port, host, side),
-                    |data, sent, family| plan::check_reply(cmd, data, sent, family),
-                ),
-                Step::Disk(cmd) => live::exchange_with(
-                    |family, port| wire::request(cmd, family, port, host),
-                    |data, sent, family| wire::check_reply(cmd, data, sent, family),
-                ),
+            || {
+                #[cfg(test)]
+                loss::before(step)?;
+                let r = match step {
+                    Step::Admin(cmd) => live::exchange_with(
+                        |family, port| plan::request_for(cmd, family, port, host, side),
+                        |data, sent, family| plan::check_reply(cmd, data, sent, family),
+                    ),
+                    Step::Disk(cmd) => live::exchange_with(
+                        |family, port| wire::request(cmd, family, port, host),
+                        |data, sent, family| wire::check_reply(cmd, data, sent, family),
+                    ),
+                };
+                #[cfg(test)]
+                let r = loss::after(step, side, r);
+                r
             },
-            drbd_csi::genl::recover_drbd_934_state,
+            || {
+                let r = drbd_csi::genl::recover_drbd_934_state();
+                #[cfg(test)]
+                let r = loss::recovered(r);
+                r
+            },
         )
     }
 
