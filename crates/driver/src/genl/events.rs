@@ -53,10 +53,21 @@ fn refresh<O: Ops>(ops: &mut O, expected: (u16, u32)) -> io::Result<O::State> {
 }
 
 pub(super) fn watch<O: Ops>(ops: &mut O) -> io::Result<(O::State, Refresh)> {
+    watch_with(ops, || Ok(()))
+}
+
+/// `after_baseline` runs once, only after the initial refresh and its group
+/// recheck succeeded, and before the single wait. Its failure stops the
+/// watch without waiting and without returning any state.
+fn watch_with<O: Ops>(
+    ops: &mut O,
+    after_baseline: impl FnOnce() -> io::Result<()>,
+) -> io::Result<(O::State, Refresh)> {
     let expected = ops.group()?;
     ops.subscribe(expected.1)?;
     // Taken only so a change can race the subscription; never returned.
     drop(refresh(ops, expected)?);
+    after_baseline()?;
     let reason = ops.wait()?;
     Ok((refresh(ops, expected)?, reason))
 }
@@ -121,8 +132,13 @@ impl Ops for Live {
 mod tests {
     use super::*;
 
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
     struct Mock {
         log: Vec<&'static str>,
+        /// Mirrors `log` so a hook can record its position in the order.
+        trace: Rc<RefCell<Vec<&'static str>>>,
         groups: Vec<io::Result<(u16, u32)>>,
         wake: Option<io::Result<Refresh>>,
         dumps: Vec<io::Result<u32>>,
@@ -133,31 +149,37 @@ mod tests {
         fn new(groups: usize, wake: io::Result<Refresh>, dumps: Vec<io::Result<u32>>) -> Self {
             Self {
                 log: Vec::new(),
+                trace: Rc::default(),
                 groups: (0..groups).map(|_| Ok((35, 9))).collect(),
                 wake: Some(wake),
                 dumps,
                 subscribe: None,
             }
         }
+
+        fn push(&mut self, call: &'static str) {
+            self.log.push(call);
+            self.trace.borrow_mut().push(call);
+        }
     }
 
     impl Ops for Mock {
         type State = u32;
         fn group(&mut self) -> io::Result<(u16, u32)> {
-            self.log.push("group");
+            self.push("group");
             self.groups.remove(0)
         }
         fn subscribe(&mut self, group: u32) -> io::Result<()> {
             assert_eq!(group, 9);
-            self.log.push("subscribe");
+            self.push("subscribe");
             self.subscribe.take().map_or(Ok(()), Err)
         }
         fn wait(&mut self) -> io::Result<Refresh> {
-            self.log.push("wait");
+            self.push("wait");
             self.wake.take().unwrap()
         }
         fn dump(&mut self) -> io::Result<u32> {
-            self.log.push("dump");
+            self.push("dump");
             self.dumps.remove(0)
         }
     }
@@ -248,6 +270,93 @@ mod tests {
         }
     }
 
+    fn hooked(ops: &mut Mock, hook: io::Result<()>) -> io::Result<(u32, Refresh)> {
+        let trace = Rc::clone(&ops.trace);
+        watch_with(ops, move || {
+            trace.borrow_mut().push("hook");
+            hook
+        })
+    }
+
+    const HOOKED: [&str; 10] = [
+        "group",
+        "subscribe",
+        "group",
+        "dump",
+        "group",
+        "hook",
+        "wait",
+        "group",
+        "dump",
+        "group",
+    ];
+
+    #[test]
+    fn hook_runs_once_after_verified_baseline_and_before_wait() {
+        let mut ops = Mock::new(5, Ok(Refresh::Overflow), vec![Ok(1), Ok(2)]);
+        assert_eq!(hooked(&mut ops, Ok(())).unwrap(), (2, Refresh::Overflow));
+        assert_eq!(*ops.trace.borrow(), HOOKED);
+        assert_eq!(ops.log, ORDER);
+    }
+
+    #[test]
+    fn hook_failure_stops_before_wait_without_state() {
+        let mut ops = Mock::new(5, Ok(Refresh::Overflow), vec![Ok(1), Ok(2)]);
+        let err = hooked(&mut ops, Err(ErrorKind::PermissionDenied.into())).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+        assert_eq!(*ops.trace.borrow(), HOOKED[..6]);
+        assert!(ops.wake.is_some());
+    }
+
+    #[test]
+    fn hook_never_runs_when_setup_or_baseline_fails() {
+        // Subscribe failure, baseline dump failure, baseline group drift.
+        let mut ops = Mock::new(5, Ok(Refresh::Overflow), vec![Ok(1), Ok(2)]);
+        ops.subscribe = Some(ErrorKind::PermissionDenied.into());
+        assert!(hooked(&mut ops, Ok(())).is_err());
+        assert_eq!(*ops.trace.borrow(), HOOKED[..2]);
+
+        let mut ops = Mock::new(
+            5,
+            Ok(Refresh::Overflow),
+            vec![Err(ErrorKind::InvalidData.into())],
+        );
+        assert!(hooked(&mut ops, Ok(())).is_err());
+        assert_eq!(*ops.trace.borrow(), HOOKED[..4]);
+
+        for index in [1, 2] {
+            let mut ops = Mock::new(5, Ok(Refresh::Overflow), vec![Ok(1), Ok(2)]);
+            ops.groups[index] = Ok((35, 10));
+            assert!(hooked(&mut ops, Ok(())).is_err());
+            assert_eq!(*ops.trace.borrow(), HOOKED[..2 * index + 1]);
+            assert!(ops.wake.is_some());
+        }
+    }
+
+    #[test]
+    fn hooked_overflow_never_returns_stale_state() {
+        let mut ops = Mock::new(
+            5,
+            Ok(Refresh::Overflow),
+            vec![Ok(1), Err(ErrorKind::InvalidData.into())],
+        );
+        assert_eq!(
+            hooked(&mut ops, Ok(())).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(*ops.trace.borrow(), HOOKED[..9]);
+
+        for (index, changed, calls) in [(3, (36, 9), 8), (4, (35, 10), 10)] {
+            let mut ops = Mock::new(5, Ok(Refresh::Overflow), vec![Ok(1), Ok(2)]);
+            ops.groups[index] = Ok(changed);
+            assert_eq!(
+                hooked(&mut ops, Ok(())).unwrap_err().kind(),
+                ErrorKind::Interrupted
+            );
+            assert_eq!(*ops.trace.borrow(), HOOKED[..calls]);
+        }
+    }
+
     #[test]
     fn recovery_redumps_without_waiting() {
         let mut ops = Mock::new(3, Ok(Refresh::Event), vec![Ok(7)]);
@@ -258,5 +367,85 @@ mod tests {
         let mut ops = Mock::new(3, Ok(Refresh::Event), vec![Ok(7)]);
         ops.groups[2] = Ok((35, 10));
         assert!(recover(&mut ops).is_err());
+    }
+
+    /// Real `Live` adapter with a tiny receive buffer and a dump counter.
+    #[cfg(target_os = "linux")]
+    struct Starved {
+        live: Live,
+        dumps: usize,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Ops for Starved {
+        type State = super::super::Drbd934State;
+        fn group(&mut self) -> io::Result<(u16, u32)> {
+            self.live.group()
+        }
+        fn subscribe(&mut self, group: u32) -> io::Result<()> {
+            use nix::sys::socket::{setsockopt, sockopt};
+            self.live.subscribe(group)?;
+            let socket = self
+                .live
+                .socket
+                .as_ref()
+                .ok_or_else(|| io::Error::from(ErrorKind::NotConnected))?;
+            setsockopt(socket, sockopt::RcvBuf, &1024)?;
+            Ok(())
+        }
+        fn wait(&mut self) -> io::Result<Refresh> {
+            self.live.wait()
+        }
+        fn dump(&mut self) -> io::Result<Self::State> {
+            self.dumps += 1;
+            self.live.dump()
+        }
+    }
+
+    /// Read-only probe of real multicast ENOBUFS recovery. Requires a fresh
+    /// disposable paired guest with the DRBD 9.3.4 module (usermode helper
+    /// disabled) held at paired Ready, while an independent normal driver
+    /// lifecycle generates events after `OverflowReady` is printed. Run only
+    /// explicitly: `cargo test -p drbd-csi --lib genl::events::tests::overflow_recovery_on_disposable_guest
+    /// -- --ignored --exact --nocapture`. Issues no command; no retries.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "needs a fresh disposable paired DRBD 9.3.4 guest and an independent event source"]
+    fn overflow_recovery_on_disposable_guest() {
+        use std::io::Write;
+        let mut ops = Starved {
+            live: Live::default(),
+            dumps: 0,
+        };
+        let result = watch_with(&mut ops, || {
+            let mut out = io::stdout().lock();
+            writeln!(out)?;
+            writeln!(out, "OverflowReady")?;
+            out.flush()?;
+            std::thread::sleep(std::time::Duration::from_secs(15));
+            Ok(())
+        });
+        // Diagnostics never include state or event contents.
+        let (state, reason) = match result {
+            Ok(ok) => ok,
+            Err(e) => panic!("watch failed: {:?}", e.kind()),
+        };
+        assert!(
+            reason == Refresh::Overflow,
+            "expected Overflow, got {reason:?}"
+        );
+        assert!(ops.dumps == 2, "expected two full dumps, got {}", ops.dumps);
+        assert!(
+            !state.resources.is_empty(),
+            "refreshed state has no resources"
+        );
+        let fresh = match super::super::dump_drbd_934_state() {
+            Ok(fresh) => fresh,
+            Err(e) => panic!("independent dump failed: {:?}", e.kind()),
+        };
+        assert!(
+            state == fresh,
+            "refreshed state differs from independent dump"
+        );
     }
 }
