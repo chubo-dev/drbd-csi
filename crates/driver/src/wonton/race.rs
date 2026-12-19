@@ -8,7 +8,7 @@
 //! never slot authority and never wired into production.
 
 use drbd_csi_store::WriteError as StoreWriteError;
-use drbd_csi_store::conformance::{SlotProbeFailed, single_slot_race};
+use drbd_csi_store::conformance::{SlotProbeFailed, pair_race, single_slot_race};
 
 use super::{Observation, Transport, Variables, WriteError};
 
@@ -36,6 +36,112 @@ impl<T: Transport + Sync> Variables<T> {
                 _ => None,
             },
         )
+    }
+
+    /// Runs [`drbd_csi_store::conformance::pair_race`] on its fixed keys,
+    /// relative to [`super::SCRATCH_PREFIX`]. Same assumptions as
+    /// [`Self::probe_slot_race`]: a fresh exclusive disposable namespace,
+    /// never-created keys, a single linearizable server. Only a true
+    /// conflict maps to `Conflict`; every other write failure is ambiguous.
+    /// Unreadable, denied or 404 reads fail; absence is never inferred.
+    pub fn probe_pair_race(&self) -> Result<(), SlotProbeFailed> {
+        let map = |result: Result<_, WriteError>| match result {
+            Ok(revision) => Ok(revision),
+            Err(WriteError::Conflict) => Err(StoreWriteError::Conflict),
+            Err(_) => Err(StoreWriteError::Ambiguous),
+        };
+        pair_race(
+            |key, record| map(self.create(key, record)),
+            |key, record, expected| map(self.update(key, record, expected)),
+            |key| match self.get(key) {
+                Ok(Observation::Found { record, revision }) => Some((record, revision)),
+                _ => None,
+            },
+        )
+    }
+}
+
+#[cfg(test)]
+mod pair_tests {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    use serde_json::{Value, json};
+
+    use super::super::{Method, Reply, Request, TransportFailure};
+    use super::*;
+
+    const NS: &str = "pair-test";
+
+    #[derive(Default)]
+    struct State {
+        vars: BTreeMap<String, (String, u64)>,
+        next: u64,
+        puts: usize,
+        gets: usize,
+    }
+
+    /// Thread-safe multi-key Variables service.
+    #[derive(Default)]
+    struct Multi(Mutex<State>);
+
+    impl Transport for Multi {
+        fn send(&self, request: &Request) -> Result<Reply, TransportFailure> {
+            let path = request.path().strip_prefix("/v1/var/").unwrap().to_owned();
+            assert_eq!(request.query()[0], ("namespace", NS.to_owned()));
+            let mut s = self.0.lock().unwrap();
+            let body = |hex: &str, index: u64| {
+                serde_json::to_vec(&json!({
+                    "Namespace": NS,
+                    "Path": path,
+                    "ModifyIndex": index,
+                    "Items": { "record": hex },
+                }))
+                .unwrap()
+            };
+            match request.method() {
+                Method::Get => {
+                    s.gets += 1;
+                    Ok(match s.vars.get(&path) {
+                        Some((hex, index)) => Reply::new(200, body(hex, *index)),
+                        None => Reply::new(404, Vec::new()),
+                    })
+                }
+                Method::Put => {
+                    s.puts += 1;
+                    let cas: u64 = request.query()[1].1.parse().unwrap();
+                    let sent: Value = serde_json::from_slice(request.body().unwrap()).unwrap();
+                    let hex = sent["Items"]["record"].as_str().unwrap().to_owned();
+                    let applies = match s.vars.get(&path) {
+                        None => cas == 0,
+                        Some((_, index)) => cas == *index,
+                    };
+                    if !applies {
+                        return Ok(Reply::new(409, Vec::new()));
+                    }
+                    s.next += 1;
+                    let index = s.next + 100;
+                    s.vars.insert(path.clone(), (hex.clone(), index));
+                    Ok(Reply::new(200, body(&hex, index)))
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pair_race_passes_then_reuse_is_rejected() {
+        let v = Variables::new(NS, Multi::default()).unwrap();
+        assert_eq!(v.probe_pair_race(), Ok(()));
+        let (puts, gets) = {
+            let s = v.transport().0.lock().unwrap();
+            (s.puts, s.gets)
+        };
+        // 4 creates, 2 contenders, port hold, ready; 3 pre-reads, 4 final.
+        assert_eq!((puts, gets), (8, 7));
+        assert_eq!(v.probe_pair_race(), Err(SlotProbeFailed));
+        let s = v.transport().0.lock().unwrap();
+        // Only the refused first create was sent.
+        assert_eq!((s.puts, s.gets), (puts + 1, gets));
     }
 }
 

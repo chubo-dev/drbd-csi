@@ -250,6 +250,168 @@ pub fn concurrent_slot<S: StateStore + Sync>(s: &S, key: &str) -> Result<(), Slo
     )
 }
 
+/// Fixed scratch keys used by [`pair_race`], in contender order.
+pub const PAIR_VOLUMES: [&str; 2] = ["volumes/race-a", "volumes/race-b"];
+/// Fixed minor slot key contested by [`pair_race`].
+pub const PAIR_MINOR: &str = "slots/minor/1001";
+/// Fixed port slot key held by the [`pair_race`] winner.
+pub const PAIR_PORT: &str = "slots/port/7001";
+
+fn pair_volume(owner: &str, state: &str) -> Vec<u8> {
+    format!("volume:{owner}:attempt=1:minor=1001:port=7001:state={state}").into_bytes()
+}
+
+fn pair_hold(slot: &str, owner: &str) -> Vec<u8> {
+    format!("slot:{slot}:held-by={owner}:attempt=1").into_bytes()
+}
+
+/// Runs `call(i)` for `i in 0..count` on scoped threads released together.
+/// Returns `None` if any spawn failed (nothing then calls) or any thread
+/// panicked. All started threads are joined before returning.
+fn contend<R: Send>(count: usize, call: impl Fn(usize) -> R + Sync) -> Option<Vec<R>> {
+    use std::sync::{Condvar, Mutex, PoisonError};
+    use std::thread;
+
+    let gate = (Mutex::new(Gate::Wait), Condvar::new());
+    thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(count);
+        let mut spawned_all = true;
+        for i in 0..count {
+            let (gate, call) = (&gate, &call);
+            let spawned = thread::Builder::new().spawn_scoped(scope, move || {
+                let (lock, ready) = gate;
+                let mut state = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                while *state == Gate::Wait {
+                    state = ready.wait(state).unwrap_or_else(PoisonError::into_inner);
+                }
+                let go = *state == Gate::Go;
+                drop(state);
+                go.then(|| call(i))
+            });
+            match spawned {
+                Ok(handle) => handles.push(handle),
+                Err(_) => {
+                    spawned_all = false;
+                    break;
+                }
+            }
+        }
+        *gate.0.lock().unwrap_or_else(PoisonError::into_inner) =
+            if spawned_all { Gate::Go } else { Gate::Abort };
+        gate.1.notify_all();
+        let joined: Vec<_> = handles.into_iter().map(|h| h.join()).collect();
+        if !spawned_all {
+            return None;
+        }
+        joined
+            .into_iter()
+            .map(|r| r.ok().flatten())
+            .collect::<Option<Vec<_>>>()
+    })
+}
+
+/// Two synthetic pending volumes race for the same minor and port; only the
+/// sole winner is published ready, after an explicit readback.
+///
+/// Assumes a fresh, exclusive, never-deleted scratch namespace in which the
+/// fixed keys [`PAIR_VOLUMES`], [`PAIR_MINOR`] and [`PAIR_PORT`] have never
+/// existed. `create` is create-if-absent, `update` is a conditional write,
+/// and `get` returns current bytes and revision or `None` when the key is
+/// unreadable, denied or missing (absence is never inferred).
+///
+/// Steps: create both pending volumes, the minor and the port as free; race
+/// both contenders' minor holds from the same free revision; require one
+/// fresh success and one exact `Conflict`; hold the port for the winner once;
+/// read back both holds and the winner's pending volume, requiring exact
+/// records and revisions; publish the winner ready from its pinned pending
+/// revision once; finally read every key and require the expected records
+/// and revisions (loser still pending). Every update success must change
+/// that key's revision; revisions of different keys are never compared.
+///
+/// Fails closed at the first unexpected observation, with no further writes,
+/// no retries and no cleanup: partial holds are left stranded in the
+/// disposable namespace. The error carries no records or revisions. This is
+/// a fixed synthetic concurrency probe, not an allocator, ACL or full
+/// [`StateStore`] conformance check.
+pub fn pair_race<C, U, G>(create: C, update: U, get: G) -> Result<(), SlotProbeFailed>
+where
+    C: Fn(&str, &[u8]) -> Result<Revision, WriteError>,
+    U: Fn(&str, &[u8], &Revision) -> Result<Revision, WriteError> + Sync,
+    G: Fn(&str) -> Option<(Vec<u8>, Revision)>,
+{
+    const OWNERS: [&str; 2] = ["race-a", "race-b"];
+    let fail = |_| SlotProbeFailed;
+
+    let pending: Vec<Vec<u8>> = OWNERS.iter().map(|o| pair_volume(o, "pending")).collect();
+    let mut volume_revs = Vec::with_capacity(2);
+    for (key, record) in PAIR_VOLUMES.iter().zip(&pending) {
+        volume_revs.push(create(key, record).map_err(fail)?);
+    }
+    let minor_free = create(PAIR_MINOR, b"slot:minor:1001:free").map_err(fail)?;
+    let port_free = create(PAIR_PORT, b"slot:port:7001:free").map_err(fail)?;
+
+    let minor_holds: Vec<Vec<u8>> = OWNERS.iter().map(|o| pair_hold("minor", o)).collect();
+    let results = contend(OWNERS.len(), |i| {
+        update(PAIR_MINOR, &minor_holds[i], &minor_free)
+    })
+    .ok_or(SlotProbeFailed)?;
+
+    let mut winner = None;
+    let mut conflicts = 0;
+    for (i, result) in results.into_iter().enumerate() {
+        match result {
+            Ok(revision) if winner.is_none() && revision != minor_free => {
+                winner = Some((i, revision));
+            }
+            Err(WriteError::Conflict) => conflicts += 1,
+            _ => return Err(SlotProbeFailed),
+        }
+    }
+    let (w, minor_held) = winner.ok_or(SlotProbeFailed)?;
+    if conflicts != 1 {
+        return Err(SlotProbeFailed);
+    }
+    let loser = 1 - w;
+
+    let port_hold = pair_hold("port", OWNERS[w]);
+    let port_held = match update(PAIR_PORT, &port_hold, &port_free) {
+        Ok(revision) if revision != port_free => revision,
+        _ => return Err(SlotProbeFailed),
+    };
+
+    let expect = |key: &str, record: &[u8], revision: &Revision| match get(key) {
+        Some((bytes, current)) if bytes == record && current == *revision => Ok(()),
+        _ => Err(SlotProbeFailed),
+    };
+    expect(PAIR_MINOR, &minor_holds[w], &minor_held)?;
+    expect(PAIR_PORT, &port_hold, &port_held)?;
+    expect(PAIR_VOLUMES[w], &pending[w], &volume_revs[w])?;
+
+    let ready = pair_volume(OWNERS[w], "ready");
+    let ready_rev = match update(PAIR_VOLUMES[w], &ready, &volume_revs[w]) {
+        Ok(revision) if revision != volume_revs[w] => revision,
+        _ => return Err(SlotProbeFailed),
+    };
+
+    expect(PAIR_VOLUMES[w], &ready, &ready_rev)?;
+    expect(PAIR_VOLUMES[loser], &pending[loser], &volume_revs[loser])?;
+    expect(PAIR_MINOR, &minor_holds[w], &minor_held)?;
+    expect(PAIR_PORT, &port_hold, &port_held)
+}
+
+/// Runs [`pair_race`] through `s` on its fixed keys. Any lookup other than
+/// `Found` fails a read; a reused key fails its create.
+pub fn concurrent_pair<S: StateStore + Sync>(s: &S) -> Result<(), SlotProbeFailed> {
+    pair_race(
+        |key, record| s.create(key, record),
+        |key, record, expected| s.update(key, record, expected),
+        |key| match s.get(key) {
+            Ok(Lookup::Found { record, revision }) => Some((record, revision)),
+            _ => None,
+        },
+    )
+}
+
 /// Why [`Mirror::sync`] did not converge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SyncError {
@@ -452,6 +614,112 @@ mod slot_race_tests {
                 Err(WriteError::Conflict)
             }
         }
+    }
+
+    #[test]
+    fn memory_store_passes_concurrent_pair_then_refuses_reuse() {
+        let s = MemoryStore::default();
+        assert_eq!(concurrent_pair(&s), Ok(()));
+        let ready: Vec<bool> = PAIR_VOLUMES
+            .iter()
+            .map(|k| match s.get(k) {
+                Ok(Lookup::Found { record, .. }) => record.ends_with(b"state=ready"),
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(ready.iter().filter(|r| **r).count(), 1);
+        assert_eq!(concurrent_pair(&s), Err(SlotProbeFailed));
+    }
+
+    fn found_pair(s: &MemoryStore, key: &str) -> Option<(Vec<u8>, Revision)> {
+        match s.get(key) {
+            Ok(Lookup::Found { record, revision }) => Some((record, revision)),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn lost_port_acknowledgement_fails_without_further_writes() {
+        let s = MemoryStore::default();
+        let writes = Mutex::new(Vec::<String>::new());
+        let reads = Mutex::new(0usize);
+        let result = pair_race(
+            |k, r| s.create(k, r),
+            |k, r, e| {
+                writes.lock().unwrap().push(k.to_owned());
+                let applied = s.update(k, r, e);
+                if k == PAIR_PORT {
+                    assert!(applied.is_ok());
+                    return Err(WriteError::Ambiguous);
+                }
+                applied
+            },
+            |k| {
+                *reads.lock().unwrap() += 1;
+                found_pair(&s, k)
+            },
+        );
+        assert_eq!(result, Err(SlotProbeFailed));
+        let writes = writes.into_inner().unwrap();
+        assert_eq!(writes.len(), 3);
+        assert_eq!(writes.last().unwrap(), PAIR_PORT);
+        assert_eq!(*reads.lock().unwrap(), 0);
+        for k in PAIR_VOLUMES {
+            assert!(found_pair(&s, k).unwrap().0.ends_with(b"state=pending"));
+        }
+    }
+
+    fn stale_read_blocks_ready(stale: &'static str) {
+        let s = MemoryStore::default();
+        let volume_writes = Mutex::new(0usize);
+        let result = pair_race(
+            |k, r| s.create(k, r),
+            |k, r, e| {
+                if k.starts_with("volumes/") {
+                    *volume_writes.lock().unwrap() += 1;
+                }
+                s.update(k, r, e)
+            },
+            |k| {
+                let got = found_pair(&s, k);
+                if k == stale || (stale == "volumes/" && k.starts_with(stale)) {
+                    // A stale view: right bytes, revision from before.
+                    got.map(|(r, _)| (r, Revision::from_bytes(vec![0xEE])))
+                } else {
+                    got
+                }
+            },
+        );
+        assert_eq!(result, Err(SlotProbeFailed));
+        assert_eq!(*volume_writes.lock().unwrap(), 0);
+        for k in PAIR_VOLUMES {
+            assert!(found_pair(&s, k).unwrap().0.ends_with(b"state=pending"));
+        }
+    }
+
+    #[test]
+    fn stale_hold_or_pending_read_blocks_ready() {
+        stale_read_blocks_ready(PAIR_MINOR);
+        stale_read_blocks_ready(PAIR_PORT);
+        stale_read_blocks_ready("volumes/");
+    }
+
+    #[test]
+    fn double_win_or_unchanged_revision_fails_before_port() {
+        let s = MemoryStore::default();
+        let ports = Mutex::new(0usize);
+        let result = pair_race(
+            |k, r| s.create(k, r),
+            |k, _, e| {
+                if k == PAIR_PORT {
+                    *ports.lock().unwrap() += 1;
+                }
+                Ok(e.clone())
+            },
+            |k| found_pair(&s, k),
+        );
+        assert_eq!(result, Err(SlotProbeFailed));
+        assert_eq!(*ports.lock().unwrap(), 0);
     }
 
     #[test]
