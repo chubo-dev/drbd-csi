@@ -23,25 +23,56 @@ pub fn run_all<S: StateStore>(mut fresh: impl FnMut() -> S, prefix: &str) {
     foreign_positions_rejected(&fresh(), prefix);
 }
 
-fn found<S: StateStore + ?Sized>(s: &S, key: &str) -> (Vec<u8>, Revision) {
-    match s.get(key) {
-        Ok(Lookup::Found { record, revision }) => (record, revision),
-        other => panic!("expected {key} found, got {other:?}"),
-    }
-}
-
 /// Create-if-absent, authoritative get and compare-and-swap update.
 pub fn create_get_update<S: StateStore + ?Sized>(s: &S, prefix: &str) {
     let key = format!("{prefix}a");
     assert_eq!(s.get(&key), Ok(Lookup::Absent));
-    let r1 = s.create(&key, b"one").expect("create");
-    assert_eq!(found(s, &key), (b"one".to_vec(), r1.clone()));
-    assert_eq!(s.create(&key, b"again"), Err(WriteError::Conflict));
-    let r2 = s.update(&key, b"two", &r1).expect("update");
-    assert_eq!(found(s, &key), (b"two".to_vec(), r2));
+    let r1 = create_get_update_probe(
+        prefix,
+        |key, record| s.create(key, record),
+        |key, record, expected| s.update(key, record, expected),
+        |key| match s.get(key) {
+            Ok(Lookup::Found { record, revision }) => Some((record, revision)),
+            _ => None,
+        },
+    )
+    .expect("create_get_update");
     let missing = format!("{prefix}missing");
     assert_eq!(s.update(&missing, b"x", &r1), Err(WriteError::Conflict));
     assert_eq!(s.get(&missing), Ok(Lookup::Absent));
+}
+
+/// Positive body of [`create_get_update`], without any absence checks.
+///
+/// In order: checked `create({prefix}a, one)` must succeed; `get` must
+/// return exactly `one` at that revision; a duplicate `create` of `again`
+/// must be exactly [`WriteError::Conflict`]; `update` to `two` from the first
+/// revision must succeed with a distinct revision; `get` must return exactly
+/// `two` at it. Returns the first revision. `None` from `get` fails and is
+/// never read as absence; a wrong-key revision rejection or 404 is never
+/// proof of absence, so callers with authoritative absence check it
+/// separately. Fails at the first error with no further calls, retries or
+/// cleanup. The error carries no data.
+pub fn create_get_update_probe<C, U, G>(
+    prefix: &str,
+    create: C,
+    update: U,
+    get: G,
+) -> Result<Revision, SlotProbeFailed>
+where
+    C: Fn(&str, &[u8]) -> Result<Revision, WriteError>,
+    U: Fn(&str, &[u8], &Revision) -> Result<Revision, WriteError>,
+    G: Fn(&str) -> Option<(Vec<u8>, Revision)>,
+{
+    let key = format!("{prefix}a");
+    let r1 = create(&key, b"one").map_err(|_| SlotProbeFailed)?;
+    expect(&get, &key, b"one", &r1)?;
+    if create(&key, b"again") != Err(WriteError::Conflict) {
+        return Err(SlotProbeFailed);
+    }
+    let r2 = advance(&update, &key, b"two", &r1)?;
+    expect(&get, &key, b"two", &r2)?;
+    Ok(r1)
 }
 
 /// Identical bytes still produce a new revision, and old revisions never
@@ -1187,6 +1218,127 @@ mod probe_tests {
             |_| panic!("no get"),
         );
         assert_eq!(r, Err(SlotProbeFailed));
+    }
+
+    /// Scripted create/get/update: replies in order, returns result and log.
+    fn cgu_with(
+        creates: [Result<Revision, WriteError>; 2],
+        upd: Result<Revision, WriteError>,
+        gets: [Option<(Vec<u8>, Revision)>; 2],
+    ) -> (Result<Revision, SlotProbeFailed>, Vec<String>) {
+        let log = RefCell::new(Vec::new());
+        let creates = RefCell::new(creates.into_iter());
+        let gets = RefCell::new(gets.into_iter());
+        let result = create_get_update_probe(
+            P,
+            |key, record| {
+                log.borrow_mut()
+                    .push(format!("create {key} {}", String::from_utf8_lossy(record)));
+                creates.borrow_mut().next().expect("unscripted create")
+            },
+            |key, record, expected| {
+                log.borrow_mut().push(format!(
+                    "update {key} {} {:?}",
+                    String::from_utf8_lossy(record),
+                    expected.as_bytes()
+                ));
+                upd.clone()
+            },
+            |key| {
+                log.borrow_mut().push(format!("get {key}"));
+                gets.borrow_mut().next().flatten()
+            },
+        );
+        (result, log.into_inner())
+    }
+
+    fn at(record: &[u8], n: u8) -> Option<(Vec<u8>, Revision)> {
+        Some((record.to_vec(), rev(n)))
+    }
+
+    #[test]
+    fn create_get_update_passes_on_memory_store() {
+        create_get_update(&MemoryStore::default(), P);
+    }
+
+    #[test]
+    fn create_get_update_probe_scripted_sequence() {
+        let (r, log) = cgu_with(
+            [Ok(rev(1)), Err(WriteError::Conflict)],
+            Ok(rev(2)),
+            [at(b"one", 1), at(b"two", 2)],
+        );
+        assert_eq!(r, Ok(rev(1)));
+        assert_eq!(
+            log,
+            [
+                "create probe/a one",
+                "get probe/a",
+                "create probe/a again",
+                "update probe/a two [1]",
+                "get probe/a",
+            ]
+        );
+    }
+
+    #[test]
+    fn create_get_update_probe_fails_closed() {
+        let ok = || [Ok(rev(1)), Err(WriteError::Conflict)];
+        let good = || [at(b"one", 1), at(b"two", 2)];
+        let cases: Vec<(_, _, _, usize)> = vec![
+            (
+                [Err(WriteError::Ambiguous), Ok(rev(9))],
+                Ok(rev(2)),
+                good(),
+                1,
+            ),
+            (
+                [Err(WriteError::Conflict), Ok(rev(9))],
+                Ok(rev(2)),
+                good(),
+                1,
+            ),
+            (ok(), Ok(rev(2)), [None, at(b"two", 2)], 2),
+            (ok(), Ok(rev(2)), [at(b"one", 2), at(b"two", 2)], 2),
+            (ok(), Ok(rev(2)), [at(b"uno", 1), at(b"two", 2)], 2),
+            // Duplicate create accepted, ambiguous or otherwise failed.
+            ([Ok(rev(1)), Ok(rev(3))], Ok(rev(2)), good(), 3),
+            (
+                [Ok(rev(1)), Err(WriteError::Ambiguous)],
+                Ok(rev(2)),
+                good(),
+                3,
+            ),
+            (
+                [Ok(rev(1)), Err(WriteError::TooLarge)],
+                Ok(rev(2)),
+                good(),
+                3,
+            ),
+            // Lost update reply, conflict or reused revision.
+            (ok(), Err(WriteError::Ambiguous), good(), 4),
+            (ok(), Err(WriteError::Conflict), good(), 4),
+            (ok(), Ok(rev(1)), good(), 4),
+            (ok(), Ok(rev(2)), [at(b"one", 1), None], 5),
+            (ok(), Ok(rev(2)), [at(b"one", 1), at(b"two", 1)], 5),
+            (ok(), Ok(rev(2)), [at(b"one", 1), at(b"one", 2)], 5),
+        ];
+        for (c, u, g, calls) in cases {
+            let (r, log) = cgu_with(c, u, g);
+            assert_eq!((r, log.len()), (Err(SlotProbeFailed), calls));
+        }
+    }
+
+    /// The StateStore wrapper keeps its exact initial and final absence checks.
+    #[test]
+    fn create_get_update_requires_absent() {
+        for seed in ["a", "missing"] {
+            let s = MemoryStore::default();
+            s.create(&format!("{P}{seed}"), b"x").expect("seed");
+            let r =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| create_get_update(&s, P)));
+            assert!(r.is_err(), "{seed}");
+        }
     }
 
     #[test]
