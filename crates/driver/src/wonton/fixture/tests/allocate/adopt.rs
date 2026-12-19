@@ -14,11 +14,11 @@ use super::super::super::holds::encode;
 use super::super::super::{HoldError, PairProgress, SCRATCH_PAIR, allocate_pair, inspect_pair};
 use super::{EPOCH_KEY, Env, MINOR, OPS, PORT, VOL, foreign, full, held, owner, pending, ready};
 
-const FRESH: [Id; 4] = [51, 52, 53, 54];
+pub(super) const FRESH: [Id; 4] = [51, 52, 53, 54];
 /// PUT ordinal of the first adoption write after [`both_held`].
-const FIRST: usize = 7;
+pub(super) const FIRST: usize = 7;
 
-struct FakeClock<'a> {
+pub(super) struct FakeClock<'a> {
     base: Instant,
     elapsed: Cell<Duration>,
     step: Duration,
@@ -57,11 +57,11 @@ impl Clock for FakeClock<'_> {
     }
 }
 
-fn clock<'a>() -> FakeClock<'a> {
+pub(super) fn clock<'a>() -> FakeClock<'a> {
     FakeClock::new(Duration::from_millis(TAKEOVER_MS / 4 + 1))
 }
 
-fn paired() -> Vec<u8> {
+pub(super) fn paired() -> Vec<u8> {
     encode_volume(&Volume {
         op: OPS[0],
         pair: Some(SCRATCH_PAIR),
@@ -70,7 +70,7 @@ fn paired() -> Vec<u8> {
     .into_bytes()
 }
 
-fn takeover() -> Vec<u8> {
+pub(super) fn takeover() -> Vec<u8> {
     encode_volume(&Volume {
         op: FRESH[0],
         pair: Some(SCRATCH_PAIR),
@@ -80,7 +80,7 @@ fn takeover() -> Vec<u8> {
     .into_bytes()
 }
 
-fn ready2() -> Vec<u8> {
+pub(super) fn ready2() -> Vec<u8> {
     encode_volume(&Volume {
         op: FRESH[3],
         pair: Some(SCRATCH_PAIR),
@@ -91,7 +91,7 @@ fn ready2() -> Vec<u8> {
     .into_bytes()
 }
 
-fn held2(op: Id) -> Vec<u8> {
+pub(super) fn held2(op: Id) -> Vec<u8> {
     encode(&Slot {
         op,
         hold: Some(Hold {
@@ -102,12 +102,12 @@ fn held2(op: Id) -> Vec<u8> {
     .into_bytes()
 }
 
-fn free(op: Id) -> Vec<u8> {
+pub(super) fn free(op: Id) -> Vec<u8> {
     encode(&Slot { op, hold: None }).into_bytes()
 }
 
 /// Attempt 1 stalls at `BothHeld`: its ready PUT is never applied.
-fn both_held() -> Env {
+pub(super) fn both_held() -> Env {
     let env = Env::new();
     env.arm(6, |f| f.0.lock().unwrap().status = Some(503));
     assert_eq!(
@@ -124,11 +124,11 @@ fn both_held() -> Env {
     env
 }
 
-fn sent(env: &Env) -> Vec<String> {
+pub(super) fn sent(env: &Env) -> Vec<String> {
     env.hook().paths.lock().unwrap().clone()
 }
 
-fn path(key: &str) -> String {
+pub(super) fn path(key: &str) -> String {
     format!("/v1/var/{}", full(key))
 }
 
