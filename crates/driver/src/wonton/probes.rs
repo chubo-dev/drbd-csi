@@ -1,6 +1,8 @@
 //! Runs the shared [`drbd_csi_store::conformance::pages_probe`] and
 //! [`drbd_csi_store::conformance::handoff_probe`] against Variables scratch
-//! writes and one [`HintStream`].
+//! writes and one [`HintStream`], and
+//! [`drbd_csi_store::conformance::revisions_probe`] against the real
+//! Variables writes and reads (no stream; see [`Variables::probe_revisions`]).
 //!
 //! Synthetic evidence only: not a `StateStore`, no authority, no proof of
 //! absence (404 stays unverified and is never consulted). The caller must
@@ -26,15 +28,18 @@
 
 use std::cell::RefCell;
 
-use drbd_csi_store::conformance::{SlotProbeFailed, handoff_probe, pages_probe};
+use drbd_csi_store::WriteError as StoreWriteError;
+use drbd_csi_store::conformance::{SlotProbeFailed, handoff_probe, pages_probe, revisions_probe};
 use drbd_csi_store::{Changes, Cursor, Page, Revision, WatchToken};
 
-use super::{HintStream, ScanSession, Transport, Variables};
+use super::{HintStream, Observation, ScanSession, Transport, Variables, WriteError};
 
 /// Relative prefix used by [`Variables::probe_pages`].
 pub const PROBE_PAGES_PREFIX: &str = "probe-pages/";
 /// Relative prefix used by [`Variables::probe_handoff`].
 pub const PROBE_HANDOFF_PREFIX: &str = "probe-handoff/";
+/// Relative prefix used by [`Variables::probe_revisions`].
+pub const PROBE_REVISIONS_PREFIX: &str = "probe-revisions/";
 
 /// Stream built once, at the first `list(None)`, from the preflight session.
 struct Lazy<'a, T> {
@@ -101,6 +106,46 @@ impl<T: Transport> Variables<T> {
             |cursor| lazy.list(PROBE_HANDOFF_PREFIX, id, cursor),
             |token| lazy.watch(token),
         )
+    }
+
+    /// Runs [`revisions_probe`] under [`PROBE_REVISIONS_PREFIX`] with the real
+    /// [`Variables::create`], [`Variables::update`] and [`Variables::get`].
+    ///
+    /// Zero `epoch` fails before any request. A scan session is opened
+    /// before any write (any failure there sends no `PUT`). Only a service
+    /// `409` counts as `Conflict`; every other write failure is ambiguous and
+    /// fails the probe. Only a decoded `Found` is a readback; a 404 is never
+    /// treated as absence. After the probe passes, one pinned
+    /// [`ScanSession::poll_dirty`] must succeed, so an epoch replaced (even
+    /// with identical bytes) or lost during the probe fails it.
+    ///
+    /// Assumes a fresh, exclusive, never-deleted namespace whose `meta/epoch`
+    /// already holds `epoch` and where the prefix was never written. The
+    /// epoch checks are point-in-time: drift between them and any write is
+    /// detected only by the final relist, after the writes. Failure leaves
+    /// the written rows behind; nothing is retried or cleaned up. Synthetic
+    /// evidence only, never authority.
+    pub fn probe_revisions(&self, epoch: [u8; 16]) -> Result<(), SlotProbeFailed> {
+        if epoch == [0; 16] {
+            return Err(SlotProbeFailed);
+        }
+        let mut session = self.scan_session(epoch).map_err(|_| SlotProbeFailed)?;
+        let map = |r: Result<Revision, WriteError>| match r {
+            Ok(revision) => Ok(revision),
+            Err(WriteError::Conflict) => Err(StoreWriteError::Conflict),
+            Err(_) => Err(StoreWriteError::Ambiguous),
+        };
+        revisions_probe(
+            PROBE_REVISIONS_PREFIX,
+            |key, record| map(self.create(key, record)),
+            |key, record, expected| map(self.update(key, record, expected)),
+            |key| match self.get(key) {
+                Ok(Observation::Found { record, revision }) => Some((record, revision)),
+                _ => None,
+            },
+        )?;
+        session.poll_dirty().map_err(|_| SlotProbeFailed)?;
+        Ok(())
     }
 }
 
@@ -286,6 +331,163 @@ mod tests {
             assert_eq!(puts(v.transport()), 1);
             assert_eq!(v.transport().sent.borrow().len(), n);
             assert_eq!(*methods(v.transport()).last().expect("sent"), Method::Get);
+        }
+    }
+
+    const REV_KEY: &str = "probe-revisions/a";
+
+    fn var_ok(record: &[u8], index: u64) -> R {
+        Ok(Reply::new(
+            200,
+            format!(
+                r#"{{"Namespace":"{NS}","Path":"drbd-csi-scratch/{REV_KEY}","CreateIndex":10,"ModifyIndex":{index},"CreateTime":1,"ModifyTime":2,"Items":{{"record":"{}"}}}}"#,
+                hex_encode(record)
+            )
+            .into_bytes(),
+        ))
+    }
+
+    /// Nonblocking relist page holding the epoch row and the probe row.
+    fn page_with_probe(index: u64) -> R {
+        Ok(Reply::paged(
+            200,
+            format!(
+                r#"[{{"Namespace":"{NS}","Path":"{EPOCH_PATH}","CreateIndex":5,"ModifyIndex":5}},{{"Namespace":"{NS}","Path":"drbd-csi-scratch/{REV_KEY}","CreateIndex":10,"ModifyIndex":{index}}}]"#
+            )
+            .into_bytes(),
+            index,
+            None,
+        ))
+    }
+
+    fn conflict() -> R {
+        Ok(Reply::new(409, Vec::new()))
+    }
+
+    /// Preflight, create at 10, eight same-byte updates at 11..=18.
+    fn revision_writes() -> Vec<R> {
+        let mut s = preflight();
+        for index in 10..=18 {
+            s.push(var_ok(b"same", index));
+        }
+        s
+    }
+
+    fn stale_conflicts() -> Vec<R> {
+        (0..8).map(|_| conflict()).collect()
+    }
+
+    fn run(script: Vec<R>) -> (Result<(), SlotProbeFailed>, usize, usize) {
+        let n = script.len();
+        let v = Variables::new(NS, Script::with(script)).expect("ns");
+        let result = v.probe_revisions(EPOCH);
+        let sent = v.transport().sent.borrow().len();
+        assert_eq!(sent, n, "every scripted reply consumed, nothing extra");
+        (result, puts(v.transport()), sent)
+    }
+
+    #[test]
+    fn revisions_zero_epoch_refused_before_any_request() {
+        let v = Variables::new(NS, Script::default()).expect("ns");
+        assert_eq!(v.probe_revisions([0; 16]), Err(SlotProbeFailed));
+        assert!(v.transport().sent.borrow().is_empty());
+    }
+
+    #[test]
+    fn revisions_failed_preflight_sends_no_put() {
+        let cases: Vec<fn() -> Vec<R>> = vec![
+            || vec![epoch_bytes_at(&WRONG, 5, 5)],
+            || vec![Ok(Reply::new(403, Vec::new()))],
+            || vec![Ok(Reply::new(404, Vec::new()))],
+            || vec![Err(TransportFailure)],
+            || vec![epoch(), Err(TransportFailure)],
+            || vec![epoch(), page(), epoch_bytes_at(&EPOCH, 9, 9)],
+        ];
+        for case in cases {
+            let (result, puts, _) = run(case());
+            assert_eq!((result, puts), (Err(SlotProbeFailed), 0));
+        }
+    }
+
+    fn full(final_relist: Vec<R>) -> Vec<R> {
+        let mut s = revision_writes();
+        s.extend(stale_conflicts());
+        s.push(var_ok(b"same", 18));
+        s.extend(final_relist);
+        s
+    }
+
+    #[test]
+    fn revisions_pass_with_pinned_final_relist() {
+        let (result, puts, sent) = run(full(vec![epoch(), page_with_probe(18), epoch()]));
+        assert_eq!(result, Ok(()));
+        assert_eq!(puts, 9 + 8);
+        assert_eq!(sent, 3 + 9 + 8 + 1 + 3);
+    }
+
+    /// Epoch replaced with identical bytes, masked or unlistable after the
+    /// writes fails at the final relist with no retry or cleanup.
+    #[test]
+    fn revisions_final_epoch_drift_fails() {
+        let cases: Vec<fn() -> Vec<R>> = vec![
+            || vec![epoch_bytes_at(&EPOCH, 12, 12)],
+            || vec![Ok(Reply::new(404, Vec::new()))],
+            || vec![epoch(), Err(TransportFailure)],
+        ];
+        for case in cases {
+            let (result, puts, _) = run(full(case()));
+            assert_eq!((result, puts), (Err(SlotProbeFailed), 17));
+        }
+    }
+
+    #[test]
+    fn revisions_reused_index_fails() {
+        let mut s = preflight();
+        s.push(var_ok(b"same", 10));
+        s.push(var_ok(b"same", 11));
+        // A reply reusing index 11 for a CAS from 11 is ambiguous at the
+        // adapter, which the probe treats as failure.
+        s.push(var_ok(b"same", 11));
+        let (result, puts, _) = run(s);
+        assert_eq!((result, puts), (Err(SlotProbeFailed), 3));
+    }
+
+    /// A stale write that succeeds, or any non-409 reply, fails immediately.
+    #[test]
+    fn revisions_stale_must_be_exact_conflict() {
+        let bad: Vec<fn() -> R> = vec![
+            || var_ok(b"late", 19),
+            || Ok(Reply::new(500, Vec::new())),
+            || Ok(Reply::new(403, Vec::new())),
+            || Err(TransportFailure),
+        ];
+        for make in bad {
+            for at in 0..8 {
+                let mut s = revision_writes();
+                s.extend((0..at).map(|_| conflict()));
+                s.push(make());
+                let (result, puts, _) = run(s);
+                assert_eq!((result, puts), (Err(SlotProbeFailed), 9 + at + 1));
+            }
+        }
+    }
+
+    /// Missing (404), unreadable or stale-revision same-byte readback fails
+    /// with no final relist.
+    #[test]
+    fn revisions_readback_must_be_latest() {
+        let bad: Vec<fn() -> R> = vec![
+            || Ok(Reply::new(404, Vec::new())),
+            || Err(TransportFailure),
+            || var_ok(b"same", 17),
+            || var_ok(b"late", 18),
+        ];
+        for make in bad {
+            let mut s = revision_writes();
+            s.extend(stale_conflicts());
+            s.push(make());
+            let (result, puts, _) = run(s);
+            assert_eq!((result, puts), (Err(SlotProbeFailed), 17));
         }
     }
 }
