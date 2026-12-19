@@ -203,7 +203,11 @@ pub(crate) trait Gates {
     /// exact `-tpool` DM UUID (so the inactive `csilab-pool` name and the
     /// active `csilab-pool-tpool` name across `lvcreate` both pass), reads
     /// status by device number and refuses absent, foreign, ambiguous or
-    /// drifting mappings and any pressure veto. Never retried.
+    /// drifting mappings and any pressure veto. Once the reservation owner
+    /// exists (every gate after `admit`), `monitor::kernel::check_charge`
+    /// instead: the same read and checks plus kernel-reported remaining
+    /// space covering the full outstanding charge and reserves. Never
+    /// retried.
     fn kernel(&mut self) -> Result<(), String>;
     /// First pool-only inventory and admission by the one reservation owner.
     fn admit(&mut self) -> Result<(), String>;
@@ -530,7 +534,14 @@ impl Gates for Real<'_> {
         sysfs_dm_name_free()
     }
     fn kernel(&mut self) -> Result<(), String> {
-        crate::monitor::kernel::check_next(self.id.vg_uuid, self.id.lv_uuid)
+        // Before the reservation owner exists, `lvs` admission reports its
+        // own pressure errors first; once the charge is outstanding, the
+        // kernel must independently cover it plus reserves at every gate.
+        if self.reservations.is_some() {
+            crate::monitor::kernel::check_charge(self.id.vg_uuid, self.id.lv_uuid)
+        } else {
+            crate::monitor::kernel::check_next(self.id.vg_uuid, self.id.lv_uuid)
+        }
     }
     fn admit(&mut self) -> Result<(), String> {
         if self.reservations.is_some() {
@@ -656,6 +667,8 @@ mod tests {
         log: Vec<&'static str>,
         /// When set, `kernel` runs the real veto over this scripted kernel.
         kfake: Option<crate::monitor::kernel::fake::Fake>,
+        /// Set by a successful `admit`: the reservation owner exists.
+        admitted: bool,
     }
 
     impl Fake {
@@ -708,11 +721,13 @@ mod tests {
             Ok(())
         }
         fn kernel(&mut self) -> Result<(), String> {
-            use crate::monitor::kernel::{check_next_with, fake};
+            use crate::monitor::kernel::{check_charge_with, check_next_with, fake};
             if self.hit("kernel") {
                 return Err("kernel veto: foreign or exhausted pool".into());
             }
+            // Mirrors Real: the charge check once the owner exists.
             match &mut self.kfake {
+                Some(k) if self.admitted => check_charge_with(k, fake::VU, fake::LU),
                 Some(k) => check_next_with(k, fake::VU, fake::LU),
                 None => Ok(()),
             }
@@ -721,6 +736,7 @@ mod tests {
             if self.hit("admit") {
                 return Err("admit: Capacity(InsufficientData)".into());
             }
+            self.admitted = true;
             Ok(())
         }
         fn persist(&mut self) -> Result<(), String> {
@@ -942,6 +958,54 @@ mod tests {
             assert_eq!((f.persists, f.effects), (0, 0));
             assert!(!f.log.contains(&"admit"));
             assert_eq!(f.calls["kernel"], 1);
+        }
+    }
+
+    /// The real sequence over the kernel fake: healthy, then one chunk or
+    /// one metadata block short of the outstanding charge at each of the
+    /// four post-admission kernel gates. Before persist nothing is written;
+    /// after it the intent is spent; after dispatch the error is uncertain;
+    /// never a witness. The first gate (pre-owner) ignores the charge, and
+    /// exact equality passes everywhere.
+    #[test]
+    fn charge_veto_at_each_later_gate_in_both_dimensions() {
+        use crate::monitor::kernel::fake::{
+            active_layout, data_edge, data_line, healthy, meta_edge, meta_line,
+        };
+        let want = [(0, 0, false), (1, 0, false), (1, 1, true), (1, 1, true)];
+        for short in [data_line(data_edge() + 1), meta_line(meta_edge() + 1)] {
+            for (j, (persists, effects, unsure)) in want.into_iter().enumerate() {
+                let mut st = vec![healthy(); j + 1];
+                st.push(short.clone());
+                let mut f = Fake {
+                    kfake: Some(active_layout(st)),
+                    ..Fake::default()
+                };
+                let e = run(&mut f).unwrap_err();
+                assert!(e.contains("cannot cover outstanding charge"), "{j}: {e}");
+                assert_eq!(e.contains("uncertain"), unsure, "{j}");
+                assert_eq!((f.persists, f.effects), (persists, effects), "{j}");
+                assert!(f.witnesses.is_empty(), "{j}");
+                assert_eq!(f.log.last(), Some(&"kernel"), "{j}");
+                assert_eq!(f.calls["kernel"], j + 2, "{j}");
+                assert_eq!(f.kfake.as_ref().unwrap().status_calls as usize, j + 2);
+            }
+            // Short before the owner exists: lvs admission decides first.
+            let mut st = vec![short.clone()];
+            st.extend(vec![healthy(); 4]);
+            let mut f = Fake {
+                kfake: Some(active_layout(st)),
+                ..Fake::default()
+            };
+            assert_eq!(run(&mut f), Ok(()));
+        }
+        for edge in [data_line(data_edge()), meta_line(meta_edge())] {
+            let mut f = Fake {
+                kfake: Some(active_layout(vec![edge; 5])),
+                ..Fake::default()
+            };
+            assert_eq!(run(&mut f), Ok(()));
+            assert_eq!(f.witnesses.len(), 1);
         }
     }
 
