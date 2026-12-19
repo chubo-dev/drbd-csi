@@ -263,3 +263,32 @@ backwards or unknown transition, an unexpected peer disk, lost capacity,
 an uncertain send, the deadline or a lost harness halts with a nonzero exit
 and no further request. Do not retry or recover; leave the attempt spent
 and discard both guests.
+
+### Read-only inspection after `init-pair-agree`
+
+After a completed `init-pair-agree` run, a new process (for example after
+a reboot) may run, on each guest independently,
+`guest_inventory audit-pair-agree VG_UUID POOL_UUID HOST LEFT RIGHT LV_UUID INIT_BOOT EXPECTED_PLAN`
+or `diagnose-pair-agree` with the same arguments. These modes never
+accept, and `audit-pair`/`diagnose-pair` never accept, the other format.
+
+- `INIT_BOOT` is the boot of the `init-pair-agree` run (distinct from the
+  create boot; the current boot may differ).
+- `EXPECTED_PLAN` is the complete canonical two-sided `agree1` line as one
+  argument, without its trailing newline. The caller must regenerate it
+  from both guests' recorded identities, never from the saved PLAN or
+  ATTEMPT. The tool appends exactly one LF, validates it strictly against
+  the local create proof (witness required, original create boot, supplied
+  init boot, local node index, UUIDs, fixed key and geometry), then
+  requires the private PLAN and spent ATTEMPT to equal it byte for byte
+  before any live auditing.
+- The peer tuple is the caller's assertion only: this guest cannot observe
+  its peer, so the caller is trusted to have built it independently.
+  Agreement of the saved markers with each other is not evidence.
+- Reboot gap: nothing proves the LV and markers were untouched while the
+  guest was down beyond the pinned proof, binding and marker checks; a
+  pass establishes no anti-restore authority, prior success, bitmap,
+  resync or reattach safety.
+
+Output is only `AfterDetach` (audit) or the initialized-log line
+(diagnose). Nothing is written, dispatched, retried or recovered.
