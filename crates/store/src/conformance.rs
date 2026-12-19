@@ -242,16 +242,43 @@ where
 
 /// Tokens and cursors the backend never issued are refused.
 pub fn foreign_positions_rejected<S: StateStore + ?Sized>(s: &S, prefix: &str) {
-    s.create(&format!("{prefix}a"), b"a").expect("create");
+    let result = positions_probe(
+        prefix,
+        |key, record| s.create(key, record).ok(),
+        |token| s.watch(prefix, token),
+        |cursor| s.list(prefix, Some(cursor)),
+    );
+    assert_eq!(result, Ok(()), "foreign_positions_rejected");
+}
+
+/// Fallible body of [`foreign_positions_rejected`].
+///
+/// In order: create `{prefix}a` with `a`; watch from a junk token, which
+/// must be exactly [`WatchError::Gap`]; list from a junk cursor, which must
+/// be exactly [`ListError::Expired`]. `watch` and `list` are bound to
+/// `prefix` by the caller. Success or any other error fails, at the first
+/// failure, with no further calls, retries or cleanup. The error carries no
+/// data.
+pub fn positions_probe<C, W, L>(
+    prefix: &str,
+    create: C,
+    watch: W,
+    list: L,
+) -> Result<(), SlotProbeFailed>
+where
+    C: Fn(&str, &[u8]) -> Option<Revision>,
+    W: Fn(&WatchToken) -> Result<crate::Changes, WatchError>,
+    L: Fn(&Cursor) -> Result<crate::Page, ListError>,
+{
+    create(&format!("{prefix}a"), b"a").ok_or(SlotProbeFailed)?;
     let junk = b"not-a-position".to_vec();
-    assert_eq!(
-        s.watch(prefix, &WatchToken::from_bytes(junk.clone())),
-        Err(WatchError::Gap)
-    );
-    assert_eq!(
-        s.list(prefix, Some(&Cursor::from_bytes(junk))),
-        Err(ListError::Expired)
-    );
+    if watch(&WatchToken::from_bytes(junk.clone())) != Err(WatchError::Gap) {
+        return Err(SlotProbeFailed);
+    }
+    if list(&Cursor::from_bytes(junk)) != Err(ListError::Expired) {
+        return Err(SlotProbeFailed);
+    }
+    Ok(())
 }
 
 /// Concurrent writers in [`single_slot_race`].

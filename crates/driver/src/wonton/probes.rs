@@ -29,8 +29,10 @@
 use std::cell::RefCell;
 
 use drbd_csi_store::WriteError as StoreWriteError;
-use drbd_csi_store::conformance::{SlotProbeFailed, handoff_probe, pages_probe, revisions_probe};
-use drbd_csi_store::{Changes, Cursor, Page, Revision, WatchToken};
+use drbd_csi_store::conformance::{
+    SlotProbeFailed, handoff_probe, pages_probe, positions_probe, revisions_probe,
+};
+use drbd_csi_store::{Changes, Cursor, Item, ListError, Page, Revision, WatchError, WatchToken};
 
 use super::{HintStream, Observation, ScanSession, Transport, Variables, WriteError};
 
@@ -40,6 +42,8 @@ pub const PROBE_PAGES_PREFIX: &str = "probe-pages/";
 pub const PROBE_HANDOFF_PREFIX: &str = "probe-handoff/";
 /// Relative prefix used by [`Variables::probe_revisions`].
 pub const PROBE_REVISIONS_PREFIX: &str = "probe-revisions/";
+/// Relative prefix used by [`Variables::probe_positions`].
+pub const PROBE_POSITIONS_PREFIX: &str = "probe-positions/";
 
 /// Stream built once, at the first `list(None)`, from the preflight session.
 struct Lazy<'a, T> {
@@ -146,6 +150,83 @@ impl<T: Transport> Variables<T> {
         )?;
         session.poll_dirty().map_err(|_| SlotProbeFailed)?;
         Ok(())
+    }
+
+    /// Runs [`positions_probe`] under [`PROBE_POSITIONS_PREFIX`], then shows
+    /// the same [`HintStream`] still serves a valid list and watch.
+    ///
+    /// Zero `epoch` or `id` fails before any request. A scan session is
+    /// opened before any write (any failure there sends no `PUT`). The seed
+    /// is written with the real [`Variables::create`], then that session is
+    /// relisted once pinned ([`ScanSession::poll_dirty`]) and the stream is
+    /// built from it; lost visibility or epoch drift fails with no stream.
+    /// The junk watch and junk list go straight to the stream (no I/O, no
+    /// advancing); missing state fails as `Unavailable`, never a fabricated
+    /// `Gap` or `Expired`. Then `list(None)` must hold exactly the seed (key,
+    /// `a`, create revision), no `next`, and a token; a real CAS to `b` must
+    /// return a fresh revision; a watch from the token must report only the
+    /// seed key with a changed token; and a real `get` must decode exactly
+    /// `b` at the CAS revision. A 404 is never read as absence.
+    ///
+    /// Assumes a fresh, exclusive, never-deleted namespace whose `meta/epoch`
+    /// holds `epoch`, a prefix never written, and an `id` unique per run.
+    /// Epoch checks are point-in-time. Nothing is retried or cleaned up.
+    /// Synthetic evidence only, never authority.
+    pub fn probe_positions(&self, epoch: [u8; 16], id: [u8; 16]) -> Result<(), SlotProbeFailed> {
+        if epoch == [0; 16] || id == [0; 16] {
+            return Err(SlotProbeFailed);
+        }
+        let pending = RefCell::new(Some(self.scan_session(epoch).map_err(|_| SlotProbeFailed)?));
+        let seeded: RefCell<Option<(Revision, HintStream<'_, T>)>> = RefCell::new(None);
+        positions_probe(
+            PROBE_POSITIONS_PREFIX,
+            |key, record| {
+                let mut session = pending.borrow_mut().take()?;
+                let revision = self.create(key, record).ok()?;
+                session.poll_dirty().ok()?;
+                let stream = HintStream::new(session, PROBE_POSITIONS_PREFIX, id).ok()?;
+                *seeded.borrow_mut() = Some((revision.clone(), stream));
+                Some(revision)
+            },
+            |token| match seeded.borrow_mut().as_mut() {
+                Some((_, stream)) => stream.watch(token),
+                None => Err(WatchError::Unavailable),
+            },
+            |cursor| match seeded.borrow_mut().as_mut() {
+                Some((_, stream)) => stream.list(Some(cursor)),
+                None => Err(ListError::Unavailable),
+            },
+        )?;
+        let (seed, mut stream) = seeded.into_inner().ok_or(SlotProbeFailed)?;
+        let key = format!("{PROBE_POSITIONS_PREFIX}a");
+        let page = stream.list(None).map_err(|_| SlotProbeFailed)?;
+        let want = Item {
+            key: key.clone(),
+            record: b"a".to_vec(),
+            revision: seed.clone(),
+        };
+        if page.items != [want] || page.next.is_some() {
+            return Err(SlotProbeFailed);
+        }
+        let token = page.token.ok_or(SlotProbeFailed)?;
+        let updated = self
+            .update(&key, b"b", &seed)
+            .map_err(|_| SlotProbeFailed)?;
+        if updated == seed {
+            return Err(SlotProbeFailed);
+        }
+        let changes = stream.watch(&token).map_err(|_| SlotProbeFailed)?;
+        if changes.dirty != [key.clone()] || changes.token == token {
+            return Err(SlotProbeFailed);
+        }
+        match self.get(&key) {
+            Ok(Observation::Found { record, revision })
+                if record == b"b" && revision == updated =>
+            {
+                Ok(())
+            }
+            _ => Err(SlotProbeFailed),
+        }
     }
 }
 
@@ -488,6 +569,150 @@ mod tests {
             s.push(make());
             let (result, puts, _) = run(s);
             assert_eq!((result, puts), (Err(SlotProbeFailed), 17));
+        }
+    }
+
+    const POS_KEY: &str = "probe-positions/a";
+
+    fn pos_var(record: &[u8], index: u64) -> R {
+        Ok(Reply::new(
+            200,
+            format!(
+                r#"{{"Namespace":"{NS}","Path":"drbd-csi-scratch/{POS_KEY}","CreateIndex":10,"ModifyIndex":{index},"CreateTime":1,"ModifyTime":2,"Items":{{"record":"{}"}}}}"#,
+                hex_encode(record)
+            )
+            .into_bytes(),
+        ))
+    }
+
+    fn pos_page(index: u64) -> R {
+        Ok(Reply::paged(
+            200,
+            format!(
+                r#"[{{"Namespace":"{NS}","Path":"{EPOCH_PATH}","CreateIndex":5,"ModifyIndex":5}},{{"Namespace":"{NS}","Path":"drbd-csi-scratch/{POS_KEY}","CreateIndex":10,"ModifyIndex":{index}}}]"#
+            )
+            .into_bytes(),
+            index,
+            None,
+        ))
+    }
+
+    /// Preflight, seed create at 10 and the pinned post-seed relist.
+    fn pos_seeded() -> Vec<R> {
+        let mut s = preflight();
+        s.push(pos_var(b"a", 10));
+        s.extend([epoch(), pos_page(10), epoch()]);
+        s
+    }
+
+    /// Seeded, then the bracketed seed read of `list(None)` and the CAS.
+    fn pos_updated() -> Vec<R> {
+        let mut s = pos_seeded();
+        s.extend([epoch(), pos_var(b"a", 10), epoch()]);
+        s.push(pos_var(b"b", 11));
+        s
+    }
+
+    fn pos_full() -> Vec<R> {
+        let mut s = pos_updated();
+        s.extend([epoch(), pos_page(11), epoch()]);
+        s.push(pos_var(b"b", 11));
+        s
+    }
+
+    fn run_pos(script: Vec<R>) -> (Result<(), SlotProbeFailed>, Vec<Method>) {
+        let n = script.len();
+        let v = Variables::new(NS, Script::with(script)).expect("ns");
+        let result = v.probe_positions(EPOCH, ID);
+        assert_eq!(
+            v.transport().sent.borrow().len(),
+            n,
+            "every scripted reply consumed, nothing extra"
+        );
+        (result, methods(v.transport()))
+    }
+
+    /// Junk positions send nothing: the exact sequence is preflight, seed,
+    /// relist, list(None) read, CAS, watch relist, get.
+    #[test]
+    fn positions_pass_with_exact_sequence() {
+        let (result, sent) = run_pos(pos_full());
+        assert_eq!(result, Ok(()));
+        let (g, p) = (Method::Get, Method::Put);
+        assert_eq!(sent, vec![g, g, g, p, g, g, g, g, g, g, p, g, g, g, g]);
+    }
+
+    #[test]
+    fn positions_zero_inputs_refused_before_any_request() {
+        for (e, i) in [([0; 16], ID), (EPOCH, [0; 16])] {
+            let v = Variables::new(NS, Script::default()).expect("ns");
+            assert_eq!(v.probe_positions(e, i), Err(SlotProbeFailed));
+            assert!(v.transport().sent.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn positions_failed_preflight_sends_no_put() {
+        let cases: Vec<fn() -> Vec<R>> = vec![
+            || vec![epoch_bytes_at(&WRONG, 5, 5)],
+            || vec![Ok(Reply::new(404, Vec::new()))],
+            || vec![epoch(), page(), epoch_bytes_at(&EPOCH, 9, 9)],
+        ];
+        for case in cases {
+            let (result, sent) = run_pos(case());
+            assert_eq!(result, Err(SlotProbeFailed));
+            assert!(!sent.contains(&Method::Put));
+        }
+    }
+
+    /// Seed conflict, or epoch drift / lost visibility at the post-seed
+    /// relist, fails with one PUT and no stream use.
+    #[test]
+    fn positions_seed_or_relist_failure_stops() {
+        let mut conflict_seed = preflight();
+        conflict_seed.push(conflict());
+        let (result, sent) = run_pos(conflict_seed);
+        assert_eq!((result, sent.len()), (Err(SlotProbeFailed), 4));
+        let tails: Vec<fn() -> Vec<R>> = vec![
+            || vec![epoch_bytes_at(&EPOCH, 12, 12)],
+            || vec![Ok(Reply::new(404, Vec::new()))],
+            || vec![epoch(), Err(TransportFailure)],
+        ];
+        for tail in tails {
+            let mut s = preflight();
+            s.push(pos_var(b"a", 10));
+            s.extend(tail());
+            let (result, sent) = run_pos(s);
+            assert_eq!(result, Err(SlotProbeFailed));
+            assert_eq!(sent.iter().filter(|m| **m == Method::Put).count(), 1);
+        }
+    }
+
+    /// Stale seed read, ambiguous CAS, watch drift or stale/missing final
+    /// get each fail with no retry and nothing extra sent.
+    #[test]
+    fn positions_later_steps_must_be_exact() {
+        let mut stale_read = pos_seeded();
+        stale_read.extend([epoch(), pos_var(b"a", 11)]);
+        let mut cas_fail = pos_seeded();
+        cas_fail.extend([epoch(), pos_var(b"a", 10), epoch(), Err(TransportFailure)]);
+        let mut watch_drift = pos_updated();
+        watch_drift.push(epoch_bytes_at(&EPOCH, 12, 12));
+        let finals: Vec<R> = vec![
+            Ok(Reply::new(404, Vec::new())),
+            pos_var(b"a", 11),
+            pos_var(b"b", 10),
+        ];
+        let mut scripts = vec![stale_read, cas_fail, watch_drift];
+        for last in finals {
+            let mut s = pos_updated();
+            s.extend([epoch(), pos_page(11), epoch()]);
+            s.push(last);
+            scripts.push(s);
+        }
+        for s in scripts {
+            let (result, _) = run_pos(s);
+            assert_eq!(result, Err(SlotProbeFailed));
         }
     }
 }
