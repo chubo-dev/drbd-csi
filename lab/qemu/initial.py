@@ -4,8 +4,12 @@ Lab use only. Import from a single trusted exclusive coordinator process.
 Construct `Trial(directory, (LEFT, RIGHT))` once, before provisioning either
 guest, and pass `trial.run` as `--run RUN` to both guests. Call
 `trial.provision(i, inspect, create)` once for node 0 then node 1, each before
-that guest reboots. After both `Joined` lines, call
-`trial.relay(plan, identities, observe, send)` exactly once. One operation
+that guest reboots. After both guests reboot and bind, call
+`plan = trial.prepare(inspect_bound)` exactly once; it witnesses both bindings
+and builds the only permitted agree2 plan. Start both `init-pair-agree`
+callers with that plan only. After both `Joined` lines, call
+`trial.relay(plan, identities, observe, send)` exactly once. See
+initial-binding.md for the callback contract. One operation
 at a time; any failure permanently poisons the trial. There is no resume,
 open, retry or replay API. Errors carry no values; the plan is never printed.
 """
@@ -136,6 +140,8 @@ class Trial:
         self._pins = []  # (name, body, stat) of every pre/made record
         self._pre = [None, None]
         self._made = [None, None]
+        self._bound = None  # ((tuple0, tuple1), plan) once prepared
+        self._bpin = None  # (name, body, stat) of the bound record
 
     def _enter(self, relay=False):
         with self._lock:
@@ -222,6 +228,10 @@ class Trial:
             if p[1] != "%s-v1 %s %d %s\n" % (tag, self.run, i, " ".join(record)):
                 _fail("provision record changed")
             self._record(*p)
+        if self._bpin is not None:
+            if self._bound is None or self._bpin[1] != "bound-v1 " + self._bound[1]:
+                _fail("binding record changed")
+            self._record(*self._bpin)
         if spent is not None:
             self._record(*spent)
 
@@ -244,6 +254,69 @@ class Trial:
         finally:
             os.close(fd)
 
+    def prepare(self, inspect_bound):
+        """Witness both rebooted bindings once and return the only agree2 plan."""
+        self._enter()
+        ok = False
+        try:
+            plan = self._prepare(inspect_bound)
+            ok = True
+            return plan
+        except RelayError:
+            raise
+        except Exception:
+            raise RelayError("prepare stopped; trial poisoned, discard both guests") from None
+        finally:
+            self._leave(ok)
+
+    def _inspect_bound(self, inspect_bound, i):
+        self._check()
+        b = inspect_bound(i)
+        self._check()
+        if (
+            type(b) is not tuple
+            or len(b) != 7
+            or not all(type(x) is str for x in b)
+            or b[:6] != self._made[i]
+            or not _boot_ok(b[6])
+        ):
+            _fail("binding not witnessed")
+        return b
+
+    def _prepare(self, inspect_bound):
+        if self._bpin is not None or self._bound is not None:
+            _fail("already prepared")
+        if self._made[0] is None or self._made[1] is None or len(self._pins) != 4:
+            _fail("missing create witness")
+        self._check()
+        bound = tuple(self._inspect_bound(inspect_bound, i) for i in range(2))
+        if len({bound[0][2], bound[0][6], bound[1][2], bound[1][6]}) != 4:
+            _fail("boot reused")
+        plan = "agree2 %s 1 42 1 134217728 2 262056 %s\n" % (
+            self.run,
+            " ".join(
+                "%d %s %s %s %s %s %s" % (i, b[1], b[2], b[6], b[3], b[4], b[5])
+                for i, b in enumerate(bound)
+            ),
+        )
+        if not _plan_ok(plan, self.run, self.hosts, self._made):
+            _fail("invalid plan")
+        if any(len(("initial-v1 %d %s" % (1 - i, plan)).encode("ascii")) > RELAY_MAX for i in range(2)):
+            _fail("relay too long")
+        self._check()
+        name, body = "bound-" + self.run, "bound-v1 " + plan
+        try:
+            st = _write_excl(name, body, self._dfd)
+        except FileExistsError:
+            _fail("record collision")
+        _fsync(self._dfd)
+        self._bound, self._bpin = (bound, plan), (name, body, st)
+        self._check()
+        for i in range(2):
+            if self._inspect_bound(inspect_bound, i) != bound[i]:
+                _fail("binding changed")
+        return plan
+
     def relay(self, plan, identities, observe, send):
         """Relay `initial-v1 PEER PLAN` once to each guest. Never retried."""
         self._enter(relay=True)
@@ -261,7 +334,12 @@ class Trial:
     def _relay(self, plan, identities, observe, send):
         if self._made[0] is None or self._made[1] is None or len(self._pins) != 4:
             _fail("missing create witness")
+        if self._bound is None or self._bpin is None:
+            _fail("missing binding witness")
         self._check()
+        bound, prepared = self._bound
+        if type(plan) is not str or plan != prepared:
+            _fail("plan not prepared")
         if not _plan_ok(plan, self.run, self.hosts, self._made):
             _fail("invalid plan")
         if (
@@ -278,7 +356,8 @@ class Trial:
 
         def live():
             for i in range(2):
-                if observe(i) != (self._made[i][0], identities[i], plan, joined[i]):
+                want = (self._made[i][0], identities[i], bound[i][6], plan, joined[i])
+                if observe(i) != want:
                     _fail("peer not live or mismatched")
 
         live()
