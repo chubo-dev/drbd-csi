@@ -862,11 +862,34 @@ takes no poll; a failure after it prints no sample line and, for
 `monitor-pool` keeps its own resolution unchanged. The veto only refuses;
 it never relaxes `lvs`, grants admission or authorizes a create.
 
+These paths model two charges (the outstanding create and the next
+volume), so the veto (`monitor::kernel::check_two`) also requires the
+kernel-reported free space of a healthy, not-full pool to cover both:
+at least `2 * LV_BYTES + data_reserve` (320 MiB) data and
+`2 * META_CHARGE + meta_reserve` (5 MiB) metadata, reserves counted once,
+in exact bytes with checked arithmetic; metadata used already includes
+the kernel reserve. Equality passes. One 64 KiB chunk or one metadata
+block short refuses with `kernel pool data cannot cover outstanding and
+next charges` or the metadata equivalent, even when `lvs` reports ample
+capacity. Like a full pool this is a terminal kernel veto: before the
+poll it takes no poll, after it prints no sample line and admits nothing,
+and after earlier `NextAdmissible` lines no further line is printed. It
+reuses the same single status read; there are no new commands and no
+retry. With kernel headroom, `lvs`-only pressure (`OutstandingData`,
+`NextMeta` and so on) and the sticky nonzero exit behave as before.
+`apply-create`, binding recovery and attachment keep the single-charge
+`check_charge`.
+
 Guest procedure: in the disposable guest after the reboot, with `trial`
 in whatever activation state the run left it, record
 `dmsetup info -c -o name,uuid,major,minor` and
 `ls /sys/block` by hand to confirm which name carries the `-tpool` UUID,
 then run `check-next` and `monitor-next` and record exits and lines.
+Also record `dmsetup status` of that mapping and compute remaining data
+and metadata by hand: below the two-charge requirement both commands must
+exit nonzero with the two-charge error and print no `NextAdmissible`.
+The guest's pool sizing decides which case a run shows; do not fill the
+pool to provoke it.
 
 Limitations: only scripted status text and sysfs layouts are tested; the
 actual active naming must be confirmed on a fresh Linux trial. Physical
