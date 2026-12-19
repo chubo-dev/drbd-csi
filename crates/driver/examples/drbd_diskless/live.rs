@@ -1,0 +1,96 @@
+//! Linux transport and guest observations for `drbd_diskless`.
+
+use super::plan::{self, Guest};
+use drbd_csi::genl::{self, Drbd934State};
+use std::fs;
+use std::io::{self, ErrorKind};
+
+const MARKER: &str = "/root/drbd-diskless-once";
+
+pub struct Live;
+
+fn exact(path: &str, want: &str) -> io::Result<()> {
+    let got = fs::read(path)?;
+    if got.strip_suffix(b"\n").unwrap_or(&got) != want.as_bytes() {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            format!("guest identity mismatch at {path}"),
+        ));
+    }
+    Ok(())
+}
+
+impl Guest for Live {
+    fn identity(&mut self, host: &str) -> io::Result<()> {
+        exact("/sys/class/dmi/id/sys_vendor", "QEMU")?;
+        exact("/proc/sys/kernel/hostname", host)?;
+        exact("/sys/block/vdb/serial", host)?;
+        exact("/sys/block/vdb/dev", "253:16")?;
+        exact("/sys/module/drbd/version", "9.3.4")?;
+        exact("/sys/module/drbd/parameters/usermode_helper", "disabled")
+    }
+
+    fn profile(&mut self) -> io::Result<()> {
+        genl::check_drbd_934_profile()
+    }
+
+    fn state(&mut self) -> io::Result<Drbd934State> {
+        genl::dump_drbd_934_state()
+    }
+
+    fn minor_absent(&mut self) -> io::Result<()> {
+        match fs::symlink_metadata("/sys/block/drbd100") {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+            Ok(_) => Err(io::Error::new(
+                ErrorKind::AlreadyExists,
+                "/sys/block/drbd100 exists",
+            )),
+        }
+    }
+
+    fn claim(&mut self) -> io::Result<()> {
+        fs::File::create_new(MARKER).map(drop)
+    }
+
+    fn send(&mut self, cmd: plan::Cmd, host: &str) -> io::Result<()> {
+        exchange(cmd, host)
+    }
+
+    fn recover(&mut self) -> io::Result<Drbd934State> {
+        genl::recover_drbd_934_state().map(|(state, _)| state)
+    }
+}
+
+// One fresh socket, one request datagram, one reply datagram.
+fn exchange(cmd: plan::Cmd, host: &str) -> io::Result<()> {
+    use nix::sys::socket::{
+        self, AddressFamily, MsgFlags, NetlinkAddr, SockFlag, SockProtocol, SockType, sockopt,
+    };
+    use nix::sys::time::{TimeVal, TimeValLike};
+    use std::os::fd::AsRawFd;
+    let family = genl::fresh_drbd_934_id()?;
+    let sock = socket::socket(
+        AddressFamily::Netlink,
+        SockType::Raw,
+        SockFlag::SOCK_CLOEXEC,
+        SockProtocol::NetlinkGeneric,
+    )?;
+    let fd = sock.as_raw_fd();
+    let kernel = NetlinkAddr::new(0, 0);
+    socket::bind(fd, &kernel)?;
+    let local: NetlinkAddr = socket::getsockname(fd)?;
+    let timeout = TimeVal::seconds(2);
+    socket::setsockopt(&sock, sockopt::ReceiveTimeout, &timeout)?;
+    socket::setsockopt(&sock, sockopt::SendTimeout, &timeout)?;
+    let sent = plan::request(cmd, family, local.pid(), host);
+    if socket::sendto(fd, &sent, &kernel, MsgFlags::empty())? != sent.len() {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let mut buf = vec![0; plan::MAX_REPLY + 1];
+    let (n, sender) = socket::recvfrom::<NetlinkAddr>(fd, &mut buf)?;
+    if !sender.is_some_and(|s| s.pid() == 0 && s.groups() == 0) {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    plan::check_reply(&buf[..n], &sent, family)
+}

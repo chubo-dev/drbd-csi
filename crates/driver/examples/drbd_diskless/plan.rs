@@ -1,0 +1,476 @@
+//! Portable sequence, wire encoding and reply checks for `drbd_diskless`.
+
+use drbd_csi::genl::{DeviceState, DiskState, Drbd934State, ResourceState, Role};
+use std::io::{self, ErrorKind};
+
+pub const MAX_REPLY: usize = 65536;
+const MINOR: u32 = 100;
+const NO_ERROR: i32 = 101;
+
+/// The four DRBD commands, in their only permitted order.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Cmd {
+    NewResource = 7,
+    NewMinor = 5,
+    DelMinor = 6,
+    DelResource = 8,
+}
+
+pub const SEQUENCE: [Cmd; 4] = [
+    Cmd::NewResource,
+    Cmd::NewMinor,
+    Cmd::DelMinor,
+    Cmd::DelResource,
+];
+
+/// Guest effects and observations. Every method is a fresh observation.
+pub trait Guest {
+    fn identity(&mut self, host: &str) -> io::Result<()>;
+    fn profile(&mut self) -> io::Result<()>;
+    fn state(&mut self) -> io::Result<Drbd934State>;
+    fn minor_absent(&mut self) -> io::Result<()>;
+    fn claim(&mut self) -> io::Result<()>;
+    fn send(&mut self, cmd: Cmd, host: &str) -> io::Result<()>;
+    fn recover(&mut self) -> io::Result<Drbd934State>;
+}
+
+fn refuse(what: impl Into<String>) -> io::Error {
+    io::Error::new(ErrorKind::PermissionDenied, what.into())
+}
+
+/// Exact ASCII `csi` followed by 1..=16 digits.
+pub fn valid_host(host: &str) -> bool {
+    host.strip_prefix("csi")
+        .is_some_and(|d| (1..=16).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Exact expected state after `done` commands of `SEQUENCE`.
+pub fn expected(done: usize, host: &str) -> Drbd934State {
+    let resource = ResourceState {
+        name: host.into(),
+        role: Role::Secondary,
+        suspended: false,
+        suspended_no_data: false,
+        suspended_fencing: false,
+        suspended_quorum: false,
+        fail_io: false,
+    };
+    let device = DeviceState {
+        resource: host.into(),
+        volume: 0,
+        minor: MINOR,
+        disk: DiskState::Diskless,
+        intentional_diskless: false,
+        quorum: true,
+        open: false,
+    };
+    let (resources, devices) = match done {
+        1 | 3 => (vec![resource], vec![]),
+        2 => (vec![resource], vec![device]),
+        _ => (vec![], vec![]),
+    };
+    Drbd934State {
+        resources,
+        devices,
+        connections: vec![],
+        peer_devices: vec![],
+    }
+}
+
+fn check_state(g: &mut impl Guest, done: usize, host: &str) -> io::Result<()> {
+    if g.state()? != expected(done, host) {
+        return Err(refuse(format!("unexpected DRBD state at stage {done}")));
+    }
+    Ok(())
+}
+
+fn preflight(g: &mut impl Guest, done: usize, host: &str) -> io::Result<()> {
+    g.identity(host)?;
+    g.profile()?;
+    check_state(g, done, host)?;
+    if done == 0 {
+        g.minor_absent()?;
+    }
+    Ok(())
+}
+
+/// The whole guarded lifecycle. Stops at the first deviation.
+pub fn run(g: &mut impl Guest, host: &str) -> io::Result<()> {
+    if !valid_host(host) {
+        return Err(refuse("HOST must be csi followed by 1..16 digits"));
+    }
+    preflight(g, 0, host)?;
+    g.claim()?;
+    for (i, &cmd) in SEQUENCE.iter().enumerate() {
+        preflight(g, i, host)?;
+        if let Err(e) = g.send(cmd, host) {
+            // Outcome unknown: one read-only snapshot, then stop.
+            let recovered = match g.recover() {
+                Ok(s) if s == expected(i + 1, host) => "matches next snapshot",
+                Ok(s) if s == expected(i, host) => "matches prior snapshot",
+                Ok(_) => "unexpected",
+                Err(_) => "unavailable",
+            };
+            return Err(io::Error::new(
+                e.kind(),
+                format!("{cmd:?} uncertain ({e}); recovered state {recovered}"),
+            ));
+        }
+        check_state(g, i + 1, host)?;
+    }
+    Ok(())
+}
+
+fn attr(kind: u16, value: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::from(((value.len() + 4) as u16).to_ne_bytes());
+    bytes.extend(kind.to_ne_bytes());
+    bytes.extend(value);
+    bytes.resize(bytes.len().next_multiple_of(4), 0);
+    bytes
+}
+
+/// One native-endian request, sequence 1, NLM_F_REQUEST only.
+pub fn request(cmd: Cmd, family: u16, port: u32, host: &str) -> Vec<u8> {
+    let minor_cmd = matches!(cmd, Cmd::NewMinor | Cmd::DelMinor);
+    let mut ctx = attr(2, &[host.as_bytes(), &[0]].concat());
+    if minor_cmd {
+        ctx.extend(attr(1, &0u32.to_ne_bytes()));
+    }
+    let mut body = attr(0x8002, &ctx);
+    if cmd == Cmd::NewResource {
+        let opts = [attr(3, &[0]), attr(4, &0u32.to_ne_bytes())].concat();
+        body.extend(attr(0x8004, &opts));
+    }
+    let len = 28 + body.len();
+    let mut msg = Vec::with_capacity(len);
+    msg.extend((len as u32).to_ne_bytes());
+    msg.extend(family.to_ne_bytes());
+    msg.extend(1u16.to_ne_bytes());
+    msg.extend(1u32.to_ne_bytes());
+    msg.extend(port.to_ne_bytes());
+    msg.extend([cmd as u8, 2, 0, 0]);
+    msg.extend((if minor_cmd { MINOR } else { u32::MAX }).to_ne_bytes());
+    msg.extend(0u32.to_ne_bytes());
+    msg.extend(body);
+    msg
+}
+
+/// Accept only the family's own reply echoing the request header, NO_ERROR.
+pub fn check_reply(data: &[u8], sent: &[u8], family: u16) -> io::Result<()> {
+    let bad = || io::Error::from(ErrorKind::InvalidData);
+    if !(28..=MAX_REPLY).contains(&data.len())
+        || u32::from_ne_bytes(data[0..4].try_into().map_err(|_| bad())?) as usize != data.len()
+        || data[4..6] != family.to_ne_bytes()
+        || data[6..8] != [0, 0]
+        || data[8..24] != sent[8..24]
+    {
+        return Err(bad());
+    }
+    let code = i32::from_ne_bytes(data[24..28].try_into().map_err(|_| bad())?);
+    if code != NO_ERROR {
+        return Err(io::Error::other(format!("DRBD returned {code}")));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const HOST: &str = "csi42";
+
+    #[derive(Default)]
+    struct Fake {
+        done: usize,
+        calls: Vec<String>,
+        lose: Option<usize>,
+        lost_applies: bool,
+        bad_after: Option<usize>,
+        initial: Option<Drbd934State>,
+        claimed: bool,
+        claim_fails: bool,
+        minor_present: bool,
+    }
+
+    impl Guest for Fake {
+        fn identity(&mut self, _: &str) -> io::Result<()> {
+            self.calls.push("identity".into());
+            Ok(())
+        }
+        fn profile(&mut self) -> io::Result<()> {
+            self.calls.push("profile".into());
+            Ok(())
+        }
+        fn state(&mut self) -> io::Result<Drbd934State> {
+            self.calls.push("state".into());
+            if self.done == 0
+                && let Some(s) = &self.initial
+            {
+                return Ok(s.clone());
+            }
+            if self.bad_after == Some(self.done) {
+                return Ok(expected(1, "csi1"));
+            }
+            Ok(expected(self.done, HOST))
+        }
+        fn minor_absent(&mut self) -> io::Result<()> {
+            self.calls.push("absent".into());
+            if self.minor_present {
+                return Err(ErrorKind::AlreadyExists.into());
+            }
+            Ok(())
+        }
+        fn claim(&mut self) -> io::Result<()> {
+            self.calls.push("claim".into());
+            if self.claim_fails || std::mem::replace(&mut self.claimed, true) {
+                return Err(ErrorKind::AlreadyExists.into());
+            }
+            Ok(())
+        }
+        fn send(&mut self, cmd: Cmd, _: &str) -> io::Result<()> {
+            self.calls.push(format!("send {}", cmd as u8));
+            if self.lose == Some(self.done) {
+                if self.lost_applies {
+                    self.done += 1;
+                }
+                return Err(ErrorKind::WouldBlock.into());
+            }
+            self.done += 1;
+            Ok(())
+        }
+        fn recover(&mut self) -> io::Result<Drbd934State> {
+            self.calls.push("recover".into());
+            Ok(expected(self.done, HOST))
+        }
+    }
+
+    fn sends(f: &Fake) -> Vec<&str> {
+        f.calls
+            .iter()
+            .filter(|c| c.starts_with("send") || *c == "recover" || *c == "claim")
+            .map(String::as_str)
+            .collect()
+    }
+
+    #[test]
+    fn host_names() {
+        for ok in ["csi0", "csi1234567890123456"] {
+            assert!(valid_host(ok));
+        }
+        for bad in [
+            "csi",
+            "csi12345678901234567",
+            "CSI1",
+            "csi1a",
+            "xcsi1",
+            "csi١",
+            " csi1",
+        ] {
+            assert!(!valid_host(bad));
+        }
+    }
+
+    #[test]
+    fn full_sequence_checks_before_and_after_each_effect() {
+        let mut f = Fake::default();
+        run(&mut f, HOST).unwrap();
+        assert_eq!(f.done, 4);
+        assert_eq!(sends(&f), ["claim", "send 7", "send 5", "send 6", "send 8"]);
+        // Each send is preceded by identity, profile and state.
+        for (i, c) in f.calls.iter().enumerate() {
+            if c.starts_with("send") {
+                let before = &f.calls[..i];
+                let last = before.iter().rposition(|c| c == "identity").unwrap();
+                assert_eq!(&before[last..last + 3], ["identity", "profile", "state"]);
+            }
+        }
+        assert_eq!(f.calls.last().unwrap(), "state");
+        // Running again on the same guest is refused by the marker.
+        f.done = 0;
+        assert!(run(&mut f, HOST).is_err());
+    }
+
+    #[test]
+    fn lost_reply_recovers_once_and_stops() {
+        for step in 0..4 {
+            for applies in [false, true] {
+                let mut f = Fake {
+                    lose: Some(step),
+                    lost_applies: applies,
+                    ..Fake::default()
+                };
+                let err = run(&mut f, HOST).unwrap_err();
+                let want = if applies {
+                    "matches next snapshot"
+                } else {
+                    "matches prior snapshot"
+                };
+                assert!(err.to_string().ends_with(&format!("state {want}")));
+                let s = sends(&f);
+                assert_eq!(s.len(), step + 3);
+                assert_eq!(s.last(), Some(&"recover"));
+                assert_eq!(f.calls.last().unwrap(), "recover");
+            }
+        }
+    }
+
+    #[test]
+    fn preexisting_objects_stop_before_claim() {
+        let mut r = expected(1, HOST);
+        r.resources[0].role = Role::Primary;
+        let mut other = expected(0, HOST);
+        other.resources.push(ResourceState {
+            name: "csi7".into(),
+            ..expected(1, HOST).resources[0].clone()
+        });
+        for initial in [expected(1, HOST), expected(2, HOST), r, other] {
+            let mut f = Fake {
+                initial: Some(initial),
+                ..Fake::default()
+            };
+            assert!(run(&mut f, HOST).is_err());
+            assert!(sends(&f).is_empty());
+        }
+        let mut f = Fake {
+            minor_present: true,
+            ..Fake::default()
+        };
+        assert!(run(&mut f, HOST).is_err());
+        assert!(sends(&f).is_empty());
+        let mut f = Fake {
+            claim_fails: true,
+            ..Fake::default()
+        };
+        assert!(run(&mut f, HOST).is_err());
+        assert_eq!(sends(&f), ["claim"]);
+        let mut f = Fake::default();
+        assert!(run(&mut f, "node1").is_err());
+        assert!(f.calls.is_empty());
+    }
+
+    #[test]
+    fn unexpected_state_after_effect_stops() {
+        for after in 1..=4 {
+            let mut f = Fake {
+                bad_after: Some(after),
+                ..Fake::default()
+            };
+            assert!(run(&mut f, HOST).is_err());
+            assert_eq!(f.done, after);
+            assert!(!f.calls.contains(&"recover".to_string()));
+        }
+    }
+
+    #[test]
+    fn expected_device_shape() {
+        let s = expected(2, HOST);
+        let d = &s.devices[0];
+        assert_eq!((d.volume, d.minor, d.disk), (0, 100, DiskState::Diskless));
+        assert!(d.quorum && !d.open && !d.intentional_diskless);
+        assert_eq!(s.resources[0].role, Role::Secondary);
+        assert!(s.connections.is_empty() && s.peer_devices.is_empty());
+        assert_eq!(expected(4, HOST), expected(0, HOST));
+        assert_eq!(expected(3, HOST), expected(1, HOST));
+    }
+
+    fn ne32(v: u32) -> [u8; 4] {
+        v.to_ne_bytes()
+    }
+
+    #[test]
+    fn encodes_new_resource() {
+        let m = request(Cmd::NewResource, 30, 77, HOST);
+        let mut want = Vec::new();
+        want.extend(ne32(64));
+        want.extend(30u16.to_ne_bytes());
+        want.extend(1u16.to_ne_bytes());
+        want.extend(ne32(1));
+        want.extend(ne32(77));
+        want.extend([7, 2, 0, 0]);
+        want.extend(ne32(u32::MAX));
+        want.extend(ne32(0));
+        // context: 4 + (4 + 6 -> 12)
+        want.extend(16u16.to_ne_bytes());
+        want.extend(0x8002u16.to_ne_bytes());
+        want.extend(10u16.to_ne_bytes());
+        want.extend(2u16.to_ne_bytes());
+        want.extend(b"csi42\0\0\0");
+        // options: 4 + 8 + 8
+        want.extend(20u16.to_ne_bytes());
+        want.extend(0x8004u16.to_ne_bytes());
+        want.extend(5u16.to_ne_bytes());
+        want.extend(3u16.to_ne_bytes());
+        want.extend([0, 0, 0, 0]);
+        want.extend(8u16.to_ne_bytes());
+        want.extend(4u16.to_ne_bytes());
+        want.extend(ne32(0));
+        assert_eq!(m, want);
+    }
+
+    #[test]
+    fn encodes_minor_commands_and_delete_resource() {
+        for cmd in [Cmd::NewMinor, Cmd::DelMinor] {
+            let m = request(cmd, 30, 77, "csi1");
+            assert_eq!(m.len(), 52);
+            assert_eq!(&m[0..4], ne32(52));
+            assert_eq!(&m[16..20], [cmd as u8, 2, 0, 0]);
+            assert_eq!(&m[20..24], ne32(100));
+            assert_eq!(&m[24..28], ne32(0));
+            assert_eq!(
+                &m[28..32],
+                [&24u16.to_ne_bytes()[..], &0x8002u16.to_ne_bytes()].concat()
+            );
+            assert_eq!(
+                &m[32..36],
+                [&9u16.to_ne_bytes()[..], &2u16.to_ne_bytes()].concat()
+            );
+            assert_eq!(&m[36..44], b"csi1\0\0\0\0");
+            assert_eq!(
+                &m[44..48],
+                [&8u16.to_ne_bytes()[..], &1u16.to_ne_bytes()].concat()
+            );
+            assert_eq!(&m[48..52], ne32(0));
+        }
+        let m = request(Cmd::DelResource, 30, 77, "csi1");
+        assert_eq!(m.len(), 44);
+        assert_eq!(&m[16..24], [&[8u8, 2, 0, 0][..], &ne32(u32::MAX)].concat());
+    }
+
+    fn reply(sent: &[u8], family: u16, code: i32, extra: &[u8]) -> Vec<u8> {
+        let mut r = ne32((28 + extra.len()) as u32).to_vec();
+        r.extend(family.to_ne_bytes());
+        r.extend([0, 0]);
+        r.extend(&sent[8..24]);
+        r.extend(code.to_ne_bytes());
+        r.extend(extra);
+        r
+    }
+
+    #[test]
+    fn accepts_only_exact_no_error_reply() {
+        let sent = request(Cmd::NewMinor, 30, 77, HOST);
+        let ok = reply(&sent, 30, 101, &[]);
+        check_reply(&ok, &sent, 30).unwrap();
+        check_reply(&reply(&sent, 30, 101, &[0; 8]), &sent, 30).unwrap();
+        for end in 0..ok.len() {
+            assert!(check_reply(&ok[..end], &sent, 30).is_err());
+        }
+        for i in 0..28 {
+            let mut bad = ok.clone();
+            bad[i] ^= 1;
+            assert!(check_reply(&bad, &sent, 30).is_err(), "byte {i}");
+        }
+        for code in [0, 100, 102, -1, 162] {
+            assert!(check_reply(&reply(&sent, 30, code, &[]), &sent, 30).is_err());
+        }
+        assert!(check_reply(&ok, &sent, 31).is_err());
+        assert!(check_reply(&reply(&sent, 2, 101, &[]), &sent, 30).is_err());
+        let big = reply(&sent, 30, 101, &vec![0; MAX_REPLY - 27]);
+        assert!(check_reply(&big, &sent, 30).is_err());
+        let max = reply(&sent, 30, 101, &vec![0; MAX_REPLY - 28]);
+        check_reply(&max, &sent, 30).unwrap();
+        let mut short = ok.clone();
+        short.extend([0; 4]);
+        assert!(check_reply(&short, &sent, 30).is_err());
+    }
+}
