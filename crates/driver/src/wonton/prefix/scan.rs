@@ -27,7 +27,7 @@ use drbd_csi_store::Revision;
 use super::super::{
     Method, Request, SCRATCH_PREFIX, Transport, Variables, encode_revision, var_path,
 };
-use super::session::{EPOCH_PATH, read_epoch};
+use super::session::{EPOCH_PATH, VisibleRecord, read_at, read_epoch};
 use super::{Gap, WATCH_WAIT, parse_row_list};
 
 /// Rows requested and accepted per page.
@@ -102,7 +102,7 @@ impl<T> fmt::Debug for ScanSession<'_, T> {
     }
 }
 
-impl<T: Transport> ScanSession<'_, T> {
+impl<'a, T: Transport> ScanSession<'a, T> {
     /// The last successful complete scan. [`Gap::Invalid`] once poisoned.
     pub fn scan(&self) -> Result<&VisibleScan, Gap> {
         if self.poisoned {
@@ -136,6 +136,78 @@ impl<T: Transport> ScanSession<'_, T> {
         self.scan = next;
         self.poisoned = false;
         Ok(step)
+    }
+
+    /// Starts reading values of the held scan from its first row. Call after
+    /// opening or after a [`ScanStep::Dirty`] wake. The reader borrows the
+    /// session mutably, so no watch can replace the scan while it is alive.
+    /// Sends nothing. [`Gap::Invalid`] once poisoned.
+    pub fn records(&mut self) -> Result<ScanReader<'_, 'a, T>, Gap> {
+        if self.poisoned {
+            return Err(Gap::Invalid);
+        }
+        Ok(ScanReader {
+            session: self,
+            offset: 0,
+        })
+    }
+}
+
+/// Values per [`ScanReader::next_batch`].
+pub const READ_BATCH_ROWS: usize = 100;
+
+/// Sequential value reader over one held [`VisibleScan`]. Starts at the first
+/// row; no external offsets. Dropping it does not change the session, and a
+/// new reader starts again at the first row. Opaque and redacted.
+pub struct ScanReader<'s, 'a, T> {
+    session: &'s mut ScanSession<'a, T>,
+    offset: usize,
+}
+
+impl<T> fmt::Debug for ScanReader<'_, '_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScanReader")
+            .field("poisoned", &self.session.poisoned)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T: Transport> ScanReader<'_, '_, T> {
+    /// Reads the next up to [`READ_BATCH_ROWS`] non-epoch values in sorted
+    /// scan order, each at exactly its scanned revision. `None` at the end,
+    /// including for an empty scan, without I/O.
+    ///
+    /// Sends a pinned epoch `get`, one `get` per key in the batch and a final
+    /// pinned epoch `get`, stopping at the first error: [`Gap::Replaced`] for
+    /// a different revision or epoch, [`Gap::Missing`] for a 404 (never
+    /// absence) and [`Gap::Unavailable`] for a read error. No partial batch
+    /// is returned and nothing is retried. Any error poisons the whole
+    /// session, even after this reader is dropped, and later calls fail with
+    /// [`Gap::Invalid`] without I/O.
+    ///
+    /// Batches are individually matched, not an atomic snapshot; earlier
+    /// batches are not revoked by a later failure. Grants no authority and
+    /// proves no absence. The held scan and watch index are unchanged.
+    pub fn next_batch(&mut self) -> Result<Option<Vec<VisibleRecord>>, Gap> {
+        let sess = &mut *self.session;
+        if sess.poisoned {
+            return Err(Gap::Invalid);
+        }
+        let entries = &sess.scan.entries;
+        if self.offset >= entries.len() {
+            return Ok(None);
+        }
+        let end = entries.len().min(self.offset + READ_BATCH_ROWS);
+        sess.poisoned = true;
+        read_epoch(sess.vars, &sess.expected, Some(&sess.revision))?;
+        let mut out = Vec::with_capacity(end - self.offset);
+        for (key, want) in &entries[self.offset..end] {
+            out.push(read_at(sess.vars, key, want)?);
+        }
+        read_epoch(sess.vars, &sess.expected, Some(&sess.revision))?;
+        self.offset = end;
+        sess.poisoned = false;
+        Ok(Some(out))
     }
 }
 
@@ -917,6 +989,237 @@ mod tests {
         assert_eq!(shapes[4], wait_shape(9));
         assert_eq!(shapes[5], list_shape(Some(&tok)));
         assert_eq!(sess.scan().unwrap().len(), 2);
+    }
+
+    fn var_at(path: &str, record: &[u8], modify: u64) -> Result<Reply, TransportFailure> {
+        Ok(Reply::indexed(
+            200,
+            format!(
+                r#"{{"Namespace":"{NS}","Path":"{path}","CreateIndex":3,"ModifyIndex":{modify},"Items":{{"record":"{}"}}}}"#,
+                hex_encode(record)
+            )
+            .into_bytes(),
+            modify,
+        ))
+    }
+
+    fn key_shape(i: usize) -> Shape {
+        (
+            format!("/v1/var/{}", path(i)),
+            vec![("namespace", NS.to_owned())],
+        )
+    }
+
+    /// Opens a session over `n` keys (3,7) at table index `index`.
+    fn open_n<'v, 's>(
+        vars: &'v Variables<&'s Script>,
+        s: &Script,
+        n: usize,
+        index: u64,
+    ) -> ScanSession<'v, &'s Script> {
+        let (list, _) = pages(n, 100, index);
+        s.push(epoch_var(&EPOCH, 5, 5));
+        list.into_iter().for_each(|r| s.push(r));
+        s.push(epoch_var(&EPOCH, 5, 5));
+        vars.scan_session(EPOCH).expect("open")
+    }
+
+    /// Scripts one successful batch over keys `from..to`.
+    fn push_batch(s: &Script, from: usize, to: usize) {
+        s.push(epoch_var(&EPOCH, 5, 5));
+        for i in from..to {
+            s.push(var_at(&path(i), format!("v{i}").as_bytes(), 7));
+        }
+        s.push(epoch_var(&EPOCH, 5, 5));
+    }
+
+    #[test]
+    fn reader_1001_keys_exact_chunks_and_end_without_io() {
+        let s = Script::default();
+        let vars = Variables::new(NS, &s).unwrap();
+        let mut sess = open_n(&vars, &s, 1001, 40);
+        let opened = s.count();
+        let big: Vec<u8> = (0..8192u32).map(|i| (i % 251) as u8).collect();
+        let mut reader = sess.records().expect("reader");
+        let mut seen = 0;
+        for b in 0..11 {
+            let from = b * READ_BATCH_ROWS;
+            let to = (from + READ_BATCH_ROWS).min(1001);
+            let before = s.count();
+            if b == 5 {
+                s.push(epoch_var(&EPOCH, 5, 5));
+                s.push(var_at(&path(from), &big, 7));
+                for i in from + 1..to {
+                    s.push(var_at(&path(i), format!("v{i}").as_bytes(), 7));
+                }
+                s.push(epoch_var(&EPOCH, 5, 5));
+            } else {
+                push_batch(&s, from, to);
+            }
+            let got = reader.next_batch().expect("batch").expect("some");
+            assert_eq!(got.len(), to - from);
+            for (j, r) in got.iter().enumerate() {
+                let i = from + j;
+                assert_eq!(r.key(), format!("k{i:05}"));
+                assert_eq!(
+                    *r.revision(),
+                    encode_revision(NS, &path(i), NonZeroU64::new(7).unwrap())
+                );
+                if b == 5 && j == 0 {
+                    assert_eq!(r.record(), &big[..]);
+                } else {
+                    assert_eq!(r.record(), format!("v{i}").as_bytes());
+                }
+            }
+            let mut want = vec![get_shape()];
+            want.extend((from..to).map(key_shape));
+            want.push(get_shape());
+            assert_eq!(s.shapes()[before..], want[..]);
+            seen += got.len();
+        }
+        assert_eq!(seen, 1001);
+        assert_eq!(s.count(), opened + 1001 + 2 * 11);
+        let n = s.count();
+        assert!(reader.next_batch().expect("end").is_none());
+        assert!(reader.next_batch().expect("end").is_none());
+        assert_eq!(s.count(), n, "I/O at end");
+        let dbg = format!("{reader:?}");
+        for needle in ["CANARY", NS, "k00", "drbd-csi", "epoch", "v1", "40", "7"] {
+            assert!(!dbg.contains(needle), "{needle} leaked: {dbg}");
+        }
+        // Reading consumed no table change: next watch waits on 40, Quiet.
+        let (list, _) = pages(1001, 100, 40);
+        s.push(epoch_var(&EPOCH, 5, 5));
+        list.into_iter().for_each(|r| s.push(r));
+        s.push(epoch_var(&EPOCH, 5, 5));
+        assert_eq!(sess.watch(), Ok(ScanStep::Quiet));
+        assert_eq!(s.shapes()[n + 1], wait_shape(40));
+        assert!(s.replies.borrow().is_empty());
+    }
+
+    #[test]
+    fn reader_empty_scan_ends_without_io() {
+        let s = Script::default();
+        let vars = Variables::new(NS, &s).unwrap();
+        let mut sess = open_n(&vars, &s, 0, 9);
+        let n = s.count();
+        let mut reader = sess.records().unwrap();
+        assert!(reader.next_batch().unwrap().is_none());
+        assert_eq!(s.count(), n);
+    }
+
+    #[test]
+    fn reader_early_drop_then_dirty_then_fresh_read() {
+        let s = Script::default();
+        let vars = Variables::new(NS, &s).unwrap();
+        let mut sess = open_n(&vars, &s, 150, 40);
+        push_batch(&s, 0, 100);
+        {
+            let mut reader = sess.records().unwrap();
+            assert_eq!(reader.next_batch().unwrap().unwrap().len(), 100);
+        }
+        // Watch from the old scan after an early drop.
+        let at = s.count();
+        let (list, _) = pages(150, 100, 45);
+        s.push(epoch_var(&EPOCH, 5, 5));
+        list.into_iter().for_each(|r| s.push(r));
+        s.push(epoch_var(&EPOCH, 5, 5));
+        assert_eq!(sess.watch(), Ok(ScanStep::Dirty));
+        assert_eq!(s.shapes()[at + 1], wait_shape(40));
+        // A fresh reader starts at the first key again.
+        let before = s.count();
+        push_batch(&s, 0, 100);
+        push_batch(&s, 100, 150);
+        let mut reader = sess.records().unwrap();
+        let first = reader.next_batch().unwrap().unwrap();
+        assert_eq!(first[0].key(), "k00000");
+        assert_eq!(s.shapes()[before + 1], key_shape(0));
+        let second = reader.next_batch().unwrap().unwrap();
+        assert_eq!(second.len(), 50);
+        assert_eq!(second[49].key(), "k00149");
+        assert!(reader.next_batch().unwrap().is_none());
+        assert_eq!(s.count(), before + 102 + 52);
+        assert!(s.replies.borrow().is_empty());
+    }
+
+    /// Opens 150 keys, optionally reads the first batch, then scripts
+    /// `replies` for the next batch, which must fail with `gap`.
+    fn reader_fails(middle: bool, replies: Vec<Result<Reply, TransportFailure>>, gap: Gap) {
+        let s = Script::default();
+        let vars = Variables::new(NS, &s).unwrap();
+        let mut sess = open_n(&vars, &s, 150, 40);
+        let mut reader = sess.records().unwrap();
+        if middle {
+            push_batch(&s, 0, 100);
+            assert_eq!(reader.next_batch().unwrap().unwrap().len(), 100);
+        }
+        let n = s.count() + replies.len();
+        replies.into_iter().for_each(|r| s.push(r));
+        assert_eq!(reader.next_batch().err(), Some(gap));
+        assert_eq!(s.count(), n, "request count");
+        assert!(s.replies.borrow().is_empty());
+        assert_eq!(reader.next_batch().err(), Some(Gap::Invalid));
+        assert_eq!(sess.records().err(), Some(Gap::Invalid));
+        assert_poisoned(&mut sess, &s);
+    }
+
+    #[test]
+    fn reader_failures_poison_without_more_io() {
+        for middle in [false, true] {
+            let base = if middle { 100 } else { 0 };
+            let end = if middle { 150 } else { 100 };
+            let e = || epoch_var(&EPOCH, 5, 5);
+            let good = |to: usize| -> Vec<Result<Reply, TransportFailure>> {
+                let mut v = vec![e()];
+                v.extend((base..to).map(|i| var_at(&path(i), b"v", 7)));
+                v
+            };
+            // Epoch replaced at either boundary.
+            reader_fails(middle, vec![epoch_var(&EPOCH, 10, 10)], Gap::Replaced);
+            reader_fails(
+                middle,
+                vec![epoch_var(b"epoch-OTHER-0000", 5, 5)],
+                Gap::Replaced,
+            );
+            let mut r = good(end);
+            r.push(epoch_var(&EPOCH, 10, 10));
+            reader_fails(middle, r, Gap::Replaced);
+            let mut r = good(end);
+            r.push(Ok(Reply::indexed(404, Vec::new(), 9)));
+            reader_fails(middle, r, Gap::Missing);
+            // Stale first and final value of the batch.
+            let mut r = good(base);
+            r.push(var_at(&path(base), b"v", 8));
+            reader_fails(middle, r, Gap::Replaced);
+            let mut r = good(end - 1);
+            r.push(var_at(&path(end - 1), b"v", 41));
+            reader_fails(middle, r, Gap::Replaced);
+            // Permission loss, masking, malformed value, timeout.
+            let mut r = good(base + 1);
+            r.push(Ok(Reply::indexed(403, b"denied".to_vec(), 9)));
+            reader_fails(middle, r, Gap::Unavailable);
+            let mut r = good(base + 1);
+            r.push(Ok(Reply::indexed(404, Vec::new(), 9)));
+            reader_fails(middle, r, Gap::Missing);
+            let mut r = good(base + 1);
+            r.push(Ok(Reply::indexed(200, b"{not json".to_vec(), 9)));
+            reader_fails(middle, r, Gap::Unavailable);
+            let mut r = good(base + 1);
+            r.push(Err(TransportFailure));
+            reader_fails(middle, r, Gap::Unavailable);
+        }
+    }
+
+    #[test]
+    fn records_refused_after_watch_poison() {
+        let s = Script::default();
+        let vars = Variables::new(NS, &s).unwrap();
+        let mut sess = open_n(&vars, &s, 1, 9);
+        s.push(Err(TransportFailure));
+        assert_eq!(sess.watch(), Err(Gap::Unavailable));
+        let n = s.count();
+        assert_eq!(sess.records().err(), Some(Gap::Invalid));
+        assert_eq!(s.count(), n);
     }
 
     #[test]
