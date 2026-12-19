@@ -146,8 +146,9 @@ trait Effects {
     /// Hold mode only. `None` only when the release file is absent;
     /// otherwise its exact private contents and (dev, ino).
     fn release(&mut self) -> Result<Option<Release>, String>;
-    /// Hold mode only. Outer tick (Idle or Polled(Ok)) and capacity-only
-    /// revalidation of the held admission. Grants no device authority.
+    /// Every native diskful trial: outer tick (Idle or Polled(Ok)) and
+    /// capacity-only revalidation of the held admission, before every
+    /// dispatch and in hold/join waits. Grants no device authority.
     fn capacity(&mut self) -> Result<(), String>;
     /// Hold mode only. Write the one Ready line to stdout and flush.
     fn ready(&mut self, line: &str) -> Result<(), String>;
@@ -239,6 +240,8 @@ fn run_with(g: &mut impl Effects, host: &str) -> Result<(), String> {
             3..=9 => g.attached()?,
             _ => {}
         }
+        // Held full pool reservation, revalidated before every dispatch.
+        g.capacity()?;
         if i == CONNECT {
             g.ports_free()?;
         }
@@ -373,6 +376,7 @@ fn paired(g: &mut impl Effects, host: &str, pair: &Pair) -> Result<(), String> {
             3..=9 => g.attached()?,
             _ => {}
         }
+        g.capacity()?;
         g.send(step, &pair.left, Some(pair.side))
             .map_err(|e| format!("{step:?} uncertain ({e}); stopped without recovery"))?;
         check(g, i + 1)?;
@@ -400,6 +404,11 @@ pub fn run_connect(g: &mut Live<'_, '_>, host: &str, pair: &Pair) -> Result<(), 
 fn pair_check(g: &mut impl Effects, host: &str, pair: &Pair, stage: usize) -> Result<(), String> {
     if sample(g, stage, host)? != pair.state(stage) {
         return Err(format!("unexpected pair state at stage {stage}"));
+    }
+    // Coordinated join only: the forward checks before Ready also
+    // revalidate the held reservation (conservatively, postchecks too).
+    if pair.connects() && stage < CONNECT {
+        g.capacity()?;
     }
     Ok(())
 }
@@ -453,6 +462,7 @@ fn held(g: &mut impl Effects, host: &str, pair: &Pair, line: &str) -> Result<(),
             3.. => g.attached()?,
             _ => {}
         }
+        g.capacity()?;
         no_release(g)?;
         g.send(step, &pair.left, Some(pair.side))
             .map_err(|e| format!("{step:?} uncertain ({e}); stopped without recovery"))?;
@@ -1350,8 +1360,29 @@ mod tests {
         check(&mut f, CONNECT + 1, "send");
         // Capacity failure while held joined.
         let mut f = connect_fake(HOST);
-        f.fail_named = Some(("capacity", 8));
+        // Nine forward gates (pre and post checks of stages 0..5) precede.
+        f.fail_named = Some(("capacity", 9 + 8));
         check(&mut f, CONNECT + 1, "capacity");
+        // Forward capacity failure: the pre-send gate of stage n is the
+        // (2n)th capacity call; exact prefix and nothing after it.
+        for host in [HOST, "csi43"] {
+            for n in 0..CONNECT {
+                let mut f = connect_fake(host);
+                f.fail_named = Some(("capacity", 2 * n));
+                assert!(run_connect_fake(&mut f, host).is_err(), "forward {n}");
+                assert_eq!(f.sent[..], SEQUENCE[..n], "forward {n}");
+                assert_eq!(*f.calls.last().unwrap(), "capacity", "forward {n}");
+                assert!(f.readies.is_empty(), "forward {n}");
+                if n > 0 {
+                    // The postcheck after send n-1 is gated too.
+                    let mut f = connect_fake(host);
+                    f.fail_named = Some(("capacity", 2 * n - 1));
+                    assert!(run_connect_fake(&mut f, host).is_err(), "post {n}");
+                    assert_eq!(f.sent[..], SEQUENCE[..n], "post {n}");
+                    assert_eq!(*f.calls.last().unwrap(), "capacity", "post {n}");
+                }
+            }
+        }
         // Disconnect race: any other state after Disconnect halts.
         for state in [ConnectionState::Connected, ConnectionState::Connecting] {
             let mut f = connect_fake(HOST);
@@ -1589,9 +1620,14 @@ mod tests {
         assert!(!f.sent.contains(&SEQUENCE[CONNECT]));
         assert_eq!(f.readies, ["Ready csi42 csi43 0\n"]);
         assert_eq!(f.hold_pauses, 4);
-        // Capacity on Ready gate, every wait sample, the confirming
-        // sample and before each of the five reverse sends.
-        assert_eq!(count(&f, "capacity"), 1 + 4 + 1 + 5);
+        // Capacity before each of the five forward sends, on Ready gate,
+        // every wait sample, the confirming sample and before each of the
+        // five reverse sends.
+        assert_eq!(count(&f, "capacity"), 5 + 1 + 4 + 1 + 5);
+        for n in 0..FORWARD {
+            let s = nth_call(&f, "send", n);
+            assert_eq!(f.calls[s - 2..s], ["capacity", "release"]);
+        }
         assert_eq!(count(&f, "ports"), 0);
         // Nothing is sent between Ready and the accepted release.
         let ready = f.calls.iter().position(|c| *c == "ready").unwrap();
@@ -1673,9 +1709,9 @@ mod tests {
         for (name, nth) in [
             ("attached", 3),
             ("attached", 5),
-            ("capacity", 0),
-            ("capacity", 2),
-            ("capacity", 5),
+            ("capacity", FORWARD),
+            ("capacity", FORWARD + 2),
+            ("capacity", FORWARD + 5),
             ("state", 12),
             ("ready", 0),
             ("release", 9),
@@ -1689,10 +1725,20 @@ mod tests {
             assert!(last_send.is_none_or(|s| s < failed));
         }
         // Capacity failure before a reverse send stops that send.
-        let mut f = hold_fake(1, good);
-        f.fail_named = Some(("capacity", 1 + 1 + 1 + 2));
+        let mut f = hold_fake(1, good.clone());
+        f.fail_named = Some(("capacity", FORWARD + 1 + 1 + 1 + 2));
         assert!(run_hold_fake(&mut f).is_err());
         assert_eq!(f.sent.len(), FORWARD + 2);
+        // Capacity failure before each forward send: exact prefix, no
+        // Ready, no further call.
+        for n in 0..FORWARD {
+            let mut f = hold_fake(1, good.clone());
+            f.fail_named = Some(("capacity", n));
+            assert!(run_hold_fake(&mut f).is_err(), "forward {n}");
+            assert_eq!(f.sent[..], SEQUENCE[..n], "forward {n}");
+            assert_eq!(*f.calls.last().unwrap(), "capacity", "forward {n}");
+            assert!(f.readies.is_empty(), "forward {n}");
+        }
     }
 
     fn count(f: &Fake, name: &str) -> usize {
@@ -1737,16 +1783,23 @@ mod tests {
         };
         // Before the first send, Attach, NewPeer, NewPath, Connect (then the
         // port check), Disconnect, DelPath, DelPeer and Detach.
-        assert_eq!(f.calls[send(0) - 1], "closed");
-        assert_eq!(f.calls[send(2) - 1], "closed+readback");
-        for i in 3..=9 {
+        // Every send directly follows the capacity gate (Connect: then
+        // the port check), which follows the step's own guards.
+        assert_eq!(count(&f, "capacity"), 12);
+        for i in 0..12 {
             let k = if i == CONNECT { 2 } else { 1 };
+            assert_eq!(f.calls[send(i) - k], "capacity", "send {i}");
+        }
+        assert_eq!(f.calls[send(0) - 2], "closed");
+        assert_eq!(f.calls[send(2) - 2], "closed+readback");
+        for i in 3..=9 {
+            let k = if i == CONNECT { 3 } else { 2 };
             assert_eq!(f.calls[send(i) - k], "attached", "send {i}");
         }
         assert_eq!(f.calls[send(CONNECT) - 1], "ports");
         // After Detach (before DelMinor's preflight) and at the end.
-        assert_eq!(f.calls[send(10) - 5], "closed");
-        assert_eq!(f.calls[send(10) - 6], "state");
+        assert_eq!(f.calls[send(10) - 6], "closed");
+        assert_eq!(f.calls[send(10) - 7], "state");
         assert_eq!(*f.calls.last().unwrap(), "closed");
         // Every send is preceded by fixture, identity, profile and state.
         for i in 0..12 {
@@ -2086,6 +2139,46 @@ mod tests {
         assert_eq!(f.sent[..], SEQUENCE[..CONNECT]);
         assert_eq!(*f.calls.last().unwrap(), "ports");
         assert_eq!(f.done, CONNECT);
+    }
+
+    #[test]
+    fn capacity_failure_stops_before_each_dispatch() {
+        // Ordinary: one gate before each of the twelve sends.
+        for n in 0..SEQUENCE.len() {
+            let mut f = Fake {
+                fail_named: Some(("capacity", n)),
+                ..Fake::default()
+            };
+            assert!(run_with(&mut f, HOST).is_err(), "ordinary {n}");
+            assert_eq!(f.sent[..], SEQUENCE[..n], "ordinary {n}");
+            assert_eq!(f.done, n, "ordinary {n}");
+            assert_eq!(*f.calls.last().unwrap(), "capacity", "ordinary {n}");
+            assert_eq!(count(&f, "ports"), usize::from(n > CONNECT), "ordinary {n}");
+        }
+        // Disconnected pair: one gate before each of the ten sends.
+        let stages = [0, 1, 2, 3, 4, 7, 8, 9, 10, 11];
+        for host in ["csi42", "csi43"] {
+            let p = Pair::new(host, "csi42", "csi43").unwrap();
+            let mut ok = Fake {
+                side: Some(p.side),
+                ..Fake::default()
+            };
+            paired(&mut ok, host, &p).unwrap();
+            assert_eq!(count(&ok, "capacity"), stages.len());
+            for n in 0..stages.len() {
+                let s = nth_call(&ok, "send", n);
+                assert_eq!(ok.calls[s - 1], "capacity", "{host} {n}");
+                let mut f = Fake {
+                    side: Some(p.side),
+                    fail_named: Some(("capacity", n)),
+                    ..Fake::default()
+                };
+                assert!(paired(&mut f, host, &p).is_err(), "{host} {n}");
+                let want: Vec<_> = stages[..n].iter().map(|&i| SEQUENCE[i]).collect();
+                assert_eq!(f.sent, want, "{host} {n}");
+                assert_eq!(*f.calls.last().unwrap(), "capacity", "{host} {n}");
+            }
+        }
     }
 
     mod allocation_tests {

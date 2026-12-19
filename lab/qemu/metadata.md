@@ -187,6 +187,14 @@ each. Never run it on an LV used by any other mode. `/root/lifecycle/pair-releas
 must be absent before starting; the run refuses otherwise and checks it is
 still absent before every forward request and before signalling.
 
+Every native diskful trial (`init-attach`, `init-pair-path`, `init-pair-hold`
+and `init-pair-connect`) ticks the outer poll if due and revalidates the same
+held full pool reservation before every request, including the forward
+steps before Ready. `init-pair-connect` also checks capacity after stages
+1 through 4 and again at the Ready gate. A failed, stale or low sample stops before that request with
+earlier effects and the spent intent retained and no cleanup. Tests use
+simulated pressure. Real pressure during replication is unproven.
+
 After the checked path creation each side verifies the exact state, the
 attached holder and the held capacity, prints exactly one flushed line
 `Ready LEFT RIGHT NODE` and then samples every 250 ms for at most 60 s.
