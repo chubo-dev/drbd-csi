@@ -22,14 +22,17 @@
 //! periodically (`guest_inventory/monitor.rs`). The read-only
 //! `check-next VG_UUID POOL_UUID HOSTNAME` mode checks after a reboot that
 //! the outstanding create plus one more volume fit (`guest_inventory/next.rs`).
+//! `init-attach` adds a single native attach and detach after successful initialization.
 //! `init-metadata` writes DRBD metadata once in the separate
 //! [first-use fixture](../../../lab/qemu/metadata.md).
 //! See `guest_inventory/create.rs`,
 //! `guest_inventory/delete.rs`, `guest_inventory/intent.rs` and
 //! `lab/qemu/lifecycle.md`.
 
-// Portable wire vectors only; not yet reachable from any command (#12).
-#[cfg(test)]
+#[cfg(target_os = "linux")]
+#[path = "guest_inventory/attach.rs"]
+mod attach;
+#[cfg(all(test, not(target_os = "linux")))]
 #[path = "guest_inventory/attach/wire.rs"]
 mod attach_wire;
 #[cfg(target_os = "linux")]
@@ -56,19 +59,32 @@ mod users;
 
 #[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
-    if std::env::args().nth(1).as_deref() == Some("init-metadata") {
+    if let Some(mode @ ("init-metadata" | "init-attach")) = std::env::args().nth(1).as_deref() {
         let args: Vec<String> = std::env::args().skip(2).collect();
         let [vg, pool, host] = args.as_slice() else {
-            eprintln!("guest_inventory: usage: init-metadata VG_UUID POOL_UUID HOSTNAME");
+            eprintln!("guest_inventory: usage: {mode} VG_UUID POOL_UUID HOSTNAME");
             return std::process::ExitCode::FAILURE;
         };
-        return match initialize::init_metadata(vg, pool, host) {
+        let trial = mode == "init-attach";
+        let result = if trial {
+            initialize::init_attach(vg, pool, host)
+        } else {
+            initialize::init_metadata(vg, pool, host)
+        };
+        return match result {
             Ok(_) => {
-                println!("FreshStructure");
+                println!(
+                    "{}",
+                    if trial {
+                        "AttachedThenDetached"
+                    } else {
+                        "FreshStructure"
+                    }
+                );
                 std::process::ExitCode::SUCCESS
             }
             Err(e) => {
-                eprintln!("guest_inventory: init-metadata refused: {e}");
+                eprintln!("guest_inventory: {mode} refused: {e}");
                 std::process::ExitCode::FAILURE
             }
         };

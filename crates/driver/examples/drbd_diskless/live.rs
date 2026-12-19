@@ -62,8 +62,20 @@ impl Guest for Live {
     }
 }
 
-// One fresh socket, one request datagram, one reply datagram.
 fn exchange(cmd: plan::Cmd, host: &str) -> io::Result<()> {
+    exchange_with(
+        |family, port| plan::request(cmd, family, port, host),
+        plan::check_reply,
+    )
+}
+
+/// One fresh family lookup, one fresh socket, one request datagram built by
+/// `build(family, port)`, one reply datagram from the kernel checked by
+/// `check(reply, sent, family)`. No retry.
+pub fn exchange_with(
+    build: impl FnOnce(u16, u32) -> Vec<u8>,
+    check: impl FnOnce(&[u8], &[u8], u16) -> io::Result<()>,
+) -> io::Result<()> {
     use nix::sys::socket::{
         self, AddressFamily, MsgFlags, NetlinkAddr, SockFlag, SockProtocol, SockType, sockopt,
     };
@@ -83,7 +95,7 @@ fn exchange(cmd: plan::Cmd, host: &str) -> io::Result<()> {
     let timeout = TimeVal::seconds(2);
     socket::setsockopt(&sock, sockopt::ReceiveTimeout, &timeout)?;
     socket::setsockopt(&sock, sockopt::SendTimeout, &timeout)?;
-    let sent = plan::request(cmd, family, local.pid(), host);
+    let sent = build(family, local.pid());
     if socket::sendto(fd, &sent, &kernel, MsgFlags::empty())? != sent.len() {
         return Err(ErrorKind::InvalidData.into());
     }
@@ -92,5 +104,5 @@ fn exchange(cmd: plan::Cmd, host: &str) -> io::Result<()> {
     if !sender.is_some_and(|s| s.pid() == 0 && s.groups() == 0) {
         return Err(ErrorKind::InvalidData.into());
     }
-    plan::check_reply(&buf[..n], &sent, family)
+    check(&buf[..n], &sent, family)
 }

@@ -1,8 +1,7 @@
 //! Native Attach/Detach request encoding and command-specific reply checks
 //! for the guarded `init-attach` trial. Portable and effect-free.
 //!
-//! Not yet wired to any effect: the orchestration that may send these frames
-//! is the remaining part of issue #12.
+//! Only the guarded guest continuation sends these frames.
 
 use std::io::{self, ErrorKind};
 
