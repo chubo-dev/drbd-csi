@@ -25,7 +25,8 @@ use std::num::NonZeroU64;
 use drbd_csi_store::Revision;
 
 use super::super::{
-    Method, Request, SCRATCH_PREFIX, Transport, Variables, encode_revision, var_path,
+    Method, Request, SCRATCH_PREFIX, Transport, Variables, decode_revision, encode_revision,
+    var_path,
 };
 use super::session::{EPOCH_PATH, VisibleRecord, read_at, read_epoch};
 use super::{Gap, WATCH_WAIT, parse_row_list};
@@ -337,6 +338,95 @@ impl<T: Transport> Variables<T> {
             scan,
             poisoned: false,
         })
+    }
+
+    /// Opens a [`ScanSession`] only after checking it against a trusted,
+    /// complete inventory of the non-epoch scratch rows and their exact
+    /// revisions, then reading every value and relisting once.
+    ///
+    /// `inventory` holds relative keys (any order) with the revisions of
+    /// their last successful writes for a quiescent scratch prefix, and
+    /// `epoch_revision` the epoch's revision. Both are validated before any
+    /// I/O: between 1 and [`MAX_SCAN_ROWS`] (exclusive) distinct valid keys,
+    /// none under `meta`, and every revision bound to this namespace and its
+    /// path, else [`Gap::Invalid`].
+    ///
+    /// Requests, stopping at the first error: everything sent by
+    /// [`Variables::scan_session`]; then, only if the epoch revision equals
+    /// `epoch_revision` ([`Gap::Replaced`] otherwise) and the listed rows
+    /// match the inventory exactly ([`Gap::Missing`] for an omitted row,
+    /// [`Gap::Rollback`] for a smaller `ModifyIndex`, [`Gap::Unavailable`]
+    /// for any other mismatch or extra row), every value batch via
+    /// [`ScanSession::records`]; then a pinned epoch `get`, a nonblocking
+    /// full relist and a closing epoch `get`, which must be
+    /// [`ScanStep::Quiet`] against the first scan ([`Gap::Unavailable`] for
+    /// index movement). Values are discarded. Nothing is retried and only the
+    /// original session is returned.
+    ///
+    /// Detects known rows filtered by ACLs and denied reads. Does not detect
+    /// hidden unknown keys, restores, later ACL changes or concurrent
+    /// mutation, and proves no absence. The caller must trust the cluster and
+    /// inventory independently. Grants no authority.
+    pub fn verified_session(
+        &self,
+        expected: [u8; 16],
+        epoch_revision: &Revision,
+        inventory: &[(&str, Revision)],
+    ) -> Result<ScanSession<'_, T>, Gap> {
+        if expected == [0; 16] || inventory.is_empty() || inventory.len() >= MAX_SCAN_ROWS {
+            return Err(Gap::Invalid);
+        }
+        decode_revision(epoch_revision, &self.namespace, EPOCH_PATH).ok_or(Gap::Invalid)?;
+        let mut want: BTreeMap<&str, NonZeroU64> = BTreeMap::new();
+        for (key, rev) in inventory {
+            if *key == "meta" || key.starts_with("meta/") {
+                return Err(Gap::Invalid);
+            }
+            let path = var_path(key).ok_or(Gap::Invalid)?;
+            let index = decode_revision(rev, &self.namespace, &path).ok_or(Gap::Invalid)?;
+            if want.insert(*key, index).is_some() {
+                return Err(Gap::Invalid);
+            }
+        }
+
+        let mut session = self.scan_session(expected)?;
+        if session.revision != *epoch_revision {
+            return Err(Gap::Replaced);
+        }
+        {
+            let scan = &session.scan;
+            let rows: BTreeMap<&str, NonZeroU64> = scan
+                .entries
+                .iter()
+                .map(|(k, _)| k.as_str())
+                .zip(scan.meta.iter().map(|&(_, m)| m))
+                .collect();
+            if rows.len() != scan.entries.len() {
+                return Err(Gap::Unavailable);
+            }
+            for (key, index) in &want {
+                let got = rows.get(key).ok_or(Gap::Missing)?;
+                if got < index {
+                    return Err(Gap::Rollback);
+                }
+                if got != index {
+                    return Err(Gap::Unavailable);
+                }
+            }
+            if rows.len() != want.len() {
+                return Err(Gap::Unavailable);
+            }
+        }
+        {
+            let mut reader = session.records()?;
+            while reader.next_batch()?.is_some() {}
+        }
+        read_epoch(self, &expected, Some(epoch_revision))?;
+        let next = self.scan_pinned(&expected, epoch_revision, None)?;
+        match compare(&session.scan, &next)? {
+            ScanStep::Quiet => Ok(session),
+            ScanStep::Dirty => Err(Gap::Unavailable),
+        }
     }
 
     /// Pages (blocking on the first one when `wait` is given), the epoch row
@@ -1566,5 +1656,272 @@ mod tests {
                 .iter()
                 .all(|r| r.query().iter().all(|(k, _)| *k != "per_page"))
         );
+    }
+
+    fn epoch_rev(modify: u64) -> Revision {
+        encode_revision(NS, EPOCH_PATH, NonZeroU64::new(modify).unwrap())
+    }
+
+    /// Inventory of keys `0..n` at `ModifyIndex` 7, reversed (any order).
+    fn inventory(n: usize) -> Vec<(String, Revision)> {
+        (0..n)
+            .rev()
+            .map(|i| {
+                (
+                    format!("k{i:05}"),
+                    encode_revision(NS, &path(i), NonZeroU64::new(7).unwrap()),
+                )
+            })
+            .collect()
+    }
+
+    fn refs(inv: &[(String, Revision)]) -> Vec<(&str, Revision)> {
+        inv.iter().map(|(k, r)| (k.as_str(), r.clone())).collect()
+    }
+
+    /// Open (epoch, pages, epoch) over `n` keys (3,7) at `index`.
+    fn push_open(s: &Script, n: usize, index: u64) {
+        let (list, _) = pages(n, 100, index);
+        s.push(epoch_var(&EPOCH, 5, 5));
+        list.into_iter().for_each(|r| s.push(r));
+        s.push(epoch_var(&EPOCH, 5, 5));
+    }
+
+    fn verified_fails(
+        inv: &[(&str, Revision)],
+        epoch: &Revision,
+        replies: Vec<Result<Reply, TransportFailure>>,
+        gap: Gap,
+    ) {
+        let s = Script::default();
+        let vars = Variables::new(NS, &s).unwrap();
+        let n = replies.len();
+        replies.into_iter().for_each(|r| s.push(r));
+        assert_eq!(vars.verified_session(EPOCH, epoch, inv).err(), Some(gap));
+        assert_eq!(s.count(), n, "request count");
+        assert!(s.replies.borrow().is_empty());
+    }
+
+    #[test]
+    fn verified_multi_page_exact_requests_and_usable_session() {
+        let s = Script::default();
+        let vars = Variables::new(NS, &s).unwrap();
+        let inv = inventory(150);
+        push_open(&s, 150, 40);
+        push_batch(&s, 0, 100);
+        push_batch(&s, 100, 150);
+        push_open(&s, 150, 40);
+        let mut sess = vars
+            .verified_session(EPOCH, &epoch_rev(5), &refs(&inv))
+            .expect("verified");
+        let (_, tokens) = pages(150, 100, 40);
+        let scan_shapes = || {
+            let mut v = vec![get_shape(), list_shape(None)];
+            v.extend(tokens.iter().map(|t| list_shape(Some(t))));
+            v.push(get_shape());
+            v
+        };
+        let mut want = scan_shapes();
+        want.push(get_shape());
+        want.extend((0..100).map(key_shape));
+        want.push(get_shape());
+        want.push(get_shape());
+        want.extend((100..150).map(key_shape));
+        want.push(get_shape());
+        want.extend(scan_shapes());
+        assert_eq!(s.shapes(), want);
+        assert!(s.replies.borrow().is_empty());
+        assert_eq!(sess.scan().unwrap().len(), 150);
+        assert_eq!(sess.scan().unwrap().index.get(), 40);
+        // The returned session is usable: watch from 40, then read.
+        let at = s.count();
+        let (list, _) = pages(150, 100, 40);
+        s.push(epoch_var(&EPOCH, 5, 5));
+        list.into_iter().for_each(|r| s.push(r));
+        s.push(epoch_var(&EPOCH, 5, 5));
+        assert_eq!(sess.watch(), Ok(ScanStep::Quiet));
+        assert_eq!(s.shapes()[at + 1], wait_shape(40));
+        push_batch(&s, 0, 100);
+        assert_eq!(
+            sess.records().unwrap().next_batch().unwrap().unwrap()[0].key(),
+            "k00000"
+        );
+        let dbg = format!("{sess:?}");
+        for needle in ["CANARY", NS, "k00", "drbd-csi", "epoch", "40"] {
+            assert!(!dbg.contains(needle), "{needle} leaked: {dbg}");
+        }
+    }
+
+    #[test]
+    fn verified_invalid_input_sends_nothing() {
+        let inv = inventory(2);
+        let good = refs(&inv);
+        let e = epoch_rev(5);
+        let k = |key: &'static str| -> (&'static str, Revision) {
+            let p = format!("drbd-csi-scratch/{key}");
+            (key, encode_revision(NS, &p, NonZeroU64::new(7).unwrap()))
+        };
+        let mut cases: Vec<(Vec<(&str, Revision)>, Revision)> = vec![
+            (Vec::new(), e.clone()),
+            // Duplicate key.
+            (vec![good[0].clone(), good[0].clone()], e.clone()),
+            // Invalid paths, meta and epoch.
+            (vec![k("K9")], e.clone()),
+            (vec![k("a//b")], e.clone()),
+            (vec![k("meta")], e.clone()),
+            (vec![k("meta/epoch")], e.clone()),
+            (vec![k("meta/x")], e.clone()),
+            // Revision for another key, namespace or a malformed one.
+            (vec![(good[0].0, good[1].1.clone())], e.clone()),
+            (
+                vec![(
+                    "k00000",
+                    encode_revision("other", &path(0), NonZeroU64::new(7).unwrap()),
+                )],
+                e.clone(),
+            ),
+            (
+                vec![("k00000", Revision::from_bytes(b"ow1:x".to_vec()))],
+                e.clone(),
+            ),
+            // Bad epoch revisions.
+            (good.clone(), Revision::from_bytes(Vec::new())),
+            (
+                good.clone(),
+                encode_revision(NS, &path(0), NonZeroU64::new(5).unwrap()),
+            ),
+            (
+                good.clone(),
+                encode_revision("other", EPOCH_PATH, NonZeroU64::new(5).unwrap()),
+            ),
+        ];
+        let big = inventory(MAX_SCAN_ROWS);
+        cases.push((refs(&big), e.clone()));
+        for (inv, epoch) in cases {
+            verified_fails(&inv, &epoch, Vec::new(), Gap::Invalid);
+        }
+        let s = Script::default();
+        let vars = Variables::new(NS, &s).unwrap();
+        assert_eq!(
+            vars.verified_session([0; 16], &e, &good).err(),
+            Some(Gap::Invalid)
+        );
+        assert_eq!(s.count(), 0);
+    }
+
+    #[test]
+    fn verified_metadata_mismatch_reads_no_values() {
+        let inv = inventory(2);
+        let good = refs(&inv);
+        let e = epoch_rev(5);
+        // Epoch replaced since the inventory.
+        verified_fails(
+            &good,
+            &epoch_rev(4),
+            one(&[(0, 3, 7), (1, 3, 7)], 9),
+            Gap::Replaced,
+        );
+        // Omitted row on the very first list.
+        verified_fails(&good, &e, one(&[(0, 3, 7)], 9), Gap::Missing);
+        verified_fails(&good, &e, one(&[(1, 3, 7)], 9), Gap::Missing);
+        // Smaller ModifyIndex.
+        verified_fails(&good, &e, one(&[(0, 3, 6), (1, 3, 7)], 9), Gap::Rollback);
+        // Larger ModifyIndex, extra row.
+        verified_fails(&good, &e, one(&[(0, 3, 7), (1, 3, 8)], 9), Gap::Unavailable);
+        verified_fails(
+            &good,
+            &e,
+            one(&[(0, 3, 7), (1, 3, 7), (2, 3, 7)], 9),
+            Gap::Unavailable,
+        );
+        // Malformed later page of the initial scan.
+        let tok = format!("{NS}.{}", path(1));
+        verified_fails(
+            &good,
+            &e,
+            vec![
+                epoch_var(&EPOCH, 5, 5),
+                page(&[row(&path(0), 3, 7)], 9, Some(&tok)),
+                Ok(Reply::paged(200, b"{bad".to_vec(), 9, None)),
+            ],
+            Gap::Unavailable,
+        );
+    }
+
+    /// Open + first batch of 150 keys at 40, then `tail`.
+    fn after_first_batch(
+        tail: Vec<Result<Reply, TransportFailure>>,
+    ) -> Vec<Result<Reply, TransportFailure>> {
+        let s = Script::default();
+        push_open(&s, 150, 40);
+        push_batch(&s, 0, 100);
+        let mut v: Vec<_> = s.replies.borrow_mut().drain(..).collect();
+        v.extend(tail);
+        v
+    }
+
+    #[test]
+    fn verified_second_batch_failures() {
+        let inv = inventory(150);
+        let good = refs(&inv);
+        let e = epoch_rev(5);
+        let head = || {
+            let mut v = vec![epoch_var(&EPOCH, 5, 5)];
+            v.extend((100..120).map(|i| var_at(&path(i), b"v", 7)));
+            v
+        };
+        let mut t = head();
+        t.push(Ok(Reply::indexed(403, b"denied".to_vec(), 40)));
+        verified_fails(&good, &e, after_first_batch(t), Gap::Unavailable);
+        let mut t = head();
+        t.push(Ok(Reply::indexed(404, Vec::new(), 40)));
+        verified_fails(&good, &e, after_first_batch(t), Gap::Missing);
+        let mut t = head();
+        t.push(Err(TransportFailure));
+        verified_fails(&good, &e, after_first_batch(t), Gap::Unavailable);
+    }
+
+    #[test]
+    fn verified_final_relist_failures() {
+        let inv = inventory(150);
+        let good = refs(&inv);
+        let e = epoch_rev(5);
+        let reads = || {
+            let s = Script::default();
+            push_open(&s, 150, 40);
+            push_batch(&s, 0, 100);
+            push_batch(&s, 100, 150);
+            let v: Vec<_> = s.replies.borrow_mut().drain(..).collect();
+            v
+        };
+        // Index movement with identical rows.
+        let mut r = reads();
+        let (list, _) = pages(150, 100, 41);
+        r.push(epoch_var(&EPOCH, 5, 5));
+        r.extend(list);
+        r.push(epoch_var(&EPOCH, 5, 5));
+        verified_fails(&good, &e, r, Gap::Unavailable);
+        // Malformed later page.
+        let mut r = reads();
+        let (mut list, _) = pages(150, 100, 40);
+        list[1] = Ok(Reply::paged(200, b"{bad".to_vec(), 40, None));
+        r.push(epoch_var(&EPOCH, 5, 5));
+        r.extend(list);
+        verified_fails(&good, &e, r, Gap::Unavailable);
+        // Relist truncated: continuation answered by an empty final page.
+        let mut r = reads();
+        let (mut list, _) = pages(150, 100, 40);
+        list.pop();
+        r.push(epoch_var(&EPOCH, 5, 5));
+        r.extend(list);
+        r.push(Ok(Reply::paged(200, b"[]".to_vec(), 40, None)));
+        verified_fails(&good, &e, r, Gap::Unavailable);
+        // Epoch recreated at the closing get.
+        let mut r = reads();
+        let (list, _) = pages(150, 100, 40);
+        r.push(epoch_var(&EPOCH, 5, 5));
+        r.extend(list);
+        r.push(epoch_var(&EPOCH, 10, 10));
+        verified_fails(&good, &e, r, Gap::Replaced);
     }
 }
