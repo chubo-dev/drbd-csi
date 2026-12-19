@@ -61,7 +61,7 @@ pub(in super::super) trait Clock {
     fn sleep(&self, d: Duration);
 }
 
-struct RealClock;
+pub(super) struct RealClock;
 
 impl Clock for RealClock {
     fn now(&self) -> Instant {
@@ -86,10 +86,11 @@ pub fn adopt_pair(
     adopt_with(store, pending, ops, fresh, &RealClock)
 }
 
-struct Observed {
-    volume: Revision,
-    minor: Revision,
-    port: Revision,
+#[derive(PartialEq)]
+pub(super) struct Observed {
+    pub(super) volume: Revision,
+    pub(super) minor: Revision,
+    pub(super) port: Revision,
 }
 
 pub(in super::super) fn adopt_with(
@@ -100,12 +101,6 @@ pub(in super::super) fn adopt_with(
     clock: &impl Clock,
 ) -> Result<Revision, HoldError> {
     let (old, next) = adoption(pending, &ops, &fresh)?;
-    let Adoption {
-        takeover,
-        ready,
-        minor_new,
-        port_new,
-    } = next;
 
     let first = observe(store, &old)?;
     wait(clock);
@@ -114,35 +109,47 @@ pub(in super::super) fn adopt_with(
         return Err(HoldError::Conflict);
     }
 
-    let t_rev = write(store, &old.key, &takeover, Some(&first.volume))?;
+    publish(store, &old.key, &next, &first)
+}
+
+/// Shared takeover tail: CAS `next.takeover` from the observed volume
+/// revision, then each slot from its observed revision after rechecking the
+/// takeover, recheck both new holds and the takeover, then CAS ready.
+pub(super) fn publish(
+    store: &FixtureStore<'_, impl Transport>,
+    vol: &str,
+    next: &Adoption,
+    from: &Observed,
+) -> Result<Revision, HoldError> {
+    let t_rev = write(store, vol, &next.takeover, Some(&from.volume))?;
     let mut new_revs = Vec::with_capacity(2);
-    for (kind, record, from) in [
-        (SlotKind::Minor, &minor_new, &first.minor),
-        (SlotKind::Port, &port_new, &first.port),
+    for (kind, record, rev) in [
+        (SlotKind::Minor, &next.minor_new, &from.minor),
+        (SlotKind::Port, &next.port_new, &from.port),
     ] {
-        if !exact(store, &old.key, &takeover, &t_rev)? {
+        if !exact(store, vol, &next.takeover, &t_rev)? {
             return Err(HoldError::Conflict);
         }
-        new_revs.push((kind, record, write(store, &key(kind), record, Some(from))?));
+        new_revs.push((kind, record, write(store, &key(kind), record, Some(rev))?));
     }
     for (kind, record, rev) in &new_revs {
         if !exact(store, &key(*kind), record, rev)? {
             return Err(HoldError::Conflict);
         }
     }
-    if !exact(store, &old.key, &takeover, &t_rev)? {
+    if !exact(store, vol, &next.takeover, &t_rev)? {
         return Err(HoldError::Conflict);
     }
-    write(store, &old.key, &ready, Some(&t_rev))
+    write(store, vol, &next.ready, Some(&t_rev))
 }
 
 /// Canonical attempt 2 records derived from the attempt 1 inputs.
 pub(super) struct Adoption {
     /// Paired pending attempt 2 volume (`fresh[0]`).
     pub(super) takeover: String,
-    ready: String,
-    minor_new: String,
-    port_new: String,
+    pub(super) ready: String,
+    pub(super) minor_new: String,
+    pub(super) port_new: String,
 }
 
 /// Validates attempt 1 inputs and `fresh` before any request, and builds
@@ -162,10 +169,23 @@ pub(super) fn adoption(
     if !fresh_ok {
         return Err(HoldError::Invalid);
     }
+    let next = attempt_records(pending, &old.owner, 2, fresh)?;
+    Ok((old, next))
+}
+
+/// Canonical paired pending, ready and held records for `attempt` of the
+/// same incarnation on [`SCRATCH_PAIR`]. `ids` are
+/// `[takeover, minor held, port held, ready]`; the caller validates them.
+pub(super) fn attempt_records(
+    pending: &Volume,
+    owner: &Hold,
+    attempt: u32,
+    fresh: &[Id; 4],
+) -> Result<Adoption, HoldError> {
     let takeover_v = Volume {
         op: fresh[0],
         pair: Some(SCRATCH_PAIR),
-        attempt: 2,
+        attempt,
         ..pending.clone()
     };
     let ready_v = Volume {
@@ -176,8 +196,8 @@ pub(super) fn adoption(
     let takeover = encode_volume(&takeover_v);
     let ready = encode_volume(&ready_v);
     let owner = Hold {
-        attempt: 2,
-        ..old.owner.clone()
+        attempt,
+        ..owner.clone()
     };
     let held = |op| {
         encode(&Slot {
@@ -193,15 +213,12 @@ pub(super) fn adoption(
     {
         return Err(HoldError::Invalid);
     }
-    Ok((
-        old,
-        Adoption {
-            takeover,
-            ready,
-            minor_new,
-            port_new,
-        },
-    ))
+    Ok(Adoption {
+        takeover,
+        ready,
+        minor_new,
+        port_new,
+    })
 }
 
 /// Every attempt 1 input ID: pending op and incarnation, `ops`, members.
@@ -227,7 +244,7 @@ fn observe(store: &FixtureStore<'_, impl Transport>, old: &Plan) -> Result<Obser
     })
 }
 
-fn found(
+pub(super) fn found(
     store: &FixtureStore<'_, impl Transport>,
     key: &str,
     record: &str,
@@ -242,7 +259,7 @@ fn found(
 }
 
 /// Sleeps until [`TAKEOVER_MS`] of monotonic time has elapsed since entry.
-fn wait(clock: &impl Clock) {
+pub(super) fn wait(clock: &impl Clock) {
     let need = Duration::from_millis(TAKEOVER_MS);
     let start = clock.now();
     loop {
