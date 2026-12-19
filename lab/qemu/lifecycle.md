@@ -198,6 +198,39 @@ a settled success whose reply was lost. Interruption inside the VG
 metadata commit needs a separate test. Discard the guest and its disks
 afterwards.
 
+#### Simulated result loss after a real `lvremove`
+
+The ignored test `delete::loss::tests::lost_lvremove_result` pins exactly
+as `apply-delete` does, so every live gate applies (identity, changed
+boot, canonical v2 intent, binding, create witness, users, mapping and all
+rechecks). Before any effect it requires no prior delete attempt, the
+pinned binding equal to `DRBD_CSI_LV_UUID` and a present create witness.
+A test-only wrapper lets the one UUID-selected `lvremove` run; only after
+it succeeds does it return a unique injected error. The run must stop with
+exactly that error after one dispatch, with the attempt spent and no later
+call. Then, under the same pin, a read-only reconciliation (`prior` true)
+forbids any persist or removal and must prove absence with full rechecks.
+A real failure, a repeated or missing dispatch, a late call, a present LV,
+mapping residue or an authority change fails the test. It prints no
+identifiers, never retries and cleans nothing up. This is a lost reply
+after a settled removal, not an interrupted VG metadata commit.
+
+Use a dedicated, otherwise unused fresh v2 single-placement guest prepared
+by `apply-create`, a reboot and witnessed `recover-binding`, with no
+formatting and no metadata plan or attempt:
+
+```sh
+DRBD_CSI_DISPOSABLE_HOST=csiNNN DRBD_CSI_VG_UUID=... DRBD_CSI_POOL_UUID=... \
+  DRBD_CSI_LV_UUID=... DRBD_CSI_DELETE_LOSS=yes \
+  cargo test --example guest_inventory \
+  delete::loss::tests::lost_lvremove_result -- --ignored --exact
+```
+
+It refuses before any observation without every variable,
+`DRBD_CSI_DELETE_LOSS=yes`, or if `DRBD_CSI_PAIR_LEFT` or
+`DRBD_CSI_PAIR_RIGHT` is present or a placement is installed. Discard the
+guest and its disks afterwards. The live run is pending a dedicated guest.
+
 Fresh-guest refusals are exercised in unit tests with injected
 observations at every gate. In a guest they can be checked without host
 devices by running `apply-create` under `unshare --mount` with a private
