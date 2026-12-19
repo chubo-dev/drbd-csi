@@ -49,8 +49,19 @@ impl Guest for Live {
         }
     }
 
-    fn claim(&mut self) -> io::Result<()> {
-        fs::File::create_new(MARKER).map(drop)
+    type Claim = fs::File;
+
+    /// Exclusive create (mode 0600, no symlink following), then file and
+    /// parent directory sync, then the same check as `check_claim`. The
+    /// marker is never removed, even on failure.
+    fn claim(&mut self) -> io::Result<fs::File> {
+        let file = create_marker(MARKER)?;
+        check_marker(MARKER, &file, 0)?;
+        Ok(file)
+    }
+
+    fn check_claim(&mut self, claim: &fs::File) -> io::Result<()> {
+        check_marker(MARKER, claim, 0)
     }
 
     fn send(&mut self, cmd: plan::Cmd, host: &str) -> io::Result<()> {
@@ -60,6 +71,64 @@ impl Guest for Live {
     fn recover(&mut self) -> io::Result<Drbd934State> {
         genl::recover_drbd_934_state().map(|(state, _)| state)
     }
+}
+
+/// `create_new` refuses an existing path, including a dangling symlink.
+fn create_marker(path: &str) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.sync_all()?;
+    let parent = std::path::Path::new(path)
+        .parent()
+        .ok_or(ErrorKind::InvalidInput)?;
+    fs::File::open(parent)?.sync_all()?;
+    Ok(file)
+}
+
+fn marker_refused(why: &str) -> io::Error {
+    io::Error::new(
+        ErrorKind::PermissionDenied,
+        format!("once-marker {why}; refusing"),
+    )
+}
+
+/// Fresh observation of the path without following symlinks and of the
+/// held descriptor; both must satisfy `marker_facts`.
+fn check_marker(path: &str, held: &fs::File, uid: u32) -> io::Result<()> {
+    let at_path = fs::symlink_metadata(path)?;
+    let at_fd = held.metadata()?;
+    marker_facts(&at_path, &at_fd, uid)
+}
+
+/// Pure comparison: an empty regular single-link file owned by `uid` with
+/// permissions exactly 0600, and the path names the held inode.
+fn marker_facts(at_path: &fs::Metadata, at_fd: &fs::Metadata, uid: u32) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if (at_path.dev(), at_path.ino()) != (at_fd.dev(), at_fd.ino()) {
+        return Err(marker_refused("was replaced"));
+    }
+    for m in [at_path, at_fd] {
+        if !m.file_type().is_file() {
+            return Err(marker_refused("is not a regular file"));
+        }
+        if m.len() != 0 {
+            return Err(marker_refused("is not empty"));
+        }
+        if m.nlink() != 1 {
+            return Err(marker_refused("is linked"));
+        }
+        if m.uid() != uid {
+            return Err(marker_refused("has untrusted ownership"));
+        }
+        if m.mode() & 0o7777 != 0o600 {
+            return Err(marker_refused("has wrong permissions"));
+        }
+    }
+    Ok(())
 }
 
 fn exchange(cmd: plan::Cmd, host: &str) -> io::Result<()> {
@@ -131,4 +200,105 @@ pub(crate) fn datagram(
         return Err(ErrorKind::InvalidData.into());
     }
     check(&buf[..n], &sent, family)
+}
+
+#[cfg(test)]
+mod marker_tests {
+    use super::*;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::path::PathBuf;
+
+    /// A fresh, test-owned directory under the system temp dir.
+    fn scratch(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("drbd-diskless-marker-{tag}-{}", std::process::id()));
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
+        dir
+    }
+
+    fn setup(tag: &str) -> (PathBuf, String, fs::File, u32) {
+        let dir = scratch(tag);
+        let path = dir.join("once").to_str().unwrap().to_owned();
+        let file = create_marker(&path).unwrap();
+        let uid = file.metadata().unwrap().uid();
+        check_marker(&path, &file, uid).unwrap();
+        (dir, path, file, uid)
+    }
+
+    #[test]
+    fn create_is_exclusive_and_refuses_symlinks() {
+        let (dir, path, _file, _) = setup("excl");
+        assert_eq!(
+            create_marker(&path).unwrap_err().kind(),
+            ErrorKind::AlreadyExists
+        );
+        let link = dir.join("link");
+        std::os::unix::fs::symlink(dir.join("absent"), &link).unwrap();
+        assert!(create_marker(link.to_str().unwrap()).is_err());
+        assert!(!dir.join("absent").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn refuses_every_drift() {
+        // Missing.
+        let (dir, path, file, uid) = setup("missing");
+        fs::remove_file(&path).unwrap();
+        assert!(check_marker(&path, &file, uid).is_err());
+        fs::remove_dir_all(dir).unwrap();
+
+        // Replaced by an identical empty 0600 file.
+        let (dir, path, file, uid) = setup("replaced");
+        fs::remove_file(&path).unwrap();
+        let _other = create_marker(&path).unwrap();
+        assert!(check_marker(&path, &file, uid).is_err());
+        fs::remove_dir_all(dir).unwrap();
+
+        // Hard linked.
+        let (dir, path, file, uid) = setup("linked");
+        fs::hard_link(&path, dir.join("second")).unwrap();
+        assert!(check_marker(&path, &file, uid).is_err());
+        fs::remove_dir_all(dir).unwrap();
+
+        // Symlink at the path to the held inode.
+        let (dir, path, file, uid) = setup("symlink");
+        let moved = dir.join("moved");
+        fs::rename(&path, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &path).unwrap();
+        assert!(check_marker(&path, &file, uid).is_err());
+        fs::remove_dir_all(dir).unwrap();
+
+        // Widened permissions.
+        let (dir, path, file, uid) = setup("mode");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(check_marker(&path, &file, uid).is_err());
+        fs::remove_dir_all(dir).unwrap();
+
+        // Not empty.
+        let (dir, path, file, uid) = setup("bytes");
+        fs::write(&path, b"x").unwrap();
+        assert!(check_marker(&path, &file, uid).is_err());
+        fs::remove_dir_all(dir).unwrap();
+
+        // Untrusted ownership: any uid other than the owner.
+        let (dir, path, file, uid) = setup("owner");
+        assert!(check_marker(&path, &file, uid.wrapping_add(1)).is_err());
+        fs::remove_dir_all(dir).unwrap();
+
+        // Nonregular: a directory named by the path and held.
+        let dir = scratch("dir");
+        let held = fs::File::open(&dir).unwrap();
+        let uid = held.metadata().unwrap().uid();
+        assert!(check_marker(dir.to_str().unwrap(), &held, uid).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn created_marker_is_0600_empty_single_link() {
+        let (dir, _path, file, _) = setup("shape");
+        let m = file.metadata().unwrap();
+        assert_eq!((m.len(), m.nlink(), m.mode() & 0o7777), (0, 1, 0o600));
+        fs::remove_dir_all(dir).unwrap();
+    }
 }

@@ -16,9 +16,19 @@
 //!
 //! Before every effect the guest identity, the 9.3.4 controller profile and
 //! a full state dump are checked against the exact expected shape. The
-//! once-marker `/root/drbd-diskless-once` is created exclusively before the
-//! first effect and is never removed. An uncertain exchange takes one read-only
-//! recovery snapshot and stops: no adoption, retries or cleanup.
+//! once-marker `/root/drbd-diskless-once` is created exclusively (mode 0600,
+//! no symlink following, file and `/root` synced) before the first effect,
+//! held open for the whole run and never removed. Immediately before every
+//! send and before accepting every post-state, guest identity and the held
+//! marker are rechecked: the path must name the held inode (same dev/ino,
+//! not a symlink), an empty regular file, one link, uid 0, mode 0600.
+//! Missing, replaced (even by identical bytes), linked or widened markers
+//! stop before the next effect with the guard's original error and no
+//! cleanup. An uncertain exchange rechecks identity then marker, takes at
+//! most one read-only recovery snapshot, rechecks both again and stops; any
+//! guard failure reports the snapshot `unavailable` with the original error
+//! kind. No adoption, retries or cleanup. These are lab single-writer point
+//! checks, not fencing or authorization.
 //! Raw frames are never printed.
 
 #[cfg(target_os = "linux")]

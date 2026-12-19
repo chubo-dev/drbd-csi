@@ -6,7 +6,10 @@
 //! acknowledgement, not actual packet loss. Every command, including
 //! `DelResource`, really reaches the kernel; only the caller's view of the
 //! final success is replaced with `TimedOut`, so `plan::run` takes its one
-//! read-only recovery snapshot and stops.
+//! read-only recovery snapshot and stops. `plan::run` checks guest identity
+//! and the held once-marker before and after that snapshot, so it is only
+//! attributed to the same guest and marker; a guard failure would report
+//! `unavailable` and fail this test's verdict.
 //!
 //! Invocation (inside the disposable guest only, as root, never on a shared
 //! or production host):
@@ -62,8 +65,12 @@ impl Guest for Lossy {
     fn minor_absent(&mut self) -> io::Result<()> {
         Live.minor_absent()
     }
-    fn claim(&mut self) -> io::Result<()> {
+    type Claim = <Live as Guest>::Claim;
+    fn claim(&mut self) -> io::Result<Self::Claim> {
         Live.claim()
+    }
+    fn check_claim(&mut self, claim: &Self::Claim) -> io::Result<()> {
+        Live.check_claim(claim)
     }
     fn send(&mut self, cmd: Cmd, host: &str) -> io::Result<()> {
         // Order and once-only are enforced here, before any delegation,
