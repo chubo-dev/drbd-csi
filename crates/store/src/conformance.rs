@@ -10,6 +10,9 @@ use crate::{
     WatchToken, WriteError,
 };
 
+mod adoption;
+pub use adoption::{AdoptionOutcome, adoption_race, concurrent_adoption};
+
 /// Runs every check, each on a store from `fresh`, under `prefix`.
 pub fn run_all<S: StateStore>(mut fresh: impl FnMut() -> S, prefix: &str) {
     create_get_update(&fresh(), prefix);
@@ -434,6 +437,92 @@ fn takeover_hold(slot: &str, attempt: u32) -> Vec<u8> {
         .into_bytes()
 }
 
+/// Conditional update that must succeed with a changed revision.
+fn advance(
+    update: &impl Fn(&str, &[u8], &Revision) -> Result<Revision, WriteError>,
+    key: &str,
+    record: &[u8],
+    from: &Revision,
+) -> Result<Revision, SlotProbeFailed> {
+    match update(key, record, from) {
+        Ok(revision) if revision != *from => Ok(revision),
+        _ => Err(SlotProbeFailed),
+    }
+}
+
+/// Read that must return exactly `record` at `revision`.
+fn expect(
+    get: &impl Fn(&str) -> Option<(Vec<u8>, Revision)>,
+    key: &str,
+    record: &[u8],
+    revision: &Revision,
+) -> Result<(), SlotProbeFailed> {
+    match get(key) {
+        Some((bytes, current)) if bytes == record && current == *revision => Ok(()),
+        _ => Err(SlotProbeFailed),
+    }
+}
+
+/// Revisions pinned by [`takeover_prefix`].
+struct TakeoverPrefix {
+    pending2_rev: Revision,
+    minor1_rev: Revision,
+    port1_rev: Revision,
+    minor2_rev: Revision,
+}
+
+/// Shared prefix of [`pair_takeover`] and [`adoption_race`]: steps 1-5 of
+/// [`pair_takeover`], then attempt 2 adopts the minor from the pinned held1
+/// revision. Fails closed with no further writes.
+fn takeover_prefix<C, U, G>(
+    create: &C,
+    update: &U,
+    get: &G,
+) -> Result<TakeoverPrefix, SlotProbeFailed>
+where
+    C: Fn(&str, &[u8]) -> Result<Revision, WriteError>,
+    U: Fn(&str, &[u8], &Revision) -> Result<Revision, WriteError>,
+    G: Fn(&str) -> Option<(Vec<u8>, Revision)>,
+{
+    let fail = |_| SlotProbeFailed;
+
+    // Attempt 1: pending volume, free slots, then holds.
+    let pending1 = takeover_volume(1, "pending");
+    let pending1_rev = create(TAKEOVER_VOLUME, &pending1).map_err(fail)?;
+    let minor_free = create(TAKEOVER_MINOR, TAKEOVER_MINOR_FREE).map_err(fail)?;
+    let port_free = create(TAKEOVER_PORT, TAKEOVER_PORT_FREE).map_err(fail)?;
+    let minor1 = takeover_hold("minor", 1);
+    let port1 = takeover_hold("port", 1);
+    let minor1_rev = advance(update, TAKEOVER_MINOR, &minor1, &minor_free)?;
+    let port1_rev = advance(update, TAKEOVER_PORT, &port1, &port_free)?;
+
+    // Attempt 1 interrupted; takeover timeout assumed elapsed (simulated).
+    // Attempt 2 pins both holds, then takes over the volume.
+    expect(get, TAKEOVER_MINOR, &minor1, &minor1_rev)?;
+    expect(get, TAKEOVER_PORT, &port1, &port1_rev)?;
+    let pending2 = takeover_volume(2, "pending");
+    let pending2_rev = advance(update, TAKEOVER_VOLUME, &pending2, &pending1_rev)?;
+
+    // Delayed stale publisher.
+    match update(TAKEOVER_VOLUME, &takeover_volume(1, "ready"), &pending1_rev) {
+        Err(WriteError::Conflict) => {}
+        _ => return Err(SlotProbeFailed),
+    }
+
+    // Sweeper, having observed the held1 holds, rereads the volume.
+    expect(get, TAKEOVER_VOLUME, &pending2, &pending2_rev)?;
+
+    // Attempt 2 adopts the minor from the pinned held1 revision.
+    let minor2 = takeover_hold("minor", 2);
+    let minor2_rev = advance(update, TAKEOVER_MINOR, &minor2, &minor1_rev)?;
+    Ok(TakeoverPrefix {
+        pending2_rev,
+        minor1_rev,
+        port1_rev,
+        minor2_rev,
+    })
+}
+
 /// A stale attempt cannot publish, and a stale sweeper cannot free, a pair
 /// adopted by a newer attempt after attempt 1 was interrupted before ready.
 ///
@@ -470,47 +559,24 @@ where
     U: Fn(&str, &[u8], &Revision) -> Result<Revision, WriteError> + Sync,
     G: Fn(&str) -> Option<(Vec<u8>, Revision)>,
 {
-    let fail = |_| SlotProbeFailed;
-    let advance = |key: &str, record: &[u8], from: &Revision| match update(key, record, from) {
-        Ok(revision) if revision != *from => Ok(revision),
-        _ => Err(SlotProbeFailed),
-    };
+    let advance = |key: &str, record: &[u8], from: &Revision| advance(&update, key, record, from);
     let refused = |key: &str, record: &[u8], from: &Revision| match update(key, record, from) {
         Err(WriteError::Conflict) => Ok(()),
         _ => Err(SlotProbeFailed),
     };
-    let expect = |key: &str, record: &[u8], revision: &Revision| match get(key) {
-        Some((bytes, current)) if bytes == record && current == *revision => Ok(()),
-        _ => Err(SlotProbeFailed),
-    };
+    let expect =
+        |key: &str, record: &[u8], revision: &Revision| expect(&get, key, record, revision);
 
-    // Attempt 1: pending volume, free slots, then holds.
-    let pending1 = takeover_volume(1, "pending");
-    let pending1_rev = create(TAKEOVER_VOLUME, &pending1).map_err(fail)?;
-    let minor_free = create(TAKEOVER_MINOR, TAKEOVER_MINOR_FREE).map_err(fail)?;
-    let port_free = create(TAKEOVER_PORT, TAKEOVER_PORT_FREE).map_err(fail)?;
-    let minor1 = takeover_hold("minor", 1);
-    let port1 = takeover_hold("port", 1);
-    let minor1_rev = advance(TAKEOVER_MINOR, &minor1, &minor_free)?;
-    let port1_rev = advance(TAKEOVER_PORT, &port1, &port_free)?;
-
-    // Attempt 1 interrupted; takeover timeout assumed elapsed (simulated).
-    // Attempt 2 pins both holds, then takes over the volume.
-    expect(TAKEOVER_MINOR, &minor1, &minor1_rev)?;
-    expect(TAKEOVER_PORT, &port1, &port1_rev)?;
+    // Steps 1-5 and attempt 2's minor adoption (step 6, first half).
+    let TakeoverPrefix {
+        pending2_rev,
+        minor1_rev,
+        port1_rev,
+        minor2_rev,
+    } = takeover_prefix(&create, &update, &get)?;
     let pending2 = takeover_volume(2, "pending");
-    let pending2_rev = advance(TAKEOVER_VOLUME, &pending2, &pending1_rev)?;
-
-    // Delayed stale publisher.
-    refused(TAKEOVER_VOLUME, &takeover_volume(1, "ready"), &pending1_rev)?;
-
-    // Sweeper, having observed the held1 holds, rereads the volume.
-    expect(TAKEOVER_VOLUME, &pending2, &pending2_rev)?;
-
-    // Attempt 2 adopts minor then port from the pinned held1 revisions.
     let minor2 = takeover_hold("minor", 2);
     let port2 = takeover_hold("port", 2);
-    let minor2_rev = advance(TAKEOVER_MINOR, &minor2, &minor1_rev)?;
     let port2_rev = advance(TAKEOVER_PORT, &port2, &port1_rev)?;
 
     // Delayed stale sweeper.
