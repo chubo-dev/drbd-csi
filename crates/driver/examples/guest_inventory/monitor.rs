@@ -20,7 +20,10 @@
 //! `dmsetup status --noflush` of the `-tpool` mapping under fixed 64 KiB
 //! chunk fixture assumptions. Full data or metadata, unhealthy or unknown
 //! kernel state, identity drift or command failure stops before the line is
-//! printed, even when `lvs` reported headroom. It never relaxes `lvs`.
+//! printed, even when `lvs` reported headroom. So does kernel free data or
+//! metadata on that same read short of the one charge plus policy reserves
+//! (metadata reserve counted once), so `Held` is never printed against a
+//! kernel shortfall. It never relaxes `lvs`.
 
 #[path = "monitor/kernel.rs"]
 pub(crate) mod kernel;
@@ -573,6 +576,79 @@ mod tests {
         assert_eq!(res, Err("kernel pool metadata full".into()));
         assert!(lines.is_empty());
         assert_eq!(r.m.admit(ID, D), Ok(()), "no charge taken");
+    }
+
+    #[test]
+    fn kernel_equalities_hold_on_every_guard() {
+        use kernel::fake::*;
+        for s in [data_line(data_edge()), meta_line(meta_edge())] {
+            let f = Rc::new(RefCell::new(with_mapper(vec![s.clone(); 6])));
+            let mut r = rig(vec![fits(), fits(), fits()]);
+            let (res, lines) = go_with(&mut r, 3, kernel_guard(f.clone()));
+            assert_eq!(res, Ok(false), "{s:?}");
+            assert_eq!(statuses(&lines), ["Held"; 3]);
+            assert_eq!(f.borrow().status_calls, 6);
+            assert!(r.script.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn kernel_shortage_with_ample_lvs_never_reports_held() {
+        use kernel::fake::*;
+        let shorts = [
+            (data_line(data_edge() + 1), kernel::DATA_SHORT),
+            (meta_line(meta_edge() + 1), kernel::META_SHORT),
+        ];
+        for (b, e) in shorts.clone() {
+            // First sample precheck short: no poll, no admission.
+            let f = Rc::new(RefCell::new(with_mapper(vec![b.clone()])));
+            let mut r = rig(vec![fits(), fits()]);
+            let (res, lines) = go_with(&mut r, 2, kernel_guard(f.clone()));
+            assert_eq!(res, Err(e.into()));
+            assert!(lines.is_empty());
+            assert_eq!(f.borrow().status_calls, 1);
+            assert_eq!(r.script.borrow().len(), 2, "no poll");
+            assert_eq!(r.m.admit(ID, D), Err(Refusal::Missing));
+            assert!(!r.m.release(ID), "no charge taken");
+
+            // First sample postcheck short: polled, nothing printed or held.
+            let f = Rc::new(RefCell::new(with_mapper(vec![healthy(), b.clone()])));
+            let mut r = rig(vec![fits(), fits()]);
+            let (res, lines) = go_with(&mut r, 2, kernel_guard(f.clone()));
+            assert_eq!(res, Err(e.into()));
+            assert!(lines.is_empty());
+            assert_eq!(f.borrow().status_calls, 2);
+            assert_eq!(r.script.borrow().len(), 1);
+            assert_eq!(r.m.admit(ID, D), Ok(()), "no charge taken");
+
+            // Later precheck and later postcheck short: earlier charge held.
+            for (pre, calls, left) in [(true, 3, 2), (false, 4, 1)] {
+                let mut q = vec![healthy(), healthy()];
+                if !pre {
+                    q.push(healthy());
+                }
+                q.push(b.clone());
+                let f = Rc::new(RefCell::new(with_mapper(q)));
+                let mut r = rig(vec![fits(), fits(), fits()]);
+                let (res, lines) = go_with(&mut r, 3, kernel_guard(f.clone()));
+                assert_eq!(res, Err(e.into()));
+                assert_eq!(statuses(&lines), ["Held"]);
+                assert_eq!(f.borrow().status_calls, calls, "no further reads");
+                assert_eq!(r.script.borrow().len(), left);
+                assert_eq!(r.m.admit(ID, D), Err(Refusal::DuplicateReservation));
+                assert!(r.m.release(ID));
+                assert!(!r.m.release(ID), "exactly one charge");
+            }
+        }
+        // Recovery on a fresh invocation once the kernel covers the charge.
+        let f = Rc::new(RefCell::new(with_mapper(vec![healthy(); 4])));
+        let mut r = rig(vec![fits(), fits()]);
+        let (res, lines) = go_with(&mut r, 2, kernel_guard(f.clone()));
+        assert_eq!(res, Ok(false));
+        assert_eq!(statuses(&lines), ["Held", "Held"]);
+        assert_eq!(f.borrow().status_calls, 4);
+        let e = format!("{:?}", shorts.map(|(_, e)| e));
+        assert!(!e.contains(VU) && !e.contains(LU) && !e.contains("253"));
     }
 
     #[test]

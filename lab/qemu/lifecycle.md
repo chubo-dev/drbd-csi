@@ -762,6 +762,34 @@ extra lines, size or device drift, a wrong UUID or a command failure
 exit nonzero without printing that sample and without retrying, even when
 `lvs` reported headroom. The output format is unchanged.
 
+On that same decoded read (no extra status read), kernel free data must
+also cover `LV_BYTES + POLICY.data_reserve` and kernel free metadata
+`META_CHARGE + POLICY.meta_reserve`, in exact bytes. The kernel metadata
+used count already includes its reserve, so the reserve is counted once.
+Equality passes. A shortfall of one 64 KiB data chunk or one metadata
+block on any guard exits nonzero with
+`kernel pool data cannot cover outstanding charge` or
+`kernel pool metadata cannot cover outstanding charge` before that sample
+is printed, so `Held` is never printed against a kernel shortfall. On the
+first sample nothing is admitted; on a later sample the earlier
+reservation stays held until the process exits. Identity, full and
+unhealthy errors take priority. A later invocation recovers once the
+kernel covers the charge.
+
+Reproducible pressure and recovery, each in a fresh isolated disposable
+guest before any `create`, with the fixture recreated at each geometry
+(pool data/metadata size) and one `monitor-pool` run each:
+
+1. `160M`/`4M`: expect a nonzero exit with the data shortfall error (or
+   an earlier `lvs` refusal line) and no `Held` line.
+2. `256M`/`4M`: data covered; expect a nonzero exit with the metadata
+   shortfall error, or an `InsufficientMeta` line from `lvs`, and no `Held`.
+3. `256M`/`8M`: expect every sample `Held` and exit 0.
+
+Record exit status and lines for each, plus `dmsetup status --noflush` by
+hand. This shows the veto's threshold on real kernel accounting; it does
+not claim or demonstrate physical exhaustion.
+
 Guest procedure: in the disposable guest, set up the fixture as above.
 Before the run, check `dmsetup info -c -o name,uuid` and
 `dmsetup status --noflush csilab-pool` by hand. Confirm the target
