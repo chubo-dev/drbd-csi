@@ -164,6 +164,10 @@ pub use proof::CreateProof;
 mod audit;
 pub use audit::{audit_pair, diagnose_pair};
 
+#[path = "initialize/markers.rs"]
+mod markers;
+pub use markers::MarkerPin;
+
 struct Ctx<'a> {
     vg: &'a str,
     pool: &'a str,
@@ -172,6 +176,7 @@ struct Ctx<'a> {
     uuid: &'a str,
     line: &'a str,
     proof: &'a CreateProof,
+    markers: &'a MarkerPin,
 }
 
 impl Ctx<'_> {
@@ -197,6 +202,7 @@ fn check_fixture(c: &Ctx<'_>) -> Result<(), String> {
     if intent::read_private(PLAN)? != c.line {
         return Err("metadata plan mismatch".into());
     }
+    c.markers.check_stage(c.line)?;
     intent::absent(DELETE_ATTEMPT)?;
     check_drbd_idle()
 }
@@ -311,11 +317,19 @@ fn snapshot(revision: u64, intent: MIntent, b: DeviceBinding) -> Snapshot<u64> {
 
 /// The CAS: exclusive synced creation of the attempt marker. Only a
 /// completed create confirms; every error is uncertain.
-fn cas(line: &str, expected: &u64, new: MIntent, b: DeviceBinding) -> CasOutcome<u64> {
+/// The attempt is pinned immediately on a completed create; a failed pin is
+/// treated as uncertain, so nothing dispatches.
+fn cas(
+    line: &str,
+    expected: &u64,
+    new: MIntent,
+    b: DeviceBinding,
+    markers: &MarkerPin,
+) -> CasOutcome<u64> {
     if *expected != 1 || new != MIntent::InitAttempted(b) {
         return CasOutcome::Conflict;
     }
-    match intent::create_once(ATTEMPT, line) {
+    match intent::create_once(ATTEMPT, line).and_then(|()| markers.pin_attempt(line)) {
         Ok(()) => CasOutcome::Confirmed(2),
         Err(_) => CasOutcome::Ambiguous,
     }
@@ -399,6 +413,7 @@ fn continue_attach(
         uuid: c.uuid,
         line: c.line,
         proof: c.proof,
+        markers: c.markers,
         request,
         bound,
         start,
@@ -557,6 +572,9 @@ fn init(
         Some(p) => p.plan(&line),
         None => line,
     };
+    // Pinned once, before the first stage; required unchanged throughout.
+    let markers = MarkerPin::default();
+    markers.pin_plan(&line)?;
     let c = Ctx {
         vg,
         pool,
@@ -565,6 +583,7 @@ fn init(
         uuid: &uuid,
         line: &line,
         proof: &proof,
+        markers: &markers,
     };
     let mut request = crate::create::fixed_intent(vg, pool);
     request.key.boot = BootId(2);
@@ -601,12 +620,13 @@ fn init(
         };
         metadata::first_use_handoff(
             &plan,
-            |e: &u64, n| cas(&line, e, n, b),
+            |e: &u64, n| cas(&line, e, n, b, &markers),
             |fresh: Fresh<'_, u64>| {
                 let r = (|| {
                     if intent::read_private(ATTEMPT)? != line {
                         return Err("attempt marker mismatch".to_owned());
                     }
+                    markers.check_both(&line)?;
                     stage(&c, &request, |post| {
                         let attempted = snapshot(2, MIntent::InitAttempted(b), b);
                         fresh.submit(&attempted, post, &bound);
@@ -617,8 +637,12 @@ fn init(
                 }
             },
             |_| {
-                proof::gate_live(&proof, host, vg, pool, &boot, || {
-                    crate::create::run_tool(DRBDMETA, &DRBDMETA_ARGS)
+                // Last gate: both marker pins, no delete attempt, then the
+                // boot and create proof, immediately before DRBDMETA.
+                markers.gate(&line, || {
+                    proof::gate_live(&proof, host, vg, pool, &boot, || {
+                        crate::create::run_tool(DRBDMETA, &DRBDMETA_ARGS)
+                    })
                 })
             },
         )
@@ -763,18 +787,21 @@ mod tests {
             incarnation: Incarnation(43),
             ..b
         };
+        let m = MarkerPin::default();
         assert_eq!(
-            cas("x", &2, MIntent::InitAttempted(b), b),
+            cas("x", &2, MIntent::InitAttempted(b), b, &m),
             CasOutcome::Conflict
         );
         assert_eq!(
-            cas("x", &1, MIntent::InitPlanned(b), b),
+            cas("x", &1, MIntent::InitPlanned(b), b, &m),
             CasOutcome::Conflict
         );
         assert_eq!(
-            cas("x", &1, MIntent::InitAttempted(other), b),
+            cas("x", &1, MIntent::InitAttempted(other), b, &m),
             CasOutcome::Conflict
         );
+        // Nothing was pinned by a refused CAS.
+        assert!(m.check_both("x").is_err());
     }
 
     #[test]

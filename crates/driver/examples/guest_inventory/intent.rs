@@ -274,6 +274,25 @@ pub fn pin_witness() -> Result<Option<Witness>, String> {
     witness_at(CREATE_OBSERVED, read_private)
 }
 
+/// Live snapshot of one private lifecycle marker, as for the create witness.
+pub(crate) fn read_marker(path: &str) -> Result<Option<Witness>, String> {
+    witness_at(path, read_private)
+}
+
+/// A marker snapshot from `read` that must exist and hold exactly
+/// `expected`. Errors name only the path, never contents.
+pub(crate) fn pin_exact_with(
+    path: &str,
+    expected: &str,
+    read: impl FnOnce(&str) -> Result<Option<Witness>, String>,
+) -> Result<Witness, String> {
+    match read(path)? {
+        None => Err(format!("missing {path}")),
+        Some(w) if w.body == expected => Ok(w),
+        Some(_) => Err(format!("{path} mismatch")),
+    }
+}
+
 /// The pinned witness, if present, must byte-match the line for `uuid`.
 /// Absence grants nothing and blocks nothing beyond the existing checks,
 /// except in a paired process, where the witness is mandatory.

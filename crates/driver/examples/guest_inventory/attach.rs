@@ -551,6 +551,8 @@ pub struct Live<'a, 'r> {
     pub line: &'a str,
     /// Create proof pinned at init entry; rechecked before every dispatch.
     pub proof: &'a crate::initialize::CreateProof,
+    /// Plan and attempt marker pins; rechecked before every dispatch.
+    pub markers: &'a crate::initialize::MarkerPin,
     pub request: &'a drbd_csi::lv::Intent<'a>,
     pub bound: &'a drbd_csi::metadata::sizing::CapacityBound,
     pub start: std::time::Instant,
@@ -672,6 +674,7 @@ impl Effects for Live<'_, '_> {
         if crate::intent::read_private(crate::initialize::ATTEMPT)? != self.line {
             return Err("attempt marker mismatch".into());
         }
+        self.markers.check_both(self.line)?;
         crate::intent::absent(crate::intent::DELETE_ATTEMPT)?;
         check_var_lib()?;
         if crate::initialize::sys_line("/sys/module/drbd/parameters/usermode_helper")? != "disabled"
@@ -751,6 +754,7 @@ impl Effects for Live<'_, '_> {
     fn send(&mut self, step: Step, host: &str, side: Option<plan::Side>) -> Result<(), String> {
         // Immediately before each dispatch; any drift refuses (spent).
         self.proof.check(self.host, self.vg, self.pool, self.boot)?;
+        self.markers.check_both(self.line)?;
         // Any exchange error: one fresh full resnapshot, then stop (spent).
         uncertain::guarded(
             || match step {

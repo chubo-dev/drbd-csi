@@ -129,6 +129,10 @@ fn with_live(
         &intent::read_private(ATTEMPT)?,
     )?;
     intent::absent(DELETE_ATTEMPT)?;
+    // Reconstructed process: pin both markers at entry; Live rechecks them.
+    let markers = super::MarkerPin::default();
+    markers.pin_plan(&line)?;
+    markers.pin_attempt(&line)?;
 
     let mut request = crate::create::fixed_intent(vg, pool);
     request.key.boot = BootId(2);
@@ -157,6 +161,7 @@ fn with_live(
         uuid: lv,
         line: &line,
         proof: &proof,
+        markers: &markers,
         request: &request,
         bound: &bound,
         start,
