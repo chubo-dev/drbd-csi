@@ -36,6 +36,22 @@
 //! ```
 //!
 //! The v2 test refuses if either pair variable is present.
+//!
+//! The opposite boundary, `interrupted_pair_before_dispatch`, uses
+//! [`Refused`]: after real persist and a successful `final_check` it returns
+//! [`BEFORE`] at `lvcreate` entry with no path to the real command. It then
+//! rechecks exclusion with the spent v3 intent, `Real::final_check`
+//! (pool-only inventory, full reservation) and exclusion again. The stop is
+//! in process, so it covers only the spent/no-effect window, never a VG
+//! commit crash. Additionally requires `DRBD_CSI_BEFORE_DISPATCH=yes`:
+//!
+//! ```text
+//! DRBD_CSI_BEFORE_DISPATCH=yes \
+//!   DRBD_CSI_DISPOSABLE_HOST=csiNNN DRBD_CSI_VG_UUID=... DRBD_CSI_POOL_UUID=... \
+//!   DRBD_CSI_PAIR_LEFT=csiNNN DRBD_CSI_PAIR_RIGHT=csiMMM \
+//!   cargo test --example guest_inventory \
+//!   create::loss::tests::interrupted_pair_before_dispatch -- --ignored --exact
+//! ```
 
 use super::*;
 
@@ -127,6 +143,100 @@ pub(super) fn verdict(result: &Result<(), String>, c: &Counts) -> Result<(), Str
         return Err(format!("unexpected counters: {c:?}"));
     }
     Ok(())
+}
+
+/// The unique injected error returned at `lvcreate` entry, before dispatch.
+pub(super) const BEFORE: &str = "injected stop before lvcreate dispatch (test only)";
+
+/// Counters for [`Refused`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(super) struct RefusedCounts {
+    /// `lvcreate` calls reaching the wrapper (all refused).
+    pub attempts: usize,
+    /// Denied `verify` calls during the sequence.
+    pub late_verify: usize,
+    /// Denied `witness` calls during the sequence.
+    pub late_witness: usize,
+}
+
+/// Delegates every gate to `inner` through `final_check`, then stops at
+/// `lvcreate` entry. It has no path to `inner.lvcreate`, so the real command
+/// cannot run in this mode on any call.
+///
+/// An in-process stop here covers only the spent/no-effect window: the
+/// intent is persisted and the full charge held, but no command was started.
+/// It says nothing about an interrupted VG metadata commit.
+pub(super) struct Refused<G> {
+    pub inner: G,
+    pub counts: RefusedCounts,
+}
+
+impl<G: Gates> Gates for Refused<G> {
+    fn guest(&mut self) -> Result<String, String> {
+        self.inner.guest()
+    }
+    fn saved_boot(&mut self) -> Result<String, String> {
+        self.inner.saved_boot()
+    }
+    fn absent(&mut self, path: &'static str) -> Result<(), String> {
+        self.inner.absent(path)
+    }
+    fn read_intent(&mut self) -> Result<String, String> {
+        self.inner.read_intent()
+    }
+    fn detached(&mut self) -> Result<bool, String> {
+        self.inner.detached()
+    }
+    fn dm_name_free(&mut self) -> Result<(), String> {
+        self.inner.dm_name_free()
+    }
+    fn admit(&mut self) -> Result<(), String> {
+        self.inner.admit()
+    }
+    fn persist(&mut self) -> Result<(), String> {
+        self.inner.persist()
+    }
+    fn final_check(&mut self) -> Result<(), String> {
+        self.inner.final_check()
+    }
+    fn lvcreate(&mut self) -> Result<(), String> {
+        self.counts.attempts += 1;
+        Err(BEFORE.into())
+    }
+    fn verify(&mut self) -> Result<String, String> {
+        self.counts.late_verify += 1;
+        Err("verify denied after injected stop".into())
+    }
+    fn witness(&mut self, _body: &str) -> Result<(), String> {
+        self.counts.late_witness += 1;
+        Err("witness denied after injected stop".into())
+    }
+}
+
+/// Pure verdict: exactly the injected uncertain error after one refused
+/// call and no follow-up.
+pub(super) fn before_verdict(result: &Result<(), String>, c: &RefusedCounts) -> Result<(), String> {
+    if *result != Err(uncertain(BEFORE.into())) {
+        return Err("sequence did not stop with the injected pre-dispatch error".into());
+    }
+    let want = RefusedCounts {
+        attempts: 1,
+        ..RefusedCounts::default()
+    };
+    if *c != want {
+        return Err(format!("unexpected counters: {c:?}"));
+    }
+    Ok(())
+}
+
+const BEFORE_DISPATCH: &str = "DRBD_CSI_BEFORE_DISPATCH";
+
+/// Pure check of the pre-dispatch opt-in: exactly `yes`.
+pub(super) fn before_dispatch_value(v: Option<&str>) -> Result<(), String> {
+    match v {
+        Some("yes") => Ok(()),
+        _ => Err(format!("{BEFORE_DISPATCH}=yes required; refusing")),
+    }
 }
 
 /// Explicit opt-in, checked before any guest observation.
@@ -371,6 +481,184 @@ mod tests {
             assert!(crate::intent::canonical_for(Some(&p), other, vg, pool, boot).is_err());
         }
         assert!(crate::placement::installed().is_none());
+    }
+
+    fn refused() -> Refused<Inner> {
+        Refused {
+            inner: Inner {
+                lvcreate_ok: true,
+                lvcreates: 0,
+            },
+            counts: RefusedCounts::default(),
+        }
+    }
+
+    #[test]
+    fn stop_before_dispatch_passes_verdict_without_inner_lvcreate() {
+        let mut g = refused();
+        let r = sequence(&mut g, |_| Ok("L\n".into()));
+        assert_eq!(before_verdict(&r, &g.counts), Ok(()));
+        assert_eq!(g.inner.lvcreates, 0);
+        // A second call is refused too and still never reaches the inner.
+        assert_eq!(g.lvcreate(), Err(BEFORE.into()));
+        assert_eq!(g.inner.lvcreates, 0);
+        assert_eq!(g.counts.attempts, 2);
+        assert!(before_verdict(&r, &g.counts).is_err());
+    }
+
+    #[test]
+    fn early_refusal_cannot_count_as_stop_before_dispatch() {
+        // Persisted intent mismatch refuses before `lvcreate` is reached.
+        let mut g = refused();
+        let r = sequence(&mut g, |_| Ok("X\n".into()));
+        assert!(r.is_err());
+        assert_eq!(g.counts, RefusedCounts::default());
+        assert!(before_verdict(&r, &g.counts).is_err());
+        assert_eq!(g.inner.lvcreates, 0);
+    }
+
+    /// Records the gate order; everything passes.
+    #[derive(Default)]
+    struct Log(Vec<&'static str>);
+    impl Gates for Log {
+        fn guest(&mut self) -> Result<String, String> {
+            Ok("b".into())
+        }
+        fn saved_boot(&mut self) -> Result<String, String> {
+            Ok("b".into())
+        }
+        fn absent(&mut self, _: &'static str) -> Result<(), String> {
+            Ok(())
+        }
+        fn read_intent(&mut self) -> Result<String, String> {
+            Ok("L\n".into())
+        }
+        fn detached(&mut self) -> Result<bool, String> {
+            Ok(true)
+        }
+        fn dm_name_free(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+        fn admit(&mut self) -> Result<(), String> {
+            self.0.push("admit");
+            Ok(())
+        }
+        fn persist(&mut self) -> Result<(), String> {
+            self.0.push("persist");
+            Ok(())
+        }
+        fn final_check(&mut self) -> Result<(), String> {
+            self.0.push("final_check");
+            Ok(())
+        }
+        fn lvcreate(&mut self) -> Result<(), String> {
+            panic!("inner lvcreate must not be reached")
+        }
+        fn verify(&mut self) -> Result<String, String> {
+            panic!("inner verify must not be reached")
+        }
+        fn witness(&mut self, _: &str) -> Result<(), String> {
+            panic!("inner witness must not be reached")
+        }
+    }
+
+    #[test]
+    fn stop_follows_persist_and_final_check_with_no_followup() {
+        let mut g = Refused {
+            inner: Log::default(),
+            counts: RefusedCounts::default(),
+        };
+        let r = sequence(&mut g, |_| Ok("L\n".into()));
+        assert_eq!(before_verdict(&r, &g.counts), Ok(()));
+        assert_eq!(g.inner.0, ["admit", "persist", "final_check"]);
+    }
+
+    #[test]
+    fn before_verdict_rejects_wrong_results_and_counters() {
+        let ok = Err(uncertain(BEFORE.into()));
+        let good = RefusedCounts {
+            attempts: 1,
+            ..RefusedCounts::default()
+        };
+        assert_eq!(before_verdict(&ok, &good), Ok(()));
+        for r in [
+            Ok(()),
+            Err(BEFORE.into()),
+            Err(uncertain(INJECTED.into())),
+            Err(uncertain("lvcreate failed".into())),
+            Err("persisted intent mismatch".into()),
+        ] {
+            assert!(before_verdict(&r, &good).is_err(), "{r:?}");
+        }
+        for c in [
+            RefusedCounts::default(),
+            RefusedCounts {
+                attempts: 2,
+                ..good.clone()
+            },
+            RefusedCounts {
+                late_verify: 1,
+                ..good.clone()
+            },
+            RefusedCounts {
+                late_witness: 1,
+                ..good.clone()
+            },
+        ] {
+            assert!(before_verdict(&ok, &c).is_err(), "{c:?}");
+        }
+    }
+
+    #[test]
+    fn before_dispatch_opt_in_is_exact() {
+        assert_eq!(before_dispatch_value(Some("yes")), Ok(()));
+        for v in [None, Some(""), Some("YES"), Some("1"), Some("yes ")] {
+            assert!(before_dispatch_value(v).is_err(), "{v:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "new disposable paired guest only, isolated via --ignored --exact; requires DRBD_CSI_BEFORE_DISPATCH=yes, DRBD_CSI_DISPOSABLE_HOST, DRBD_CSI_VG_UUID, DRBD_CSI_POOL_UUID, DRBD_CSI_PAIR_LEFT and DRBD_CSI_PAIR_RIGHT"]
+    fn interrupted_pair_before_dispatch() {
+        before_dispatch_value(std::env::var(BEFORE_DISPATCH).ok().as_deref())
+            .unwrap_or_else(|e| panic!("refused before any observation: {e}"));
+        let (host, vg, pool) =
+            pair_opt_in().unwrap_or_else(|e| panic!("refused before any observation: {e}"));
+        let id = PoolIdentity {
+            vg_name: "csilab",
+            vg_uuid: &vg,
+            lv_name: "pool",
+            lv_uuid: &pool,
+        };
+        id.validate().expect("invalid identity");
+        let mut g = Refused {
+            inner: Real {
+                id,
+                host: &host,
+                start: Instant::now(),
+                size: fixed_size().expect("sizing"),
+                reservations: None,
+                boot: None,
+                sample: None,
+            },
+            counts: RefusedCounts::default(),
+        };
+        // `canonical` yields the exact v3 line for the installed side.
+        let r = sequence(&mut g, |b| crate::intent::canonical(&host, &vg, &pool, b));
+        // Stop on any other outcome; nothing below runs and nothing is retried.
+        before_verdict(&r, &g.counts).unwrap_or_else(|e| panic!("{e}"));
+
+        let mut real = g.inner;
+        let boot = real.boot.clone().expect("boot pinned");
+        let line = crate::intent::canonical(&host, &vg, &pool, &boot).expect("canonical");
+        // Full fresh exclusion: pinned boot, no prior record, exact spent
+        // intent, detachment, no trial alias or DM name.
+        exclusion(&mut real, &boot, Some(&line)).expect("exclusion before check");
+        // Read-only: pool-only inventory and check_create under the same
+        // full reservation owner.
+        real.final_check().expect("pool-only final check");
+        exclusion(&mut real, &boot, Some(&line)).expect("exclusion after check");
+        // `real` drops here; no lvcreate, verify, witness, binding or removal.
     }
 
     /// Shared ignored body for the v2 and v3 variants. The caller has

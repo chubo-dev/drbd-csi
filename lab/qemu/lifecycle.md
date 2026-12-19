@@ -198,6 +198,59 @@ a settled success whose reply was lost. Interruption inside the VG
 metadata commit needs a separate test. Discard the guest and its disks
 afterwards.
 
+#### Simulated stop before a paired `lvcreate` dispatch
+
+The ignored test `create::loss::tests::interrupted_pair_before_dispatch`
+covers the opposite boundary. It requires `DRBD_CSI_BEFORE_DISPATCH=yes`
+before any other check, then the same explicit pair opt-in and placement
+install as `lost_pair_lvcreate_result`, all before any observation. It
+drives the real v3 sequence through `Real` with every guard, through the
+persisted intent and a successful `final_check` under the full held charge.
+A test-only wrapper then returns a unique injected error at `lvcreate`
+entry. The wrapper has no path to the real command, so it cannot run on any
+call. Verification and witness are denied and counted. The sequence must
+stop uncertain after exactly one refused call with no follow-up. A missing
+opt-in, a malformed pair, an earlier refusal or any other result fails the
+test. Only then it repeats the full fresh exclusion with the exact spent
+intent, runs `Real::final_check` again (pool-only inventory and
+`check_create` under the same full reservation) and repeats the exclusion.
+It prints no identifiers or records, never retries and never mutates or
+removes anything after persistence.
+
+The stop is in process, so it covers only the spent, no-effect window: the
+intent is synced and no storage command was started. It does not show an
+interrupted VG metadata commit, which remains open.
+
+Run it alone in its own process on a new disposable paired member prepared
+exactly as for `apply-create-pair`:
+
+```sh
+DRBD_CSI_BEFORE_DISPATCH=yes \
+  DRBD_CSI_DISPOSABLE_HOST=csiNNN DRBD_CSI_VG_UUID=... DRBD_CSI_POOL_UUID=... \
+  DRBD_CSI_PAIR_LEFT=csiNNN DRBD_CSI_PAIR_RIGHT=csiMMM \
+  cargo test --example guest_inventory \
+  create::loss::tests::interrupted_pair_before_dispatch -- --ignored --exact
+```
+
+Before rebooting, record a digest of `/root/lifecycle/intent` privately
+and do not share it. After the reboot, run the checks below in this order.
+Do not print the intent or any identifiers.
+
+1. A read-only inventory of the VG still lists only the pool. Neither
+   `trial` nor `/dev/csilab/trial` nor `/dev/mapper/csilab-trial` exists.
+2. `create-observed`, `binding`, `delete-attempt`, `metadata-plan` and
+   `metadata-attempt` are absent, even as dangling symlinks.
+3. The intent is still a private single-link root file whose digest
+   matches the recorded one.
+4. A repeated `apply-create-pair` with the same arguments refuses with
+   `persisted boot mismatch` before checking the spent intent. It creates
+   no LV.
+5. `recover-binding-pair VG_UUID POOL_UUID HOST LEFT RIGHT` refuses and
+   writes no binding.
+6. Repeat checks 1 to 3.
+
+Discard the guest and its disks afterwards. Do not clean up in place.
+
 #### Simulated result loss after a real `lvremove`
 
 The ignored test `delete::loss::tests::lost_lvremove_result` pins exactly
