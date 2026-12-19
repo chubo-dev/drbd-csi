@@ -568,6 +568,7 @@ fn hex_decode(text: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
+pub mod bootstrap;
 mod fixture;
 mod prefix;
 mod probes;
