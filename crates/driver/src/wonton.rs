@@ -266,6 +266,12 @@ impl<T: Transport> Variables<T> {
 
     /// Reads `key` from the leader. Never a stale read.
     pub fn get(&self, key: &str) -> Result<Observation, ReadError> {
+        self.get_pinned(key, None)
+    }
+
+    /// The seeded lifecycle must reject even a single contradictory read
+    /// before the next write. Ordinary reads have no creation pin.
+    fn get_pinned(&self, key: &str, created: Option<NonZeroU64>) -> Result<Observation, ReadError> {
         let path = var_path(key).ok_or(ReadError::Invalid)?;
         let request = Request {
             method: Method::Get,
@@ -284,6 +290,11 @@ impl<T: Transport> Variables<T> {
             200 => {
                 let (record, index) =
                     parse_var(&reply.body, &self.namespace, &path).ok_or(ReadError::Unavailable)?;
+                if let Some(expected) = created
+                    && watch::parse_meta(&reply.body) != Some((expected, index))
+                {
+                    return Err(ReadError::Unavailable);
+                }
                 Ok(Observation::Found {
                     record,
                     revision: encode_revision(&self.namespace, &path, index),
