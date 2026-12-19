@@ -162,7 +162,7 @@ pub use proof::CreateProof;
 
 #[path = "initialize/audit.rs"]
 mod audit;
-pub use audit::{audit_pair, diagnose_pair};
+pub use audit::{audit_pair, audit_pair_agree, diagnose_pair, diagnose_pair_agree};
 
 #[path = "initialize/agreement.rs"]
 mod agreement;
@@ -552,6 +552,33 @@ fn pair_matches(
     }
 }
 
+/// The fixed `agree1` header for this fixture: the fixed intent key must be
+/// volume 1, `incarnation`, first generation, and the `capacity_bound`
+/// geometry must be the fixed LV size and peer slots. Shared by
+/// `init-pair-agree` and the agree audits.
+fn agreement_geometry(vg: &str, pool: &str, incarnation: Incarnation) -> Result<String, String> {
+    let key = crate::create::fixed_intent(vg, pool).key;
+    if key.volume.get() != 1
+        || key.incarnation != incarnation
+        || key.generation != drbd_csi_core::Generation::FIRST
+    {
+        return Err("agreement key mismatch".into());
+    }
+    let bound = capacity_bound(Profile::Drbd934FlexInternalV09, LV_BYTES, PEER_SLOTS)
+        .map_err(|e| format!("sizing: {e:?}"))?;
+    if bound.backing_bytes() != LV_BYTES || bound.peer_slots() != PEER_SLOTS {
+        return Err("agreement geometry mismatch".into());
+    }
+    agreement::geometry(
+        1,
+        incarnation.0,
+        1,
+        LV_BYTES,
+        PEER_SLOTS,
+        bound.data_upper_bound_bytes(),
+    )
+}
+
 fn init(
     vg: &str,
     pool: &str,
@@ -596,26 +623,7 @@ fn init(
         // pin_plan and before any effect, against actual local evidence.
         Some(p) if p.agrees() => {
             proof.check_init_boot(&boot)?;
-            let key = crate::create::fixed_intent(vg, pool).key;
-            if key.volume.get() != 1
-                || key.incarnation != b.incarnation
-                || key.generation != drbd_csi_core::Generation::FIRST
-            {
-                return Err("agreement key mismatch".into());
-            }
-            let bound = capacity_bound(Profile::Drbd934FlexInternalV09, LV_BYTES, PEER_SLOTS)
-                .map_err(|e| format!("sizing: {e:?}"))?;
-            if bound.backing_bytes() != LV_BYTES || bound.peer_slots() != PEER_SLOTS {
-                return Err("agreement geometry mismatch".into());
-            }
-            let geometry = agreement::geometry(
-                1,
-                b.incarnation.0,
-                1,
-                LV_BYTES,
-                PEER_SLOTS,
-                bound.data_upper_bound_bytes(),
-            )?;
+            let geometry = agreement_geometry(vg, pool, b.incarnation)?;
             let planned = intent::read_private(PLAN).map_err(|_| "cannot read agreement plan")?;
             let local = agreement::Local {
                 node: p.local_index(),

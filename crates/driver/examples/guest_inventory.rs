@@ -80,10 +80,38 @@ fn main() -> std::process::ExitCode {
         | "init-pair-path"
         | "audit-pair"
         | "diagnose-pair"
+        | "audit-pair-agree"
+        | "diagnose-pair-agree"
         | "monitor-next-pair"),
     ) = std::env::args().nth(1).as_deref()
     {
         let args: Vec<String> = std::env::args().skip(2).collect();
+        // The agree audits take LV_UUID INIT_BOOT EXPECTED_PLAN; the last is
+        // the external `agree1` line without LF. Never inferred from markers.
+        if matches!(mode, "audit-pair-agree" | "diagnose-pair-agree") {
+            let [vg, pool, host, left, right, lv, init_boot, plan] = args.as_slice() else {
+                eprintln!(
+                    "guest_inventory: usage: {mode} VG_UUID POOL_UUID HOST LEFT RIGHT LV_UUID INIT_BOOT EXPECTED_PLAN"
+                );
+                return std::process::ExitCode::FAILURE;
+            };
+            if let Err(e) = placement::install(host, left, right) {
+                eprintln!("guest_inventory: {mode} refused: {e}");
+                return std::process::ExitCode::FAILURE;
+            }
+            let run = if mode == "diagnose-pair-agree" {
+                initialize::diagnose_pair_agree
+            } else {
+                initialize::audit_pair_agree
+            };
+            return match run(vg, pool, host, left, right, lv, init_boot, plan) {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("guest_inventory: {mode} refused: {e}");
+                    std::process::ExitCode::FAILURE
+                }
+            };
+        }
         // `audit-pair`, `diagnose-pair` and `monitor-next-pair` take two
         // extra independent values.
         let (base, extra) = if matches!(mode, "audit-pair" | "diagnose-pair" | "monitor-next-pair")
