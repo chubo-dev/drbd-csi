@@ -99,10 +99,62 @@ pub(in super::super) fn adopt_with(
     fresh: [Id; 4],
     clock: &impl Clock,
 ) -> Result<Revision, HoldError> {
-    let old = plan(pending, &ops)?;
-    let mut used: Vec<Id> = vec![pending.op, pending.incarnation];
-    used.extend(ops);
-    used.extend(pending.placement.replicas.iter().map(|m| m.incarnation));
+    let (old, next) = adoption(pending, &ops, &fresh)?;
+    let Adoption {
+        takeover,
+        ready,
+        minor_new,
+        port_new,
+    } = next;
+
+    let first = observe(store, &old)?;
+    wait(clock);
+    let second = observe(store, &old)?;
+    if second.volume != first.volume || second.minor != first.minor || second.port != first.port {
+        return Err(HoldError::Conflict);
+    }
+
+    let t_rev = write(store, &old.key, &takeover, Some(&first.volume))?;
+    let mut new_revs = Vec::with_capacity(2);
+    for (kind, record, from) in [
+        (SlotKind::Minor, &minor_new, &first.minor),
+        (SlotKind::Port, &port_new, &first.port),
+    ] {
+        if !exact(store, &old.key, &takeover, &t_rev)? {
+            return Err(HoldError::Conflict);
+        }
+        new_revs.push((kind, record, write(store, &key(kind), record, Some(from))?));
+    }
+    for (kind, record, rev) in &new_revs {
+        if !exact(store, &key(*kind), record, rev)? {
+            return Err(HoldError::Conflict);
+        }
+    }
+    if !exact(store, &old.key, &takeover, &t_rev)? {
+        return Err(HoldError::Conflict);
+    }
+    write(store, &old.key, &ready, Some(&t_rev))
+}
+
+/// Canonical attempt 2 records derived from the attempt 1 inputs.
+pub(super) struct Adoption {
+    /// Paired pending attempt 2 volume (`fresh[0]`).
+    pub(super) takeover: String,
+    ready: String,
+    minor_new: String,
+    port_new: String,
+}
+
+/// Validates attempt 1 inputs and `fresh` before any request, and builds
+/// every attempt 2 record. Shared with the orphan sweeper so both agree on
+/// the exact takeover bytes.
+pub(super) fn adoption(
+    pending: &Volume,
+    ops: &[Id; 6],
+    fresh: &[Id; 4],
+) -> Result<(Plan, Adoption), HoldError> {
+    let old = plan(pending, ops)?;
+    let used = old_ids(pending, ops);
     let fresh_ok = fresh
         .iter()
         .enumerate()
@@ -141,34 +193,23 @@ pub(in super::super) fn adopt_with(
     {
         return Err(HoldError::Invalid);
     }
+    Ok((
+        old,
+        Adoption {
+            takeover,
+            ready,
+            minor_new,
+            port_new,
+        },
+    ))
+}
 
-    let first = observe(store, &old)?;
-    wait(clock);
-    let second = observe(store, &old)?;
-    if second.volume != first.volume || second.minor != first.minor || second.port != first.port {
-        return Err(HoldError::Conflict);
-    }
-
-    let t_rev = write(store, &old.key, &takeover, Some(&first.volume))?;
-    let mut new_revs = Vec::with_capacity(2);
-    for (kind, record, from) in [
-        (SlotKind::Minor, &minor_new, &first.minor),
-        (SlotKind::Port, &port_new, &first.port),
-    ] {
-        if !exact(store, &old.key, &takeover, &t_rev)? {
-            return Err(HoldError::Conflict);
-        }
-        new_revs.push((kind, record, write(store, &key(kind), record, Some(from))?));
-    }
-    for (kind, record, rev) in &new_revs {
-        if !exact(store, &key(*kind), record, rev)? {
-            return Err(HoldError::Conflict);
-        }
-    }
-    if !exact(store, &old.key, &takeover, &t_rev)? {
-        return Err(HoldError::Conflict);
-    }
-    write(store, &old.key, &ready, Some(&t_rev))
+/// Every attempt 1 input ID: pending op and incarnation, `ops`, members.
+pub(super) fn old_ids(pending: &Volume, ops: &[Id; 6]) -> Vec<Id> {
+    let mut used: Vec<Id> = vec![pending.op, pending.incarnation];
+    used.extend(ops);
+    used.extend(pending.placement.replicas.iter().map(|m| m.incarnation));
+    used
 }
 
 /// Exact attempt 1 `BothHeld`: volume, minor, port, volume again.

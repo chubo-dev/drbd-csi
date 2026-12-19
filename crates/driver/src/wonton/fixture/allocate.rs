@@ -53,6 +53,8 @@ use super::{HoldError, SCRATCH_PAIR, hold_pair};
 
 pub(super) mod adopt;
 pub use adopt::adopt_pair;
+pub(super) mod sweep;
+pub use sweep::sweep_orphan;
 
 /// How far one attempt's publication got, as seen by [`inspect_pair`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
