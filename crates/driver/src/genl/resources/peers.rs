@@ -546,6 +546,7 @@ mod tests {
                 suspended_fencing: false,
                 suspended_quorum: false,
                 fail_io: false,
+                lab_policy: true,
             })
             .collect();
         let devices = devices
