@@ -31,6 +31,10 @@ use super::super::{
 use super::session::{EPOCH_PATH, VisibleRecord, read_at, read_epoch};
 use super::{Gap, WATCH_WAIT, parse_row_list};
 
+mod hints;
+
+pub use hints::HintStream;
+
 /// Rows requested and accepted per page.
 pub const SCAN_PAGE_ROWS: usize = 100;
 /// Most list pages requested by one scan.

@@ -534,9 +534,9 @@ mod watch;
 pub use race::RACE_KEY;
 
 pub use prefix::{
-    MAX_PREFIX_ROWS, MAX_SCAN_PAGES, MAX_SCAN_ROWS, PrefixCursor, PrefixSession, PrefixStep,
-    READ_BATCH_ROWS, SCAN_PAGE_ROWS, ScanChanges, ScanReader, ScanSession, ScanStep, VisibleRecord,
-    VisibleScan,
+    HintStream, MAX_PREFIX_ROWS, MAX_SCAN_PAGES, MAX_SCAN_ROWS, PrefixCursor, PrefixSession,
+    PrefixStep, READ_BATCH_ROWS, SCAN_PAGE_ROWS, ScanChanges, ScanReader, ScanSession, ScanStep,
+    VisibleRecord, VisibleScan,
 };
 pub use watch::{Gap, WatchCursor, WatchStep};
 
