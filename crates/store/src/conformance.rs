@@ -47,18 +47,63 @@ pub fn create_get_update<S: StateStore + ?Sized>(s: &S, prefix: &str) {
 /// Identical bytes still produce a new revision, and old revisions never
 /// match again.
 pub fn revisions_are_fresh<S: StateStore + ?Sized>(s: &S, prefix: &str) {
+    let result = revisions_probe(
+        prefix,
+        |key, record| s.create(key, record),
+        |key, record, expected| s.update(key, record, expected),
+        |key| match s.get(key) {
+            Ok(Lookup::Found { record, revision }) => Some((record, revision)),
+            _ => None,
+        },
+    );
+    assert_eq!(result, Ok(()), "revisions_are_fresh");
+}
+
+/// Same-byte CAS updates in [`revisions_probe`] after the create.
+pub const REVISION_UPDATES: usize = 8;
+
+/// Fallible body of [`revisions_are_fresh`].
+///
+/// Creates `{prefix}a` with `same`, then CAS-updates it
+/// [`REVISION_UPDATES`] times with identical bytes, each from the latest
+/// revision. All nine revisions must be pairwise distinct (adjacent or not).
+/// Each of the eight stale revisions must then yield exactly
+/// [`WriteError::Conflict`] on an update to `late`; success or any other
+/// error fails. Finally `get` must return exactly `same` at the latest
+/// revision; `None` (including any unverified miss) fails and is never read
+/// as absence. Fails at the first error with no further calls, retries or
+/// cleanup. The error carries no data.
+pub fn revisions_probe<C, U, G>(
+    prefix: &str,
+    create: C,
+    update: U,
+    get: G,
+) -> Result<(), SlotProbeFailed>
+where
+    C: Fn(&str, &[u8]) -> Result<Revision, WriteError>,
+    U: Fn(&str, &[u8], &Revision) -> Result<Revision, WriteError>,
+    G: Fn(&str) -> Option<(Vec<u8>, Revision)>,
+{
     let key = format!("{prefix}a");
-    let mut seen = vec![s.create(&key, b"same").expect("create")];
-    for _ in 0..8 {
-        let last = seen.last().expect("nonempty").clone();
-        let next = s.update(&key, b"same", &last).expect("update");
-        assert!(!seen.contains(&next), "revision repeated");
+    let mut seen = vec![create(&key, b"same").map_err(|_| SlotProbeFailed)?];
+    for _ in 0..REVISION_UPDATES {
+        let last = seen.last().ok_or(SlotProbeFailed)?;
+        let next = update(&key, b"same", last).map_err(|_| SlotProbeFailed)?;
+        if seen.contains(&next) {
+            return Err(SlotProbeFailed);
+        }
         seen.push(next);
     }
+    let latest = seen.last().ok_or(SlotProbeFailed)?;
     for stale in &seen[..seen.len() - 1] {
-        assert_eq!(s.update(&key, b"late", stale), Err(WriteError::Conflict));
+        if update(&key, b"late", stale) != Err(WriteError::Conflict) {
+            return Err(SlotProbeFailed);
+        }
     }
-    assert_eq!(found(s, &key).0, b"same");
+    match get(&key) {
+        Some((record, revision)) if record == b"same" && &revision == latest => Ok(()),
+        _ => Err(SlotProbeFailed),
+    }
 }
 
 /// Records of exactly 8 KiB round-trip; larger ones write nothing.
@@ -936,6 +981,131 @@ mod probe_tests {
     use crate::{Changes, Page};
 
     const P: &str = "probe/";
+
+    fn rev(n: u8) -> Revision {
+        Revision::from_bytes(vec![n])
+    }
+
+    /// Scripted revisions: create returns rev(0), the i-th same-byte update
+    /// returns `assign(i)`, stale updates return `stale(i)`, `get` returns
+    /// `last`. Returns the result and the number of calls made.
+    fn revisions_with(
+        assign: impl Fn(u8) -> Revision,
+        stale: impl Fn(usize) -> Result<Revision, WriteError>,
+        last: Option<(Vec<u8>, Revision)>,
+    ) -> (Result<(), SlotProbeFailed>, usize) {
+        let calls = Cell::new(0usize);
+        let n = Cell::new(0u8);
+        let s = Cell::new(0usize);
+        let result = revisions_probe(
+            P,
+            |_, _| {
+                calls.set(calls.get() + 1);
+                Ok(rev(0))
+            },
+            |_, record, _| {
+                calls.set(calls.get() + 1);
+                if record == b"same" {
+                    n.set(n.get() + 1);
+                    Ok(assign(n.get()))
+                } else {
+                    s.set(s.get() + 1);
+                    stale(s.get())
+                }
+            },
+            |_| {
+                calls.set(calls.get() + 1);
+                last.clone()
+            },
+        );
+        (result, calls.get())
+    }
+
+    fn good() -> Option<(Vec<u8>, Revision)> {
+        Some((b"same".to_vec(), rev(8)))
+    }
+
+    #[test]
+    fn revisions_probe_passes_on_memory_store() {
+        let s = MemoryStore::default();
+        revisions_are_fresh(&s, P);
+    }
+
+    #[test]
+    fn revisions_probe_scripted_positive() {
+        let r = revisions_with(rev, |_| Err(WriteError::Conflict), good());
+        assert_eq!(r, (Ok(()), 1 + 8 + 8 + 1));
+    }
+
+    #[test]
+    fn revisions_probe_rejects_reuse() {
+        // Adjacent reuse and non-adjacent reuse of the create revision.
+        for bad in [3u8, 0] {
+            let (r, calls) = revisions_with(
+                |i| if i == 5 { rev(bad) } else { rev(i) },
+                |_| Err(WriteError::Conflict),
+                good(),
+            );
+            assert_eq!((r, calls), (Err(SlotProbeFailed), 1 + 5));
+        }
+        let (r, _) = revisions_with(
+            |i| if i == 4 { rev(3) } else { rev(i) },
+            |_| Err(WriteError::Conflict),
+            good(),
+        );
+        assert_eq!(r, Err(SlotProbeFailed));
+    }
+
+    #[test]
+    fn revisions_probe_requires_exact_conflict() {
+        for bad in [
+            Ok(rev(99)),
+            Err(WriteError::Ambiguous),
+            Err(WriteError::TooLarge),
+        ] {
+            for at in 1..=8 {
+                let bad = bad.clone();
+                let (r, calls) = revisions_with(
+                    rev,
+                    |i| {
+                        if i == at {
+                            bad.clone()
+                        } else {
+                            Err(WriteError::Conflict)
+                        }
+                    },
+                    good(),
+                );
+                assert_eq!((r, calls), (Err(SlotProbeFailed), 1 + 8 + at));
+            }
+        }
+    }
+
+    #[test]
+    fn revisions_probe_requires_latest_readback() {
+        for last in [
+            None,
+            Some((b"same".to_vec(), rev(7))),
+            Some((b"same".to_vec(), rev(0))),
+            Some((b"late".to_vec(), rev(8))),
+        ] {
+            let r = revisions_with(rev, |_| Err(WriteError::Conflict), last);
+            assert_eq!(r, (Err(SlotProbeFailed), 18));
+        }
+    }
+
+    #[test]
+    fn revisions_probe_write_failure_stops() {
+        let (r, calls) = revisions_with(|_| rev(1), |_| Err(WriteError::Conflict), good());
+        assert_eq!((r, calls), (Err(SlotProbeFailed), 3));
+        let r = revisions_probe(
+            P,
+            |_, _| Err(WriteError::Ambiguous),
+            |_, _, _| panic!("no update after failed create"),
+            |_| panic!("no get"),
+        );
+        assert_eq!(r, Err(SlotProbeFailed));
+    }
 
     fn pages_with(s: &MemoryStore, edit: impl Fn(usize, &mut Page)) -> Result<(), SlotProbeFailed> {
         let calls = Cell::new(0);
