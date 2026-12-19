@@ -576,6 +576,10 @@ impl Gates for Real<'_> {
 }
 
 #[cfg(test)]
+#[path = "create/loss.rs"]
+mod loss;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use drbd_csi::pool::{Demand, PoolModel, PoolObservation, Refusal, ReservationId};

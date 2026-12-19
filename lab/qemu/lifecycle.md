@@ -138,6 +138,36 @@ detect a same-tag replacement and relies on the trusted exclusive
 fixture. The shell oracle stays separate and is never read. VG commit
 interruption and sparse resync remain open.
 
+#### Simulated result loss after a real `lvcreate`
+
+The ignored test `create::loss::tests::lost_lvcreate_result` drives the
+real v2 creation sequence with all guards through the ordinary `Real`
+gates. A test-only wrapper lets the single tagged `lvcreate` run; only
+after it succeeds does it discard the success and return a unique
+injected error. The sequence must stop uncertain with the synced intent
+spent, after exactly one dispatch, without verification, witness or
+binding; a repeated dispatch, a late verify or witness, a real failure or
+any other result fails the test. Only then it repeats the post-dispatch
+guards, reads the tagged LV through the original reservation owner as
+read-only evidence and repeats the guards again. It prints no
+identifiers, never retries and removes nothing. This simulates a lost
+result after the command really committed; it is not an interrupted VG
+metadata commit, which remains open.
+
+Use a new dedicated single-placement guest prepared exactly as for
+`apply-create` (identity and boot recorded, no intent or later record),
+never an existing fixture:
+
+```sh
+DRBD_CSI_DISPOSABLE_HOST=csiNNN DRBD_CSI_VG_UUID=... DRBD_CSI_POOL_UUID=... \
+  cargo test --example guest_inventory \
+  create::loss::tests::lost_lvcreate_result -- --ignored --exact
+```
+
+Without all three non-empty variables it refuses before any observation.
+Afterwards the guest holds a spent intent and an unwitnessed LV; discard
+the guest and its disks instead of cleaning up.
+
 Fresh-guest refusals are exercised in unit tests with injected
 observations at every gate. In a guest they can be checked without host
 devices by running `apply-create` under `unshare --mount` with a private
