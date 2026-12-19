@@ -1,14 +1,17 @@
 //! `guest_inventory apply-create VG_UUID POOL_UUID HOSTNAME`: the only
 //! mutating mode. Lab use in one fresh disposable QEMU guest only.
 //!
-//! Before any effect it re-verifies the fixture identity (root, QEMU DMI,
-//! `csi` + digits hostname equal to the `/dev/vdb` serial, 4,194,304 sectors,
-//! persisted `lifecycle/identity` and `lifecycle/boot` for this boot, no
-//! `lifecycle/oracle`, `intent` or `binding`), then runs one real
-//! [`CreateReservations`] tick, reads the full VG inventory (only the pool may
-//! exist), admits the simulated unbound intent, exclusively persists
-//! `lifecycle/intent` (see `intent.rs`) and calls `check_create` immediately
-//! before the effect. On success it runs exactly one
+//! Before admission, before persisting the intent and after its sync it
+//! repeats one exclusion check (see [`sequence`]): the fixture identity
+//! (root, QEMU DMI, `csi` + digits hostname equal to the `/dev/vdb` serial,
+//! 4,194,304 sectors, persisted `lifecycle/identity`), the original boot
+//! pinned at start and equal to `lifecycle/boot`, no `oracle`, `binding`,
+//! `delete-attempt`, `metadata-plan` or `metadata-attempt` (even dangling),
+//! intent absent before and byte-exact afterwards, proven DRBD detachment,
+//! both trial aliases absent and no `csilab-trial` DM name in sysfs. One
+//! [`CreateReservations`] owner ticks, reads a pool-only inventory and admits;
+//! after persistence a second fresh pool-only inventory, a tick if due and
+//! `check_create` for the same intent precede the effect. On success it runs exactly one
 //! fixed `/sbin/lvcreate` for `csilab/trial` (128 MiB, the token 7 tag),
 //! with a cleared environment, null stdio and a bounded wait. A timeout kills
 //! and reaps the child and fails. Nothing is retried or released; the process
@@ -140,16 +143,144 @@ pub fn check_guest(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<String,
     Ok(boot)
 }
 
-/// Fresh fixture identity for create. Fails closed on any mismatch.
-fn check_fixture(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<String, String> {
-    let boot = check_guest(vg_uuid, pool_uuid, host)?;
-    if saved_line("/root/lifecycle/boot")? != boot {
+const ORACLE: &str = "/root/lifecycle/oracle";
+/// Lifecycle records that only a later step can write. Any of them, even as
+/// a dangling symlink or an unreadable entry, means the guest is not fresh.
+const PRIOR: [&str; 5] = [
+    ORACLE,
+    crate::intent::BINDING,
+    crate::intent::DELETE_ATTEMPT,
+    crate::intent::METADATA_PLAN,
+    crate::delete::METADATA_ATTEMPT,
+];
+/// Both trial aliases must be absent (as lstat entries) before create.
+const TRIAL_ALIASES: [&str; 2] = ["/dev/csilab/trial", "/dev/mapper/csilab-trial"];
+const TRIAL_DM_NAME: &[u8] = b"csilab-trial";
+/// Upper bound on one sysfs `dm/name` read (DM names are at most 127 bytes).
+const DM_NAME_MAX: u64 = 128;
+
+/// Observations and effects of `apply-create`, injected in tests.
+pub(crate) trait Gates {
+    /// `check_guest`: the current boot ID.
+    fn guest(&mut self) -> Result<String, String>;
+    /// The saved `lifecycle/boot` line.
+    fn saved_boot(&mut self) -> Result<String, String>;
+    /// `intent::absent`; refuses dangling symlinks and lookup errors.
+    fn absent(&mut self, path: &'static str) -> Result<(), String>;
+    /// `intent::read_private(INTENT)`.
+    fn read_intent(&mut self) -> Result<String, String>;
+    /// `delete::kernel_detached`.
+    fn detached(&mut self) -> Result<bool, String>;
+    /// No block device has the `csilab-trial` DM name.
+    fn dm_name_free(&mut self) -> Result<(), String>;
+    /// First pool-only inventory and admission by the one reservation owner.
+    fn admit(&mut self) -> Result<(), String>;
+    /// Exclusive intent persistence with file and directory sync.
+    fn persist(&mut self) -> Result<(), String>;
+    /// Second fresh pool-only inventory, tick if due and `check_create` for
+    /// the same intent with that inventory, by the same owner.
+    fn final_check(&mut self) -> Result<(), String>;
+    /// The single `lvcreate`.
+    fn lvcreate(&mut self) -> Result<(), String>;
+}
+
+/// Fresh-guest exclusion, repeated at every gate. `persisted` is `None`
+/// before the intent is written (it must then be absent) and the exact
+/// canonical line afterwards.
+fn exclusion(g: &mut impl Gates, boot: &str, persisted: Option<&str>) -> Result<(), String> {
+    if g.guest()? != boot {
+        return Err("guest boot changed during create".into());
+    }
+    if g.saved_boot()? != boot {
         return Err("persisted boot mismatch".into());
     }
-    crate::intent::absent("/root/lifecycle/oracle")?;
-    crate::intent::absent(crate::intent::INTENT)?;
-    crate::intent::absent(crate::intent::BINDING)?;
-    Ok(boot)
+    for p in PRIOR {
+        g.absent(p)?;
+    }
+    match persisted {
+        None => g.absent(crate::intent::INTENT)?,
+        Some(c) => {
+            if g.read_intent()? != c {
+                return Err("persisted intent mismatch".into());
+            }
+        }
+    }
+    // Detachment is evidence only, never fencing.
+    if !g.detached()? {
+        return Err("DRBD detachment not proven".into());
+    }
+    for a in TRIAL_ALIASES {
+        g.absent(a)?;
+    }
+    g.dm_name_free()
+}
+
+/// The whole create sequence. `canonical` maps the pinned original boot to
+/// the exact intent line. Failure before `persist` leaves no intent; any
+/// later failure keeps it (spent). Nothing is retried or removed.
+pub(crate) fn sequence(
+    g: &mut impl Gates,
+    canonical: impl Fn(&str) -> Result<String, String>,
+) -> Result<(), String> {
+    let boot = g.guest()?;
+    let line = canonical(&boot)?;
+    exclusion(g, &boot, None)?;
+    g.admit()?;
+    exclusion(g, &boot, None)?;
+    g.persist()?;
+    exclusion(g, &boot, Some(&line))?;
+    g.final_check()?;
+    g.lvcreate()
+}
+
+/// Strict check of one `dm/name` body: one non-empty line of printable
+/// ASCII, at most [`DM_NAME_MAX`] bytes. Returns whether it is the trial.
+fn dm_name_is_trial(body: &[u8]) -> Result<bool, String> {
+    match body.strip_suffix(b"\n") {
+        Some(n)
+            if !n.is_empty()
+                && body.len() as u64 <= DM_NAME_MAX
+                && n.iter().all(|b| b.is_ascii_graphic()) =>
+        {
+            Ok(n == TRIAL_DM_NAME)
+        }
+        _ => Err("malformed dm name".into()),
+    }
+}
+
+/// Enumerates `/sys/block/*/dm/name`. Any unreadable or malformed entry, or
+/// the trial name, refuses.
+fn sysfs_dm_name_free() -> Result<(), String> {
+    check_dm_names(std::path::Path::new("/sys/block"))
+}
+
+fn check_dm_names(root: &std::path::Path) -> Result<(), String> {
+    use std::io::Read;
+    let dir = std::fs::read_dir(root).map_err(|_| "cannot read /sys/block")?;
+    for entry in dir {
+        let entry = entry.map_err(|_| "cannot read /sys/block")?;
+        let dm = entry.path().join("dm");
+        match std::fs::symlink_metadata(&dm) {
+            // Non-DM block devices normally lack this directory. For a
+            // dm-* entry its absence leaves the mapping identity unknown.
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && !entry.file_name().as_encoded_bytes().starts_with(b"dm-") =>
+            {
+                continue;
+            }
+            Ok(m) if m.file_type().is_dir() => {}
+            _ => return Err("cannot read dm directory".into()),
+        }
+        let mut body = Vec::new();
+        std::fs::File::open(dm.join("name"))
+            .and_then(|f| f.take(DM_NAME_MAX + 1).read_to_end(&mut body))
+            .map_err(|_| "cannot read dm name")?;
+        if dm_name_is_trial(&body)? {
+            return Err("csilab-trial mapping already exists".into());
+        }
+    }
+    Ok(())
 }
 
 /// One fixed `lvcreate`. No retry.
@@ -246,45 +377,125 @@ pub fn apply_create(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<(), St
         lv_uuid: pool_uuid,
     };
     id.validate().map_err(|_| "invalid identity")?;
-    let boot = check_fixture(vg_uuid, pool_uuid, host)?;
-
-    let size = fixed_size()?;
-    let start = Instant::now();
-    let mut reservations = fresh_reservations(id, start)?;
-    let mut reader =
-        InventoryReader::new(id, LvsRunner, Mono(start), 5_000).map_err(|_| "reader")?;
-    let rows = reader.read().map_err(|e| format!("read failed: {e:?}"))?;
-    if rows.len() != 1 || rows[0].name != "pool" || rows[0].uuid != pool_uuid {
-        return Err("VG holds an LV other than the pool".into());
-    }
-
-    let intent = fixed_intent(vg_uuid, pool_uuid);
-    let key = intent.key;
-    // Simulated: settled single writer, clear users. No reservation is claimed;
-    // check_create substitutes the one it holds.
-    let obs = Observation {
-        key,
-        settled: true,
-        vg_uuid,
-        pool_uuid,
-        inventory: Some(&rows),
-        reservation: None,
-        users: Users {
-            detached: Some(true),
-            unmounted: Some(true),
-            open: Some(0),
-        },
+    let mut real = Real {
+        id,
+        host,
+        start: Instant::now(),
+        size: fixed_size()?,
+        reservations: None,
+        boot: None,
     };
-    reservations
-        .admit(&intent, &size, META_CHARGE)
-        .map_err(|e| format!("admit: {e:?}"))?;
-    // One-shot durable intent after admission. Any failure here is final.
-    crate::intent::persist(host, vg_uuid, pool_uuid, &boot)?;
-    // Revalidated immediately before the only effect.
-    reservations
-        .check_create(&intent, &intent, &obs, &size, META_CHARGE)
-        .map_err(|e| format!("check_create: {e:?}"))?;
-    lvcreate()
+    sequence(&mut real, |b| {
+        crate::intent::canonical(host, vg_uuid, pool_uuid, b)
+    })
+    // The one reservation owner lives in `real` until here.
+}
+
+struct Real<'a> {
+    id: PoolIdentity<'a>,
+    host: &'a str,
+    start: Instant,
+    size: LvSize,
+    reservations: Option<CreateReservations<'a, LvsRunner, Mono>>,
+    /// The original boot pinned by the first guest check.
+    boot: Option<String>,
+}
+
+impl Real<'_> {
+    /// Fresh pool-only inventory; `check` runs with those rows.
+    fn with_rows(
+        &mut self,
+        check: impl FnOnce(
+            &mut CreateReservations<'_, LvsRunner, Mono>,
+            &[drbd_csi::lv::ObservedLv<'_>],
+            &LvSize,
+        ) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let (id, pool) = (self.id, self.id.lv_uuid);
+        let mut reader =
+            InventoryReader::new(id, LvsRunner, Mono(self.start), 5_000).map_err(|_| "reader")?;
+        let rows = reader.read().map_err(|e| format!("read failed: {e:?}"))?;
+        if rows.len() != 1 || rows[0].name != "pool" || rows[0].uuid != pool {
+            return Err("VG holds an LV other than the pool".into());
+        }
+        let r = self.reservations.as_mut().ok_or("no reservation owner")?;
+        check(r, &rows, &self.size)
+    }
+}
+
+impl Gates for Real<'_> {
+    fn guest(&mut self) -> Result<String, String> {
+        let b = check_guest(self.id.vg_uuid, self.id.lv_uuid, self.host)?;
+        match &self.boot {
+            None => self.boot = Some(b.clone()),
+            Some(o) if *o != b => return Err("guest boot changed during create".into()),
+            Some(_) => {}
+        }
+        Ok(b)
+    }
+    fn saved_boot(&mut self) -> Result<String, String> {
+        saved_line("/root/lifecycle/boot")
+    }
+    fn absent(&mut self, path: &'static str) -> Result<(), String> {
+        crate::intent::absent(path)
+    }
+    fn read_intent(&mut self) -> Result<String, String> {
+        crate::intent::read_private(crate::intent::INTENT)
+    }
+    fn detached(&mut self) -> Result<bool, String> {
+        crate::delete::kernel_detached()
+    }
+    fn dm_name_free(&mut self) -> Result<(), String> {
+        sysfs_dm_name_free()
+    }
+    fn admit(&mut self) -> Result<(), String> {
+        if self.reservations.is_some() {
+            return Err("reservation owner already exists".into());
+        }
+        self.reservations = Some(fresh_reservations(self.id, self.start)?);
+        let (vg, pool) = (self.id.vg_uuid, self.id.lv_uuid);
+        self.with_rows(|r, _, size| {
+            r.admit(&fixed_intent(vg, pool), size, META_CHARGE)
+                .map_err(|e| format!("admit: {e:?}"))
+        })
+    }
+    fn persist(&mut self) -> Result<(), String> {
+        let boot = self.boot.clone().ok_or("boot not pinned")?;
+        crate::intent::persist(self.host, self.id.vg_uuid, self.id.lv_uuid, &boot)
+    }
+    fn final_check(&mut self) -> Result<(), String> {
+        let (vg_uuid, pool_uuid) = (self.id.vg_uuid, self.id.lv_uuid);
+        self.with_rows(|r, rows, size| {
+            let intent = fixed_intent(vg_uuid, pool_uuid);
+            // Simulated: settled single writer (fixture history), clear users
+            // only after the real detachment, alias and DM name checks above.
+            // No reservation is claimed; check_create substitutes its own.
+            let obs = Observation {
+                key: intent.key,
+                settled: true,
+                vg_uuid,
+                pool_uuid,
+                inventory: Some(rows),
+                reservation: None,
+                users: Users {
+                    detached: Some(true),
+                    unmounted: Some(true),
+                    open: Some(0),
+                },
+            };
+            // Poll if due; a failed, regressed or halted poll refuses, and a
+            // stale sample refuses in check_create.
+            match r.tick() {
+                Tick::Idle | Tick::Polled(Ok(_)) => {}
+                t => return Err(format!("tick: {t:?}")),
+            }
+            r.check_create(&intent, &intent, &obs, size, META_CHARGE)
+                .map_err(|e| format!("check_create: {e:?}"))
+        })
+    }
+    fn lvcreate(&mut self) -> Result<(), String> {
+        lvcreate()
+    }
 }
 
 #[cfg(test)]
@@ -322,6 +533,238 @@ mod tests {
             },
         )?;
         m.admit(10, &POLICY, ReservationId(1), demand())
+    }
+
+    const BOOT: &str = "0123abcd-0123-4567-89ab-0123456789ab";
+    const OTHER: &str = "1123abcd-0123-4567-89ab-0123456789ab";
+    const LINE: &str = "canonical\n";
+
+    /// Gates over injected observations. `fail` names a gate and the zero-
+    /// based call index at which it misbehaves.
+    #[derive(Default)]
+    struct Fake {
+        calls: std::collections::HashMap<&'static str, usize>,
+        fail: Option<(&'static str, usize)>,
+        present: Vec<&'static str>,
+        intent_body: Option<String>,
+        persists: usize,
+        effects: usize,
+        log: Vec<&'static str>,
+    }
+
+    impl Fake {
+        fn hit(&mut self, gate: &'static str) -> bool {
+            self.log.push(gate);
+            let n = self.calls.entry(gate).or_default();
+            let i = *n;
+            *n += 1;
+            self.fail == Some((gate, i))
+        }
+    }
+
+    impl Gates for Fake {
+        fn guest(&mut self) -> Result<String, String> {
+            Ok(if self.hit("guest") { OTHER } else { BOOT }.into())
+        }
+        fn saved_boot(&mut self) -> Result<String, String> {
+            Ok(if self.hit("saved_boot") { OTHER } else { BOOT }.into())
+        }
+        fn absent(&mut self, path: &'static str) -> Result<(), String> {
+            let f = self.hit("absent");
+            let written = path == crate::intent::INTENT && self.persists > 0;
+            if f || written || self.present.contains(&path) {
+                return Err(format!("{path} already exists"));
+            }
+            Ok(())
+        }
+        fn read_intent(&mut self) -> Result<String, String> {
+            if self.hit("read_intent") || self.persists == 0 {
+                return Err("missing".into());
+            }
+            Ok(self.intent_body.clone().unwrap_or(LINE.into()))
+        }
+        fn detached(&mut self) -> Result<bool, String> {
+            if self.hit("detached") {
+                // Alternate the false and error refusals.
+                return if self.calls["detached"] % 2 == 0 {
+                    Ok(false)
+                } else {
+                    Err("nonempty dump or wrong helper".into())
+                };
+            }
+            Ok(true)
+        }
+        fn dm_name_free(&mut self) -> Result<(), String> {
+            if self.hit("dm_name_free") {
+                return Err("orphan csilab-trial mapping".into());
+            }
+            Ok(())
+        }
+        fn admit(&mut self) -> Result<(), String> {
+            if self.hit("admit") {
+                return Err("admit: Capacity(InsufficientData)".into());
+            }
+            Ok(())
+        }
+        fn persist(&mut self) -> Result<(), String> {
+            if self.hit("persist") {
+                return Err("cannot exclusively create".into());
+            }
+            self.persists += 1;
+            Ok(())
+        }
+        fn final_check(&mut self) -> Result<(), String> {
+            if self.hit("final_check") {
+                return Err("check_create: stale sample or changed inventory".into());
+            }
+            Ok(())
+        }
+        fn lvcreate(&mut self) -> Result<(), String> {
+            self.hit("lvcreate");
+            self.effects += 1;
+            Ok(())
+        }
+    }
+
+    fn run(f: &mut Fake) -> Result<(), String> {
+        // A pin taken from a drifted first read can never pass the next
+        // exclusion, so the line only needs to match for the real boot.
+        sequence(f, |b| Ok(if b == BOOT { LINE } else { "x\n" }.into()))
+    }
+
+    #[test]
+    fn success_persists_once_then_dispatches_once() {
+        let mut f = Fake::default();
+        assert_eq!(run(&mut f), Ok(()));
+        assert_eq!((f.persists, f.effects), (1, 1));
+        let pos = |g| f.log.iter().position(|x| *x == g).unwrap();
+        assert!(pos("admit") < pos("persist"));
+        assert!(pos("persist") < pos("read_intent"));
+        assert!(pos("read_intent") < pos("final_check"));
+        assert_eq!(f.log.last(), Some(&"lvcreate"));
+        // Three full exclusion checks plus the initial pin.
+        assert_eq!(f.calls["guest"], 4);
+        assert_eq!(f.calls["detached"], 3);
+        assert_eq!(f.calls["dm_name_free"], 3);
+        assert_eq!(f.calls["read_intent"], 1);
+        // Five prior records and two aliases at each exclusion; intent
+        // absence only in the two before persistence.
+        assert_eq!(f.calls["absent"], 3 * (PRIOR.len() + 2) + 2);
+    }
+
+    /// Every gate failure at every call stops before the effect. Before
+    /// persistence no intent exists; afterwards it is kept (spent).
+    #[test]
+    fn any_gate_failure_never_dispatches() {
+        let mut ok = Fake::default();
+        run(&mut ok).unwrap();
+        let calls = ok.calls.clone();
+        let persist_at = ok.log.iter().position(|g| *g == "persist").unwrap();
+        for (gate, n) in calls {
+            if gate == "lvcreate" {
+                continue;
+            }
+            for i in 0..n {
+                let mut f = Fake {
+                    fail: Some((gate, i)),
+                    ..Fake::default()
+                };
+                assert!(run(&mut f).is_err(), "{gate}#{i}");
+                assert_eq!(f.effects, 0, "{gate}#{i}");
+                let failed_before = f.log.len() - 1 <= persist_at;
+                let expect = usize::from(!failed_before);
+                assert_eq!(f.persists, expect, "{gate}#{i}");
+            }
+        }
+    }
+
+    #[test]
+    fn stale_prior_records_and_aliases_refuse_before_admission() {
+        let mut all: Vec<&'static str> = PRIOR.to_vec();
+        all.extend(TRIAL_ALIASES);
+        all.push(crate::intent::INTENT);
+        for p in all {
+            let mut f = Fake {
+                present: vec![p],
+                ..Fake::default()
+            };
+            assert!(run(&mut f).is_err(), "{p}");
+            assert_eq!((f.persists, f.effects), (0, 0), "{p}");
+            assert!(!f.log.contains(&"admit"), "{p}");
+        }
+    }
+
+    #[test]
+    fn replaced_intent_after_sync_keeps_it_and_never_dispatches() {
+        for body in ["canonical", "canonical\nx\n", "other\n"] {
+            let mut f = Fake {
+                intent_body: Some(body.into()),
+                ..Fake::default()
+            };
+            assert_eq!(run(&mut f), Err("persisted intent mismatch".into()));
+            assert_eq!((f.persists, f.effects), (1, 0));
+            assert!(!f.log.contains(&"final_check"));
+        }
+    }
+
+    #[test]
+    fn pressure_refusal_writes_no_intent_and_late_pressure_cannot_dispatch() {
+        let mut f = Fake {
+            fail: Some(("admit", 0)),
+            ..Fake::default()
+        };
+        assert!(run(&mut f).is_err());
+        assert_eq!((f.persists, f.effects), (0, 0));
+        let mut f = Fake {
+            fail: Some(("final_check", 0)),
+            ..Fake::default()
+        };
+        assert!(run(&mut f).is_err());
+        assert_eq!((f.persists, f.effects), (1, 0));
+    }
+
+    #[test]
+    fn missing_dm_directory_cannot_hide_a_mapping() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("csi-dm-names-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(root.join("vdb")).unwrap();
+        assert_eq!(check_dm_names(&root), Ok(()));
+        let dm = root.join("dm-3");
+        fs::create_dir(&dm).unwrap();
+        assert!(check_dm_names(&root).is_err());
+        fs::create_dir(dm.join("dm")).unwrap();
+        assert!(check_dm_names(&root).is_err());
+        let name = dm.join("dm/name");
+        fs::write(&name, b"csilab-trial\n").unwrap();
+        assert!(check_dm_names(&root).is_err());
+        fs::write(&name, b"csilab-pool\n").unwrap();
+        assert_eq!(check_dm_names(&root), Ok(()));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn dm_name_reads_are_strict() {
+        assert_eq!(dm_name_is_trial(b"csilab-trial\n"), Ok(true));
+        assert_eq!(dm_name_is_trial(b"csilab-pool\n"), Ok(false));
+        assert_eq!(dm_name_is_trial(b"csilab-pool-tpool\n"), Ok(false));
+        let long = [b'a'; 128];
+        for bad in [
+            &b""[..],
+            b"\n",
+            b"csilab-trial",
+            b"csilab-trial\n\n",
+            b"csilab trial\n",
+            b"csilab-trial\nx\n",
+            &long[..],
+        ] {
+            assert!(dm_name_is_trial(bad).is_err(), "{bad:?}");
+        }
+        let mut max = vec![b'a'; 127];
+        max.push(b'\n');
+        assert_eq!(dm_name_is_trial(&max), Ok(false));
+        max.insert(0, b'a');
+        assert!(dm_name_is_trial(&max).is_err());
     }
 
     /// The `create-pressure` geometries in lifecycle.sh, in order.
