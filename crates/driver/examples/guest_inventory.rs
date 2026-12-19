@@ -28,6 +28,10 @@
 //! `guest_inventory/delete.rs`, `guest_inventory/intent.rs` and
 //! `lab/qemu/lifecycle.md`.
 
+// Portable wire vectors only; not yet reachable from any command (#12).
+#[cfg(test)]
+#[path = "guest_inventory/attach/wire.rs"]
+mod attach_wire;
 #[cfg(target_os = "linux")]
 #[path = "guest_inventory/create.rs"]
 mod create;
