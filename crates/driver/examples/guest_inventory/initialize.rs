@@ -415,7 +415,9 @@ fn init(
     }
     if pair.is_some_and(|p| p.connects()) {
         intent::absent(crate::attach::RELEASE)?;
+        intent::absent(crate::attach::ARM)?;
         intent::absent(crate::attach::DISCONNECT)?;
+        intent::absent(crate::attach::DRAIN)?;
     }
     let uuid = crate::create::saved_line(BINDING)?;
     let b = DeviceBinding {

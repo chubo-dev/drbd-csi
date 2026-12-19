@@ -1,8 +1,21 @@
 //! `init-pair-connect`: the hold stages through Ready and the first exact
 //! approval, then one native Connect, a bounded wait for the exact joined
-//! state, one flushed Joined line, a bounded wait for the second exact
-//! approval, one ordinary Disconnect and the ordinary reverse stages.
-//! No promotion, sync authorization, retry, recovery or forced cleanup.
+//! state and one flushed Joined line. Then the sides diverge so that real
+//! DRBD 9.3.4 disconnects in order:
+//!
+//! - right: waits for `pair-arm`, flushes Armed, sends nothing while the
+//!   left disconnects, follows only joined -> TearDown -> Unconnected ->
+//!   Connecting (monotonic subset), flushes Waiting after two stable
+//!   Connecting gates, then waits for `pair-disconnect` and sends one
+//!   ordinary Disconnect.
+//! - left: `pair-arm` stays absent; waits for `pair-disconnect` while
+//!   joined and sends one ordinary Disconnect.
+//!
+//! Both then require stage 7 with the retained Inconsistent peer disk,
+//! flush Disconnected, wait for `pair-drain` and run the ordinary reverse
+//! stages (stage 8 also retains the peer disk). One clock bounds Ready
+//! through the final approval. No promotion, sync authorization, retry,
+//! recovery or forced cleanup.
 
 use super::{
     CONNECT, Effects, HOLD_LIMIT, HOLD_SAMPLES, MAX_SAMPLES, Pair, Release, SEQUENCE, hold_clock,
@@ -13,10 +26,81 @@ use std::time::Duration;
 
 type Id = (u64, u64);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Which {
+    Release,
+    Arm,
+    Disconnect,
+    Drain,
+}
+
+const ALL: [Which; 4] = [Which::Release, Which::Arm, Which::Disconnect, Which::Drain];
+
+impl Which {
+    fn name(self) -> &'static str {
+        match self {
+            Which::Release => "release",
+            Which::Arm => "arm",
+            Which::Disconnect => "disconnect",
+            Which::Drain => "drain",
+        }
+    }
+    fn read(self, g: &mut impl Effects) -> Result<Option<Release>, String> {
+        match self {
+            Which::Release => g.release(),
+            Which::Arm => g.arm(),
+            Which::Disconnect => g.disconnect(),
+            Which::Drain => g.drain(),
+        }
+    }
+}
+
 /// The exact approval bodies for this invocation's plan line.
 struct Approvals {
     release: String,
+    arm: String,
     disconnect: String,
+    drain: String,
+}
+
+impl Approvals {
+    fn body(&self, w: Which) -> &str {
+        match w {
+            Which::Release => &self.release,
+            Which::Arm => &self.arm,
+            Which::Disconnect => &self.disconnect,
+            Which::Drain => &self.drain,
+        }
+    }
+}
+
+/// Accepted approvals; `None` means the file must be absent.
+#[derive(Clone, Copy, Default)]
+struct Marks {
+    release: Option<Id>,
+    arm: Option<Id>,
+    disconnect: Option<Id>,
+    drain: Option<Id>,
+}
+
+impl Marks {
+    fn get(&self, w: Which) -> Option<Id> {
+        match w {
+            Which::Release => self.release,
+            Which::Arm => self.arm,
+            Which::Disconnect => self.disconnect,
+            Which::Drain => self.drain,
+        }
+    }
+    fn set(&mut self, w: Which, id: Id) {
+        let slot = match w {
+            Which::Release => &mut self.release,
+            Which::Arm => &mut self.arm,
+            Which::Disconnect => &mut self.disconnect,
+            Which::Drain => &mut self.drain,
+        };
+        *slot = Some(id);
+    }
 }
 
 /// Monotonic clock origin and absolute deadline from Ready.
@@ -46,6 +130,38 @@ pub(super) fn joined_state(pair: &Pair) -> Drbd934State {
     s
 }
 
+/// The real kernel keeps the peer disk Inconsistent after Established.
+/// Join-local only; the general expectations are unchanged.
+pub(super) fn retained(mut s: Drbd934State) -> Drbd934State {
+    for d in &mut s.peer_devices {
+        d.peer_disk = Some(DiskState::Inconsistent);
+    }
+    s
+}
+
+/// Armed right after the left's Disconnect: exact stage 6 profile with
+/// this connection state, unknown peer role, replication Off and the
+/// retained Inconsistent peer disk.
+pub(super) fn retreat_state(pair: &Pair, state: ConnectionState) -> Drbd934State {
+    let mut s = with_conn(pair.state(6), state);
+    for c in &mut s.connections {
+        c.peer_role = None;
+    }
+    for d in &mut s.peer_devices {
+        d.replication = ReplicationState::Off;
+    }
+    retained(s)
+}
+
+/// Reverse-stage expectation: stages 7 and 8 retain the peer disk.
+fn reverse_state(pair: &Pair, stage: usize) -> Drbd934State {
+    if matches!(stage, 7 | 8) {
+        retained(pair.state(stage))
+    } else {
+        pair.state(stage)
+    }
+}
+
 fn with_conn(mut s: Drbd934State, state: ConnectionState) -> Drbd934State {
     for c in &mut s.connections {
         c.state = state;
@@ -63,14 +179,24 @@ fn marker(got: Option<Release>, want: &str, id: Option<Id>, what: &str) -> Resul
     }
 }
 
-fn approvals(
+/// Every marker except `skip` matches its accepted body and inode, or is
+/// absent when not yet accepted.
+fn approvals_except(
     g: &mut impl Effects,
     ap: &Approvals,
-    rel: Option<Id>,
-    dis: Option<Id>,
+    m: &Marks,
+    skip: Option<Which>,
 ) -> Result<(), String> {
-    marker(g.release()?, &ap.release, rel, "release")?;
-    marker(g.disconnect()?, &ap.disconnect, dis, "disconnect")
+    for w in ALL {
+        if Some(w) != skip {
+            marker(w.read(g)?, ap.body(w), m.get(w), w.name())?;
+        }
+    }
+    Ok(())
+}
+
+fn approvals(g: &mut impl Effects, ap: &Approvals, m: &Marks) -> Result<(), String> {
+    approvals_except(g, ap, m, None)
 }
 
 fn send(g: &mut impl Effects, pair: &Pair, i: usize) -> Result<(), String> {
@@ -79,55 +205,62 @@ fn send(g: &mut impl Effects, pair: &Pair, i: usize) -> Result<(), String> {
         .map_err(|e| format!("{step:?} uncertain ({e}); stopped without recovery"))
 }
 
-/// One complete joined sample with holder, capacity and first approval.
-fn joined_gate(
+/// One complete exact sample, holder where applicable, and capacity.
+fn state_gate(
     g: &mut impl Effects,
     host: &str,
-    pair: &Pair,
-    ap: &Approvals,
-    rel: Id,
+    stage: usize,
+    want: &Drbd934State,
+    attached: bool,
 ) -> Result<(), String> {
-    if sample(g, 6, host)? != joined_state(pair) {
-        return Err("joined state drifted".into());
+    if sample(g, stage, host)? != *want {
+        return Err(format!("pair state drifted at stage {stage}"));
     }
-    g.attached()?;
-    g.capacity()?;
-    marker(g.release()?, &ap.release, Some(rel), "release")
+    if attached {
+        g.attached()?;
+    }
+    g.capacity()
 }
 
 /// Bounded wait for one approval, then a second identical complete good
-/// sample with the same body and inode. No retry.
+/// sample with the same body and inode. Every other marker is checked on
+/// both gates. No retry.
 fn await_approval<G: Effects>(
     g: &mut G,
     clock: &mut Clock,
-    want: &str,
-    second: bool,
+    ap: &Approvals,
+    m: &mut Marks,
+    w: Which,
     gate: impl Fn(&mut G) -> Result<(), String>,
-) -> Result<Id, String> {
-    let read = |g: &mut G| if second { g.disconnect() } else { g.release() };
+) -> Result<(), String> {
+    let want = ap.body(w);
+    let fixed = *m;
     for _ in 0..HOLD_SAMPLES {
         g.hold_pause();
         clock.tick(g)?;
         gate(g)?;
+        approvals_except(g, ap, &fixed, Some(w))?;
         clock.tick(g)?;
-        let got = read(g)?;
+        let got = w.read(g)?;
         clock.tick(g)?;
         let Some((body, id)) = got else {
             continue;
         };
         if body != want {
-            return Err("foreign approval".into());
+            return Err(format!("foreign {} approval", w.name()));
         }
         gate(g)?;
+        approvals_except(g, ap, &fixed, Some(w))?;
         clock.tick(g)?;
-        match read(g)? {
+        match w.read(g)? {
             Some((b, i)) if b == want && i == id => {}
-            _ => return Err("approval changed".into()),
+            _ => return Err(format!("{} approval changed", w.name())),
         }
         clock.tick(g)?;
-        return Ok(id);
+        m.set(w, id);
+        return Ok(());
     }
-    Err("approval samples exhausted".into())
+    Err(format!("{} approval samples exhausted", w.name()))
 }
 
 /// After Connect: only the exact Connecting (or Unconnected) stage 6 may
@@ -137,7 +270,7 @@ fn await_join(
     host: &str,
     pair: &Pair,
     ap: &Approvals,
-    rel: Id,
+    m: &Marks,
     clock: &mut Clock,
 ) -> Result<(), String> {
     let joined = joined_state(pair);
@@ -158,7 +291,7 @@ fn await_join(
         }
         g.attached()?;
         g.capacity()?;
-        approvals(g, ap, Some(rel), None)?;
+        approvals(g, ap, m)?;
         clock.tick(g)?;
         if good == 2 {
             return Ok(());
@@ -167,10 +300,59 @@ fn await_join(
     Err("join samples exhausted".into())
 }
 
-/// After Disconnect: exact stage 7, tolerating only its exact
-/// Disconnecting transient for at most `MAX_SAMPLES` samples.
-fn await_disconnected(g: &mut impl Effects, host: &str, pair: &Pair) -> Result<(), String> {
-    let want = pair.state(7);
+/// Armed right, sending nothing: joined, then a monotonic subset of
+/// TearDown -> Unconnected -> Connecting, ending in two consecutive exact
+/// Connecting gates.
+fn await_retreat(
+    g: &mut impl Effects,
+    host: &str,
+    pair: &Pair,
+    ap: &Approvals,
+    m: &Marks,
+    clock: &mut Clock,
+) -> Result<(), String> {
+    let order = [
+        joined_state(pair),
+        retreat_state(pair, ConnectionState::TearDown),
+        retreat_state(pair, ConnectionState::Unconnected),
+        retreat_state(pair, ConnectionState::Connecting),
+    ];
+    let mut at = 0;
+    let mut good = 0;
+    for _ in 0..HOLD_SAMPLES {
+        g.hold_pause();
+        clock.tick(g)?;
+        let s = sample(g, 6, host)?;
+        clock.tick(g)?;
+        match order.iter().position(|o| *o == s) {
+            Some(i) if i >= at => at = i,
+            _ => return Err("unexpected pair state while the peer disconnects".into()),
+        }
+        if at == 3 {
+            good += 1;
+        }
+        g.attached()?;
+        g.capacity()?;
+        approvals(g, ap, m)?;
+        clock.tick(g)?;
+        if good == 2 {
+            return Ok(());
+        }
+    }
+    Err("retreat samples exhausted".into())
+}
+
+/// After Disconnect: exact stage 7 with the retained peer disk, tolerating
+/// only its exact Disconnecting transient for at most `MAX_SAMPLES`
+/// samples. Then holder, capacity and markers.
+fn await_disconnected(
+    g: &mut impl Effects,
+    host: &str,
+    pair: &Pair,
+    ap: &Approvals,
+    m: &Marks,
+) -> Result<(), String> {
+    let want = reverse_state(pair, 7);
     let interim = with_conn(want.clone(), ConnectionState::Disconnecting);
     for n in 0..MAX_SAMPLES {
         if n > 0 {
@@ -178,7 +360,9 @@ fn await_disconnected(g: &mut impl Effects, host: &str, pair: &Pair) -> Result<(
         }
         let s = sample(g, 7, host)?;
         if s == want {
-            return Ok(());
+            g.attached()?;
+            g.capacity()?;
+            return approvals(g, ap, m);
         }
         if s != interim {
             return Err("unexpected pair state at stage 7".into());
@@ -203,9 +387,12 @@ pub(super) fn connected(
     }
     let ap = Approvals {
         release: format!("connect-v1 {line}"),
+        arm: format!("arm-v1 {line}"),
         disconnect: format!("disconnect-v1 {line}"),
+        drain: format!("drain-v1 {line}"),
     };
-    approvals(g, &ap, None, None)?;
+    let mut m = Marks::default();
+    approvals(g, &ap, &m)?;
     g.minor_absent()?;
     for i in 0..CONNECT {
         pair_check(g, host, pair, i)?;
@@ -215,12 +402,12 @@ pub(super) fn connected(
             3.. => g.attached()?,
             _ => {}
         }
-        approvals(g, &ap, None, None)?;
+        approvals(g, &ap, &m)?;
         send(g, pair, i)?;
         pair_check(g, host, pair, i + 1)?;
     }
     hold_gate(g, host, pair)?;
-    approvals(g, &ap, None, None)?;
+    approvals(g, &ap, &m)?;
     g.side_free(pair.side)?;
     let last = g.now();
     let deadline = last.checked_add(HOLD_LIMIT).ok_or("clock overflow")?;
@@ -228,39 +415,58 @@ pub(super) fn connected(
     let tag = format!("{} {} {}\n", pair.left, pair.right, pair.side.local());
     g.ready(&format!("Ready {tag}"))?;
     clock.tick(g)?;
-    let rel = await_approval(g, &mut clock, &ap.release, false, |g| {
-        hold_gate(g, host, pair)?;
-        marker(g.disconnect()?, &ap.disconnect, None, "disconnect")
+    await_approval(g, &mut clock, &ap, &mut m, Which::Release, |g| {
+        hold_gate(g, host, pair)
     })?;
     // Connect preflight: exact stage 5, holder, capacity, markers, address.
     pair_check(g, host, pair, CONNECT)?;
     g.attached()?;
     g.capacity()?;
-    approvals(g, &ap, Some(rel), None)?;
+    approvals(g, &ap, &m)?;
     g.side_free(pair.side)?;
     clock.tick(g)?;
     send(g, pair, CONNECT)?;
-    await_join(g, host, pair, &ap, rel, &mut clock)?;
+    await_join(g, host, pair, &ap, &m, &mut clock)?;
     g.ready(&format!("Joined {tag}"))?;
     clock.tick(g)?;
-    let dis = await_approval(g, &mut clock, &ap.disconnect, true, |g| {
-        joined_gate(g, host, pair, &ap, rel)
+    let joined = joined_state(pair);
+    let preflight = match pair.side {
+        super::plan::Side::Right => {
+            await_approval(g, &mut clock, &ap, &mut m, Which::Arm, |g| {
+                state_gate(g, host, 6, &joined, true)
+            })?;
+            g.ready(&format!("Armed {tag}"))?;
+            clock.tick(g)?;
+            await_retreat(g, host, pair, &ap, &m, &mut clock)?;
+            g.ready(&format!("Waiting {tag}"))?;
+            clock.tick(g)?;
+            retreat_state(pair, ConnectionState::Connecting)
+        }
+        super::plan::Side::Left => joined,
+    };
+    await_approval(g, &mut clock, &ap, &mut m, Which::Disconnect, |g| {
+        state_gate(g, host, 6, &preflight, true)
     })?;
-    // Disconnect preflight; the deadline covers everything up to here.
-    joined_gate(g, host, pair, &ap, rel)?;
-    marker(g.disconnect()?, &ap.disconnect, Some(dis), "disconnect")?;
+    // Disconnect preflight.
+    state_gate(g, host, 6, &preflight, true)?;
+    approvals(g, &ap, &m)?;
     clock.tick(g)?;
     send(g, pair, CONNECT + 1)?;
-    await_disconnected(g, host, pair)?;
+    await_disconnected(g, host, pair, &ap, &m)?;
+    g.ready(&format!("Disconnected {tag}"))?;
+    clock.tick(g)?;
+    let stage7 = reverse_state(pair, 7);
+    await_approval(g, &mut clock, &ap, &mut m, Which::Drain, |g| {
+        state_gate(g, host, 7, &stage7, true)
+    })?;
+    // The deadline covers everything up to the final approval.
     for i in [7, 8, 9, 10, 11] {
-        pair_check(g, host, pair, i)?;
-        if (7..=9).contains(&i) {
-            g.attached()?;
-        }
-        g.capacity()?;
-        approvals(g, &ap, Some(rel), Some(dis))?;
+        state_gate(g, host, i, &reverse_state(pair, i), (7..=9).contains(&i))?;
+        approvals(g, &ap, &m)?;
         send(g, pair, i)?;
-        pair_check(g, host, pair, i + 1)?;
+        if sample(g, i + 1, host)? != reverse_state(pair, i + 1) {
+            return Err(format!("unexpected pair state at stage {}", i + 1));
+        }
         if matches!(i + 1, 10 | 12) {
             g.closed(false)?;
         }

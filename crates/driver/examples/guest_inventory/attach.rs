@@ -157,11 +157,21 @@ trait Effects {
     /// Connect mode only. The local side's 10.99.0.11 or .12 port 7788
     /// binds, then is dropped at once. Nothing is accepted or sent.
     fn side_free(&mut self, side: plan::Side) -> Result<(), String>;
+    /// Connect mode only. Like `release`, for the `ARM` file.
+    fn arm(&mut self) -> Result<Option<Release>, String>;
+    /// Connect mode only. Like `release`, for the `DRAIN` file.
+    fn drain(&mut self) -> Result<Option<Release>, String>;
 }
 
-/// Second fixture-only approval, written by the harness only after both
-/// sides emitted Joined. Contents `disconnect-v1 PLAN`.
+/// Fixture-only approval for the right only, written by the harness only
+/// after both sides emitted Joined. Contents `arm-v1 PLAN`.
+pub const ARM: &str = "/root/lifecycle/pair-arm";
+/// Disconnect approval: left after right's Armed; right after left's
+/// Disconnected and right's Waiting. Contents `disconnect-v1 PLAN`.
 pub const DISCONNECT: &str = "/root/lifecycle/pair-disconnect";
+/// Final approval after both sides emitted Disconnected. Contents
+/// `drain-v1 PLAN`.
+pub const DRAIN: &str = "/root/lifecycle/pair-drain";
 
 /// Fixture-only release written by the exclusive pair harness.
 pub const RELEASE: &str = "/root/lifecycle/pair-release";
@@ -779,6 +789,14 @@ impl Effects for Live<'_, '_> {
         drop(l);
         Ok(())
     }
+
+    fn arm(&mut self) -> Result<Option<Release>, String> {
+        private_marker(ARM)
+    }
+
+    fn drain(&mut self) -> Result<Option<Release>, String> {
+        private_marker(DRAIN)
+    }
 }
 
 /// Exact private contents and (dev, ino); `None` only when absent.
@@ -845,6 +863,16 @@ mod tests {
         /// Connect: disconnect inode changes after this many reads.
         dis_replace_at: Option<usize>,
         side_taken: bool,
+        /// Connect: (hold pauses before visible, body) of `pair-arm`.
+        arm_after: Option<(usize, String)>,
+        /// Connect: (hold pauses before visible, body) of `pair-drain`.
+        drain_after: Option<(usize, String)>,
+        /// Connect: stage-6 connection states shown after Armed, one per
+        /// read, the last repeating.
+        retreat: Vec<ConnectionState>,
+        armed_reads: usize,
+        /// Connect: replaces the retained peer disk after Armed and at 7, 8.
+        peer_disk: Option<Option<DiskState>>,
     }
 
     impl Fake {
@@ -910,6 +938,27 @@ mod tests {
                     )
                     .unwrap(),
                 );
+            }
+            let disk = self.peer_disk.unwrap_or(Some(DiskState::Inconsistent));
+            if self.connect_mode
+                && self.done == 6
+                && self.readies.iter().any(|r| r.starts_with("Armed "))
+            {
+                let k = self.armed_reads.min(self.retreat.len().saturating_sub(1));
+                self.armed_reads += 1;
+                for c in &mut s.connections {
+                    c.state = self.retreat[k];
+                    c.peer_role = None;
+                }
+                for d in &mut s.peer_devices {
+                    d.replication = ReplicationState::Off;
+                    d.peer_disk = disk;
+                }
+            }
+            if self.connect_mode && matches!(self.done, 7 | 8) {
+                for d in &mut s.peer_devices {
+                    d.peer_disk = disk;
+                }
             }
             if let Some((stage, m)) = self.drift
                 && stage == self.done
@@ -1042,6 +1091,20 @@ mod tests {
             }
             Ok(())
         }
+        fn arm(&mut self) -> Result<Option<Release>, String> {
+            self.hit("arm")?;
+            Ok(match &self.arm_after {
+                Some((n, body)) if self.hold_pauses >= *n => Some((body.clone(), (0, 1))),
+                _ => None,
+            })
+        }
+        fn drain(&mut self) -> Result<Option<Release>, String> {
+            self.hit("drain")?;
+            Ok(match &self.drain_after {
+                Some((n, body)) if self.hold_pauses >= *n => Some((body.clone(), (0, 1))),
+                _ => None,
+            })
+        }
     }
 
     fn connect_line(host: &str) -> String {
@@ -1051,11 +1114,15 @@ mod tests {
     }
 
     /// Release after 1 pause, joined after 2 Connecting samples (4 join
-    /// pauses, 5 in total), disconnect approval on the 6th pause.
+    /// pauses, 5 in total). Left: disconnect on the 6th pause, drain on
+    /// the 7th, never arm. Right: arm on the 6th, TearDown, Unconnected and
+    /// two Connecting samples (pauses 7..=10), disconnect on the 11th,
+    /// drain on the 12th.
     fn connect_fake(host: &str) -> Fake {
         let line = connect_line(host);
+        let left = host == HOST;
         Fake {
-            side: Some(if host == HOST {
+            side: Some(if left {
                 plan::Side::Left
             } else {
                 plan::Side::Right
@@ -1063,7 +1130,14 @@ mod tests {
             connect_mode: true,
             join_after: 2,
             release_after: Some((1, format!("connect-v1 {line}"))),
-            disconnect_after: Some((6, format!("disconnect-v1 {line}"))),
+            arm_after: (!left).then(|| (6, format!("arm-v1 {line}"))),
+            disconnect_after: Some((if left { 6 } else { 11 }, format!("disconnect-v1 {line}"))),
+            drain_after: Some((if left { 7 } else { 12 }, format!("drain-v1 {line}"))),
+            retreat: vec![
+                ConnectionState::TearDown,
+                ConnectionState::Unconnected,
+                ConnectionState::Connecting,
+            ],
             step_ms: 100,
             ..Fake::default()
         }
@@ -1095,24 +1169,33 @@ mod tests {
             let mut f = connect_fake(host);
             run_connect_fake(&mut f, host).unwrap();
             assert_eq!(f.sent, SEQUENCE);
-            assert_eq!(
-                f.readies,
-                [
-                    format!("Ready csi42 csi43 {n}\n"),
-                    format!("Joined csi42 csi43 {n}\n")
-                ]
-            );
+            let tag = format!("csi42 csi43 {n}\n");
+            let lines: &[&str] = if n == 0 {
+                &["Ready", "Joined", "Disconnected"]
+            } else {
+                &["Ready", "Joined", "Armed", "Waiting", "Disconnected"]
+            };
+            let want: Vec<String> = lines.iter().map(|l| format!("{l} {tag}")).collect();
+            assert_eq!(f.readies, want);
             assert_eq!(count(&f, "side"), 2);
-            assert_eq!(f.hold_pauses, 6);
+            assert_eq!(f.hold_pauses, if n == 0 { 7 } else { 12 });
             // Nothing sent between Ready and Connect; Connect follows the
-            // second bind check; Disconnect only after Joined.
+            // second bind check; Disconnect only after Joined (and, on the
+            // right, after Waiting); nothing between Disconnected and the
+            // first reverse send.
             let ready = nth_call(&f, "ready", 0);
             let joined = nth_call(&f, "ready", 1);
             let connect = nth_call(&f, "send", CONNECT);
+            let disconnect = nth_call(&f, "send", CONNECT + 1);
+            let last_ready = nth_call(&f, "ready", lines.len() - 1);
             assert!(f.calls[ready..connect].contains(&"side"));
             assert!(nth_call(&f, "send", CONNECT - 1) < ready);
             assert!(!f.calls[connect + 1..joined].contains(&"send"));
-            assert!(nth_call(&f, "send", CONNECT + 1) > joined);
+            assert!(disconnect > joined);
+            assert!(nth_call(&f, "send", CONNECT + 2) > last_ready);
+            if n == 1 {
+                assert!(disconnect > nth_call(&f, "ready", 3));
+            }
             // The other modes are unchanged and refuse this pair.
             let p = Pair::new_connect(host, HOST, "csi43").unwrap();
             assert!(paired(&mut Fake::default(), host, &p).is_err());
@@ -1221,6 +1304,123 @@ mod tests {
             let mut f = connect_fake(HOST);
             f.transient = Some((7, 0..1, state));
             check(&mut f, CONNECT + 2, "race");
+        }
+    }
+
+    #[test]
+    fn connect_ordering_approvals_and_retained_disk() {
+        const RIGHT: &str = "csi43";
+        let line = |h| connect_line(h);
+        let fails = |f: &mut Fake, host: &str, sent: usize, readies: usize, what: &str| {
+            assert!(run_connect_fake(f, host).is_err(), "{what}");
+            assert_eq!(f.sent.len(), sent, "{what}");
+            assert_eq!(f.readies.len(), readies, "{what}");
+        };
+        // Any early marker before init: no effect at all.
+        for (host, which) in [(HOST, 0), (RIGHT, 0), (HOST, 1), (RIGHT, 1)] {
+            let mut f = connect_fake(host);
+            let body = format!("{}-v1 {}", ["arm", "drain"][which], line(host));
+            if which == 0 {
+                f.arm_after = Some((0, body));
+            } else {
+                f.drain_after = Some((0, body));
+            }
+            fails(&mut f, host, 0, 0, "pre marker");
+        }
+        // Left: arm is always absent, even after Joined.
+        let mut f = connect_fake(HOST);
+        f.arm_after = Some((6, format!("arm-v1 {}", line(HOST))));
+        fails(&mut f, HOST, CONNECT + 1, 2, "left arm");
+        // Right: disconnect before Armed or before Waiting; drain early.
+        for at in [6, 8] {
+            let mut f = connect_fake(RIGHT);
+            f.disconnect_after = Some((at, format!("disconnect-v1 {}", line(RIGHT))));
+            fails(
+                &mut f,
+                RIGHT,
+                CONNECT + 1,
+                if at == 6 { 2 } else { 3 },
+                "early dis",
+            );
+        }
+        let mut f = connect_fake(RIGHT);
+        f.drain_after = Some((9, format!("drain-v1 {}", line(RIGHT))));
+        fails(&mut f, RIGHT, CONNECT + 1, 3, "early drain");
+        // Right: missing, foreign or replaced arm; never sends Disconnect.
+        let mut f = connect_fake(RIGHT);
+        f.arm_after = None;
+        f.step_ms = 0;
+        fails(&mut f, RIGHT, CONNECT + 1, 2, "no arm");
+        let mut f = connect_fake(RIGHT);
+        f.arm_after = Some((6, format!("arm-v1 {}", line(HOST))));
+        fails(&mut f, RIGHT, CONNECT + 1, 2, "foreign arm");
+        // Right: backwards, skipped-to-joined or unknown transitions.
+        for script in [
+            vec![ConnectionState::Unconnected, ConnectionState::TearDown],
+            vec![ConnectionState::Connecting, ConnectionState::Unconnected],
+            vec![ConnectionState::TearDown, ConnectionState::Disconnecting],
+            vec![ConnectionState::StandAlone],
+        ] {
+            let mut f = connect_fake(RIGHT);
+            f.retreat = script;
+            fails(&mut f, RIGHT, CONNECT + 1, 3, "retreat");
+        }
+        // Right: Connected without the joined role and replication halts.
+        let mut f = connect_fake(RIGHT);
+        f.retreat = vec![ConnectionState::Connected];
+        fails(&mut f, RIGHT, CONNECT + 1, 3, "mixed joined");
+        // Right: the peer never retreats (stays exactly joined); bounded
+        // by the deadline, no Waiting and no Disconnect.
+        let mut f = connect_fake(RIGHT);
+        f.retreat = vec![ConnectionState::Connected];
+        f.drift = Some((6, |s| {
+            if s.connections[0].state == ConnectionState::Connected
+                && s.connections[0].peer_role.is_none()
+            {
+                s.connections[0].peer_role = Some(Role::Secondary);
+                s.peer_devices[0].replication = ReplicationState::Established;
+            }
+        }));
+        f.disconnect_after = None;
+        f.drain_after = None;
+        assert!(
+            run_connect_fake(&mut f, RIGHT)
+                .unwrap_err()
+                .contains("timed out")
+        );
+        assert_eq!((f.sent.len(), f.readies.len()), (CONNECT + 1, 3));
+        // Right: unexpected peer disk after the join.
+        for disk in [None, Some(DiskState::UpToDate), Some(DiskState::Outdated)] {
+            let mut f = connect_fake(RIGHT);
+            f.peer_disk = Some(disk);
+            fails(&mut f, RIGHT, CONNECT + 1, 3, "retreat disk");
+        }
+        // Stage 7 without the retained Inconsistent peer disk halts on
+        // both sides before Disconnected.
+        for host in [HOST, RIGHT] {
+            let mut f = connect_fake(host);
+            f.drift = Some((7, |s| s.peer_devices[0].peer_disk = None));
+            let n = if host == HOST { 2 } else { 4 };
+            fails(&mut f, host, CONNECT + 2, n, "stage 7 disk");
+            // Missing drain: bounded, no reverse send.
+            let mut f = connect_fake(host);
+            f.drain_after = None;
+            f.step_ms = 0;
+            fails(&mut f, host, CONNECT + 2, n + 1, "no drain");
+            // Lost capacity while draining.
+            let mut f = connect_fake(host);
+            let before = {
+                let mut ok = connect_fake(host);
+                run_connect_fake(&mut ok, host).unwrap();
+                let at = nth_call(&ok, "ready", n);
+                ok.calls[..at].iter().filter(|c| **c == "capacity").count()
+            };
+            f.fail_named = Some(("capacity", before));
+            fails(&mut f, host, CONNECT + 2, n + 1, "drain capacity");
+            // Stage 8 must keep the retained disk too.
+            let mut f = connect_fake(host);
+            f.drift = Some((8, |s| s.peer_devices[0].peer_disk = None));
+            fails(&mut f, host, CONNECT + 3, n + 1, "stage 8 disk");
         }
     }
 
