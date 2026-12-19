@@ -36,6 +36,10 @@
 //! revision once step 4 or 5 has landed, and any such write landing first
 //! makes step 3 or a later CAS conflict. A different state (swept minor,
 //! held port, ready, another takeover) is refused without a write.
+//!
+//! [`recover_unmoved_pair`] covers the other interruption: the attempt 2
+//! takeover applied but neither slot moved. Step 2 instead observes the
+//! exact attempt 1 minor and port holds; every other step is shared.
 
 use drbd_csi_store::Revision;
 use drbd_csi_store::allocator::{Id, Slot, SlotKind, Volume};
@@ -74,25 +78,69 @@ pub(in super::super) fn recover_with(
     third: [Id; 4],
     clock: &impl Clock,
 ) -> Result<Revision, HoldError> {
+    recover_from(store, pending, ops, fresh, Some(free_op), third, clock)
+}
+
+/// Takes over the attempt 2 of `pending` (started by
+/// [`adopt_pair`](super::adopt_pair) with `ops` and `fresh`) that recorded
+/// its takeover but was interrupted before either slot moved, so both exact
+/// attempt 1 holds remain. Publishes ready attempt 3 through the same
+/// conditional sequence as [`recover_swept_pair`], with the minor and port
+/// CAS from their observed attempt 1 hold revisions. `third` are
+/// `[takeover, minor held, port held, ready]`. Returns the ready revision.
+/// Never resumes attempt 2, releases or retries.
+pub fn recover_unmoved_pair(
+    store: &FixtureStore<'_, impl Transport>,
+    pending: &Volume,
+    ops: [Id; 6],
+    fresh: [Id; 4],
+    third: [Id; 4],
+) -> Result<Revision, HoldError> {
+    recover_unmoved_with(store, pending, ops, fresh, third, &RealClock)
+}
+
+pub(in super::super) fn recover_unmoved_with(
+    store: &FixtureStore<'_, impl Transport>,
+    pending: &Volume,
+    ops: [Id; 6],
+    fresh: [Id; 4],
+    third: [Id; 4],
+    clock: &impl Clock,
+) -> Result<Revision, HoldError> {
+    recover_from(store, pending, ops, fresh, None, third, clock)
+}
+
+/// The caller specifies exactly one expected interruption, never a fallback.
+/// A swept port must have the given free operation and a moved minor.
+/// Without a sweep both original holds must still be intact.
+fn recover_from(
+    store: &FixtureStore<'_, impl Transport>,
+    pending: &Volume,
+    ops: [Id; 6],
+    fresh: [Id; 4],
+    swept_port: Option<Id>,
+    third: [Id; 4],
+    clock: &impl Clock,
+) -> Result<Revision, HoldError> {
     let (old, second) = adoption(pending, &ops, &fresh)?;
     let mut used = old_ids(pending, &ops);
     used.extend(fresh);
-    for id in std::iter::once(free_op).chain(third) {
+    for id in swept_port.into_iter().chain(third) {
         if id == 0 || used.contains(&id) {
             return Err(HoldError::Invalid);
         }
         used.push(id);
     }
     let next = attempt_records(pending, &old.owner, 3, &third)?;
-    let free = encode(&Slot {
-        op: free_op,
-        hold: None,
-    });
+    let (minor_hold, port_state) = match swept_port {
+        Some(op) => (second.minor_new, encode(&Slot { op, hold: None })),
+        None => (old.minor_held, old.port_held),
+    };
 
     let observe = || -> Result<Observed, HoldError> {
         let volume = found(store, &old.key, &second.takeover)?;
-        let minor = found(store, &key(SlotKind::Minor), &second.minor_new)?;
-        let port = found(store, &key(SlotKind::Port), &free)?;
+        let minor = found(store, &key(SlotKind::Minor), &minor_hold)?;
+        let port = found(store, &key(SlotKind::Port), &port_state)?;
         if !exact(store, &old.key, &second.takeover, &volume)? {
             return Err(HoldError::Conflict);
         }
