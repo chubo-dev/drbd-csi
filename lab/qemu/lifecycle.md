@@ -356,6 +356,27 @@ point in time for a detached idle LV in the single-writer fixture; it
 releases no charge and excludes pool metadata and other users. Live
 resync and physical metadata exhaustion are not covered.
 
+### Post-DRBD allocation point
+
+At the successful end of each native `init-attach` and pair trial, after
+the ordinary teardown, the same continuation (same context, held backing
+identity and outer admission) takes one comparable detached measurement.
+It requires the identity pinned during the trial, then brackets one
+`dmsetup` thin status read with two full gates: identity, fixture
+(including the exact spent attempt marker and create proof), profile, an
+empty DRBD dump (no resources, devices, connections or peer devices),
+minor 100 absent, capacity, closed-LV evidence (inventory, UUID, aliases,
+holders, users, record and mapping), capacity and fixture. MAPPED * 512,
+checked for overflow, must not exceed `fixed_size()?.data_charge_bytes()`.
+Only then is one extra flushed line printed before the existing success:
+`AfterDetach mapped_bytes=N budget_bytes=B`.
+
+The value includes the DRBD internal metadata written into the LV. It is a
+single-writer, detached point in time, not a proof about live resync or
+later writes. Any absent identity, nonempty dump, drift on either side,
+malformed status, overflow, excess or output error stops with the attempt
+spent, no success line and no further storage effect.
+
 Recovery precondition: the earlier invocation is known drained, by a guest
 reboot or because the lab wrapper that ran it exited with no remaining
 children. There is no concurrency, no fault injection in the binary and no

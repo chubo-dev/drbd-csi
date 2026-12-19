@@ -521,6 +521,9 @@ fn unbound<'x>(vg: &'x str, pool: &'x str) -> drbd_csi::lv::Intent<'x> {
     unbound
 }
 
+#[path = "attach/allocation.rs"]
+mod allocation;
+
 impl Live<'_, '_> {
     fn evidence(&mut self, rows: &[drbd_csi::lv::ObservedLv<'_>]) -> Result<(), String> {
         use drbd_csi::lv::{self, Decision, Observation, Users};
@@ -1539,5 +1542,97 @@ mod tests {
         assert_eq!(f.sent[..], SEQUENCE[..CONNECT]);
         assert_eq!(*f.calls.last().unwrap(), "ports");
         assert_eq!(f.done, CONNECT);
+    }
+
+    mod allocation_tests {
+        use super::super::allocation::measure;
+        use super::{Fake, HOST};
+        const GATE: [&str; 9] = [
+            "identity", "fixture", "profile", "state", "absent", "capacity", "closed", "capacity",
+            "fixture",
+        ];
+
+        #[test]
+        fn success_brackets_measurement_and_emits_one_line() {
+            let mut f = Fake::default();
+            let mut measured = false;
+            measure(&mut f, HOST, 4096, || {
+                measured = true;
+                Ok(8)
+            })
+            .unwrap();
+            assert!(measured);
+            let mut want: Vec<&str> = GATE.to_vec();
+            want.extend_from_slice(&GATE);
+            want.push("ready");
+            assert_eq!(f.calls, want);
+            assert_eq!(
+                f.readies,
+                ["AfterDetach mapped_bytes=4096 budget_bytes=4096\n"]
+            );
+        }
+
+        #[test]
+        fn every_guard_failure_on_either_side_stops_silently() {
+            for i in 0..18 {
+                let mut f = Fake {
+                    fail_at: Some(i),
+                    ..Fake::default()
+                };
+                let mut measured = false;
+                assert!(
+                    measure(&mut f, HOST, 4096, || {
+                        measured = true;
+                        Ok(1)
+                    })
+                    .is_err()
+                );
+                assert_eq!(f.calls.len(), i + 1);
+                assert_eq!(measured, i >= 9);
+                assert!(f.readies.is_empty());
+            }
+        }
+
+        #[test]
+        fn nonempty_dump_stops_before_measurement() {
+            let mut f = Fake {
+                done: 1,
+                ..Fake::default()
+            };
+            assert!(measure(&mut f, HOST, 4096, || panic!("measured")).is_err());
+            assert!(f.readies.is_empty());
+        }
+
+        #[test]
+        fn measurement_error_stops_without_second_gate() {
+            let mut f = Fake::default();
+            assert!(measure(&mut f, HOST, 4096, || Err("malformed".into())).is_err());
+            assert_eq!(f.calls.len(), 9);
+            assert!(f.readies.is_empty());
+        }
+
+        #[test]
+        fn overflow_and_over_budget_stop_without_output() {
+            for (sectors, budget) in [
+                (u64::MAX, u64::MAX),
+                (u64::MAX / 512 + 1, u64::MAX),
+                (9, 4096),
+            ] {
+                let mut f = Fake::default();
+                assert!(measure(&mut f, HOST, budget, || Ok(sectors)).is_err());
+                assert!(!f.calls.contains(&"ready"));
+                assert!(f.readies.is_empty());
+            }
+        }
+
+        #[test]
+        fn output_error_is_reported() {
+            let mut f = Fake {
+                fail_at: Some(18),
+                ..Fake::default()
+            };
+            assert!(measure(&mut f, HOST, 4096, || Ok(0)).is_err());
+            assert_eq!(f.calls.last(), Some(&"ready"));
+        }
     }
 }
