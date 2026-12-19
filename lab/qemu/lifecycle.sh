@@ -5,19 +5,70 @@ set -o pipefail
 umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C LVM_SYSTEM_DIR=/run/drbd-csi/lvm
 cd /root
-[ "$(id -u)" = 0 ]
-[ "$(cat /sys/class/dmi/id/sys_vendor)" = QEMU ]
-[ "$(hostname)" = "$2" ]
-case "$2" in csi[0-9]*) ;; *) exit 1 ;; esac
-case "${2#csi}" in *[!0-9]*) exit 1 ;; esac
-[ "$(cat /sys/block/vdb/serial)" = "$2" ]
-[ "$(cat /sys/block/vdb/size)" = 4194304 ]
-[ -b /dev/vdb ]
-[ ! -L /dev/vdb ]
+host=$2
+case "$host" in csi[0-9]*) ;; *) exit 1 ;; esac
+case "${host#csi}" in *[!0-9]*) exit 1 ;; esac
+
+# BEGIN read-only guards
+# Definitions only: test_lifecycle.py extracts this block into a mock shell.
+# Every observation is a standalone assignment so set -e and pipefail abort
+# on a failed command even after matching stdout. Never call these from an
+# if, while, !, && or || context, and never inline a command inside [ ].
+nl='
+'
+require_output() {
+    expected=$1
+    shift
+    output=$("$@")
+    [ -n "$output" ]
+    [ "$output" = "$expected" ]
+}
+vdb_node() {
+    [ -b /dev/vdb ]
+    [ ! -L /dev/vdb ]
+}
+# Exactly one row /dev/vdb:csilab. Only leading and trailing space padding
+# is removed; interior spaces, tabs and extra rows are refused.
+pv_row() {
+    # A sentinel preserves trailing blank rows across command substitution.
+    row=$(pvs --noheadings -o pv_name,vg_name --separator : && printf .)
+    row=${row%.}
+    row=${row%"$nl"}
+    [ -n "$row" ]
+    case "$row" in *"$nl"*) false ;; esac
+    row=${row#"${row%%[! ]*}"}
+    row=${row%"${row##*[! ]}"}
+    [ "$row" = /dev/vdb:csilab ]
+}
+guest_identity() {
+    require_output 0 id -u
+    require_output QEMU cat /sys/class/dmi/id/sys_vendor
+    require_output "$host" hostname
+    require_output "$host" cat /sys/block/vdb/serial
+    require_output 253:16 cat /sys/block/vdb/dev
+    require_output 4194304 cat /sys/block/vdb/size
+    vdb_node
+    pv_row
+}
+# The marker is exactly the prefix followed by the intent file bytes,
+# including its newline. A failed read fails the pipeline.
+marker_matches() {
+    [ -n "$uuid" ]
+    [ -f lifecycle/intent ]
+    [ ! -L lifecycle/intent ]
+    [ -s lifecycle/intent ]
+    [ -f lifecycle/delete-attempt ]
+    [ ! -L lifecycle/delete-attempt ]
+    { printf 'drbd-csi-delete v1 lv=%s ' "$uuid"; cat lifecycle/intent; } |
+        cmp -s - lifecycle/delete-attempt
+}
+# END read-only guards
+
+guest_identity
 [ -x ./guest_inventory ]
 [ -s "$LVM_SYSTEM_DIR/lvm.conf" ]
-[ "$(pvs --noheadings -o pv_name,vg_name --separator : | tr -d ' ')" = /dev/vdb:csilab ]
 boot=$(cat /proc/sys/kernel/random/boot_id)
+[ -n "$boot" ]
 lv=/dev/csilab/trial
 tag=drbdcsi.00000000000000000000000000000007.0000000000000000000000000000002a
 
@@ -102,7 +153,6 @@ refuse_create() {
     printf 'apply-create -> refused %s\n' "$1"
 }
 
-host=$2
 case "$1" in
 create|create-pressure)
     mkdir lifecycle
@@ -138,9 +188,11 @@ create|create-pressure)
         # Admission budget exhaustion only: Rust refuses before any intent
         # or effect, so re-evaluating after an extension is safe.
         refuse_create InsufficientData 167772160 4194304
+        guest_identity
         lvextend --devices /dev/vdb -L 768M csilab/pool
         pool_is 805306368 4194304
         refuse_create InsufficientMeta 805306368 4194304
+        guest_identity
         lvextend --devices /dev/vdb --poolmetadatasize 8M csilab/pool
         pool_is 805306368 8388608
         no_records
@@ -203,6 +255,8 @@ recover)
     signatures=$(wipefs -n --noheadings --output TYPE "$lv")
     [ -z "$signatures" ]
     mkdir lifecycle/mnt
+    guest_identity
+    check_trial
     mkfs.ext4 -q "$lv"
     mount "$lv" lifecycle/mnt
     printf 'drbd-csi guest lifecycle\n' > lifecycle/mnt/record
@@ -242,8 +296,7 @@ recover)
     [ -f lifecycle/delete-attempt ]
     [ ! -L lifecycle/delete-attempt ]
     cp -p lifecycle/delete-attempt lifecycle/attempt.copy
-    expected_attempt="drbd-csi-delete v1 lv=$uuid $(cat lifecycle/intent)"
-    [ "$(cat lifecycle/delete-attempt)" = "$expected_attempt" ]
+    marker_matches
     # Adverse: a tampered, truncated or dangling marker refuses even if absent.
     mv lifecycle/delete-attempt lifecycle/attempt.good
     sed 's/lv=/lv=0/' lifecycle/attempt.good > lifecycle/delete-attempt

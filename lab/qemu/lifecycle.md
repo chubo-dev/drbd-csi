@@ -680,6 +680,20 @@ the same unchanged state, and run
 final identity and size check (768 MiB data, 8 MiB metadata) it continues
 with the normal successful create, reboot, recovery and deletion.
 
+The guest identity gate (`guest_identity` in `lifecycle.sh`) runs at the
+start of every boot's invocation, immediately before each `lvextend` and,
+with `check_trial`, immediately before the recovery `mkfs.ext4`. It
+requires, from standalone successful commands with nonempty output, uid 0,
+vendor `QEMU`, hostname and `vdb` serial equal to the host argument,
+`vdb` device number `253:16`, 4194304 sectors, a non-symlink block node,
+and exactly one `pvs` row `/dev/vdb:csilab` with only leading or trailing
+space padding. A command that fails after printing matching output stops
+the script at that check. After deletion the marker is compared byte for
+byte with `drbd-csi-delete v1 lv=UUID ` followed by the intent file,
+newline included, through a pipefail `cmp`. Nothing is retried.
+`test_lifecycle.py` extracts only these read-only definitions and runs
+them against mock commands; it never runs an effect.
+
 Both refusals happen in `CreateReservations::admit`, before the intent is
 written and before any LVM effect, so re-running `apply-create` after an
 extension is safe. Any other error, output, record, LV, size or identity

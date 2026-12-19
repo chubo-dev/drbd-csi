@@ -1,0 +1,227 @@
+"""Mock-only tests for the read-only guards in lifecycle.sh (issue #10).
+
+Only the block between "# BEGIN read-only guards" and "# END read-only
+guards" is extracted. Every command it calls resolves to a mock in a
+temporary directory; PATH contains nothing else apart from a few named
+coreutils copied in by symlink. vdb_node is redefined because block-node
+tests cannot be mocked through PATH. No device, host identity or LVM state
+is read and no effect command exists in the test shell.
+"""
+
+import os
+import shutil
+import stat
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve().parent / "lifecycle.sh"
+BEGIN = "# BEGIN read-only guards\n"
+END = "# END read-only guards\n"
+EFFECTS = ("lvextend", "lvcreate", "lvremove", "mkfs", "mount", "wipefs",
+           "guest_inventory", "rm ", "mv ", "sync")
+UTILS = ("cmp", "printf")
+VALID_ROW = "  /dev/vdb:csilab   "
+
+
+def find_shell():
+    busybox = shutil.which("busybox")
+    if busybox:
+        return [busybox, "ash"]
+    for name in ("ash", "bash"):
+        path = shutil.which(name)
+        if path:
+            return [path]
+    return None
+
+
+def guards():
+    text = SCRIPT.read_text()
+    start = text.index(BEGIN)
+    end = text.index(END, start)
+    return text[start + len(BEGIN):end]
+
+
+class GuardBlock(unittest.TestCase):
+    def test_block_has_definitions_only(self):
+        block = guards()
+        for effect in EFFECTS:
+            self.assertNotIn(effect, block)
+        # Only assignments, comments and function bodies at top level.
+        depth = 0
+        for line in block.splitlines():
+            if depth == 0 and line and not line.startswith("#"):
+                self.assertTrue(line.endswith("() {") or line == "nl='"
+                                or line == "'", line)
+            depth += line.endswith("{") - (line == "}")
+        self.assertEqual(depth, 0)
+
+    def test_gate_precedes_each_effect(self):
+        lines = SCRIPT.read_text().splitlines()
+        for i, line in enumerate(lines):
+            s = line.strip()
+            if s.startswith("lvextend "):
+                self.assertEqual(lines[i - 1].strip(), "guest_identity")
+            if s.startswith("mkfs.ext4 "):
+                self.assertEqual(lines[i - 1].strip(), "check_trial")
+                self.assertEqual(lines[i - 2].strip(), "guest_identity")
+        body = SCRIPT.read_text().split(END, 1)[1]
+        self.assertTrue(body.lstrip().startswith("guest_identity\n"))
+        self.assertNotIn("[ \"$(", SCRIPT.read_text())
+
+
+@unittest.skipIf(find_shell() is None, "no ash or bash")
+class GuardBehaviour(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        self.work = self.tmp / "work"
+        (self.work / "lifecycle").mkdir(parents=True)
+        for util in UTILS:
+            real = shutil.which(util)
+            if real:
+                os.symlink(real, self.bin / util)
+        self.values = {
+            "id": ("0", 0),
+            "hostname": ("csi1", 0),
+            "/sys/class/dmi/id/sys_vendor": ("QEMU", 0),
+            "/sys/block/vdb/serial": ("csi1", 0),
+            "/sys/block/vdb/dev": ("253:16", 0),
+            "/sys/block/vdb/size": ("4194304", 0),
+        }
+        self.pvs = [(VALID_ROW, 0)]
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp)
+
+    def mock(self, name, body):
+        path = self.bin / name
+        path.write_text("#!/bin/sh\n" + body)
+        path.chmod(stat.S_IRWXU)
+
+    def write_mocks(self):
+        for name in ("id", "hostname"):
+            out, rc = self.values[name]
+            self.mock(name, f"printf '%s\\n' '{out}'\nexit {rc}\n")
+        cases = "".join(
+            f"{p}) printf '%s\\n' '{o}'; exit {r} ;;\n"
+            for p, (o, r) in self.values.items() if p.startswith("/sys/"))
+        real_cat = shutil.which("cat")
+        self.mock("cat", f'case "$1" in\n{cases}'
+                  f'/*) exit 97 ;;\n*) exec {real_cat} "$@" ;;\nesac\n')
+        # One response per call; a call beyond the list fails.
+        count = self.tmp / "pvs.count"
+        count.write_text("0")
+        body = f'n=$(read -r c < {count}; echo $c)\n'
+        body += f'echo $((n + 1)) > {count}\ncase "$n" in\n'
+        for i, (out, rc) in enumerate(self.pvs):
+            body += f"{i}) printf '%s' '{out}'; exit {rc} ;;\n"
+        body += "esac\nexit 98\n"
+        self.mock("pvs", body)
+
+    def run_shell(self, steps, uuid="u-1"):
+        self.write_mocks()
+        program = ("set -eu\nset -o pipefail\nhost=csi1\n"
+                   f"uuid='{uuid}'\n" + guards() +
+                   "vdb_node() { :; }\n" + steps +
+                   "\n: > sentinel\n")
+        env = {"PATH": str(self.bin), "LC_ALL": "C"}
+        proc = subprocess.run(find_shell() + ["-c", program],
+                              cwd=self.work, env=env,
+                              capture_output=True, text=True, timeout=20)
+        return proc.returncode, (self.work / "sentinel").exists()
+
+    def assert_passes(self, steps="guest_identity"):
+        rc, sentinel = self.run_shell(steps)
+        self.assertEqual(rc, 0)
+        self.assertTrue(sentinel)
+
+    def assert_stops(self, steps="guest_identity"):
+        rc, sentinel = self.run_shell(steps)
+        self.assertNotEqual(rc, 0)
+        self.assertFalse(sentinel)
+
+    def test_valid_padded_row(self):
+        self.assert_passes()
+
+    def test_valid_unpadded_row(self):
+        self.pvs = [("/dev/vdb:csilab\n", 0)]
+        self.assert_passes()
+
+    def test_failure_after_matching_row(self):
+        self.pvs = [(VALID_ROW, 9)]
+        self.assert_stops()
+
+    def test_bad_rows(self):
+        for row in ("/dev/vdb:csilab\n\n", "", "   ", "/dev/vdb:csilab:", "/dev/vdb : csilab",
+                    "/dev/vdb:csi lab", "\t/dev/vdb:csilab", "/dev/vdc:csilab",
+                    "/dev/vdb:other", "/dev/vdb", "/dev/vdb:csilab\n  /dev/vdc:csilab",
+                    "  /dev/vdc:x\n  /dev/vdb:csilab", "/dev/vdb:csilab\n "):
+            with self.subTest(row=row):
+                self.pvs = [(row, 0)]
+                self.assert_stops()
+
+    def test_identity_mismatch_or_failure(self):
+        bad = {
+            "id": "1", "hostname": "csi10",
+            "/sys/class/dmi/id/sys_vendor": "Other",
+            "/sys/block/vdb/serial": "csi2",
+            "/sys/block/vdb/dev": "253:0",
+            "/sys/block/vdb/size": "4194305",
+        }
+        for key, wrong in bad.items():
+            good = self.values[key]
+            for value in ((wrong, 0), (good[0], 3), ("", 0)):
+                with self.subTest(key=key, value=value):
+                    self.values[key] = value
+                    self.assert_stops()
+            self.values[key] = good
+
+    def test_second_preflight_failure(self):
+        # Boot one passes; the repeated gate fails after valid output.
+        self.pvs = [(VALID_ROW, 0), (VALID_ROW, 5)]
+        self.assert_stops("guest_identity\n: > first\nguest_identity")
+        self.assertTrue((self.work / "first").exists())
+
+    def test_second_preflight_wrong_row(self):
+        self.pvs = [(VALID_ROW, 0), ("/dev/vdb:csilab\n/dev/vdc:csilab", 0)]
+        self.assert_stops("guest_identity\nguest_identity")
+
+    def test_second_preflight_passes(self):
+        self.pvs = [(VALID_ROW, 0), ("/dev/vdb:csilab", 0)]
+        self.assert_passes("guest_identity\nguest_identity")
+
+    def write_marker(self, intent, marker):
+        (self.work / "lifecycle" / "intent").write_bytes(intent)
+        (self.work / "lifecycle" / "delete-attempt").write_bytes(marker)
+
+    def test_marker_exact(self):
+        self.write_marker(b"i v2 x\n", b"drbd-csi-delete v1 lv=u-1 i v2 x\n")
+        self.assert_passes("marker_matches")
+
+    def test_marker_rejects(self):
+        intent = b"i v2 x\n"
+        good = b"drbd-csi-delete v1 lv=u-1 i v2 x\n"
+        for marker in (good[:20], good[:-1], good + b"\n",
+                       good.replace(b"u-1", b"u-2"), good + good, b""):
+            with self.subTest(marker=marker):
+                self.write_marker(intent, marker)
+                self.assert_stops("marker_matches")
+
+    def test_marker_unreadable_intent(self):
+        self.write_marker(b"i v2 x\n", b"drbd-csi-delete v1 lv=u-1 i v2 x\n")
+        (self.work / "lifecycle" / "intent").chmod(0)
+        if os.access(self.work / "lifecycle" / "intent", os.R_OK):
+            self.skipTest("running with read override")
+        self.assert_stops("marker_matches")
+
+    def test_marker_missing_intent(self):
+        self.write_marker(b"", b"drbd-csi-delete v1 lv=u-1 ")
+        (self.work / "lifecycle" / "intent").unlink()
+        self.assert_stops("marker_matches")
+
+
+if __name__ == "__main__":
+    unittest.main()
