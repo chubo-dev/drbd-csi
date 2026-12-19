@@ -617,21 +617,35 @@ fn allocation(e: &mut (impl Effects + Measure), prior: bool, budget: u64) -> Res
     mapped_bytes(sectors, budget)
 }
 
+/// Test-only probe over the live effects under the original pin: receives
+/// the pinned `Live` and the attempt presence found at pin time.
+#[cfg(test)]
+type Probe = Box<dyn FnOnce(&mut Live<'_>, bool) -> Result<(), String>>;
+
 enum Mode {
     Delete,
     CheckAllocation,
+    /// Test only: the loss probe in `delete::loss`.
+    #[cfg(test)]
+    Probe(Probe),
 }
 
 enum Done {
     Deleted,
-    Allocation { mapped: u64, budget: u64 },
+    Allocation {
+        mapped: u64,
+        budget: u64,
+    },
+    #[cfg(test)]
+    Probed,
 }
 
 /// Returns `Ok(())` only for verified absence of the bound LV.
 pub fn apply_delete(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<(), String> {
     match pin_and_run(vg_uuid, pool_uuid, host, Mode::Delete)? {
         Done::Deleted => Ok(()),
-        Done::Allocation { .. } => Err("unexpected mode result".into()),
+        #[allow(unreachable_patterns)]
+        _ => Err("unexpected mode result".into()),
     }
 }
 
@@ -642,7 +656,8 @@ pub fn apply_delete(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<(), St
 pub fn check_allocation(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<(u64, u64), String> {
     match pin_and_run(vg_uuid, pool_uuid, host, Mode::CheckAllocation)? {
         Done::Allocation { mapped, budget } => Ok((mapped, budget)),
-        Done::Deleted => Err("unexpected mode result".into()),
+        #[allow(unreachable_patterns)]
+        _ => Err("unexpected mode result".into()),
     }
 }
 
@@ -704,8 +719,14 @@ fn pin_and_run(vg_uuid: &str, pool_uuid: &str, host: &str, mode: Mode) -> Result
             let mapped = allocation(&mut live, prior, budget)?;
             Ok(Done::Allocation { mapped, budget })
         }
+        #[cfg(test)]
+        Mode::Probe(f) => f(&mut live, prior).map(|()| Done::Probed),
     }
 }
+
+#[cfg(test)]
+#[path = "delete/loss.rs"]
+mod loss;
 
 #[cfg(test)]
 mod tests {
