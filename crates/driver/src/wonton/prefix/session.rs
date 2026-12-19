@@ -18,7 +18,7 @@ use std::num::NonZeroU64;
 
 use drbd_csi_store::Revision;
 
-use super::super::{Observation, Transport, Variables, encode_revision};
+use super::super::{Observation, SCRATCH_PREFIX, Transport, Variables, encode_revision};
 use super::{Gap, PrefixCursor, PrefixStep};
 
 const EPOCH_KEY: &str = "meta/epoch";
@@ -84,6 +84,99 @@ impl<T: Transport> PrefixSession<'_, T> {
         self.cursor = cursor;
         self.poisoned = false;
         Ok(step)
+    }
+
+    /// Fetches every visible non-epoch row of the current cursor, in sorted
+    /// key order, as of the advertised revisions. Call after opening or after
+    /// a [`PrefixStep::Dirty`] wake.
+    ///
+    /// Sends one epoch `get`, one `get` per visible non-epoch row (at most
+    /// [`MAX_PREFIX_ROWS`](super::MAX_PREFIX_ROWS) minus one) and a final
+    /// epoch `get`, in that order. Memory is bounded by that row count and
+    /// the per-record limit of [`Variables::get`]. The cursor is not changed.
+    ///
+    /// Each record must still be found at exactly its advertised revision;
+    /// a different revision returns [`Gap::Replaced`] and discards the whole
+    /// batch. An ordinary update can cause this result. It does not imply
+    /// deletion and recreation. This is not a snapshot: rows
+    /// are read one by one and only individually matched. It grants no
+    /// authority and proves no absence; a successful batch never shows ACL
+    /// completeness, since hidden rows are simply not listed. Nothing is
+    /// retried. Any error poisons the session and later calls to this or
+    /// [`PrefixSession::watch`] fail with [`Gap::Invalid`] without I/O; the
+    /// caller must verify the store externally and open a new session.
+    pub fn read_visible(&mut self) -> Result<Vec<VisibleRecord>, Gap> {
+        if self.poisoned {
+            return Err(Gap::Invalid);
+        }
+        self.poisoned = true;
+        if self.cursor.namespace != self.vars.namespace
+            || self.cursor.rows.len() > super::MAX_PREFIX_ROWS
+        {
+            return Err(Gap::Invalid);
+        }
+        read_epoch(self.vars, &self.expected, Some(&self.revision))?;
+        let mut out = Vec::with_capacity(self.cursor.rows.len().saturating_sub(1));
+        for (path, (_, modify)) in &self.cursor.rows {
+            if path == EPOCH_PATH {
+                continue;
+            }
+            let key = path
+                .strip_prefix(SCRATCH_PREFIX)
+                .and_then(|rest| rest.strip_prefix('/'))
+                .ok_or(Gap::Invalid)?;
+            let want = encode_revision(&self.cursor.namespace, path, *modify);
+            match self.vars.get(key) {
+                Ok(Observation::Found { record, revision }) => {
+                    if revision != want {
+                        return Err(Gap::Replaced);
+                    }
+                    out.push(VisibleRecord {
+                        key: key.to_owned(),
+                        record,
+                        revision,
+                    });
+                }
+                // A 404 may be deletion or ACL masking; never absence.
+                Ok(Observation::MissingUnverified) => return Err(Gap::Missing),
+                Err(_) => return Err(Gap::Unavailable),
+            }
+        }
+        read_epoch(self.vars, &self.expected, Some(&self.revision))?;
+        self.poisoned = false;
+        Ok(out)
+    }
+}
+
+/// One record read by [`PrefixSession::read_visible`]. Not authoritative.
+pub struct VisibleRecord {
+    key: String,
+    record: Vec<u8>,
+    revision: Revision,
+}
+
+impl VisibleRecord {
+    /// Key relative to the scratch prefix.
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// Stored record bytes.
+    pub fn record(&self) -> &[u8] {
+        &self.record
+    }
+
+    /// Revision the record was read at.
+    pub fn revision(&self) -> &Revision {
+        &self.revision
+    }
+}
+
+impl fmt::Debug for VisibleRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VisibleRecord")
+            .field("record_len", &self.record.len())
+            .finish_non_exhaustive()
     }
 }
 
@@ -436,5 +529,230 @@ mod tests {
             vec![list(&[row(EPOCH_PATH, 5, 5)], 12), Err(TransportFailure)],
             Gap::Unavailable,
         );
+    }
+
+    fn var_at(path: &str, record: &[u8], modify: u64) -> Result<Reply, TransportFailure> {
+        Ok(Reply::indexed(
+            200,
+            format!(
+                r#"{{"Namespace":"{NS}","Path":"{path}","CreateIndex":1,"ModifyIndex":{modify},"Items":{{"record":"{}"}}}}"#,
+                hex_encode(record)
+            )
+            .into_bytes(),
+            modify,
+        ))
+    }
+
+    fn key_shape(path: &str) -> Shape {
+        (
+            Method::Get,
+            format!("/v1/var/{path}"),
+            vec![("namespace", NS.to_owned())],
+        )
+    }
+
+    #[test]
+    fn read_open_dirty_and_reread() {
+        let s = Script::default();
+        let vars = Variables::new(NS, &s).unwrap();
+        let mut sess = open(&vars, &s);
+
+        s.push(var(&EPOCH, 5, 5));
+        s.push(var_at("drbd-csi-scratch/a", b"rec-CANARY-a", 7));
+        s.push(var(&EPOCH, 5, 5));
+        let got = sess.read_visible().expect("read");
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].key(), "a");
+        assert_eq!(got[0].record(), b"rec-CANARY-a");
+        assert_eq!(
+            *got[0].revision(),
+            encode_revision(NS, "drbd-csi-scratch/a", NonZeroU64::new(7).unwrap())
+        );
+
+        // Dirty wake: a changed, b/c added. Read in sorted order.
+        let big: Vec<u8> = (0..8192u32).map(|i| (i % 256) as u8).collect();
+        s.push(list(
+            &[
+                row("drbd-csi-scratch/c/x", 12, 12),
+                row(EPOCH_PATH, 5, 5),
+                row("drbd-csi-scratch/a", 3, 11),
+                row("drbd-csi-scratch/b", 10, 10),
+            ],
+            12,
+        ));
+        s.push(var(&EPOCH, 5, 5));
+        assert!(matches!(sess.watch(), Ok(PrefixStep::Dirty(_))));
+        let before = s.count();
+        s.push(var(&EPOCH, 5, 5));
+        s.push(var_at("drbd-csi-scratch/a", b"rec-CANARY-a2", 11));
+        s.push(var_at("drbd-csi-scratch/b", &big, 10));
+        s.push(var_at("drbd-csi-scratch/c/x", b"", 12));
+        s.push(var(&EPOCH, 5, 5));
+        let got = sess.read_visible().expect("reread");
+        let keys: Vec<&str> = got.iter().map(VisibleRecord::key).collect();
+        assert_eq!(keys, ["a", "b", "c/x"]);
+        assert_eq!(got[0].record(), b"rec-CANARY-a2");
+        assert_eq!(got[1].record(), &big[..]);
+        assert_eq!(got[2].record(), b"");
+        assert_eq!(
+            s.shapes()[before..],
+            [
+                get_shape(),
+                key_shape("drbd-csi-scratch/a"),
+                key_shape("drbd-csi-scratch/b"),
+                key_shape("drbd-csi-scratch/c/x"),
+                get_shape(),
+            ]
+        );
+        assert_eq!(
+            s.shapes()[3..5],
+            [get_shape(), key_shape("drbd-csi-scratch/a")]
+        );
+
+        // Fresh reread without a wake repeats the same requests.
+        let before = s.count();
+        s.push(var(&EPOCH, 5, 5));
+        s.push(var_at("drbd-csi-scratch/a", b"rec-CANARY-a2", 11));
+        s.push(var_at("drbd-csi-scratch/b", &big, 10));
+        s.push(var_at("drbd-csi-scratch/c/x", b"", 12));
+        s.push(var(&EPOCH, 5, 5));
+        assert_eq!(sess.read_visible().expect("again").len(), 3);
+        assert_eq!(s.count(), before + 5);
+
+        // Cursor was not changed by reads: next watch is Quiet at 12.
+        s.push(list(
+            &[
+                row(EPOCH_PATH, 5, 5),
+                row("drbd-csi-scratch/a", 3, 11),
+                row("drbd-csi-scratch/b", 10, 10),
+                row("drbd-csi-scratch/c/x", 12, 12),
+            ],
+            12,
+        ));
+        s.push(var(&EPOCH, 5, 5));
+        assert!(matches!(sess.watch(), Ok(PrefixStep::Quiet(_))));
+        assert_eq!(s.shapes().last().cloned(), Some(get_shape()));
+        assert_eq!(s.shapes()[s.count() - 2], list_shape(Some(12)));
+
+        let dbg = format!("{got:?} {sess:?}");
+        for needle in ["CANARY", NS, "epoch", "drbd-csi", "a2", "11"] {
+            assert!(!dbg.contains(needle), "{needle} leaked: {dbg}");
+        }
+    }
+
+    #[test]
+    fn read_empty_except_epoch() {
+        let s = Script::default();
+        let vars = Variables::new(NS, &s).unwrap();
+        s.push(var(&EPOCH, 5, 5));
+        s.push(list(&[row(EPOCH_PATH, 5, 5)], 9));
+        s.push(var(&EPOCH, 5, 5));
+        let mut sess = vars.prefix_session(EPOCH).expect("session");
+        s.push(var(&EPOCH, 5, 5));
+        s.push(var(&EPOCH, 5, 5));
+        assert!(sess.read_visible().expect("read").is_empty());
+        assert_eq!(s.shapes()[3..], [get_shape(), get_shape()]);
+    }
+
+    fn read_case(replies: Vec<Result<Reply, TransportFailure>>, gap: Gap) {
+        let s = Script::default();
+        let vars = Variables::new(NS, &s).unwrap();
+        let mut sess = open(&vars, &s);
+        s.push(list(
+            &[
+                row(EPOCH_PATH, 5, 5),
+                row("drbd-csi-scratch/a", 3, 7),
+                row("drbd-csi-scratch/b", 10, 10),
+            ],
+            10,
+        ));
+        s.push(var(&EPOCH, 5, 5));
+        assert!(matches!(sess.watch(), Ok(PrefixStep::Dirty(_))));
+        let n = s.count() + replies.len();
+        for r in replies {
+            s.push(r);
+        }
+        assert_eq!(sess.read_visible().err(), Some(gap));
+        assert_eq!(s.count(), n);
+        assert!(s.replies.borrow().is_empty());
+        assert_eq!(sess.read_visible().err(), Some(Gap::Invalid));
+        assert_poisoned(&mut sess, &s);
+        assert_eq!(sess.read_visible().err(), Some(Gap::Invalid));
+        assert_eq!(s.count(), n);
+    }
+
+    #[test]
+    fn read_failures_abort_batch() {
+        let a = || var_at("drbd-csi-scratch/a", b"rec-a", 7);
+        // Initial epoch check failures.
+        read_case(vec![var(&EPOCH, 12, 12)], Gap::Replaced);
+        read_case(vec![Ok(Reply::indexed(404, Vec::new(), 9))], Gap::Missing);
+        read_case(vec![Err(TransportFailure)], Gap::Unavailable);
+        // Stale second row aborts before the final epoch read.
+        read_case(
+            vec![
+                var(&EPOCH, 5, 5),
+                a(),
+                var_at("drbd-csi-scratch/b", b"x", 13),
+            ],
+            Gap::Replaced,
+        );
+        // Stale first row aborts before further I/O.
+        read_case(
+            vec![var(&EPOCH, 5, 5), var_at("drbd-csi-scratch/a", b"x", 13)],
+            Gap::Replaced,
+        );
+        // Masked or deleted record.
+        read_case(
+            vec![
+                var(&EPOCH, 5, 5),
+                a(),
+                Ok(Reply::indexed(404, Vec::new(), 9)),
+            ],
+            Gap::Missing,
+        );
+        // Permission loss.
+        read_case(
+            vec![
+                var(&EPOCH, 5, 5),
+                Ok(Reply::indexed(403, b"denied".to_vec(), 9)),
+            ],
+            Gap::Unavailable,
+        );
+        read_case(
+            vec![var(&EPOCH, 5, 5), a(), Err(TransportFailure)],
+            Gap::Unavailable,
+        );
+        // Epoch recreated with the same bytes by the final read.
+        read_case(
+            vec![
+                var(&EPOCH, 5, 5),
+                a(),
+                var_at("drbd-csi-scratch/b", b"rec-b", 10),
+                var(&EPOCH, 14, 14),
+            ],
+            Gap::Replaced,
+        );
+        read_case(
+            vec![
+                var(&EPOCH, 5, 5),
+                a(),
+                var_at("drbd-csi-scratch/b", b"rec-b", 10),
+                var(b"epoch-OTHER-0000", 5, 5),
+            ],
+            Gap::Replaced,
+        );
+    }
+
+    #[test]
+    fn poisoned_watch_rejects_read() {
+        let s = Script::default();
+        let vars = Variables::new(NS, &s).unwrap();
+        let mut sess = open(&vars, &s);
+        s.push(Err(TransportFailure));
+        assert_eq!(sess.watch(), Err(Gap::Interrupted));
+        let n = s.count();
+        assert_eq!(sess.read_visible().err(), Some(Gap::Invalid));
+        assert_eq!(s.count(), n);
     }
 }

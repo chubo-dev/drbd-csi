@@ -495,7 +495,7 @@ fn hex_decode(text: &str) -> Option<Vec<u8>> {
 mod prefix;
 mod watch;
 
-pub use prefix::{MAX_PREFIX_ROWS, PrefixCursor, PrefixSession, PrefixStep};
+pub use prefix::{MAX_PREFIX_ROWS, PrefixCursor, PrefixSession, PrefixStep, VisibleRecord};
 pub use watch::{Gap, WatchCursor, WatchStep};
 
 #[cfg(test)]
