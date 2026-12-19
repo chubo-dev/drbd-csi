@@ -2,10 +2,12 @@
 
 Lab use only. Import from a single trusted exclusive coordinator process.
 Construct `Trial(directory, (LEFT, RIGHT))` once, before provisioning either
-guest, and pass `trial.run` as `--run RUN` to both guests. After both
-`Joined` lines, call `trial.relay(plan, identities, observe, send)` exactly
-once. There is no resume, open, retry or replay API. Errors carry no values;
-the plan is never printed.
+guest, and pass `trial.run` as `--run RUN` to both guests. Call
+`trial.provision(i, inspect, create)` once for node 0 then node 1, each before
+that guest reboots. After both `Joined` lines, call
+`trial.relay(plan, identities, observe, send)` exactly once. One operation
+at a time; any failure permanently poisons the trial. There is no resume,
+open, retry or replay API. Errors carry no values; the plan is never printed.
 """
 
 import os
@@ -31,7 +33,24 @@ def _fail(msg):
     raise RelayError(msg)
 
 
-def _plan_ok(plan, run, hosts):
+def _boot_ok(b):
+    return isinstance(b, str) and bool(_BOOT.match(b)) and bool(b.strip("0-"))
+
+
+def _tuple_ok(t, n, i, hosts):
+    """(vm_id, host, create_boot, vg, pool[, lv]) of exact shape for node i."""
+    return (
+        type(t) is tuple
+        and len(t) == n
+        and all(type(x) is str for x in t)
+        and bool(_IDENT.match(t[0]))
+        and t[1] == hosts[i]
+        and _boot_ok(t[2])
+        and all(_LVM.match(x) for x in t[3:])
+    )
+
+
+def _plan_ok(plan, run, hosts, made):
     if not isinstance(plan, str) or not plan.isascii() or not plan.endswith("\n"):
         return False
     body = plan[:-1]
@@ -51,6 +70,9 @@ def _plan_ok(plan, run, hosts):
             if not _BOOT.match(b) or not b.strip("0-"):
                 return False
         if not all(_LVM.match(x) for x in (vg, pool, lv)):
+            return False
+        # Must equal the witnessed create on this node exactly.
+        if (host, cb, vg, pool, lv) != made[i][1:]:
             return False
         boots += [cb, ib]
         ids += [vg, pool, lv]
@@ -109,8 +131,81 @@ class Trial:
         self.run, self.hosts = run, hosts
         self._lock = threading.Lock()
         self._spent = False
+        self._owner = None
+        self._poisoned = False
+        self._pins = []  # (name, body, stat) of every pre/made record
+        self._pre = [None, None]
+        self._made = [None, None]
+
+    def _enter(self, relay=False):
+        with self._lock:
+            if self._owner is not None or self._poisoned or self._spent:
+                if self._owner == threading.get_ident():
+                    self._poisoned = True
+                _fail("trial busy, poisoned or spent")
+            self._owner = threading.get_ident()
+            if relay:
+                self._spent = True
+
+    def _leave(self, ok):
+        with self._lock:
+            if not ok:
+                self._poisoned = True
+            self._owner = None
+
+    def provision(self, i, inspect, create):
+        """Pin node i before and after its single apply-create-pair callback."""
+        self._enter()
+        ok = False
+        try:
+            self._provision(i, inspect, create)
+            ok = True
+        except RelayError:
+            raise
+        except Exception:
+            raise RelayError("provision stopped; trial poisoned, discard both guests") from None
+        finally:
+            self._leave(ok)
+
+    def _pin(self, name, body):
+        try:
+            st = _write_excl(name, body, self._dfd)
+        except FileExistsError:
+            _fail("record collision")
+        _fsync(self._dfd)
+        self._pins.append((name, body, st))
+
+    def _provision(self, i, inspect, create):
+        if type(i) is not int or i != (0 if self._made[0] is None else 1) or self._made[i] is not None:
+            _fail("provision out of order")
+        self._check()
+        pre = inspect(i)
+        self._check()
+        if not _tuple_ok(pre, 5, i, self.hosts):
+            _fail("invalid inspection")
+        if i == 1:
+            m = self._made[0]
+            if pre[0] == m[0] or pre[2] == m[2] or set(pre[3:]) & set(m[3:]) or pre[3] == pre[4]:
+                _fail("duplicate identity")
+        elif pre[3] == pre[4]:
+            _fail("duplicate identity")
+        self._pin("pre-%s-%d" % (self.run, i), "pre-v1 %s %d %s\n" % (self.run, i, " ".join(pre)))
+        self._pre[i] = pre
+        self._check()
+        made = create(i, self.run)
+        self._check()
+        if not _tuple_ok(made, 6, i, self.hosts) or made[:5] != pre:
+            _fail("create not witnessed")
+        lv = made[5]
+        if lv in pre[3:] or (i == 1 and lv in self._made[0][3:]):
+            _fail("duplicate identity")
+        self._pin("made-%s-%d" % (self.run, i), "made-v1 %s %d %s\n" % (self.run, i, " ".join(made)))
+        self._made[i] = made
+        self._check()
 
     def _check(self, spent=None):
+        if self._poisoned:
+            _fail("trial poisoned")
         if os.getpid() != self._pid:
             _fail("process changed")
         st = os.lstat(self._dir)
@@ -121,6 +216,12 @@ class Trial:
         if self._body != "trial-v1 %s %s %s\n" % (self.run, *self.hosts):
             _fail("trial changed")
         self._record(self._name, self._body, self._fid)
+        for j, p in enumerate(self._pins):
+            i, stage = divmod(j, 2)
+            tag, record = ("made", self._made[i]) if stage else ("pre", self._pre[i])
+            if p[1] != "%s-v1 %s %d %s\n" % (tag, self.run, i, " ".join(record)):
+                _fail("provision record changed")
+            self._record(*p)
         if spent is not None:
             self._record(*spent)
 
@@ -145,20 +246,23 @@ class Trial:
 
     def relay(self, plan, identities, observe, send):
         """Relay `initial-v1 PEER PLAN` once to each guest. Never retried."""
-        with self._lock:
-            if self._spent:
-                _fail("relay already spent")
-            self._spent = True
+        self._enter(relay=True)
+        ok = False
         try:
             self._relay(plan, identities, observe, send)
+            ok = True
         except RelayError:
             raise
         except Exception:
             raise RelayError("relay stopped; trial spent, discard both guests") from None
+        finally:
+            self._leave(ok)
 
     def _relay(self, plan, identities, observe, send):
+        if self._made[0] is None or self._made[1] is None or len(self._pins) != 4:
+            _fail("missing create witness")
         self._check()
-        if not _plan_ok(plan, self.run, self.hosts):
+        if not _plan_ok(plan, self.run, self.hosts, self._made):
             _fail("invalid plan")
         if (
             not isinstance(identities, tuple)
@@ -174,10 +278,11 @@ class Trial:
 
         def live():
             for i in range(2):
-                if observe(i) != (identities[i], plan, joined[i]):
+                if observe(i) != (self._made[i][0], identities[i], plan, joined[i]):
                     _fail("peer not live or mismatched")
 
         live()
+        self._check()
         spent = "spent-v1 %s %s %s %s" % (self.run, identities[0], identities[1], plan)
         try:
             name = "spent-" + self.run
