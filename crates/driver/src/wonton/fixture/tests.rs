@@ -12,6 +12,7 @@ use super::super::{
 };
 use super::{EPOCH_KEY, FixtureError, FixtureStore, MAX_FIXTURE_SLOTS};
 
+mod continuation;
 mod restart;
 
 const NS: &str = "fixture-ns";
@@ -34,6 +35,10 @@ struct Inner {
     lose_put_reply: bool,
     /// Answer every request with this status.
     status: Option<u16>,
+    /// Answer requests for these full paths with this status.
+    deny: BTreeMap<String, u16>,
+    /// GET requests per full path.
+    gets: BTreeMap<String, usize>,
 }
 
 #[derive(Default)]
@@ -56,6 +61,12 @@ impl Transport for Fake {
         assert_eq!(request.query()[0], ("namespace", NS.to_owned()));
         let path = request.path().strip_prefix("/v1/var/").unwrap().to_owned();
         if let Some(status) = s.status {
+            return Ok(Reply::new(status, Vec::new()));
+        }
+        if request.method() == Method::Get {
+            *s.gets.entry(path.clone()).or_default() += 1;
+        }
+        if let Some(&status) = s.deny.get(&path) {
             return Ok(Reply::new(status, Vec::new()));
         }
         match request.method() {
