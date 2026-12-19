@@ -151,6 +151,52 @@ impl<'a, T: Transport> ScanSession<'a, T> {
             offset: 0,
         })
     }
+
+    /// Explicit recovery after a gap: relists a **poisoned** session against
+    /// `target`, a replacement transport for the same namespace, and on
+    /// success returns a separate new unpoisoned session. This session stays
+    /// permanently poisoned whatever the outcome.
+    ///
+    /// [`Gap::Invalid`] without I/O for a live session or a different
+    /// namespace. Otherwise uses `target` only: a pinned epoch `get` with the
+    /// original expected bytes and revision, every list page without
+    /// `index`/`wait` (never blocking) and a closing pinned epoch `get`,
+    /// stopping at the first error. The result is held to the same
+    /// continuity as [`ScanSession::watch`] against the last successful
+    /// scan: no prior row may be hidden, deleted or recreated, no index may
+    /// regress and the epoch must keep its revision. [`ScanStep::Quiet`] at
+    /// the same table index, [`ScanStep::Dirty`] above it. On error nothing
+    /// is returned and no session exists. Nothing is retried.
+    ///
+    /// Caller-trusted assumptions: `target` reaches the same cluster and
+    /// epoch, with no unrelated restore or fork in between. Continuity is
+    /// from the last successful metadata scan, not from any value read.
+    /// Grants no authority and proves no absence or ACL completeness.
+    ///
+    /// This poisoned session remains a reusable checkpoint, but it does not
+    /// learn what later sessions observe; relisting from it again forgets
+    /// their history. Callers must continue from the newest session only.
+    pub fn relist_on<'b, U: Transport>(
+        &self,
+        target: &'b Variables<U>,
+    ) -> Result<(ScanSession<'b, U>, ScanStep), Gap> {
+        if !self.poisoned || target.namespace != self.vars.namespace {
+            return Err(Gap::Invalid);
+        }
+        read_epoch(target, &self.expected, Some(&self.revision))?;
+        let next = target.scan_pinned(&self.expected, &self.revision, None)?;
+        let step = compare(&self.scan, &next)?;
+        Ok((
+            ScanSession {
+                vars: target,
+                expected: self.expected,
+                revision: self.revision.clone(),
+                scan: next,
+                poisoned: false,
+            },
+            step,
+        ))
+    }
 }
 
 /// Values per [`ScanReader::next_batch`].
@@ -1228,6 +1274,260 @@ mod tests {
         let vars = Variables::new(NS, &s).unwrap();
         assert_eq!(vars.scan_session([0; 16]).err(), Some(Gap::Invalid));
         assert_eq!(s.count(), 0);
+    }
+
+    /// Opens `n` keys (3,7) at index 40 on `vars`, then poisons it with an
+    /// interrupted blocking page.
+    fn poisoned_n<'v, 's>(
+        vars: &'v Variables<&'s Script>,
+        s: &Script,
+        n: usize,
+    ) -> ScanSession<'v, &'s Script> {
+        let mut sess = open_n(vars, s, n, 40);
+        s.push(epoch_var(&EPOCH, 5, 5));
+        s.push(Err(TransportFailure));
+        assert_eq!(sess.watch(), Err(Gap::Interrupted));
+        sess
+    }
+
+    fn assert_dead(sess: &mut ScanSession<'_, &Script>, s: &Script) {
+        let n = s.count();
+        assert_eq!(sess.records().err(), Some(Gap::Invalid));
+        assert_poisoned(sess, s);
+        assert_eq!(s.count(), n);
+    }
+
+    #[test]
+    fn relist_refused_on_live_or_foreign_before_io() {
+        let s = Script::default();
+        let vars = Variables::new(NS, &s).unwrap();
+        let live = open_n(&vars, &s, 3, 40);
+        let t = Script::default();
+        let target = Variables::new(NS, &t).unwrap();
+        let n = s.count();
+        assert_eq!(live.relist_on(&target).err(), Some(Gap::Invalid));
+        assert_eq!(s.count(), n, "source I/O");
+        assert!(live.scan().is_ok());
+        let mut dead = poisoned_n(&vars, &s, 3);
+        let n = s.count();
+        let other = Variables::new("other", &t).unwrap();
+        assert_eq!(dead.relist_on(&other).err(), Some(Gap::Invalid));
+        assert_eq!(t.count(), 0);
+        assert_eq!(s.count(), n, "source I/O");
+        assert_dead(&mut dead, &s);
+    }
+
+    #[test]
+    fn relist_quiet_multi_page_then_records_and_watch() {
+        let s = Script::default();
+        let vars = Variables::new(NS, &s).unwrap();
+        let mut dead = poisoned_n(&vars, &s, 150);
+        let src = s.count();
+        let t = Script::default();
+        let target = Variables::new(NS, &t).unwrap();
+        let (list, tokens) = pages(150, 100, 40);
+        t.push(epoch_var(&EPOCH, 5, 5));
+        list.into_iter().for_each(|r| t.push(r));
+        t.push(epoch_var(&EPOCH, 5, 5));
+        let (mut sess, step) = dead.relist_on(&target).expect("relist");
+        assert_eq!(step, ScanStep::Quiet);
+        // Nonblocking full pagination only on the target.
+        let mut want = vec![get_shape(), list_shape(None)];
+        want.extend(tokens.iter().map(|t| list_shape(Some(t))));
+        want.push(get_shape());
+        assert_eq!(t.shapes(), want);
+        assert_eq!(s.count(), src);
+        assert_dead(&mut dead, &s);
+        assert_eq!(sess.scan().unwrap().len(), 150);
+
+        // Usable records and watch on the new session, from index 40.
+        push_batch(&t, 0, 100);
+        push_batch(&t, 100, 150);
+        {
+            let mut reader = sess.records().unwrap();
+            assert_eq!(reader.next_batch().unwrap().unwrap()[0].key(), "k00000");
+            assert_eq!(reader.next_batch().unwrap().unwrap().len(), 50);
+            assert!(reader.next_batch().unwrap().is_none());
+        }
+        let at = t.count();
+        let (list, _) = pages(150, 100, 40);
+        t.push(epoch_var(&EPOCH, 5, 5));
+        list.into_iter().for_each(|r| t.push(r));
+        t.push(epoch_var(&EPOCH, 5, 5));
+        assert_eq!(sess.watch(), Ok(ScanStep::Quiet));
+        assert_eq!(t.shapes()[at + 1], wait_shape(40));
+        assert!(t.replies.borrow().is_empty());
+        assert_eq!(s.count(), src);
+
+        let dbg = format!("{sess:?} {dead:?}");
+        for needle in ["CANARY", NS, "k00", "drbd-csi", "epoch", "40"] {
+            assert!(!dbg.contains(needle), "{needle} leaked: {dbg}");
+        }
+    }
+
+    #[test]
+    fn relist_dirty_multi_page_then_watch_from_new_index() {
+        let s = Script::default();
+        let vars = Variables::new(NS, &s).unwrap();
+        let dead = poisoned_n(&vars, &s, 2);
+        let t = Script::default();
+        let target = Variables::new(NS, &t).unwrap();
+        let tok = format!("{NS}.{}", path(1));
+        t.push(epoch_var(&EPOCH, 5, 5));
+        t.push(page(&[row(&path(0), 3, 50)], 52, Some(&tok)));
+        t.push(page(
+            &[
+                row(&path(1), 3, 7),
+                row(&path(2), 51, 51),
+                row(EPOCH_PATH, 5, 5),
+            ],
+            52,
+            None,
+        ));
+        t.push(epoch_var(&EPOCH, 5, 5));
+        let (mut sess, step) = dead.relist_on(&target).expect("relist");
+        assert_eq!(step, ScanStep::Dirty);
+        assert_eq!(sess.scan().unwrap().len(), 3);
+        assert_eq!(
+            t.shapes(),
+            vec![
+                get_shape(),
+                list_shape(None),
+                list_shape(Some(&tok)),
+                get_shape()
+            ]
+        );
+        let at = t.count();
+        t.push(epoch_var(&EPOCH, 5, 5));
+        t.push(Err(TransportFailure));
+        assert_eq!(sess.watch(), Err(Gap::Interrupted));
+        assert_eq!(t.shapes()[at + 1], wait_shape(52));
+    }
+
+    /// Poisoned source over k0,k1 (3,7) at 40; relists on a fresh target
+    /// scripted with `replies`, which must fail with `gap`.
+    fn relist_fails(replies: Vec<Result<Reply, TransportFailure>>, gap: Gap) {
+        let s = Script::default();
+        let vars = Variables::new(NS, &s).unwrap();
+        let mut dead = poisoned_n(&vars, &s, 2);
+        let src = s.count();
+        let t = Script::default();
+        let target = Variables::new(NS, &t).unwrap();
+        let n = replies.len();
+        replies.into_iter().for_each(|r| t.push(r));
+        assert_eq!(dead.relist_on(&target).err(), Some(gap));
+        assert_eq!(t.count(), n, "request count");
+        assert!(t.replies.borrow().is_empty());
+        assert_eq!(s.count(), src);
+        assert_dead(&mut dead, &s);
+        // Checkpoint survives: a later relist still compares to the old scan.
+        let (list, _) = pages(2, 100, 40);
+        t.push(epoch_var(&EPOCH, 5, 5));
+        list.into_iter().for_each(|r| t.push(r));
+        t.push(epoch_var(&EPOCH, 5, 5));
+        let (sess, step) = dead.relist_on(&target).expect("retry relist");
+        assert_eq!(step, ScanStep::Quiet);
+        assert_eq!(sess.scan().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn relist_failures_produce_no_session() {
+        let e = || epoch_var(&EPOCH, 5, 5);
+        // Hidden, deleted, recreated or regressed prior rows.
+        relist_fails(one(&[(0, 3, 7)], 40), Gap::Missing);
+        relist_fails(one(&[(0, 3, 7)], 60), Gap::Missing);
+        relist_fails(one(&[(0, 3, 7), (1, 55, 55)], 60), Gap::Replaced);
+        relist_fails(one(&[(0, 3, 7), (1, 3, 6)], 60), Gap::Rollback);
+        relist_fails(one(&[(0, 3, 7), (1, 3, 8)], 60), Gap::Rollback);
+        relist_fails(one(&[(0, 3, 7), (1, 3, 7), (2, 9, 9)], 60), Gap::Rollback);
+        // Same index, extra row: ACL drift.
+        relist_fails(
+            one(&[(0, 3, 7), (1, 3, 7), (2, 9, 9)], 40),
+            Gap::Unavailable,
+        );
+        // Lower table index.
+        relist_fails(one(&[(0, 3, 7), (1, 3, 7)], 39), Gap::Rollback);
+        // Epoch with same bytes but a new revision, at either get or in the list.
+        relist_fails(vec![epoch_var(&EPOCH, 10, 10)], Gap::Replaced);
+        let mut r = one(&[(0, 3, 7), (1, 3, 7)], 40);
+        r[2] = epoch_var(&EPOCH, 10, 10);
+        relist_fails(r, Gap::Replaced);
+        relist_fails(
+            vec![
+                e(),
+                page(
+                    &[
+                        row(&path(0), 3, 7),
+                        row(&path(1), 3, 7),
+                        row(EPOCH_PATH, 10, 10),
+                    ],
+                    40,
+                    None,
+                ),
+            ],
+            Gap::Replaced,
+        );
+        relist_fails(vec![epoch_var(b"epoch-OTHER-0000", 5, 5)], Gap::Replaced);
+        // 404 is never absence.
+        relist_fails(vec![Ok(Reply::indexed(404, Vec::new(), 9))], Gap::Missing);
+        let mut r = one(&[(0, 3, 7), (1, 3, 7)], 40);
+        r[2] = Ok(Reply::indexed(404, Vec::new(), 9));
+        relist_fails(r, Gap::Missing);
+        // Conflict across pages, malformed reply, re-interruption.
+        let tok = format!("{NS}.{}", path(1));
+        let first = || page(&[row(&path(0), 3, 7)], 40, Some(&tok));
+        relist_fails(
+            vec![
+                e(),
+                first(),
+                page(&[row(&path(1), 3, 7), row(EPOCH_PATH, 5, 5)], 41, None),
+            ],
+            Gap::Unavailable,
+        );
+        relist_fails(
+            vec![
+                e(),
+                first(),
+                page(&[row(&path(2), 3, 7), row(EPOCH_PATH, 5, 5)], 40, None),
+            ],
+            Gap::Unavailable,
+        );
+        relist_fails(
+            vec![e(), Ok(Reply::paged(200, b"{bad".to_vec(), 40, None))],
+            Gap::Unavailable,
+        );
+        relist_fails(vec![e(), Err(TransportFailure)], Gap::Interrupted);
+        relist_fails(vec![e(), first(), Err(TransportFailure)], Gap::Interrupted);
+    }
+
+    #[test]
+    fn relist_after_reader_poison() {
+        let s = Script::default();
+        let vars = Variables::new(NS, &s).unwrap();
+        let mut sess = open_n(&vars, &s, 150, 40);
+        {
+            let mut reader = sess.records().unwrap();
+            push_batch(&s, 0, 100);
+            assert!(reader.next_batch().unwrap().is_some());
+            s.push(epoch_var(&EPOCH, 5, 5));
+            s.push(Err(TransportFailure));
+            assert_eq!(reader.next_batch().err(), Some(Gap::Unavailable));
+        }
+        let t = Script::default();
+        let target = Variables::new(NS, &t).unwrap();
+        let (list, _) = pages(150, 100, 41);
+        t.push(epoch_var(&EPOCH, 5, 5));
+        list.into_iter().for_each(|r| t.push(r));
+        t.push(epoch_var(&EPOCH, 5, 5));
+        let (mut fresh, step) = sess.relist_on(&target).expect("relist");
+        assert_eq!(step, ScanStep::Dirty);
+        // New reader starts from the first row.
+        push_batch(&t, 0, 100);
+        assert_eq!(
+            fresh.records().unwrap().next_batch().unwrap().unwrap()[0].key(),
+            "k00000"
+        );
+        assert_dead(&mut sess, &s);
     }
 
     #[test]
