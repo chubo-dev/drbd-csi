@@ -103,6 +103,181 @@ impl<T: Transport> Variables<T> {
         }
         Ok(())
     }
+
+    /// Runs [`create_get_update_probe`] over the seeded slot under prefix
+    /// `probe-seeded/`, with the same opening checks as
+    /// [`Variables::probe_seeded_claim`] (verified session, `CreateIndex ==
+    /// ModifyIndex`, direct exact `GET` of `unused` at `seed_revision`).
+    ///
+    /// The direct seed read and all readbacks must also carry the original
+    /// `CreateIndex`, even if the bytes and revision match.
+    /// Each logical create is one `cas=<seed index>` `PUT`, so the duplicate
+    /// create must physically conflict. The update is permitted only from
+    /// the first create's returned revision. Each successful read is
+    /// followed by one nonblocking poll whose changes must be exactly this
+    /// key, with the seed `CreateIndex`, the read revision and a
+    /// `ModifyIndex` in `(previous index, closing index]`. Finally one stale
+    /// `PUT` from the first revision must conflict and a `GET` must still
+    /// return `two` at the second revision. Any failure stops all further
+    /// requests; nothing is retried. Errors carry no payloads.
+    ///
+    /// [`create_get_update_probe`]: drbd_csi_store::conformance::create_get_update_probe
+    pub fn probe_seeded_lifecycle(
+        &self,
+        epoch: [u8; 16],
+        epoch_revision: &Revision,
+        seed_revision: &Revision,
+    ) -> Result<(), SlotProbeFailed> {
+        use std::cell::{Cell, RefCell};
+
+        use drbd_csi_store::WriteError as StoreWriteError;
+
+        use super::super::super::WriteError;
+
+        if epoch == [0; 16] {
+            return Err(SlotProbeFailed);
+        }
+        let session = self
+            .verified_session(
+                epoch,
+                epoch_revision,
+                &[(PROBE_SEEDED_KEY, seed_revision.clone())],
+            )
+            .map_err(|_| SlotProbeFailed)?;
+        let opening = session.scan.index;
+        let (revision, (create, modify)) =
+            visible(&session.scan, PROBE_SEEDED_KEY).ok_or(SlotProbeFailed)?;
+        if revision != seed_revision || create != modify {
+            return Err(SlotProbeFailed);
+        }
+        let seed_index = create;
+
+        match self.get_pinned(PROBE_SEEDED_KEY, Some(seed_index)) {
+            Ok(Observation::Found { record, revision })
+                if record == UNUSED && revision == *seed_revision => {}
+            _ => return Err(SlotProbeFailed),
+        }
+
+        let session = RefCell::new(session);
+        let broken = Cell::new(false);
+        let last_index = Cell::new(opening);
+        // Latest successful write: bytes and returned revision.
+        let latest: RefCell<Option<(Vec<u8>, Revision)>> = RefCell::new(None);
+        // Revision returned by the first create; the only allowed update base.
+        let first: RefCell<Option<Revision>> = RefCell::new(None);
+
+        let map = |e: WriteError| match e {
+            WriteError::Conflict => StoreWriteError::Conflict,
+            _ => StoreWriteError::Ambiguous,
+        };
+        let refuse = || {
+            broken.set(true);
+            Err(StoreWriteError::Ambiguous)
+        };
+
+        let create_fn = |key: &str, record: &[u8]| {
+            if broken.get() || key != PROBE_SEEDED_KEY {
+                return refuse();
+            }
+            match self.update(PROBE_SEEDED_KEY, record, seed_revision) {
+                Ok(r) => {
+                    if first.borrow().is_some() {
+                        // A second create must never succeed.
+                        broken.set(true);
+                        return Ok(r);
+                    }
+                    *first.borrow_mut() = Some(r.clone());
+                    *latest.borrow_mut() = Some((record.to_vec(), r.clone()));
+                    Ok(r)
+                }
+                Err(e) => {
+                    let e = map(e);
+                    if e != StoreWriteError::Conflict || first.borrow().is_none() {
+                        broken.set(true);
+                    }
+                    Err(e)
+                }
+            }
+        };
+
+        let update_fn = |key: &str, record: &[u8], expected: &Revision| {
+            if broken.get()
+                || key != PROBE_SEEDED_KEY
+                || first.borrow().as_ref() != Some(expected)
+                || latest.borrow().as_ref().map(|(_, r)| r) != Some(expected)
+            {
+                return refuse();
+            }
+            match self.update(PROBE_SEEDED_KEY, record, expected) {
+                Ok(r) => {
+                    *latest.borrow_mut() = Some((record.to_vec(), r.clone()));
+                    Ok(r)
+                }
+                Err(e) => {
+                    broken.set(true);
+                    Err(map(e))
+                }
+            }
+        };
+
+        let get_fn = |key: &str| -> Option<(Vec<u8>, Revision)> {
+            if broken.get() || key != PROBE_SEEDED_KEY {
+                broken.set(true);
+                return None;
+            }
+            let ok = (|| {
+                let (want, want_rev) = latest.borrow().clone()?;
+                let (record, revision) = match self.get_pinned(PROBE_SEEDED_KEY, Some(seed_index)) {
+                    Ok(Observation::Found { record, revision }) => (record, revision),
+                    _ => return None,
+                };
+                if record != want || revision != want_rev {
+                    return None;
+                }
+                let mut s = session.borrow_mut();
+                let changes = s.poll_dirty().ok()?;
+                if changes.keys().ne([PROBE_SEEDED_KEY]) {
+                    return None;
+                }
+                let closing = s.scan.index;
+                let (seen, (c, m)) = visible(&s.scan, PROBE_SEEDED_KEY)?;
+                if *seen != revision || c != seed_index || m <= last_index.get() || m > closing {
+                    return None;
+                }
+                last_index.set(closing);
+                Some((record, revision))
+            })();
+            if ok.is_none() {
+                broken.set(true);
+            }
+            ok
+        };
+
+        let r1 = drbd_csi_store::conformance::create_get_update_probe(
+            "probe-seeded/",
+            create_fn,
+            update_fn,
+            get_fn,
+        )?;
+        if broken.get() || first.borrow().as_ref() != Some(&r1) {
+            return Err(SlotProbeFailed);
+        }
+        let (want, r2) = latest.borrow().clone().ok_or(SlotProbeFailed)?;
+        if r2 == r1 {
+            return Err(SlotProbeFailed);
+        }
+
+        match self.update(PROBE_SEEDED_KEY, b"late", &r1) {
+            Err(WriteError::Conflict) => {}
+            _ => return Err(SlotProbeFailed),
+        }
+        match self.get_pinned(PROBE_SEEDED_KEY, Some(seed_index)) {
+            Ok(Observation::Found { record, revision }) if record == want && revision == r2 => {
+                Ok(())
+            }
+            _ => Err(SlotProbeFailed),
+        }
+    }
 }
 
 fn visible<'s>(
@@ -377,6 +552,176 @@ mod tests {
         s.truncate(12);
         s.extend(list(Some((12, 12)), &[], 12));
         fails(s, 15, 1);
+    }
+
+    fn conflict() -> R {
+        Ok(Reply::new(409, b"cas conflict".to_vec()))
+    }
+
+    /// 9 open, GET seed, PUT one, GET, 3 poll, PUT again (409), PUT two,
+    /// GET, 3 poll, stale PUT (409), GET.
+    fn lifecycle() -> Vec<R> {
+        let mut s = opening(SEED, SEED, UNUSED);
+        s.push(seed(SEED, SEED, UNUSED));
+        s.push(seed(SEED, 12, b"one"));
+        s.push(seed(SEED, 12, b"one"));
+        s.extend(list(Some((SEED, 12)), &[], 12));
+        s.push(conflict());
+        s.push(seed(SEED, 13, b"two"));
+        s.push(seed(SEED, 13, b"two"));
+        s.extend(list(Some((SEED, 13)), &[], 13));
+        s.push(conflict());
+        s.push(seed(SEED, 13, b"two"));
+        s
+    }
+
+    fn run_lifecycle(script: Vec<R>) -> (Result<(), SlotProbeFailed>, Vec<Request>) {
+        let s = Script::default();
+        let total = script.len();
+        s.replies.borrow_mut().extend(script);
+        let vars = Variables::new(NS, &s).unwrap();
+        let got =
+            vars.probe_seeded_lifecycle(EPOCH, &rev(NS, EPOCH_PATH, 5), &rev(NS, KEY_PATH, SEED));
+        let unused = s.replies.borrow().len();
+        let sent = s.sent.take();
+        assert_eq!(sent.len() + unused, total);
+        (got, sent)
+    }
+
+    fn lifecycle_fails(script: Vec<R>, sent_len: usize, put_count: usize) {
+        let (got, sent) = run_lifecycle(script);
+        assert_eq!(
+            (got, sent.len(), puts(&sent)),
+            (Err(SlotProbeFailed), sent_len, put_count)
+        );
+    }
+
+    #[test]
+    fn lifecycle_positive_order_and_cas() {
+        let (got, sent) = run_lifecycle(lifecycle());
+        assert_eq!(got, Ok(()));
+        assert_eq!(sent.len(), 23);
+        let k = format!("/v1/var/{KEY_PATH}");
+        let expect: [(usize, Method, Option<u64>); 8] = [
+            (9, Method::Get, None),
+            (10, Method::Put, Some(SEED)),
+            (11, Method::Get, None),
+            (15, Method::Put, Some(SEED)),
+            (16, Method::Put, Some(12)),
+            (17, Method::Get, None),
+            (21, Method::Put, Some(12)),
+            (22, Method::Get, None),
+        ];
+        for (i, m, cas) in expect {
+            assert_eq!((sent[i].method(), sent[i].path()), (m, k.as_str()), "{i}");
+            let mut q = vec![("namespace", NS.to_owned())];
+            if let Some(c) = cas {
+                q.push(("cas", c.to_string()));
+            }
+            assert_eq!(sent[i].query(), q.as_slice(), "{i}");
+        }
+        assert_eq!(puts(&sent), 4);
+        assert!(
+            sent.iter()
+                .all(|r| r.query().iter().all(|(k, v)| !(*k == "cas" && v == "0")))
+        );
+        for poll in [13, 19] {
+            assert!(
+                sent[poll]
+                    .query()
+                    .iter()
+                    .all(|(k, _)| *k != "index" && *k != "wait")
+            );
+        }
+    }
+
+    #[test]
+    fn lifecycle_stops_before_put() {
+        // Previously used slot.
+        let mut s = opening(SEED, 8, UNUSED);
+        s.truncate(3);
+        lifecycle_fails(s, 3, 0);
+        // Masked direct read.
+        let mut s = lifecycle();
+        s[9] = Ok(Reply::indexed(404, b"Variable not found".to_vec(), 9));
+        lifecycle_fails(s, 10, 0);
+    }
+
+    #[test]
+    fn lifecycle_adverse_writes_stop() {
+        // First create conflicts or is lost: no later request.
+        for put in [
+            conflict(),
+            Err(TransportFailure),
+            Ok(Reply::new(500, Vec::new())),
+        ] {
+            let mut s = lifecycle();
+            s[10] = put;
+            lifecycle_fails(s, 11, 1);
+        }
+        // Duplicate create succeeds, is lost or errors otherwise.
+        for put in [
+            seed(SEED, 14, b"again"),
+            Err(TransportFailure),
+            Ok(Reply::new(500, Vec::new())),
+        ] {
+            let mut s = lifecycle();
+            s[15] = put;
+            lifecycle_fails(s, 16, 2);
+        }
+        // Update lost or conflicting.
+        for put in [conflict(), Err(TransportFailure)] {
+            let mut s = lifecycle();
+            s[16] = put;
+            lifecycle_fails(s, 17, 3);
+        }
+        // Stale CAS succeeds or is lost.
+        for put in [seed(SEED, 14, b"late"), Err(TransportFailure)] {
+            let mut s = lifecycle();
+            s[21] = put;
+            lifecycle_fails(s, 22, 4);
+        }
+        // A contradictory creation index on the last GET must also fail.
+        let mut s = lifecycle();
+        s[22] = seed(13, 13, b"two");
+        lifecycle_fails(s, 23, 4);
+        // Final read moved on.
+        let mut s = lifecycle();
+        s[22] = seed(SEED, 14, b"late");
+        lifecycle_fails(s, 23, 4);
+    }
+
+    #[test]
+    fn lifecycle_drift_after_create_stops() {
+        // Masked or wrong read after create.
+        for read in [
+            Ok(Reply::indexed(404, b"Variable not found".to_vec(), 12)),
+            seed(SEED, 13, b"one"),
+            seed(12, 12, b"one"),
+        ] {
+            let mut s = lifecycle();
+            s[11] = read;
+            lifecycle_fails(s, 12, 1);
+        }
+        // Epoch drift in the first poll: no later PUT.
+        let mut s = lifecycle();
+        s.truncate(12);
+        s.push(var(EPOCH_PATH, b"epoch-OTHER-0000", 5, 5));
+        lifecycle_fails(s, 13, 1);
+        // Recreated slot seen by the first poll.
+        let mut s = lifecycle();
+        s.truncate(12);
+        s.extend(list(Some((12, 12)), &[], 12));
+        lifecycle_fails(s, 15, 1);
+        // Extra change seen by the second poll.
+        let mut s = lifecycle();
+        s.truncate(18);
+        s.extend(list(
+            Some((SEED, 13)),
+            &[("drbd-csi-scratch/z", 13, 13)],
+            13,
+        ));
+        lifecycle_fails(s, 21, 3);
     }
 
     #[test]

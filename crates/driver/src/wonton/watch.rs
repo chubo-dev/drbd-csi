@@ -73,7 +73,7 @@ struct Meta {
     modify_index: u64,
 }
 
-fn parse_meta(body: &[u8]) -> Option<(NonZeroU64, NonZeroU64)> {
+pub(super) fn parse_meta(body: &[u8]) -> Option<(NonZeroU64, NonZeroU64)> {
     let mut de = serde_json::Deserializer::from_slice(body);
     let meta: Meta = object(&mut de).ok()?;
     de.end().ok()?;
