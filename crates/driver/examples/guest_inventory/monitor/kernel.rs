@@ -9,7 +9,8 @@
 //! since hidden pool nodes may be absent. The single status line is decoded
 //! with `drbd_csi::pool::status::decode` at 65536-byte chunks. Full data or
 //! metadata, any unhealthy or unknown state, drift or command failure is an
-//! error. This only vetoes; it never relaxes `lvs`, grants admission or
+//! error, and so is remaining kernel space short of the single monitor
+//! charge plus reserves on that same read. This only vetoes; it never relaxes `lvs`, grants admission or
 //! infers production geometry. No retry. Errors carry no identifiers.
 
 use drbd_csi::pool::status::{PoolStatus, decode};
@@ -189,7 +190,12 @@ fn parse_line(raw: &[u8], sectors: u64) -> Result<PoolStatus, String> {
     decode(&payload, CHUNK_BYTES, sectors).map_err(|e| format!("pool status: {e:?}"))
 }
 
-/// Identity, one status read, identity again; then decode and veto.
+/// Identity, one status read, identity again; then decode and veto. The
+/// same decoded status must then independently cover the single monitor
+/// charge: `create::LV_BYTES + POLICY.data_reserve` data and
+/// `create::META_CHARGE + POLICY.meta_reserve` metadata in exact bytes
+/// (the kernel metadata used count already includes its reserve, so the
+/// reserve is counted once). Equality passes. No further read, no retry.
 pub fn check_with(io: &mut impl Io, vg_uuid: &str, pool_uuid: &str) -> Result<(), String> {
     let uuid = expected_uuid(vg_uuid, pool_uuid);
     let before = identity(io, &uuid)?;
@@ -198,8 +204,19 @@ pub fn check_with(io: &mut impl Io, vg_uuid: &str, pool_uuid: &str) -> Result<()
     if identity(io, &uuid).map_err(|_| String::from("pool mapping changed"))? != before {
         return Err("pool mapping changed during observation".into());
     }
-    veto(&raw, before.1).map(|_| ())
+    let s = veto(&raw, before.1)?;
+    use crate::create::{LV_BYTES, META_CHARGE, POLICY};
+    covers(
+        &s,
+        LV_BYTES,
+        POLICY.data_reserve,
+        META_CHARGE,
+        POLICY.meta_reserve,
+    )
 }
+
+pub const DATA_SHORT: &str = "kernel pool data cannot cover outstanding charge";
+pub const META_SHORT: &str = "kernel pool metadata cannot cover outstanding charge";
 
 /// Decode one status line and refuse full data or metadata.
 fn veto(raw: &[u8], sectors: u64) -> Result<PoolStatus, String> {
@@ -414,10 +431,10 @@ fn covers(
         .checked_sub(s.meta_used)
         .ok_or("kernel pool metadata accounting invalid")?;
     if free_data < need_data {
-        return Err("kernel pool data cannot cover outstanding charge".into());
+        return Err(DATA_SHORT.into());
     }
     if free_meta < need_meta {
-        return Err("kernel pool metadata cannot cover outstanding charge".into());
+        return Err(META_SHORT.into());
     }
     Ok(())
 }
@@ -642,6 +659,34 @@ mod tests {
             "7 100/2048 400/4096 - rw discard_passdown queue_if_no_space - 1024",
         )]);
         assert_eq!(run(&mut f), Ok(()));
+    }
+
+    #[test]
+    fn monitor_check_covers_single_charge_exactly() {
+        let (d, m) = (data_edge(), meta_edge());
+        for (s, want) in [
+            (healthy(), Ok(())),
+            (data_line(d), Ok(())),
+            (data_line(d + 1), Err(DATA_SHORT)),
+            (meta_line(m), Ok(())),
+            (meta_line(m + 1), Err(META_SHORT)),
+            (data_line(4096), Err("kernel pool data full")),
+            (meta_line(2048), Err("kernel pool metadata full")),
+        ] {
+            let mut f = with_mapper(vec![s]);
+            assert_eq!(run(&mut f), want.map_err(String::from));
+            assert_eq!(f.status_calls, 1, "never retried");
+        }
+        // Identity drift outranks a short report.
+        let mut f = with_mapper(vec![data_line(d + 1)]);
+        let q = f
+            .drift
+            .entry("/sys/dev/block/253:4/size".into())
+            .or_default();
+        q.push_back(format!("{SECTORS}\n").into_bytes());
+        q.push_back(b"1048576\n".to_vec());
+        let e = run(&mut f).unwrap_err();
+        assert!(e != DATA_SHORT && e.contains("changed"), "{e}");
     }
 
     #[test]
