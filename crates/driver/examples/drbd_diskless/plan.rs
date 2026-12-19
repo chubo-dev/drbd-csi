@@ -70,11 +70,17 @@ pub const SEQUENCE: [Cmd; 6] = [
 
 /// Guest effects and observations. Every method is a fresh observation.
 pub trait Guest {
+    /// Held proof of the once-marker created by `claim`; kept alive by
+    /// `run` until it returns.
+    type Claim;
     fn identity(&mut self, host: &str) -> io::Result<()>;
     fn profile(&mut self) -> io::Result<()>;
     fn state(&mut self) -> io::Result<Drbd934State>;
     fn minor_absent(&mut self) -> io::Result<()>;
-    fn claim(&mut self) -> io::Result<()>;
+    fn claim(&mut self) -> io::Result<Self::Claim>;
+    /// Fresh check that the held claim is still the marker at its path.
+    /// A lab single-writer point check, not fencing or authorization.
+    fn check_claim(&mut self, claim: &Self::Claim) -> io::Result<()>;
     fn send(&mut self, cmd: Cmd, host: &str) -> io::Result<()>;
     fn recover(&mut self) -> io::Result<Drbd934State>;
 }
@@ -183,25 +189,51 @@ pub fn run(g: &mut impl Guest, host: &str) -> io::Result<()> {
         return Err(refuse("HOST must be csi followed by 1..16 digits"));
     }
     preflight(g, 0, host)?;
-    g.claim()?;
+    // Held until `run` returns.
+    let claim = g.claim()?;
     for (i, &cmd) in SEQUENCE.iter().enumerate() {
         preflight(g, i, host)?;
+        // Immediately before the effect: same guest, same marker.
+        held(g, &claim, host)?;
         if let Err(e) = g.send(cmd, host) {
-            // Outcome unknown: one read-only snapshot, then stop.
-            let recovered = match g.recover() {
-                Ok(s) if s == expected(i + 1, host) => "matches next snapshot",
-                Ok(s) if s == expected(i, host) => "matches prior snapshot",
-                Ok(_) => "unexpected",
-                Err(_) => "unavailable",
-            };
+            // Outcome unknown: at most one read-only snapshot, then stop.
+            let recovered = recovery(g, &claim, i, host);
             return Err(io::Error::new(
                 e.kind(),
                 format!("{cmd:?} uncertain ({e}); recovered state {recovered}"),
             ));
         }
         check_state(g, i + 1, host)?;
+        // The post-state is accepted only for the same guest and marker.
+        held(g, &claim, host)?;
     }
+    drop(claim);
     Ok(())
+}
+
+/// Guest identity, then the held claim. Errors are returned unchanged.
+fn held<G: Guest>(g: &mut G, claim: &G::Claim, host: &str) -> io::Result<()> {
+    g.identity(host)?;
+    g.check_claim(claim)
+}
+
+/// Classify an uncertain exchange. Both guards run before the single
+/// `recover` (none if they fail) and again before its snapshot is
+/// attributed; any guard failure reports `unavailable`.
+fn recovery<G: Guest>(g: &mut G, claim: &G::Claim, i: usize, host: &str) -> &'static str {
+    if held(g, claim, host).is_err() {
+        return "unavailable";
+    }
+    let snapshot = g.recover();
+    if held(g, claim, host).is_err() {
+        return "unavailable";
+    }
+    match snapshot {
+        Ok(s) if s == expected(i + 1, host) => "matches next snapshot",
+        Ok(s) if s == expected(i, host) => "matches prior snapshot",
+        Ok(_) => "unexpected",
+        Err(_) => "unavailable",
+    }
 }
 
 fn attr(kind: u16, value: &[u8]) -> Vec<u8> {
@@ -353,11 +385,38 @@ mod tests {
         /// (stage, reads before it applies, observed backing)
         backing_at: Option<(usize, usize, BackingEvidence)>,
         reads: (usize, usize),
+        /// Fail the identity call with this zero-based index.
+        identity_fails_at: Option<usize>,
+        identities: usize,
+        /// Fail the check_claim call with this zero-based index.
+        check_fails_at: Option<usize>,
+        checks: usize,
+        /// Token of the current marker; replaced to simulate swap.
+        marker: u32,
     }
 
     impl Guest for Fake {
+        type Claim = u32;
         fn identity(&mut self, _: &str) -> io::Result<()> {
             self.calls.push("identity".into());
+            let n = self.identities;
+            self.identities += 1;
+            if self.identity_fails_at == Some(n) {
+                return Err(io::Error::new(ErrorKind::NotFound, "other guest"));
+            }
+            Ok(())
+        }
+        fn check_claim(&mut self, claim: &u32) -> io::Result<()> {
+            self.calls.push("check".into());
+            let n = self.checks;
+            self.checks += 1;
+            if self.check_fails_at == Some(n) {
+                // A replaced marker: a new token at the same path.
+                self.marker += 1;
+            }
+            if *claim != self.marker {
+                return Err(io::Error::new(ErrorKind::InvalidData, "marker replaced"));
+            }
             Ok(())
         }
         fn profile(&mut self) -> io::Result<()> {
@@ -410,12 +469,12 @@ mod tests {
             }
             Ok(())
         }
-        fn claim(&mut self) -> io::Result<()> {
+        fn claim(&mut self) -> io::Result<u32> {
             self.calls.push("claim".into());
             if self.claim_fails || std::mem::replace(&mut self.claimed, true) {
                 return Err(ErrorKind::AlreadyExists.into());
             }
-            Ok(())
+            Ok(self.marker)
         }
         fn send(&mut self, cmd: Cmd, _: &str) -> io::Result<()> {
             self.calls.push(format!("send {}", cmd as u8));
@@ -423,7 +482,7 @@ mod tests {
                 if self.lost_applies {
                     self.done += 1;
                 }
-                return Err(ErrorKind::WouldBlock.into());
+                return Err(ErrorKind::TimedOut.into());
             }
             self.done += 1;
             Ok(())
@@ -471,15 +530,20 @@ mod tests {
                 "claim", "send 7", "send 5", "send 44", "send 46", "send 6", "send 8"
             ]
         );
-        // Each send is preceded by identity, profile and state.
+        // Each send is preceded by identity, profile and state, then
+        // immediately by identity and the held claim; each post-state is
+        // followed by identity and the held claim.
         for (i, c) in f.calls.iter().enumerate() {
             if c.starts_with("send") {
                 let before = &f.calls[..i];
-                let last = before.iter().rposition(|c| c == "identity").unwrap();
-                assert_eq!(&before[last..last + 3], ["identity", "profile", "state"]);
+                let p = before.iter().rposition(|c| c == "profile").unwrap();
+                assert_eq!(&before[p - 1..p + 2], ["identity", "profile", "state"]);
+                assert_eq!(&before[i - 2..], ["identity", "check"]);
+                assert_eq!(&f.calls[i + 1..i + 4], ["state", "identity", "check"]);
             }
         }
-        assert_eq!(f.calls.last().unwrap(), "state");
+        assert_eq!(f.calls.last().unwrap(), "check");
+        assert_eq!(f.checks, 12);
         // Running again on the same guest is refused by the marker.
         f.done = 0;
         assert!(run(&mut f, HOST).is_err());
@@ -501,10 +565,101 @@ mod tests {
                     "matches prior snapshot"
                 };
                 assert!(err.to_string().ends_with(&format!("state {want}")));
+                assert_eq!(err.kind(), ErrorKind::TimedOut);
                 let s = sends(&f);
                 assert_eq!(s.len(), step + 3);
                 assert_eq!(s.last(), Some(&"recover"));
-                assert_eq!(f.calls.last().unwrap(), "recover");
+                let n = f.calls.len();
+                assert_eq!(
+                    &f.calls[n - 5..],
+                    ["identity", "check", "recover", "identity", "check"]
+                );
+                assert!(f.calls[n - 6].starts_with("send"));
+            }
+        }
+    }
+
+    /// Fault every identity and every claim check of a full run in turn.
+    /// The failing guard's error is returned unchanged and nothing is sent
+    /// or recovered after it.
+    #[test]
+    fn guard_fault_at_every_stage_stops_before_next_effect() {
+        for (identity, kind) in [(true, ErrorKind::NotFound), (false, ErrorKind::InvalidData)] {
+            let total = if identity { 1 + 6 * 3 } else { 12 };
+            for n in 0..total {
+                let mut f = Fake::default();
+                if identity {
+                    f.identity_fails_at = Some(n);
+                } else {
+                    f.check_fails_at = Some(n);
+                }
+                let err = run(&mut f, HOST).unwrap_err();
+                assert_eq!(err.kind(), kind, "{identity} {n}");
+                let name = if identity { "identity" } else { "check" };
+                assert_eq!(f.calls.last().unwrap(), name, "{identity} {n}");
+                assert!(!f.calls.iter().any(|c| c == "recover"));
+                // Sends happen only before the failed guard.
+                let sent = f.calls.iter().filter(|c| c.starts_with("send")).count();
+                assert_eq!(sent, f.done, "{identity} {n}");
+            }
+            // One past the last guard: the run completes.
+            let mut f = Fake::default();
+            if identity {
+                f.identity_fails_at = Some(total);
+            } else {
+                f.check_fails_at = Some(total);
+            }
+            run(&mut f, HOST).unwrap();
+        }
+    }
+
+    /// Fault each of the four recovery guards (identity and claim, before
+    /// and after the snapshot). The original timeout kind is preserved and
+    /// the state is reported unavailable; no recovery dump follows a guard
+    /// that failed before it, and no send follows at all.
+    #[test]
+    fn recovery_guard_faults_report_unavailable() {
+        for step in 0..6 {
+            // Identity calls: 1 initial, then 3 per stage (preflight,
+            // pre-send, post-state); checks: 2 per stage. The first
+            // recovery guards follow the uncertain send's preflight and
+            // pre-send guards.
+            let id0 = 3 + 3 * step;
+            let ck0 = 2 * step + 1;
+            let cases = [
+                (Some(id0), None, vec!["identity"]),
+                (None, Some(ck0), vec!["identity", "check"]),
+                (
+                    Some(id0 + 1),
+                    None,
+                    vec!["identity", "check", "recover", "identity"],
+                ),
+                (
+                    None,
+                    Some(ck0 + 1),
+                    vec!["identity", "check", "recover", "identity", "check"],
+                ),
+            ];
+            for (ia, ca, tail) in cases {
+                let mut f = Fake {
+                    lose: Some(step),
+                    lost_applies: true,
+                    identity_fails_at: ia,
+                    check_fails_at: ca,
+                    ..Fake::default()
+                };
+                let err = run(&mut f, HOST).unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::TimedOut);
+                assert!(err.to_string().ends_with("state unavailable"));
+                let n = f.calls.len();
+                assert_eq!(&f.calls[n - tail.len()..], tail.as_slice());
+                assert!(f.calls[n - tail.len() - 1].starts_with("send"));
+                assert_eq!(
+                    f.calls.iter().filter(|c| c.starts_with("send")).count(),
+                    step + 1
+                );
+                let recovers = f.calls.iter().filter(|c| *c == "recover").count();
+                assert_eq!(recovers, usize::from(tail.contains(&"recover")));
             }
         }
     }
