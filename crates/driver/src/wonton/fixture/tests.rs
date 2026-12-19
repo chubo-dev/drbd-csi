@@ -13,6 +13,7 @@ use super::super::{
 use super::{EPOCH_KEY, FixtureError, FixtureStore, MAX_FIXTURE_SLOTS};
 
 mod continuation;
+mod holds;
 mod restart;
 
 const NS: &str = "fixture-ns";

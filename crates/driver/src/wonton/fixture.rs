@@ -44,6 +44,9 @@ use drbd_csi_store::{
     StateStore, Unavailable, WatchError, WatchToken, WriteError,
 };
 
+mod holds;
+pub use holds::{HoldError, SCRATCH_PAIR, hold_pair};
+
 use super::{
     Observation, Transport, Variables, WriteError as VarWriteError, decode_revision,
     encode_revision, var_path,
