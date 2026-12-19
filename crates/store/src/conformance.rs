@@ -412,6 +412,136 @@ pub fn concurrent_pair<S: StateStore + Sync>(s: &S) -> Result<(), SlotProbeFaile
     )
 }
 
+/// Fixed scratch volume key used by [`pair_takeover`].
+pub const TAKEOVER_VOLUME: &str = "volumes/takeover";
+/// Fixed minor slot key used by [`pair_takeover`].
+pub const TAKEOVER_MINOR: &str = "slots/minor/1002";
+/// Fixed port slot key used by [`pair_takeover`].
+pub const TAKEOVER_PORT: &str = "slots/port/7002";
+
+const TAKEOVER_MINOR_FREE: &[u8] = b"slot:minor:1002:free";
+const TAKEOVER_PORT_FREE: &[u8] = b"slot:port:7002:free";
+
+fn takeover_volume(attempt: u32, state: &str) -> Vec<u8> {
+    format!(
+        "volume:takeover:incarnation=1:attempt={attempt}:minor=1002:port=7002:op=create:state={state}"
+    )
+    .into_bytes()
+}
+
+fn takeover_hold(slot: &str, attempt: u32) -> Vec<u8> {
+    format!("slot:{slot}:held-by=takeover:incarnation=1:attempt={attempt}:op=create:state=held")
+        .into_bytes()
+}
+
+/// A stale attempt cannot publish, and a stale sweeper cannot free, a pair
+/// adopted by a newer attempt after attempt 1 was interrupted before ready.
+///
+/// Same scratch assumptions and closure contracts as [`pair_race`]: a fresh,
+/// exclusive, never-deleted namespace in which [`TAKEOVER_VOLUME`],
+/// [`TAKEOVER_MINOR`] and [`TAKEOVER_PORT`] have never existed; `get`
+/// returns `None` for unreadable, denied or missing keys.
+///
+/// Deterministic interleaving, single caller, no threads:
+/// 1. Attempt 1 creates its pending volume and both slots free, then holds
+///    minor then port from their free revisions.
+/// 2. Attempt 1 is treated as interrupted and its takeover timeout as already
+///    elapsed. This is simulated only: no real timer or epoch authority.
+/// 3. Attempt 2 pins both held1 revisions by `get`, then moves the volume
+///    from the exact pending1 revision to pending2 with the same pair.
+/// 4. Attempt 1's delayed ready CAS from pending1 must be exactly `Conflict`.
+/// 5. A sweeper that observed the held1 holds rereads the volume and must see
+///    exact pending2 at its revision.
+/// 6. Attempt 2 adopts minor then port from the pinned held1 revisions.
+/// 7. The sweeper's delayed CAS of each slot to free from held1 must be
+///    exactly `Conflict`.
+/// 8. Attempt 2 reads both held2 holds and pending2, requiring exact bytes and
+///    revisions, then publishes ready2 once from pending2.
+/// 9. All three keys are read back and must match exactly.
+///
+/// Every successful update must change that key's revision; revisions of
+/// different keys are never compared. Fails closed at the first unexpected
+/// observation with no further writes, retries or cleanup. The error carries
+/// no records or revisions. Synthetic evidence only, not an allocator,
+/// timeout, epoch authority or ACL check.
+pub fn pair_takeover<C, U, G>(create: C, update: U, get: G) -> Result<(), SlotProbeFailed>
+where
+    C: Fn(&str, &[u8]) -> Result<Revision, WriteError>,
+    U: Fn(&str, &[u8], &Revision) -> Result<Revision, WriteError> + Sync,
+    G: Fn(&str) -> Option<(Vec<u8>, Revision)>,
+{
+    let fail = |_| SlotProbeFailed;
+    let advance = |key: &str, record: &[u8], from: &Revision| match update(key, record, from) {
+        Ok(revision) if revision != *from => Ok(revision),
+        _ => Err(SlotProbeFailed),
+    };
+    let refused = |key: &str, record: &[u8], from: &Revision| match update(key, record, from) {
+        Err(WriteError::Conflict) => Ok(()),
+        _ => Err(SlotProbeFailed),
+    };
+    let expect = |key: &str, record: &[u8], revision: &Revision| match get(key) {
+        Some((bytes, current)) if bytes == record && current == *revision => Ok(()),
+        _ => Err(SlotProbeFailed),
+    };
+
+    // Attempt 1: pending volume, free slots, then holds.
+    let pending1 = takeover_volume(1, "pending");
+    let pending1_rev = create(TAKEOVER_VOLUME, &pending1).map_err(fail)?;
+    let minor_free = create(TAKEOVER_MINOR, TAKEOVER_MINOR_FREE).map_err(fail)?;
+    let port_free = create(TAKEOVER_PORT, TAKEOVER_PORT_FREE).map_err(fail)?;
+    let minor1 = takeover_hold("minor", 1);
+    let port1 = takeover_hold("port", 1);
+    let minor1_rev = advance(TAKEOVER_MINOR, &minor1, &minor_free)?;
+    let port1_rev = advance(TAKEOVER_PORT, &port1, &port_free)?;
+
+    // Attempt 1 interrupted; takeover timeout assumed elapsed (simulated).
+    // Attempt 2 pins both holds, then takes over the volume.
+    expect(TAKEOVER_MINOR, &minor1, &minor1_rev)?;
+    expect(TAKEOVER_PORT, &port1, &port1_rev)?;
+    let pending2 = takeover_volume(2, "pending");
+    let pending2_rev = advance(TAKEOVER_VOLUME, &pending2, &pending1_rev)?;
+
+    // Delayed stale publisher.
+    refused(TAKEOVER_VOLUME, &takeover_volume(1, "ready"), &pending1_rev)?;
+
+    // Sweeper, having observed the held1 holds, rereads the volume.
+    expect(TAKEOVER_VOLUME, &pending2, &pending2_rev)?;
+
+    // Attempt 2 adopts minor then port from the pinned held1 revisions.
+    let minor2 = takeover_hold("minor", 2);
+    let port2 = takeover_hold("port", 2);
+    let minor2_rev = advance(TAKEOVER_MINOR, &minor2, &minor1_rev)?;
+    let port2_rev = advance(TAKEOVER_PORT, &port2, &port1_rev)?;
+
+    // Delayed stale sweeper.
+    refused(TAKEOVER_MINOR, TAKEOVER_MINOR_FREE, &minor1_rev)?;
+    refused(TAKEOVER_PORT, TAKEOVER_PORT_FREE, &port1_rev)?;
+
+    // Readback before the single ready publication.
+    expect(TAKEOVER_MINOR, &minor2, &minor2_rev)?;
+    expect(TAKEOVER_PORT, &port2, &port2_rev)?;
+    expect(TAKEOVER_VOLUME, &pending2, &pending2_rev)?;
+    let ready2 = takeover_volume(2, "ready");
+    let ready2_rev = advance(TAKEOVER_VOLUME, &ready2, &pending2_rev)?;
+
+    expect(TAKEOVER_VOLUME, &ready2, &ready2_rev)?;
+    expect(TAKEOVER_MINOR, &minor2, &minor2_rev)?;
+    expect(TAKEOVER_PORT, &port2, &port2_rev)
+}
+
+/// Runs [`pair_takeover`] through `s` on its fixed keys. Any lookup other
+/// than `Found` fails a read; a reused key fails its create.
+pub fn concurrent_takeover<S: StateStore + Sync>(s: &S) -> Result<(), SlotProbeFailed> {
+    pair_takeover(
+        |key, record| s.create(key, record),
+        |key, record, expected| s.update(key, record, expected),
+        |key| match s.get(key) {
+            Ok(Lookup::Found { record, revision }) => Some((record, revision)),
+            _ => None,
+        },
+    )
+}
+
 /// Why [`Mirror::sync`] did not converge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SyncError {
@@ -519,6 +649,146 @@ impl Mirror {
             }
         }
         Err(SyncError::Exhausted)
+    }
+}
+
+#[cfg(test)]
+mod takeover_tests {
+    use std::sync::Mutex;
+
+    use super::*;
+    use crate::memory::MemoryStore;
+
+    fn read(s: &MemoryStore, key: &str) -> (Vec<u8>, Revision) {
+        match s.get(key) {
+            Ok(Lookup::Found { record, revision }) => (record, revision),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    /// Runs the probe on `s` with `hook` wrapping each update; records the
+    /// sent update payloads in order.
+    fn run(
+        s: &MemoryStore,
+        hook: impl Fn(&str, &[u8], &Revision) -> Result<Revision, WriteError> + Sync,
+    ) -> (Result<(), SlotProbeFailed>, Vec<Vec<u8>>) {
+        let sent = Mutex::new(Vec::new());
+        let result = pair_takeover(
+            |k, r| s.create(k, r),
+            |k, r, e| {
+                sent.lock().unwrap().push(r.to_vec());
+                hook(k, r, e)
+            },
+            |k| match s.get(k) {
+                Ok(Lookup::Found { record, revision }) => Some((record, revision)),
+                _ => None,
+            },
+        );
+        (result, sent.into_inner().unwrap())
+    }
+
+    #[test]
+    fn memory_store_passes_takeover_then_refuses_reuse() {
+        let s = MemoryStore::default();
+        assert_eq!(concurrent_takeover(&s), Ok(()));
+        assert_eq!(read(&s, TAKEOVER_VOLUME).0, takeover_volume(2, "ready"));
+        assert_eq!(read(&s, TAKEOVER_MINOR).0, takeover_hold("minor", 2));
+        assert_eq!(read(&s, TAKEOVER_PORT).0, takeover_hold("port", 2));
+        let before: Vec<_> = [TAKEOVER_VOLUME, TAKEOVER_MINOR, TAKEOVER_PORT]
+            .iter()
+            .map(|k| read(&s, k))
+            .collect();
+        let creates = Mutex::new(0usize);
+        let result = pair_takeover(
+            |k, r| {
+                *creates.lock().unwrap() += 1;
+                s.create(k, r)
+            },
+            |_, _, _| panic!("no update after refused create"),
+            |_| panic!("no read after refused create"),
+        );
+        assert_eq!(result, Err(SlotProbeFailed));
+        assert_eq!(*creates.lock().unwrap(), 1);
+        let after: Vec<_> = [TAKEOVER_VOLUME, TAKEOVER_MINOR, TAKEOVER_PORT]
+            .iter()
+            .map(|k| read(&s, k))
+            .collect();
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn accepted_stale_publisher_fails_before_adoption() {
+        let s = MemoryStore::default();
+        let stale = takeover_volume(1, "ready");
+        let (result, sent) = run(&s, |k, r, e| {
+            if r == stale.as_slice() {
+                return Ok(Revision::from_bytes(vec![0xAB]));
+            }
+            s.update(k, r, e)
+        });
+        assert_eq!(result, Err(SlotProbeFailed));
+        assert_eq!(sent.last().unwrap(), &stale);
+        assert_eq!(read(&s, TAKEOVER_MINOR).0, takeover_hold("minor", 1));
+        assert_eq!(read(&s, TAKEOVER_PORT).0, takeover_hold("port", 1));
+        assert_eq!(read(&s, TAKEOVER_VOLUME).0, takeover_volume(2, "pending"));
+    }
+
+    #[test]
+    fn applied_adoption_lost_reply_fails_without_further_writes() {
+        let s = MemoryStore::default();
+        let minor2 = takeover_hold("minor", 2);
+        let (result, sent) = run(&s, |k, r, e| {
+            let applied = s.update(k, r, e);
+            if r == minor2.as_slice() {
+                assert!(applied.is_ok());
+                return Err(WriteError::Ambiguous);
+            }
+            applied
+        });
+        assert_eq!(result, Err(SlotProbeFailed));
+        assert_eq!(sent.last().unwrap(), &minor2);
+        assert_eq!(read(&s, TAKEOVER_MINOR).0, minor2);
+        assert_eq!(read(&s, TAKEOVER_PORT).0, takeover_hold("port", 1));
+        assert_eq!(read(&s, TAKEOVER_VOLUME).0, takeover_volume(2, "pending"));
+    }
+
+    #[test]
+    fn changed_hold_before_ready_blocks_publication() {
+        let s = MemoryStore::default();
+        let port2 = takeover_hold("port", 2);
+        let (result, sent) = run(&s, |k, r, e| {
+            let applied = s.update(k, r, e);
+            if r == port2.as_slice() {
+                // An intruder rewrites the adopted minor after adoption.
+                let (_, current) = read(&s, TAKEOVER_MINOR);
+                s.update(TAKEOVER_MINOR, b"slot:minor:intruder", &current)
+                    .expect("intruder write");
+            }
+            applied
+        });
+        assert_eq!(result, Err(SlotProbeFailed));
+        assert!(!sent.contains(&takeover_volume(2, "ready")));
+        assert_eq!(read(&s, TAKEOVER_VOLUME).0, takeover_volume(2, "pending"));
+    }
+
+    #[test]
+    fn sweeper_winning_before_port_adoption_strands_minor() {
+        let s = MemoryStore::default();
+        let port2 = takeover_hold("port", 2);
+        let (result, sent) = run(&s, |k, r, e| {
+            if r == port2.as_slice() {
+                // The sweeper frees the port from held1 first.
+                s.update(TAKEOVER_PORT, TAKEOVER_PORT_FREE, e)
+                    .expect("sweeper wins");
+            }
+            s.update(k, r, e)
+        });
+        assert_eq!(result, Err(SlotProbeFailed));
+        assert_eq!(sent.last().unwrap(), &port2);
+        assert!(!sent.contains(&takeover_volume(2, "ready")));
+        assert_eq!(read(&s, TAKEOVER_VOLUME).0, takeover_volume(2, "pending"));
+        assert_eq!(read(&s, TAKEOVER_MINOR).0, takeover_hold("minor", 2));
+        assert_eq!(read(&s, TAKEOVER_PORT).0, TAKEOVER_PORT_FREE);
     }
 }
 

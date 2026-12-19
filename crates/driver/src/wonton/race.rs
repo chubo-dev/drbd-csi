@@ -8,7 +8,7 @@
 //! never slot authority and never wired into production.
 
 use drbd_csi_store::WriteError as StoreWriteError;
-use drbd_csi_store::conformance::{SlotProbeFailed, pair_race, single_slot_race};
+use drbd_csi_store::conformance::{SlotProbeFailed, pair_race, pair_takeover, single_slot_race};
 
 use super::{Observation, Transport, Variables, WriteError};
 
@@ -51,6 +51,27 @@ impl<T: Transport + Sync> Variables<T> {
             Err(_) => Err(StoreWriteError::Ambiguous),
         };
         pair_race(
+            |key, record| map(self.create(key, record)),
+            |key, record, expected| map(self.update(key, record, expected)),
+            |key| match self.get(key) {
+                Ok(Observation::Found { record, revision }) => Some((record, revision)),
+                _ => None,
+            },
+        )
+    }
+
+    /// Runs [`drbd_csi_store::conformance::pair_takeover`] on its fixed keys,
+    /// relative to [`super::SCRATCH_PREFIX`], with the same assumptions and
+    /// error mapping as [`Self::probe_pair_race`]. The interrupted publisher
+    /// and elapsed takeover timeout are simulated by the fixed interleaving;
+    /// no real timer, epoch authority or ACL is involved.
+    pub fn probe_pair_takeover(&self) -> Result<(), SlotProbeFailed> {
+        let map = |result: Result<_, WriteError>| match result {
+            Ok(revision) => Ok(revision),
+            Err(WriteError::Conflict) => Err(StoreWriteError::Conflict),
+            Err(_) => Err(StoreWriteError::Ambiguous),
+        };
+        pair_takeover(
             |key, record| map(self.create(key, record)),
             |key, record, expected| map(self.update(key, record, expected)),
             |key| match self.get(key) {
@@ -141,6 +162,22 @@ mod pair_tests {
         assert_eq!(v.probe_pair_race(), Err(SlotProbeFailed));
         let s = v.transport().0.lock().unwrap();
         // Only the refused first create was sent.
+        assert_eq!((s.puts, s.gets), (puts + 1, gets));
+    }
+
+    #[test]
+    fn pair_takeover_passes_then_reuse_is_rejected() {
+        let v = Variables::new(NS, Multi::default()).unwrap();
+        assert_eq!(v.probe_pair_takeover(), Ok(()));
+        let (puts, gets) = {
+            let s = v.transport().0.lock().unwrap();
+            (s.puts, s.gets)
+        };
+        // 3 creates, 2 holds, pending2, stale ready, 2 adoptions, 2 stale
+        // sweeps, ready2; 2 pins, sweeper reread, 3 pre-ready, 3 final.
+        assert_eq!((puts, gets), (12, 9));
+        assert_eq!(v.probe_pair_takeover(), Err(SlotProbeFailed));
+        let s = v.transport().0.lock().unwrap();
         assert_eq!((s.puts, s.gets), (puts + 1, gets));
     }
 }
