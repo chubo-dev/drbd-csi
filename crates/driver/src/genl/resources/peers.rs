@@ -115,6 +115,12 @@ pub struct PeerConnection {
     /// exactly protocol C (u32 3) and two_primaries disabled (u8 0). Missing
     /// evidence is `false`. The rest of net_conf is never kept.
     pub standalone_profile: bool,
+    /// True only if net_conf reports exactly protocol C with two primaries
+    /// disabled AND the paths are exactly one pair: local 127.0.0.1:7788,
+    /// then remote 127.0.0.2:7788, each a 16-byte Linux `sockaddr_in`
+    /// (native AF_INET, big-endian port, eight zero bytes). Missing or
+    /// different evidence is `false`. The addresses are never kept.
+    pub loopback_profile: bool,
 }
 
 /// One peer device row. Lab observation only; authorizes nothing.
@@ -179,6 +185,33 @@ fn check_paths(value: &[u8]) -> io::Result<()> {
         return Err(invalid());
     }
     Ok(())
+}
+
+const AF_INET: u16 = 2;
+const LOOPBACK_PORT: u16 = 7788;
+
+/// One 16-byte Linux `sockaddr_in`.
+fn sockaddr_in(addr: [u8; 4]) -> [u8; 16] {
+    let mut s = [0u8; 16];
+    s[0..2].copy_from_slice(&AF_INET.to_ne_bytes());
+    s[2..4].copy_from_slice(&LOOPBACK_PORT.to_be_bytes());
+    s[4..8].copy_from_slice(&addr);
+    s
+}
+
+/// Exact PATHS payload for the single lab loopback pair, framing included.
+fn loopback_paths() -> [u8; 40] {
+    let mut p = [0u8; 40];
+    for (i, (kind, addr)) in [(MY_ADDR, [127, 0, 0, 1]), (PEER_ADDR, [127, 0, 0, 2])]
+        .into_iter()
+        .enumerate()
+    {
+        let o = i * 20;
+        p[o..o + 2].copy_from_slice(&20u16.to_ne_bytes());
+        p[o + 2..o + 4].copy_from_slice(&kind.to_ne_bytes());
+        p[o + 4..o + 20].copy_from_slice(&sockaddr_in(addr));
+    }
+    p
 }
 
 /// Returns (resource, peer node, volume if `with_volume`).
@@ -321,6 +354,7 @@ pub(super) fn connection_row(payload: &[u8]) -> io::Result<PeerConnection> {
         state: connection_state(u32_field(req(state)?)?)?,
         peer_role: peer_role(u32_field(req(role)?)?)?,
         standalone_profile: paths.is_empty() && net_ok,
+        loopback_profile: net_ok && paths == loopback_paths(),
     })
 }
 
@@ -573,6 +607,7 @@ mod tests {
             state: ConnectionState::Connected,
             peer_role: None,
             standalone_profile: false,
+            loopback_profile: false,
         }
     }
 
@@ -603,6 +638,7 @@ mod tests {
                 state: ConnectionState::Connecting,
                 peer_role: None,
                 standalone_profile: false,
+                loopback_profile: false,
             }]
         );
         // Empty connection name, no net_conf.
@@ -1003,6 +1039,94 @@ mod tests {
         ] {
             assert!(profile_row(&[], Some(&n)).is_err());
         }
+    }
+
+    fn sa(family: u16, port: u16, addr: [u8; 4], pad: [u8; 8]) -> Vec<u8> {
+        [&family.to_ne_bytes()[..], &port.to_be_bytes(), &addr, &pad].concat()
+    }
+
+    fn pair(local: Vec<u8>, remote: Vec<u8>) -> Vec<u8> {
+        [attr(MY_ADDR, &local), attr(PEER_ADDR, &remote)].concat()
+    }
+
+    fn lo() -> Vec<u8> {
+        sa(2, 7788, [127, 0, 0, 1], [0; 8])
+    }
+
+    fn lo2() -> Vec<u8> {
+        sa(2, 7788, [127, 0, 0, 2], [0; 8])
+    }
+
+    #[test]
+    fn loopback_profile_decoding() {
+        let good = net(u32a(NET_PROTOCOL, 3), attr(NET_TWO_PRIMARIES, &[0]));
+        let paths = pair(lo(), lo2());
+        // Independently spelled bytes.
+        let mut want = Vec::new();
+        for (kind, last) in [(0x4001u16, 1u8), (0x4002, 2)] {
+            want.extend(20u16.to_ne_bytes());
+            want.extend(kind.to_ne_bytes());
+            want.extend(2u16.to_ne_bytes());
+            want.extend([0x1e, 0x6c, 127, 0, 0, last]);
+            want.extend([0; 8]);
+        }
+        assert_eq!(paths, want);
+        assert_eq!(loopback_paths().as_slice(), want.as_slice());
+        let row = profile_row(&paths, Some(&good)).unwrap();
+        assert!(row.loopback_profile && !row.standalone_profile);
+        assert!(!format!("{row:?}").contains("127"));
+        // Pathless keeps the standalone profile only.
+        let row = profile_row(&[], Some(&good)).unwrap();
+        assert!(row.standalone_profile && !row.loopback_profile);
+        // Structurally valid but different paths: neither profile.
+        let mut pad = [0u8; 8];
+        pad[7] = 1;
+        let other = [
+            pair(lo2(), lo()),                                 // swapped
+            [paths.clone(), paths.clone()].concat(),           // duplicate
+            [paths.clone(), pair(lo(), lo2())].concat(),       // extra
+            pair(sa(10, 7788, [127, 0, 0, 1], [0; 8]), lo2()), // family
+            pair(lo(), sa(2, 7789, [127, 0, 0, 2], [0; 8])),   // port
+            pair(lo(), sa(2, 7788u16.swap_bytes(), [127, 0, 0, 2], [0; 8])),
+            pair(sa(2, 7788, [127, 0, 0, 1], pad), lo2()), // padding
+            pair(lo(), sa(2, 7788, [127, 0, 0, 3], [0; 8])), // address
+            pair(lo()[..15].to_vec(), lo2()),              // short
+            pair([lo(), vec![0]].concat(), lo2()),         // long
+            pair(lo(), [lo2(), vec![0; 12]].concat()),     // sockaddr_in6 size
+        ];
+        for (i, p) in other.iter().enumerate() {
+            let row = profile_row(p, Some(&good)).unwrap();
+            assert!(!row.loopback_profile && !row.standalone_profile, "case {i}");
+        }
+        // Wrong protocol, two primaries, flagged alias or no net_conf.
+        for n in [
+            None,
+            Some(net(u32a(NET_PROTOCOL, 2), attr(NET_TWO_PRIMARIES, &[0]))),
+            Some(net(u32a(NET_PROTOCOL, 3), attr(NET_TWO_PRIMARIES, &[1]))),
+            Some([good.clone(), u32a(NET_PROTOCOL | 0x4000, 1)].concat()),
+        ] {
+            assert!(!profile_row(&paths, n.as_deref()).unwrap().loopback_profile);
+        }
+        // Malformed: missing half, flagged or wrong-kind children, framing.
+        for p in [
+            attr(MY_ADDR, &lo()),
+            attr(PEER_ADDR, &lo2()),
+            [attr(MY_ADDR | 0x8000, &lo()), attr(PEER_ADDR, &lo2())].concat(),
+            [attr(1, &lo()), attr(2, &lo2())].concat(),
+            [paths.clone(), vec![8, 0]].concat(),
+        ] {
+            assert!(profile_row(&p, Some(&good)).is_err());
+        }
+        // Flagged PATHS container is rejected as before.
+        let a = [
+            attr(CFG_CONTEXT, &ctx(b"r0\0", 1, None)),
+            attr(PATHS | NESTED, &paths),
+            attr(NET_CONF, &good),
+            attr(CONNECTION_INFO, &cinfo(0, 0)),
+            attr(CONNECTION_STATS, &[]),
+        ]
+        .concat();
+        assert!(conn(&a).is_err());
     }
 
     #[test]

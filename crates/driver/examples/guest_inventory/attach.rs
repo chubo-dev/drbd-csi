@@ -6,15 +6,18 @@
 //!
 //! Sequence for resource `HOST`, minor 100, volume 0: NewResource,
 //! NewMinor, Attach (`/dev/csilab/trial`, flex-internal), NewPeer (peer 1,
-//! `probepeer1`, protocol C, two primaries off, no path or network),
-//! DelPeer, Detach, DelMinor, DelResource. The peer must stay StandAlone
-//! with unknown role and disk and replication Off; no connection is made. Every phase has a fresh preflight and postcheck: guest boot,
+//! `probepeer1`, protocol C, two primaries off), NewPath (one fixed
+//! loopback pair 127.0.0.1:7788 -> 127.0.0.2:7788, never connected),
+//! DelPath, DelPeer, Detach, DelMinor, DelResource. The peer must stay
+//! StandAlone with unknown role and disk and replication Off; the path must
+//! be absent again before DelPeer; no Connect, listener or connection is
+//! made. Every phase has a fresh preflight and postcheck: guest boot,
 //! persisted intent, binding, plan and attempt, no delete attempt, only the
 //! utility files under `/var/lib/drbd`, helper disabled, the 9.3.4 profile
 //! and the exact state. Closed-LV evidence under the outer reservation is
 //! required before the first send, before Attach (with readback and a
-//! capacity recheck), after Detach and at the end. Before NewPeer, DelPeer
-//! and Detach the attached LV must be held only by `drbd100`. Any uncertain reply or
+//! capacity recheck), after Detach and at the end. Before NewPeer, NewPath,
+//! DelPath, DelPeer and Detach the attached LV must be held only by `drbd100`. Any uncertain reply or
 //! unexpected observation stops with no further effect, retry, recovery
 //! dispatch or cleanup. Errors carry no frames or dump contents.
 
@@ -36,11 +39,13 @@ enum Step {
     Disk(wire::DiskCmd),
 }
 
-const SEQUENCE: [Step; 8] = [
+const SEQUENCE: [Step; 10] = [
     Step::Admin(plan::Cmd::NewResource),
     Step::Admin(plan::Cmd::NewMinor),
     Step::Disk(wire::DiskCmd::Attach),
     Step::Admin(plan::Cmd::NewPeer),
+    Step::Admin(plan::Cmd::NewPath),
+    Step::Admin(plan::Cmd::DelPath),
     Step::Admin(plan::Cmd::DelPeer),
     Step::Disk(wire::DiskCmd::Detach),
     Step::Admin(plan::Cmd::DelMinor),
@@ -48,17 +53,25 @@ const SEQUENCE: [Step; 8] = [
 ];
 
 /// `plan::expected` stage for each of our `done` counts.
-const PLAN_STAGE: [usize; 9] = [0, 1, 2, 2, 3, 2, 4, 5, 6];
+const PLAN_STAGE: [usize; 11] = [0, 1, 2, 2, 3, 3, 3, 2, 4, 5, 6];
 
 /// Exact state after `done` steps: the diskless shape, including the single
-/// pathless StandAlone peer after NewPeer, except that while attached the
-/// device is Inconsistent on the trial flex-internal backing.
+/// StandAlone peer after NewPeer, except that while attached the device is
+/// Inconsistent on the trial flex-internal backing, and while the loopback
+/// path is configured (done 5) the peer carries the loopback profile
+/// instead of the pathless one.
 fn expected(done: usize, host: &str) -> Drbd934State {
     let mut s = plan::expected(PLAN_STAGE[done], host);
-    if (3..=5).contains(&done) {
+    if (3..=7).contains(&done) {
         for d in &mut s.devices {
             d.disk = DiskState::Inconsistent;
             d.backing = BackingEvidence::TrialFlexInternal;
+        }
+    }
+    if done == 5 {
+        for c in &mut s.connections {
+            c.standalone_profile = false;
+            c.loopback_profile = true;
         }
     }
     s
@@ -100,13 +113,13 @@ fn run_with(g: &mut impl Effects, host: &str) -> Result<(), String> {
         match i {
             0 => g.closed(false)?,
             2 => g.closed(true)?,
-            3..=5 => g.attached()?,
+            3..=7 => g.attached()?,
             _ => {}
         }
         g.send(step, host)
             .map_err(|e| format!("{step:?} uncertain ({e}); stopped without recovery"))?;
         observe(g, i + 1, host)?;
-        if matches!(i + 1, 6 | 8) {
+        if matches!(i + 1, 8 | 10) {
             g.closed(false)?;
         }
     }
@@ -399,13 +412,23 @@ mod tests {
         let mut f = Fake::default();
         run_with(&mut f, HOST).unwrap();
         assert_eq!(f.sent, SEQUENCE);
-        assert_eq!(f.done, 8);
+        assert_eq!(f.done, 10);
         assert_eq!(count(&f, "absent"), 1);
-        assert_eq!(count(&f, "fixture"), 16);
-        assert_eq!(count(&f, "state"), 16);
+        assert_eq!(count(&f, "fixture"), 20);
+        assert_eq!(count(&f, "state"), 20);
         assert_eq!(count(&f, "closed"), 3);
         assert_eq!(count(&f, "closed+readback"), 1);
-        assert_eq!(count(&f, "attached"), 3);
+        assert_eq!(count(&f, "attached"), 5);
+        // The path lives strictly between NewPeer and DelPeer.
+        assert_eq!(
+            f.sent[3..7],
+            [
+                Step::Admin(plan::Cmd::NewPeer),
+                Step::Admin(plan::Cmd::NewPath),
+                Step::Admin(plan::Cmd::DelPath),
+                Step::Admin(plan::Cmd::DelPeer),
+            ]
+        );
         let send = |n: usize| {
             f.calls
                 .iter()
@@ -415,18 +438,19 @@ mod tests {
                 .unwrap()
                 .0
         };
-        // Before the first send, Attach, NewPeer, DelPeer and Detach.
+        // Before the first send, Attach, NewPeer, NewPath, DelPath, DelPeer
+        // and Detach.
         assert_eq!(f.calls[send(0) - 1], "closed");
         assert_eq!(f.calls[send(2) - 1], "closed+readback");
-        for i in 3..=5 {
+        for i in 3..=7 {
             assert_eq!(f.calls[send(i) - 1], "attached");
         }
         // After Detach (before DelMinor's preflight) and at the end.
-        assert_eq!(f.calls[send(6) - 5], "closed");
-        assert_eq!(f.calls[send(6) - 6], "state");
+        assert_eq!(f.calls[send(8) - 5], "closed");
+        assert_eq!(f.calls[send(8) - 6], "state");
         assert_eq!(*f.calls.last().unwrap(), "closed");
         // Every send is preceded by fixture, identity, profile and state.
-        for i in 0..8 {
+        for i in 0..10 {
             let s = send(i);
             let last = f.calls[..s].iter().rposition(|c| *c == "fixture").unwrap();
             assert_eq!(
@@ -471,8 +495,8 @@ mod tests {
             },
             |s| s.resources.clear(),
         ];
-        // A peer appearing where none is expected (never applied at stage 4,
-        // where it would equal the expectation).
+        // A peer appearing where none is expected (never applied at stages
+        // 4..=6, where a peer is expected).
         let unexpected_peer: [fn(&mut Drbd934State); 2] = [
             |s| s.connections = plan::expected(3, HOST).connections,
             |s| s.peer_devices = plan::expected(3, HOST).peer_devices,
@@ -483,14 +507,22 @@ mod tests {
             |s| s.devices[0].backing = BackingEvidence::Other,
             |s| s.devices[0].disk = DiskState::UpToDate,
         ];
-        let peer: [fn(&mut Drbd934State); 14] = [
+        let peer: [fn(&mut Drbd934State); 16] = [
             |s| s.connections.clear(),
             |s| s.peer_devices.clear(),
             |s| s.connections.push(s.connections[0].clone()),
             |s| s.peer_devices.push(s.peer_devices[0].clone()),
             |s| s.connections[0].peer_node_id = 2,
             |s| s.peer_devices[0].peer_node_id = 2,
-            |s| s.connections[0].standalone_profile = false,
+            // Path present before NewPath or still present after DelPath,
+            // or missing/different after NewPath.
+            |s| s.connections[0].standalone_profile ^= true,
+            |s| s.connections[0].loopback_profile ^= true,
+            |s| {
+                let c = &mut s.connections[0];
+                c.standalone_profile = false;
+                c.loopback_profile = false;
+            },
             |s| s.connections[0].state = ConnectionState::Connecting,
             |s| s.connections[0].peer_role = Some(Role::Secondary),
             |s| s.peer_devices[0].replication = ReplicationState::Established,
@@ -499,14 +531,14 @@ mod tests {
             |s| s.peer_devices[0].resync_susp_dependency = true,
             |s| s.devices[0].disk = DiskState::Diskless,
         ];
-        for stage in 1..=7 {
+        for stage in 1..=9 {
             let mut all: Vec<fn(&mut Drbd934State)> = cases.to_vec();
-            if stage == 4 {
+            if (4..=6).contains(&stage) {
                 all.extend(peer);
             } else {
                 all.extend(unexpected_peer);
             }
-            if (2..=6).contains(&stage) {
+            if (2..=8).contains(&stage) {
                 all.extend(device);
             }
             for (i, m) in all.into_iter().enumerate() {
@@ -543,9 +575,9 @@ mod tests {
 
     #[test]
     fn expected_states_have_one_standalone_peer_only_while_joined() {
-        for done in 0..=8 {
+        for done in 0..=10 {
             let s = expected(done, HOST);
-            if done != 4 {
+            if !(4..=6).contains(&done) {
                 assert!(s.connections.is_empty() && s.peer_devices.is_empty());
             }
             assert!(s.devices.iter().all(|d| !d.quorum && !d.open));
@@ -563,7 +595,17 @@ mod tests {
             (c.resource.as_str(), c.peer_node_id, c.state, c.peer_role),
             (HOST, 1, ConnectionState::StandAlone, None)
         );
-        assert!(c.standalone_profile);
+        assert!(c.standalone_profile && !c.loopback_profile);
+        // Only the path profile differs while the loopback path exists, and
+        // the pathless profile is required again before DelPeer.
+        let lp = expected(5, HOST);
+        let lc = &lp.connections[0];
+        assert!(!lc.standalone_profile && lc.loopback_profile);
+        let mut back = lp.clone();
+        back.connections[0].standalone_profile = true;
+        back.connections[0].loopback_profile = false;
+        assert_eq!(back, s);
+        assert_eq!(expected(6, HOST), s);
         assert_eq!(s.peer_devices.len(), 1);
         let p = &s.peer_devices[0];
         assert_eq!(
@@ -583,7 +625,7 @@ mod tests {
                 && !p.resync_susp_max_parallel
                 && !p.peer_intentional_diskless
         );
-        for done in 3..=5 {
+        for done in 3..=7 {
             let s = expected(done, HOST);
             assert_eq!(s.devices.len(), 1);
             assert_eq!(s.devices[0].disk, DiskState::Inconsistent);
@@ -591,12 +633,17 @@ mod tests {
             let mut d = plan::expected(PLAN_STAGE[done], HOST);
             d.devices[0].disk = DiskState::Inconsistent;
             d.devices[0].backing = BackingEvidence::TrialFlexInternal;
+            if done == 5 {
+                d.connections[0].standalone_profile = false;
+                d.connections[0].loopback_profile = true;
+            }
             assert_eq!(s, d);
         }
-        assert_eq!(expected(3, HOST), expected(5, HOST));
-        for (done, stage) in [(0, 0), (1, 1), (2, 2), (6, 2), (7, 5), (8, 6)] {
+        assert_eq!(expected(3, HOST), expected(7, HOST));
+        assert_eq!(expected(4, HOST), expected(6, HOST));
+        for (done, stage) in [(0, 0), (1, 1), (2, 2), (8, 2), (9, 5), (10, 6)] {
             assert_eq!(expected(done, HOST), plan::expected(stage, HOST));
         }
-        assert_eq!(expected(8, HOST), expected(0, HOST));
+        assert_eq!(expected(10, HOST), expected(0, HOST));
     }
 }

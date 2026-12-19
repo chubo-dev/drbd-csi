@@ -20,6 +20,23 @@ pub enum Cmd {
     DelPeer = 46,
     DelMinor = 6,
     DelResource = 8,
+    /// Loopback path on peer 1; used only by `guest_inventory`, never in
+    /// `SEQUENCE`.
+    #[allow(dead_code)]
+    NewPath = 45,
+    /// Removes that path; used only by `guest_inventory`.
+    #[allow(dead_code)]
+    DelPath = 47,
+}
+
+/// 16-byte Linux `sockaddr_in`: native AF_INET, port 7788 big endian, the
+/// address octets and eight zero bytes. Fixed lab loopback only.
+fn loopback_sockaddr(last: u8) -> [u8; 16] {
+    let mut s = [0u8; 16];
+    s[0..2].copy_from_slice(&2u16.to_ne_bytes());
+    s[2..4].copy_from_slice(&7788u16.to_be_bytes());
+    s[4..8].copy_from_slice(&[127, 0, 0, last]);
+    s
 }
 
 pub const SEQUENCE: [Cmd; 6] = [
@@ -86,6 +103,7 @@ pub fn expected(done: usize, host: &str) -> Drbd934State {
         state: ConnectionState::StandAlone,
         peer_role: None,
         standalone_profile: true,
+        loopback_profile: false,
     };
     let peer_device = PeerDevice {
         resource: host.into(),
@@ -174,7 +192,8 @@ fn attr(kind: u16, value: &[u8]) -> Vec<u8> {
 /// One native-endian request, sequence 1, NLM_F_REQUEST only.
 pub fn request(cmd: Cmd, family: u16, port: u32, host: &str) -> Vec<u8> {
     let minor_cmd = matches!(cmd, Cmd::NewMinor | Cmd::DelMinor);
-    let peer_cmd = matches!(cmd, Cmd::NewPeer | Cmd::DelPeer);
+    let path_cmd = matches!(cmd, Cmd::NewPath | Cmd::DelPath);
+    let peer_cmd = path_cmd || matches!(cmd, Cmd::NewPeer | Cmd::DelPeer);
     let mut ctx = attr(2, &[host.as_bytes(), &[0]].concat());
     if minor_cmd {
         ctx.extend(attr(1, &0u32.to_ne_bytes()));
@@ -207,6 +226,15 @@ pub fn request(cmd: Cmd, family: u16, port: u32, host: &str) -> Vec<u8> {
         ]
         .concat();
         body.extend(attr(0x8005, &net));
+    }
+    if path_cmd {
+        // path_parms: my_addr 127.0.0.1:7788, peer_addr 127.0.0.2:7788.
+        let path = [
+            attr(1, &loopback_sockaddr(1)),
+            attr(2, &loopback_sockaddr(2)),
+        ]
+        .concat();
+        body.extend(attr(0x801c, &path));
     }
     let len = 28 + body.len();
     let mut msg = Vec::with_capacity(len);
@@ -587,6 +615,57 @@ mod tests {
         want_del[0..4].copy_from_slice(&ne32(52));
         want_del[16] = 46;
         assert_eq!(d, want_del);
+    }
+
+    #[test]
+    fn encodes_path_commands() {
+        for (cmd, code) in [(Cmd::NewPath, 45u8), (Cmd::DelPath, 47)] {
+            let m = request(cmd, 30, 77, HOST);
+            let mut want = Vec::new();
+            want.extend(ne32(96));
+            want.extend(30u16.to_ne_bytes());
+            want.extend(1u16.to_ne_bytes());
+            want.extend(ne32(1));
+            want.extend(ne32(77));
+            want.extend([code, 2, 0, 0]);
+            want.extend(ne32(u32::MAX));
+            want.extend(ne32(0));
+            // context as DelPeer: 4 + 12 + 8
+            want.extend(24u16.to_ne_bytes());
+            want.extend(0x8002u16.to_ne_bytes());
+            want.extend(10u16.to_ne_bytes());
+            want.extend(2u16.to_ne_bytes());
+            want.extend(b"csi42\0\0\0");
+            want.extend(8u16.to_ne_bytes());
+            want.extend(6u16.to_ne_bytes());
+            want.extend(ne32(1));
+            // path_parms: 4 + 20 + 20
+            want.extend(44u16.to_ne_bytes());
+            want.extend(0x801cu16.to_ne_bytes());
+            for (kind, last) in [(1u16, 1u8), (2, 2)] {
+                want.extend(20u16.to_ne_bytes());
+                want.extend(kind.to_ne_bytes());
+                want.extend(2u16.to_ne_bytes());
+                want.extend([0x1e, 0x6c, 127, 0, 0, last]);
+                want.extend([0; 8]);
+            }
+            assert_eq!(m, want);
+            // Same context bytes as DelPeer.
+            assert_eq!(m[28..52], request(Cmd::DelPeer, 30, 77, HOST)[28..52]);
+            let sent = m.clone();
+            let mut ok = ne32(28).to_vec();
+            ok.extend(30u16.to_ne_bytes());
+            ok.extend([0, 0]);
+            ok.extend(&sent[8..24]);
+            ok.extend(101i32.to_ne_bytes());
+            check_reply(&ok, &sent, 30).unwrap();
+        }
+        // No other command carries path_parms.
+        for cmd in SEQUENCE {
+            let r = request(cmd, 30, 77, HOST);
+            assert!(!r.windows(2).any(|w| w == 0x801cu16.to_ne_bytes()));
+        }
+        assert!(!SEQUENCE.contains(&Cmd::NewPath) && !SEQUENCE.contains(&Cmd::DelPath));
     }
 
     fn ne32(v: u32) -> [u8; 4] {
