@@ -1,24 +1,32 @@
 //! Portable sequence, wire encoding and reply checks for `drbd_diskless`.
 
-use drbd_csi::genl::{DeviceState, DiskState, Drbd934State, ResourceState, Role};
+use drbd_csi::genl::{
+    ConnectionState, DeviceState, DiskState, Drbd934State, PeerConnection, PeerDevice,
+    ReplicationState, ResourceState, Role,
+};
 use std::io::{self, ErrorKind};
 
 pub const MAX_REPLY: usize = 65536;
 const MINOR: u32 = 100;
+const PEER: u32 = 1;
 const NO_ERROR: i32 = 101;
 
-/// The four DRBD commands, in their only permitted order.
+/// The six DRBD commands, in their only permitted order.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Cmd {
     NewResource = 7,
     NewMinor = 5,
+    NewPeer = 44,
+    DelPeer = 46,
     DelMinor = 6,
     DelResource = 8,
 }
 
-pub const SEQUENCE: [Cmd; 4] = [
+pub const SEQUENCE: [Cmd; 6] = [
     Cmd::NewResource,
     Cmd::NewMinor,
+    Cmd::NewPeer,
+    Cmd::DelPeer,
     Cmd::DelMinor,
     Cmd::DelResource,
 ];
@@ -64,16 +72,42 @@ pub fn expected(done: usize, host: &str) -> Drbd934State {
         quorum: true,
         open: false,
     };
-    let (resources, devices) = match done {
-        1 | 3 => (vec![resource], vec![]),
-        2 => (vec![resource], vec![device]),
-        _ => (vec![], vec![]),
+    let connection = PeerConnection {
+        resource: host.into(),
+        peer_node_id: PEER,
+        state: ConnectionState::StandAlone,
+        peer_role: None,
+        standalone_profile: true,
+    };
+    let peer_device = PeerDevice {
+        resource: host.into(),
+        peer_node_id: PEER,
+        volume: 0,
+        minor: MINOR,
+        replication: ReplicationState::Off,
+        peer_disk: None,
+        resync_susp_user: false,
+        resync_susp_peer: false,
+        resync_susp_dependency: false,
+        peer_intentional_diskless: false,
+        resync_susp_max_parallel: false,
+    };
+    let (resources, devices, connections, peer_devices) = match done {
+        1 | 5 => (vec![resource], vec![], vec![], vec![]),
+        2 | 4 => (vec![resource], vec![device], vec![], vec![]),
+        3 => (
+            vec![resource],
+            vec![device],
+            vec![connection],
+            vec![peer_device],
+        ),
+        _ => (vec![], vec![], vec![], vec![]),
     };
     Drbd934State {
         resources,
         devices,
-        connections: vec![],
-        peer_devices: vec![],
+        connections,
+        peer_devices,
     }
 }
 
@@ -132,14 +166,28 @@ fn attr(kind: u16, value: &[u8]) -> Vec<u8> {
 /// One native-endian request, sequence 1, NLM_F_REQUEST only.
 pub fn request(cmd: Cmd, family: u16, port: u32, host: &str) -> Vec<u8> {
     let minor_cmd = matches!(cmd, Cmd::NewMinor | Cmd::DelMinor);
+    let peer_cmd = matches!(cmd, Cmd::NewPeer | Cmd::DelPeer);
     let mut ctx = attr(2, &[host.as_bytes(), &[0]].concat());
     if minor_cmd {
         ctx.extend(attr(1, &0u32.to_ne_bytes()));
+    }
+    if peer_cmd {
+        ctx.extend(attr(6, &PEER.to_ne_bytes()));
     }
     let mut body = attr(0x8002, &ctx);
     if cmd == Cmd::NewResource {
         let opts = [attr(3, &[0]), attr(4, &0u32.to_ne_bytes())].concat();
         body.extend(attr(0x8004, &opts));
+    }
+    if cmd == Cmd::NewPeer {
+        // net_conf: protocol C, two primaries disabled, fixed peer name.
+        let net = [
+            attr(6, &3u32.to_ne_bytes()),
+            attr(24, &[0]),
+            attr(31, b"probepeer1\0"),
+        ]
+        .concat();
+        body.extend(attr(0x8005, &net));
     }
     let len = 28 + body.len();
     let mut msg = Vec::with_capacity(len);
@@ -190,6 +238,7 @@ mod tests {
         claimed: bool,
         claim_fails: bool,
         minor_present: bool,
+        at_stage3: Option<fn(&mut Drbd934State)>,
     }
 
     impl Guest for Fake {
@@ -211,7 +260,13 @@ mod tests {
             if self.bad_after == Some(self.done) {
                 return Ok(expected(1, "csi1"));
             }
-            Ok(expected(self.done, HOST))
+            let mut s = expected(self.done, HOST);
+            if self.done == 3
+                && let Some(m) = self.at_stage3
+            {
+                m(&mut s);
+            }
+            Ok(s)
         }
         fn minor_absent(&mut self) -> io::Result<()> {
             self.calls.push("absent".into());
@@ -274,8 +329,13 @@ mod tests {
     fn full_sequence_checks_before_and_after_each_effect() {
         let mut f = Fake::default();
         run(&mut f, HOST).unwrap();
-        assert_eq!(f.done, 4);
-        assert_eq!(sends(&f), ["claim", "send 7", "send 5", "send 6", "send 8"]);
+        assert_eq!(f.done, 6);
+        assert_eq!(
+            sends(&f),
+            [
+                "claim", "send 7", "send 5", "send 44", "send 46", "send 6", "send 8"
+            ]
+        );
         // Each send is preceded by identity, profile and state.
         for (i, c) in f.calls.iter().enumerate() {
             if c.starts_with("send") {
@@ -292,7 +352,7 @@ mod tests {
 
     #[test]
     fn lost_reply_recovers_once_and_stops() {
-        for step in 0..4 {
+        for step in 0..6 {
             for applies in [false, true] {
                 let mut f = Fake {
                     lose: Some(step),
@@ -323,7 +383,13 @@ mod tests {
             name: "csi7".into(),
             ..expected(1, HOST).resources[0].clone()
         });
-        for initial in [expected(1, HOST), expected(2, HOST), r, other] {
+        for initial in [
+            expected(1, HOST),
+            expected(2, HOST),
+            expected(3, HOST),
+            r,
+            other,
+        ] {
             let mut f = Fake {
                 initial: Some(initial),
                 ..Fake::default()
@@ -350,7 +416,7 @@ mod tests {
 
     #[test]
     fn unexpected_state_after_effect_stops() {
-        for after in 1..=4 {
+        for after in 1..=6 {
             let mut f = Fake {
                 bad_after: Some(after),
                 ..Fake::default()
@@ -369,8 +435,113 @@ mod tests {
         assert!(d.quorum && !d.open && !d.intentional_diskless);
         assert_eq!(s.resources[0].role, Role::Secondary);
         assert!(s.connections.is_empty() && s.peer_devices.is_empty());
-        assert_eq!(expected(4, HOST), expected(0, HOST));
-        assert_eq!(expected(3, HOST), expected(1, HOST));
+        assert_eq!(expected(6, HOST), expected(0, HOST));
+        assert_eq!(expected(5, HOST), expected(1, HOST));
+        assert_eq!(expected(4, HOST), expected(2, HOST));
+        let p = expected(3, HOST);
+        assert_eq!(
+            (p.resources.clone(), p.devices.clone()),
+            (s.resources, s.devices)
+        );
+        let c = &p.connections[0];
+        assert_eq!(p.connections.len(), 1);
+        assert_eq!(
+            (c.peer_node_id, c.state, c.peer_role),
+            (1, ConnectionState::StandAlone, None)
+        );
+        assert!(c.standalone_profile && c.resource == HOST);
+        let d = &p.peer_devices[0];
+        assert_eq!(p.peer_devices.len(), 1);
+        assert_eq!(
+            (
+                d.peer_node_id,
+                d.minor,
+                d.volume,
+                d.replication,
+                d.peer_disk
+            ),
+            (1, 100, 0, ReplicationState::Off, None)
+        );
+        assert!(
+            !d.resync_susp_user
+                && !d.resync_susp_peer
+                && !d.resync_susp_dependency
+                && !d.peer_intentional_diskless
+                && !d.resync_susp_max_parallel
+        );
+    }
+
+    #[test]
+    fn peer_stage_mismatch_refuses_deletion() {
+        let cases: [fn(&mut Drbd934State); 9] = [
+            |s| s.connections[0].peer_node_id = 2,
+            |s| s.connections[0].standalone_profile = false,
+            |s| s.connections[0].state = ConnectionState::Connecting,
+            |s| s.connections[0].peer_role = Some(Role::Secondary),
+            |s| s.connections.clear(),
+            |s| s.peer_devices.clear(),
+            |s| {
+                let extra = s.connections[0].clone();
+                s.connections.push(PeerConnection {
+                    peer_node_id: 2,
+                    ..extra
+                });
+            },
+            |s| s.peer_devices[0].replication = ReplicationState::Established,
+            |s| s.devices.clear(),
+        ];
+        for (i, m) in cases.into_iter().enumerate() {
+            let mut f = Fake {
+                at_stage3: Some(m),
+                ..Fake::default()
+            };
+            assert!(run(&mut f, HOST).is_err(), "case {i}");
+            assert_eq!(f.done, 3, "case {i}");
+            assert_eq!(sends(&f).last(), Some(&"send 44"), "case {i}");
+            assert!(!f.calls.iter().any(|c| c == "recover"), "case {i}");
+        }
+    }
+
+    #[test]
+    fn encodes_peer_commands() {
+        let m = request(Cmd::NewPeer, 30, 77, HOST);
+        let mut want = Vec::new();
+        want.extend(ne32(88));
+        want.extend(30u16.to_ne_bytes());
+        want.extend(1u16.to_ne_bytes());
+        want.extend(ne32(1));
+        want.extend(ne32(77));
+        want.extend([44, 2, 0, 0]);
+        want.extend(ne32(u32::MAX));
+        want.extend(ne32(0));
+        // context: 4 + 12 + 8
+        want.extend(24u16.to_ne_bytes());
+        want.extend(0x8002u16.to_ne_bytes());
+        want.extend(10u16.to_ne_bytes());
+        want.extend(2u16.to_ne_bytes());
+        want.extend(b"csi42\0\0\0");
+        want.extend(8u16.to_ne_bytes());
+        want.extend(6u16.to_ne_bytes());
+        want.extend(ne32(1));
+        // net_conf: 4 + 8 + 8 + 16
+        want.extend(36u16.to_ne_bytes());
+        want.extend(0x8005u16.to_ne_bytes());
+        want.extend(8u16.to_ne_bytes());
+        want.extend(6u16.to_ne_bytes());
+        want.extend(ne32(3));
+        want.extend(5u16.to_ne_bytes());
+        want.extend(24u16.to_ne_bytes());
+        want.extend([0, 0, 0, 0]);
+        want.extend(15u16.to_ne_bytes());
+        want.extend(31u16.to_ne_bytes());
+        want.extend(b"probepeer1\0\0");
+        assert_eq!(m, want);
+
+        let d = request(Cmd::DelPeer, 30, 77, HOST);
+        let mut want_del = want[..52].to_vec();
+        want_del[0..4].copy_from_slice(&ne32(52));
+        want_del[16] = 46;
+        assert_eq!(d, want_del);
     }
 
     fn ne32(v: u32) -> [u8; 4] {
