@@ -177,6 +177,13 @@ trait Effects {
     /// Agreement mode only. Like `release`, for the `INITIAL` file. Never
     /// read by the legacy connect flow.
     fn initial(&mut self) -> Result<Option<Release>, String>;
+    /// Agreement mode only, once, after the accepted `pair-initial` and
+    /// before Initial. Read-only multicast invalidation: discards its
+    /// baseline, waits once (bounded quiet wait, up to 5s), rechecks the
+    /// profile and returns four fresh dumps with the wake reason. A wake
+    /// is never a command acknowledgement and grants no authority. Errors
+    /// carry only the error kind.
+    fn watch(&mut self) -> Result<(Drbd934State, drbd_csi::genl::Refresh), String>;
 }
 
 /// Agreement-only relay, written by the trusted harness only after it saw
@@ -878,6 +885,10 @@ impl Effects for Live<'_, '_> {
         private_marker(INITIAL)
     }
 
+    fn watch(&mut self) -> Result<(Drbd934State, drbd_csi::genl::Refresh), String> {
+        drbd_csi::genl::watch_drbd_934_state().map_err(|e| format!("{:?}", e.kind()))
+    }
+
     fn joined_allocation(&mut self) -> Result<(u64, u64), String> {
         let (rdev, dm_uuid, size) = self.held.as_ref().ok_or("no held identity")?;
         let sectors = crate::users::held_thin_mapped_sectors(*rdev, dm_uuid, size)?;
@@ -991,6 +1002,14 @@ mod tests {
         initial_replace_at: Option<usize>,
         /// Agree: budget returned by the second allocation, if different.
         second_budget: Option<u64>,
+        /// Agree: watch wake reason; `None` means Event.
+        watch_reason: Option<drbd_csi::genl::Refresh>,
+        /// Agree: the watch read fails with this error kind.
+        watch_fail: Option<std::io::ErrorKind>,
+        /// Agree: applied to the joined state the watch returns.
+        watch_drift: Option<fn(&mut Drbd934State)>,
+        /// Agree: clock advance while the watch blocks.
+        watch_ms: u64,
     }
 
     const FAKE_BUDGET: u64 = 1 << 20;
@@ -1264,6 +1283,33 @@ mod tests {
                 Some((n, body)) if self.hold_pauses >= *n => Some((body.clone(), (0, ino))),
                 _ => None,
             })
+        }
+        fn watch(&mut self) -> Result<(Drbd934State, drbd_csi::genl::Refresh), String> {
+            self.hit("watch")?;
+            self.clock_ms += self.watch_ms;
+            if let Some(k) = self.watch_fail {
+                return Err(format!("{k:?}"));
+            }
+            let side = self.side.expect("pair only");
+            let mut s = join::joined_state(
+                &Pair::new_connect(
+                    if side == plan::Side::Left {
+                        HOST
+                    } else {
+                        "csi43"
+                    },
+                    HOST,
+                    "csi43",
+                )
+                .unwrap(),
+            );
+            if let Some(m) = self.watch_drift {
+                m(&mut s);
+            }
+            Ok((
+                s,
+                self.watch_reason.unwrap_or(drbd_csi::genl::Refresh::Event),
+            ))
         }
     }
 
@@ -1582,6 +1628,144 @@ mod tests {
         let e = run_agree_fake(&mut f, "csi43").unwrap_err();
         assert!(e.contains("arm present early"), "{e}");
         assert_eq!(f.sent, SEQUENCE[..=CONNECT]);
+    }
+
+    #[test]
+    fn agree_watch_once_between_relay_and_second_lineage() {
+        use drbd_csi::genl::Refresh;
+        for host in [HOST, "csi43"] {
+            for reason in [
+                Refresh::Event,
+                Refresh::Overflow,
+                Refresh::Timeout,
+                Refresh::AmbiguousAck,
+            ] {
+                let mut f = Fake {
+                    watch_reason: Some(reason),
+                    ..agree_fake(host)
+                };
+                run_agree_fake(&mut f, host).unwrap();
+                assert_eq!(f.sent, SEQUENCE);
+                assert_eq!(count(&f, "watch"), 1);
+                let w = nth_call(&f, "watch", 0);
+                // After the accepted relay (two reads), before the second
+                // lineage sample, allocation and Initial; nothing sent.
+                assert!(
+                    f.calls[..w]
+                        .iter()
+                        .filter(|&&c| c == "pair-initial")
+                        .count()
+                        >= 2
+                );
+                assert!(w < nth_call(&f, "initial", 1));
+                assert!(w > nth_call(&f, "initial", 0));
+                assert!(w > nth_call(&f, "allocation", 0));
+                assert!(w < nth_call(&f, "allocation", 1));
+                assert!(w > nth_call(&f, "send", CONNECT));
+                assert!(w < nth_call(&f, "send", CONNECT + 1));
+                // Full gate rechecked between the watch and lineage.
+                let second = nth_call(&f, "initial", 1);
+                for c in ["state", "attached", "capacity", "pair-initial", "release"] {
+                    assert!(f.calls[w..second].contains(&c), "{c}");
+                }
+                // Protocol lines unchanged.
+                assert!(!f.readies.iter().any(|r| r.contains("watch")));
+            }
+        }
+        // Legacy connect never watches.
+        let mut f = connect_fake(HOST);
+        run_connect_fake(&mut f, HOST).unwrap();
+        assert_eq!(count(&f, "watch"), 0);
+    }
+
+    #[test]
+    fn agree_watch_refusals_stop_spent_before_initial() {
+        use drbd_csi::genl::Refresh;
+        for host in [HOST, "csi43"] {
+            let refused = |f: &mut Fake, want: &str| {
+                let e = run_agree_fake(f, host).unwrap_err();
+                stopped_after_joined(f, &e, want);
+                assert_eq!(count(f, "watch"), 1);
+                // No second lineage sample or allocation after refusal.
+                assert_eq!(count(f, "initial"), 1);
+                assert_eq!(count(f, "allocation"), 1);
+            };
+            // Recovery is never an accepted wake.
+            let mut f = Fake {
+                watch_reason: Some(Refresh::Recovery),
+                ..agree_fake(host)
+            };
+            refused(&mut f, "unexpected recovery");
+            // Read failures carry only the error kind.
+            for k in [
+                std::io::ErrorKind::TimedOut,
+                std::io::ErrorKind::Interrupted,
+                std::io::ErrorKind::InvalidData,
+            ] {
+                let mut f = Fake {
+                    watch_fail: Some(k),
+                    ..agree_fake(host)
+                };
+                refused(&mut f, &format!("joined watch failed: {k:?}"));
+            }
+            // Drift in each table, lost rows, wrong snapshot.
+            let drifts: [fn(&mut Drbd934State); 6] = [
+                |s| s.resources[0].role = Role::Primary,
+                |s| s.devices[0].quorum = true,
+                |s| s.connections[0].state = ConnectionState::Connecting,
+                |s| s.peer_devices[0].replication = ReplicationState::Off,
+                |s| s.peer_devices.clear(),
+                |s| {
+                    s.resources.clear();
+                    s.devices.clear();
+                    s.connections.clear();
+                    s.peer_devices.clear();
+                },
+            ];
+            for d in drifts {
+                for reason in [Refresh::Event, Refresh::Timeout] {
+                    let mut f = Fake {
+                        watch_drift: Some(d),
+                        watch_reason: Some(reason),
+                        ..agree_fake(host)
+                    };
+                    refused(&mut f, "drifted during joined watch");
+                }
+            }
+            // Deadline elapsed while blocked: a timeout is not success.
+            let mut f = Fake {
+                watch_ms: 60_000,
+                watch_reason: Some(Refresh::Timeout),
+                ..agree_fake(host)
+            };
+            let e = run_agree_fake(&mut f, host).unwrap_err();
+            stopped_after_joined(&f, &e, "");
+            assert_eq!(count(&f, "initial"), 1);
+            // Clock regressed across the watch.
+            let mut ok = agree_fake(host);
+            run_agree_fake(&mut ok, host).unwrap();
+            let w = nth_call(&ok, "watch", 0);
+            let nows_before = {
+                let mut g = agree_fake(host);
+                g.fail_named = Some(("watch", 0));
+                let _ = run_agree_fake(&mut g, host);
+                g.nows
+            };
+            let mut f = Fake {
+                regress_after: Some(nows_before),
+                ..agree_fake(host)
+            };
+            let e = run_agree_fake(&mut f, host).unwrap_err();
+            stopped_after_joined(&f, &e, "");
+            assert_eq!(count(&f, "watch"), 1);
+            // After-watch gate failures: the first such call after the watch.
+            for name in ["state", "attached", "capacity", "pair-initial", "release"] {
+                let k = ok.calls[..w].iter().filter(|&&c| c == name).count();
+                let mut f = agree_fake(host);
+                f.fail_named = Some((name, k));
+                refused(&mut f, "injected");
+            }
+        }
     }
 
     /// Runs a refused join and checks it stopped at the offending sample:

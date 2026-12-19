@@ -424,6 +424,41 @@ fn join_diag(joined: &Drbd934State, s: &Drbd934State, attempt: usize, prior: boo
     out
 }
 
+pub(super) const WATCH_DIAG: &str = "joined watch accepted";
+
+/// Agreement only, once, after the accepted relay and before the second
+/// lineage sample. The same clock is ticked immediately before and after
+/// the blocking watch. Only the four invalidation reasons are accepted and
+/// only with the exact joined state; Recovery is unexpected. The wake is
+/// never a command acknowledgement and no event content is inferred. Then
+/// the full state gate (holder, exclusion, capacity), every approval and
+/// the clock are rechecked before the caller's existing gates.
+fn watch_joined(
+    g: &mut impl Effects,
+    host: &str,
+    joined: &Drbd934State,
+    ap: &Approvals,
+    m: &Marks,
+    clock: &mut Clock,
+) -> Result<drbd_csi::genl::Refresh, String> {
+    use drbd_csi::genl::Refresh;
+    clock.tick(g)?;
+    let watched = g.watch();
+    clock.tick(g)?;
+    let (s, reason) = watched.map_err(|e| format!("joined watch failed: {e}"))?;
+    match reason {
+        Refresh::Event | Refresh::Overflow | Refresh::Timeout | Refresh::AmbiguousAck => {}
+        Refresh::Recovery => return Err("joined watch: unexpected recovery".into()),
+    }
+    if s != *joined {
+        return Err("pair state drifted during joined watch".into());
+    }
+    state_gate(g, host, 6, joined, true)?;
+    approvals(g, ap, m)?;
+    clock.tick(g)?;
+    Ok(reason)
+}
+
 /// One point-in-time thin measurement while Established: mapped bytes of
 /// the held backing LV (not resync progress, not pool exhaustion) against
 /// the full data reservation. Only the checked pair is kept.
@@ -722,6 +757,7 @@ pub(super) fn connected(
         await_approval(g, &mut clock, &ap, &mut m, Which::Initial, |g| {
             state_gate(g, host, 6, &joined, true)
         })?;
+        let reason = watch_joined(g, host, &joined, &ap, &m, &mut clock)?;
         g.joined_initial(&joined)
             .map_err(|e| format!("second joined initial: {e}"))?;
         if joined_allocation(g)?.1 != budget {
@@ -732,6 +768,8 @@ pub(super) fn connected(
         clock.tick(g)?;
         g.ready(&format!("Initial {tag}"))?;
         clock.tick(g)?;
+        // Guest evidence only: reason, no state, never a protocol line.
+        eprintln!("{WATCH_DIAG} reason={reason:?}");
     }
     let preflight = match pair.side {
         super::plan::Side::Right => {

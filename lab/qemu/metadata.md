@@ -278,10 +278,25 @@ inode through teardown.
   followed by that guest's complete `agree1` line including its final
   newline (PEER is the opposite node, `1` on the left and `0` on the right;
   at most 512 bytes) to `pair-initial` on both. Each side accepts it with
-  two exact joined gates under the same 60 s clock, then takes a fresh
-  virgin-lineage sample and allocation within the held identity and the
+  two exact joined gates under the same 60 s clock, then runs exactly one
+  read-only DRBD 9.3.4 `events` multicast invalidation: it discards its
+  baseline, waits once (a bounded quiet wait of up to 5 s inside the same
+  clock, ticked immediately before and after), rechecks the family profile
+  and takes all four fresh dumps even after silent loss or ENOBUFS. Only
+  Event, Overflow, Timeout and AmbiguousAck wakes with the exact joined
+  state are accepted; Recovery, any table drift, a lost group, a read
+  failure (reported by error kind only), a changed marker or an elapsed or
+  regressed clock stops spent with Connect as the last command and no
+  Initial. A wake is never a command acknowledgement, and a timeout is not
+  proof of quorum or of no change. The full joined gate (holder,
+  exclusion, capacity), every marker and the clock are then rechecked. It
+  then takes a fresh virgin-lineage sample and allocation within the held identity and the
   budget measured during the join, an exact joined gate and every marker,
-  and prints `Initial LEFT RIGHT NODE`. Only after both Initial lines may
+  and prints `Initial LEFT RIGHT NODE`. After that flush it writes one
+  bounded line `joined watch accepted reason=REASON` to stderr only, as
+  guest evidence; stdout protocol lines are unchanged. Real guest evidence
+  of this watch on both joined members is still needed. Only after both
+  Initial lines may
   the harness write `arm-v2` on the right and continue with step 2 and
   the same ordinary disconnect path.
 
