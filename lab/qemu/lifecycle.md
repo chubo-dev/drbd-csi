@@ -96,6 +96,39 @@ same intent with that inventory. Only then does the one `lvcreate` run. A
 failure before persistence leaves no intent; a later failure leaves the
 spent intent and the guest must be discarded. Recovery also refuses an
 existing `metadata-plan`, which can only follow a binding.
+Every fresh gate also requires `/root/lifecycle/create-observed` absent.
+
+### Verified create result
+
+Only after `lvcreate` succeeds, `apply-create` verifies its own result
+while the same `CreateReservations` owner still holds the full charge. It
+repeats the persisted guards (guest identity, pinned and saved boot, all
+prior markers including `create-observed`, the exact intent bytes and
+real DRBD detachment) but not alias or DM name absence, since the LV now
+exists. A fresh inventory must hold exactly the pool and `trial`. With
+real user evidence, `check_record` for the same unbound boot-epoch-1
+intent must return the UUID, the bound decision must be `Present` and
+`lv::mapping::check` must pass; the owner polls if due and repeats
+`check_record`. The guards run again, then the sample must still be fresh
+and the example exclusively creates `create-observed` (mode 0600, file and
+directory synced) holding `observed-v1 UUID ` followed by the exact
+canonical v2 intent line including its LF, at most 512 bytes. It never
+writes the binding. A wrong mapping, users present, a stale boot, lost
+capacity, a planted marker, intent drift, any other uncertainty or a
+partial sync reports an uncertain outcome (`do not retry`) with the intent
+spent; nothing is retried or removed.
+
+Recovery pins the optional witness at entry (identity, metadata and exact
+bytes; only `NotFound` counts as absent) and every guard requires it
+unchanged, including continued absence. If present, it must byte-match the
+witness line for each pass's candidate UUID before binding, so a
+same-tag, same-name replacement with a different UUID refuses. A changed,
+hard-linked, symlinked or malformed witness refuses. The witness grants no
+authority by itself; all existing recovery checks still apply. Without a
+witness recovery keeps the existing ambiguous-create path, which cannot
+detect a same-tag replacement and relies on the trusted exclusive
+fixture. The shell oracle stays separate and is never read. VG commit
+interruption and sparse resync remain open.
 
 Fresh-guest refusals are exercised in unit tests with injected
 observations at every gate. In a guest they can be checked without host

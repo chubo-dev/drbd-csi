@@ -14,8 +14,15 @@
 //! `check_create` for the same intent precede the effect. On success it runs exactly one
 //! fixed `/sbin/lvcreate` for `csilab/trial` (128 MiB, the token 7 tag),
 //! with a cleared environment, null stdio and a bounded wait. A timeout kills
-//! and reaps the child and fails. Nothing is retried or released; the process
-//! exits and the one-shot in-memory reservation dies with it.
+//! and reaps the child and fails. Only after a successful `lvcreate`, the
+//! same owner (still holding the full charge) repeats the persisted guards
+//! (without alias and DM name absence), verifies the result with real
+//! inventory, users, `check_record`, bound `Present` and mapping evidence,
+//! repeats the guards and exclusively writes `create-observed`
+//! (`observed-v1 UUID ` + the exact intent line). It never writes the
+//! binding. Any failure after dispatch is uncertain. Nothing is retried,
+//! removed or released; the process exits and the one-shot in-memory
+//! reservation dies with it.
 
 use drbd_csi::lv::reservation::CreateReservations;
 use drbd_csi::lv::sizing::{LvSize, lv_size};
@@ -146,12 +153,13 @@ pub fn check_guest(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<String,
 const ORACLE: &str = "/root/lifecycle/oracle";
 /// Lifecycle records that only a later step can write. Any of them, even as
 /// a dangling symlink or an unreadable entry, means the guest is not fresh.
-const PRIOR: [&str; 5] = [
+const PRIOR: [&str; 6] = [
     ORACLE,
     crate::intent::BINDING,
     crate::intent::DELETE_ATTEMPT,
     crate::intent::METADATA_PLAN,
     crate::delete::METADATA_ATTEMPT,
+    crate::intent::CREATE_OBSERVED,
 ];
 /// Both trial aliases must be absent (as lstat entries) before create.
 const TRIAL_ALIASES: [&str; 2] = ["/dev/csilab/trial", "/dev/mapper/csilab-trial"];
@@ -182,12 +190,41 @@ pub(crate) trait Gates {
     fn final_check(&mut self) -> Result<(), String>;
     /// The single `lvcreate`.
     fn lvcreate(&mut self) -> Result<(), String>;
+    /// After `lvcreate`, by the same owner still holding the full charge:
+    /// real inventory (exactly pool and trial), real users, `check_record`
+    /// for the same unbound boot-1 intent, bound `Present`,
+    /// `lv::mapping::check`, a tick if due and `check_record` again.
+    /// Returns the created LV UUID.
+    fn verify(&mut self) -> Result<String, String>;
+    /// Exclusive synced create of `create-observed` with `body`. Never
+    /// retried; never the binding.
+    fn witness(&mut self, body: &str) -> Result<(), String>;
+}
+
+/// Any failure after dispatch: the outcome is unknown and the intent spent.
+fn uncertain(e: String) -> String {
+    format!("{e}; create outcome uncertain, intent spent, do not retry")
+}
+
+/// Persisted guards after `lvcreate`: the fresh exclusion minus alias and
+/// DM name absence (the LV now exists), still requiring detachment.
+fn post_exclusion(g: &mut impl Gates, boot: &str, line: &str) -> Result<(), String> {
+    exclusion_with(g, boot, Some(line), false)
 }
 
 /// Fresh-guest exclusion, repeated at every gate. `persisted` is `None`
 /// before the intent is written (it must then be absent) and the exact
 /// canonical line afterwards.
 fn exclusion(g: &mut impl Gates, boot: &str, persisted: Option<&str>) -> Result<(), String> {
+    exclusion_with(g, boot, persisted, true)
+}
+
+fn exclusion_with(
+    g: &mut impl Gates,
+    boot: &str,
+    persisted: Option<&str>,
+    fresh: bool,
+) -> Result<(), String> {
     if g.guest()? != boot {
         return Err("guest boot changed during create".into());
     }
@@ -208,6 +245,9 @@ fn exclusion(g: &mut impl Gates, boot: &str, persisted: Option<&str>) -> Result<
     // Detachment is evidence only, never fencing.
     if !g.detached()? {
         return Err("DRBD detachment not proven".into());
+    }
+    if !fresh {
+        return Ok(());
     }
     for a in TRIAL_ALIASES {
         g.absent(a)?;
@@ -230,7 +270,14 @@ pub(crate) fn sequence(
     g.persist()?;
     exclusion(g, &boot, Some(&line))?;
     g.final_check()?;
-    g.lvcreate()
+    // Dispatch. From here every error is uncertain and nothing is retried
+    // or removed; the spent intent stays.
+    g.lvcreate().map_err(uncertain)?;
+    post_exclusion(g, &boot, &line).map_err(uncertain)?;
+    let uuid = g.verify().map_err(uncertain)?;
+    post_exclusion(g, &boot, &line).map_err(uncertain)?;
+    let body = crate::intent::observed_line(&uuid, &line).map_err(uncertain)?;
+    g.witness(&body).map_err(uncertain)
 }
 
 /// Strict check of one `dm/name` body: one non-empty line of printable
@@ -384,6 +431,7 @@ pub fn apply_create(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<(), St
         size: fixed_size()?,
         reservations: None,
         boot: None,
+        sample: None,
     };
     sequence(&mut real, |b| {
         crate::intent::canonical(host, vg_uuid, pool_uuid, b)
@@ -399,6 +447,8 @@ struct Real<'a> {
     reservations: Option<CreateReservations<'a, LvsRunner, Mono>>,
     /// The original boot pinned by the first guest check.
     boot: Option<String>,
+    /// Sample time of the last successful post-create verification.
+    sample: Option<u64>,
 }
 
 impl Real<'_> {
@@ -496,6 +546,21 @@ impl Gates for Real<'_> {
     fn lvcreate(&mut self) -> Result<(), String> {
         lvcreate()
     }
+    fn verify(&mut self) -> Result<String, String> {
+        let (id, start) = (self.id, self.start);
+        let intent = fixed_intent(id.vg_uuid, id.lv_uuid);
+        let r = self.reservations.as_mut().ok_or("no reservation owner")?;
+        // Detachment was just proven by the post-dispatch guards.
+        let (uuid, at) =
+            crate::intent::observe_bound(r, id, start, intent, &self.size, true, true)?;
+        self.sample = at;
+        Ok(uuid)
+    }
+    fn witness(&mut self, body: &str) -> Result<(), String> {
+        // The last guard pass can take longer than the sample lifetime.
+        crate::intent::require_fresh(self.sample, Mono(self.start).now())?;
+        crate::intent::create_once(crate::intent::CREATE_OBSERVED, body)
+    }
 }
 
 #[cfg(test)]
@@ -549,6 +614,7 @@ mod tests {
         intent_body: Option<String>,
         persists: usize,
         effects: usize,
+        witnesses: Vec<String>,
         log: Vec<&'static str>,
     }
 
@@ -571,7 +637,8 @@ mod tests {
         }
         fn absent(&mut self, path: &'static str) -> Result<(), String> {
             let f = self.hit("absent");
-            let written = path == crate::intent::INTENT && self.persists > 0;
+            let written = (path == crate::intent::INTENT && self.persists > 0)
+                || (path == crate::intent::CREATE_OBSERVED && !self.witnesses.is_empty());
             if f || written || self.present.contains(&path) {
                 return Err(format!("{path} already exists"));
             }
@@ -620,11 +687,29 @@ mod tests {
             Ok(())
         }
         fn lvcreate(&mut self) -> Result<(), String> {
-            self.hit("lvcreate");
+            let f = self.hit("lvcreate");
             self.effects += 1;
+            if f {
+                return Err("lvcreate failed; outcome unknown, do not retry".into());
+            }
+            Ok(())
+        }
+        fn verify(&mut self) -> Result<String, String> {
+            if self.hit("verify") {
+                return Err("mapping evidence or stale boot or capacity loss".into());
+            }
+            Ok(UUID.into())
+        }
+        fn witness(&mut self, body: &str) -> Result<(), String> {
+            if self.hit("witness") {
+                return Err("partial sync; outcome unknown".into());
+            }
+            self.witnesses.push(body.into());
             Ok(())
         }
     }
+
+    const UUID: &str = "UUUUUU-1111-2222-3333-4444-5555-666666";
 
     fn run(f: &mut Fake) -> Result<(), String> {
         // A pin taken from a drifted first read can never pass the next
@@ -641,40 +726,102 @@ mod tests {
         assert!(pos("admit") < pos("persist"));
         assert!(pos("persist") < pos("read_intent"));
         assert!(pos("read_intent") < pos("final_check"));
-        assert_eq!(f.log.last(), Some(&"lvcreate"));
-        // Three full exclusion checks plus the initial pin.
-        assert_eq!(f.calls["guest"], 4);
-        assert_eq!(f.calls["detached"], 3);
+        assert!(pos("final_check") < pos("lvcreate"));
+        assert!(pos("lvcreate") < pos("verify"));
+        assert_eq!(f.log.last(), Some(&"witness"));
+        // Post-dispatch guards surround the verification.
+        let after = &f.log[pos("lvcreate") + 1..];
+        let v = after.iter().position(|g| *g == "verify").unwrap();
+        for side in [&after[..v], &after[v + 1..after.len() - 1]] {
+            for g in ["guest", "saved_boot", "absent", "read_intent", "detached"] {
+                assert!(side.contains(&g), "{g}");
+            }
+            assert!(!side.contains(&"dm_name_free"));
+        }
+        assert_eq!(f.witnesses, [format!("observed-v1 {UUID} {LINE}")]);
+        // Three fresh and two post-dispatch exclusions plus the initial pin.
+        assert_eq!(f.calls["guest"], 6);
+        assert_eq!(f.calls["detached"], 5);
         assert_eq!(f.calls["dm_name_free"], 3);
-        assert_eq!(f.calls["read_intent"], 1);
-        // Five prior records and two aliases at each exclusion; intent
-        // absence only in the two before persistence.
-        assert_eq!(f.calls["absent"], 3 * (PRIOR.len() + 2) + 2);
+        assert_eq!(f.calls["read_intent"], 3);
+        // Prior records (create-observed included) at every exclusion,
+        // aliases only at fresh ones, intent absence only before persistence.
+        assert_eq!(
+            f.calls["absent"],
+            3 * (PRIOR.len() + 2) + 2 + 2 * PRIOR.len()
+        );
     }
 
-    /// Every gate failure at every call stops before the effect. Before
-    /// persistence no intent exists; afterwards it is kept (spent).
+    /// Every gate failure at every call: before `lvcreate` nothing is
+    /// dispatched; at or after it the one effect is never retried, nothing is
+    /// removed, the intent stays spent and the error is uncertain. No
+    /// failure writes the witness.
     #[test]
-    fn any_gate_failure_never_dispatches() {
+    fn any_gate_failure_never_retries_or_witnesses() {
         let mut ok = Fake::default();
         run(&mut ok).unwrap();
         let calls = ok.calls.clone();
         let persist_at = ok.log.iter().position(|g| *g == "persist").unwrap();
+        let lvcreate_at = ok.log.iter().position(|g| *g == "lvcreate").unwrap();
         for (gate, n) in calls {
-            if gate == "lvcreate" {
-                continue;
-            }
             for i in 0..n {
                 let mut f = Fake {
                     fail: Some((gate, i)),
                     ..Fake::default()
                 };
-                assert!(run(&mut f).is_err(), "{gate}#{i}");
-                assert_eq!(f.effects, 0, "{gate}#{i}");
-                let failed_before = f.log.len() - 1 <= persist_at;
-                let expect = usize::from(!failed_before);
-                assert_eq!(f.persists, expect, "{gate}#{i}");
+                let r = run(&mut f);
+                assert!(r.is_err(), "{gate}#{i}");
+                let at = f.log.len() - 1;
+                assert_eq!(f.effects, usize::from(at >= lvcreate_at), "{gate}#{i}");
+                assert_eq!(f.persists, usize::from(at > persist_at), "{gate}#{i}");
+                assert!(f.witnesses.is_empty(), "{gate}#{i}");
+                if at >= lvcreate_at {
+                    assert!(r.unwrap_err().contains("uncertain"), "{gate}#{i}");
+                }
             }
+        }
+    }
+
+    #[test]
+    fn failed_lvcreate_stops_without_verification() {
+        let mut f = Fake {
+            fail: Some(("lvcreate", 0)),
+            ..Fake::default()
+        };
+        assert!(run(&mut f).unwrap_err().contains("uncertain"));
+        assert_eq!(f.log.last(), Some(&"lvcreate"));
+        assert_eq!((f.persists, f.effects), (1, 1));
+    }
+
+    #[test]
+    fn replay_after_success_refuses_before_admission() {
+        let mut f = Fake::default();
+        run(&mut f).unwrap();
+        f.log.clear();
+        assert!(run(&mut f).is_err());
+        assert_eq!((f.persists, f.effects, f.witnesses.len()), (1, 1, 1));
+        assert!(!f.log.contains(&"admit"));
+        // A planted witness alone also refuses a fresh create.
+        let mut f = Fake {
+            present: vec![crate::intent::CREATE_OBSERVED],
+            ..Fake::default()
+        };
+        assert!(run(&mut f).is_err());
+        assert_eq!((f.persists, f.effects), (0, 0));
+    }
+
+    #[test]
+    fn intent_change_after_dispatch_is_uncertain_without_witness() {
+        let mut f = Fake::default();
+        run(&mut f).unwrap();
+        let reads = f.calls["read_intent"];
+        for i in 1..reads {
+            let mut f = Fake {
+                fail: Some(("read_intent", i)),
+                ..Fake::default()
+            };
+            assert!(run(&mut f).unwrap_err().contains("uncertain"));
+            assert_eq!((f.effects, f.witnesses.len()), (1, 0));
         }
     }
 

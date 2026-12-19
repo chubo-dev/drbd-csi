@@ -168,6 +168,158 @@ pub fn check_persisted(host: &str, vg: &str, pool: &str, boot: &str) -> Result<(
     Ok(())
 }
 
+/// Private create witness written by `apply-create` only after it verified
+/// its own `lvcreate` result. Never written by recovery.
+pub const CREATE_OBSERVED: &str = "/root/lifecycle/create-observed";
+
+/// The only accepted witness line: `observed-v1 UUID ` followed by the exact
+/// canonical v2 intent line (including its LF), bounded to [`MAX`].
+pub fn observed_line(uuid: &str, intent: &str) -> Result<String, String> {
+    let one_line = intent.strip_suffix('\n').is_some_and(|l| !l.contains('\n'));
+    if !field(uuid) || !one_line {
+        return Err("invalid witness field".into());
+    }
+    let line = format!("observed-v1 {uuid} {intent}");
+    if line.len() as u64 > MAX {
+        return Err("witness too large".into());
+    }
+    Ok(line)
+}
+
+/// A pinned witness: its inode identity, metadata and exact bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Witness {
+    dev: u64,
+    ino: u64,
+    mode: u32,
+    uid: u32,
+    nlink: u64,
+    len: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+    body: String,
+}
+
+/// `None` only on a true `NotFound`. Any other lookup error, a non-regular
+/// file, a hard link or a change around the read refuses.
+fn witness_at(
+    path: &str,
+    read: impl FnOnce(&str) -> Result<String, String>,
+) -> Result<Option<Witness>, String> {
+    let before = match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(format!("cannot inspect {path}")),
+        Ok(m) => m,
+    };
+    let body = read(path)?;
+    let after = std::fs::symlink_metadata(path).map_err(|_| format!("{path} changed"))?;
+    let snap = |m: &std::fs::Metadata, body: String| Witness {
+        dev: m.dev(),
+        ino: m.ino(),
+        mode: m.mode(),
+        uid: m.uid(),
+        nlink: m.nlink(),
+        len: m.len(),
+        mtime: (m.mtime(), m.mtime_nsec()),
+        ctime: (m.ctime(), m.ctime_nsec()),
+        body,
+    };
+    if !after.file_type().is_file() || after.nlink() != 1 || body.len() as u64 != after.len() {
+        return Err(format!("unsafe {path}"));
+    }
+    let w = snap(&after, body);
+    if snap(&before, w.body.clone()) != w {
+        return Err(format!("{path} changed during read"));
+    }
+    Ok(Some(w))
+}
+
+/// The current private create witness, if any.
+pub fn pin_witness() -> Result<Option<Witness>, String> {
+    witness_at(CREATE_OBSERVED, read_private)
+}
+
+/// The pinned witness, if present, must byte-match the line for `uuid`.
+/// Absence grants nothing and blocks nothing beyond the existing checks.
+pub fn witness_binds(pinned: &Option<Witness>, uuid: &str, intent: &str) -> Result<(), String> {
+    match pinned {
+        None => Ok(()),
+        Some(w) if w.body == observed_line(uuid, intent)? => Ok(()),
+        Some(_) => Err("create witness does not match candidate".into()),
+    }
+}
+
+pub type Owner<'a> = drbd_csi::lv::reservation::CreateReservations<'a, LvsRunner, Mono>;
+
+/// One real observation of the created LV by the reservation `owner` that
+/// holds the full charge for `unbound`: fresh inventory (with `only_trial`,
+/// exactly the pool and `trial`), real users, `check_record`, bound
+/// `Present` and `lv::mapping::check`, a tick if due and the same
+/// `check_record` again. Returns the UUID and the sample time.
+pub fn observe_bound(
+    owner: &mut Owner<'_>,
+    id: PoolIdentity<'_>,
+    start: Instant,
+    unbound: Intent<'_>,
+    size: &drbd_csi::lv::sizing::LvSize,
+    detached: bool,
+    only_trial: bool,
+) -> Result<(String, Option<u64>), String> {
+    let mut reader =
+        InventoryReader::new(id, LvsRunner, Mono(start), 5_000).map_err(|_| "reader")?;
+    let rows = reader.read().map_err(|e| format!("read failed: {e:?}"))?;
+    if only_trial {
+        let pool = rows
+            .iter()
+            .filter(|r| r.name == "pool" && r.uuid == id.lv_uuid)
+            .count();
+        let trial = rows.iter().filter(|r| r.name == "trial").count();
+        if rows.len() != 2 || pool != 1 || trial != 1 {
+            return Err("VG must hold exactly the pool and trial".into());
+        }
+    }
+    let ev = crate::users::collect().map_err(|e| format!("user evidence: {e}"))?;
+    // No reservation is claimed; check_record substitutes the one it holds.
+    let real = Observation {
+        key: unbound.key,
+        settled: true,
+        vg_uuid: unbound.vg_uuid,
+        pool_uuid: unbound.pool_uuid,
+        inventory: Some(&rows),
+        reservation: None,
+        users: Users {
+            detached: Some(detached),
+            unmounted: Some(ev.unmounted),
+            open: Some(ev.open),
+        },
+    };
+    if !real.users.clear() {
+        return Err("device is in use".into());
+    }
+    let uuid = owner
+        .check_record(&unbound, &unbound, &real, size, META_CHARGE)
+        .map_err(|e| format!("check_record: {e:?}"))?;
+    let bound = Intent {
+        binding: Binding::Bound(uuid),
+        ..unbound
+    };
+    if lv::decide(&bound, &bound, &real) != Decision::Present {
+        return Err("candidate binding not present".into());
+    }
+    lv::mapping::check(&bound, &bound, &real, &ev.dm_uuid, &ev.size)
+        .map_err(|e| format!("mapping evidence: {e:?}"))?;
+    // Poll if due, then revalidate with the same evidence. A failed,
+    // regressed or halted poll, or a stale sample, refuses here.
+    match owner.tick() {
+        Tick::Idle | Tick::Polled(Ok(_)) => {}
+        t => return Err(format!("tick: {t:?}")),
+    }
+    match owner.check_record(&unbound, &unbound, &real, size, META_CHARGE) {
+        Ok(u) if u == uuid => Ok((uuid.to_owned(), owner.observation().map(|o| o.observed_at))),
+        _ => Err("check_record changed before binding".into()),
+    }
+}
+
 pub fn recover(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<String, String> {
     let id = PoolIdentity {
         vg_name: "csilab",
@@ -177,6 +329,13 @@ pub fn recover(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<String, Str
     };
     id.validate().map_err(|_| "invalid identity")?;
     let boot = crate::create::check_guest(vg_uuid, pool_uuid, host)?;
+    // Pinned at entry: the optional create witness. It grants no authority;
+    // it only constrains the candidate. Its absence is the existing
+    // ambiguous path, which cannot detect a same-tag replacement.
+    let original = crate::create::saved_line("/root/lifecycle/boot")?;
+    let intent_line = canonical(host, vg_uuid, pool_uuid, &original)?;
+
+    let pinned = pin_witness()?;
     // Persisted guards, rechecked on every pass and before the write. Any
     // lookup uncertainty on a marker counts as present and refuses.
     let guards = || -> Result<(), String> {
@@ -184,6 +343,12 @@ pub fn recover(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<String, Str
             return Err("guest boot changed during recovery".into());
         }
         check_persisted(host, vg_uuid, pool_uuid, &boot)?;
+        if read_private(INTENT)? != intent_line {
+            return Err("persisted intent changed during recovery".into());
+        }
+        if pin_witness()? != pinned {
+            return Err("create witness changed during recovery".into());
+        }
         absent(BINDING)?;
         // A prior delete attempt may have removed or partly removed the LV.
         absent(DELETE_ATTEMPT)?;
@@ -193,7 +358,6 @@ pub fn recover(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<String, Str
         absent(crate::delete::METADATA_ATTEMPT)
     };
     guards()?;
-
     // Reconstruct the one outstanding create charge, validated above by the
     // exact v2 intent, with a fresh single-owner monitor. The full charge is
     // admitted even if part of it is already allocated (conservative double
@@ -211,52 +375,19 @@ pub fn recover(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<String, Str
 
     let sample = std::cell::Cell::new(None);
     let observe = |detached: bool| -> Result<String, String> {
-        let mut reader =
-            InventoryReader::new(id, LvsRunner, Mono(start), 5_000).map_err(|_| "reader")?;
-        let rows = reader.read().map_err(|e| format!("read failed: {e:?}"))?;
-        let ev = crate::users::collect().map_err(|e| format!("user evidence: {e}"))?;
-        // No reservation is claimed; check_record substitutes the one it holds.
-        let real = Observation {
-            key: unbound.key,
-            settled: true,
-            vg_uuid,
-            pool_uuid,
-            inventory: Some(&rows),
-            reservation: None,
-            users: Users {
-                detached: Some(detached),
-                unmounted: Some(ev.unmounted),
-                open: Some(ev.open),
-            },
-        };
-        if !real.users.clear() {
-            return Err("device is in use".into());
-        }
-        let uuid = reservations
-            .check_record(&unbound, &unbound, &real, &size, META_CHARGE)
-            .map_err(|e| format!("check_record: {e:?}"))?;
-        let bound = Intent {
-            binding: Binding::Bound(uuid),
-            ..unbound
-        };
-        if lv::decide(&bound, &bound, &real) != Decision::Present {
-            return Err("candidate binding not present".into());
-        }
-        lv::mapping::check(&bound, &bound, &real, &ev.dm_uuid, &ev.size)
-            .map_err(|e| format!("mapping evidence: {e:?}"))?;
-        // Poll if due, then revalidate with the same evidence. A failed,
-        // regressed or halted poll, or a stale sample, refuses here.
-        match reservations.tick() {
-            Tick::Idle | Tick::Polled(Ok(_)) => {}
-            t => return Err(format!("tick: {t:?}")),
-        }
-        match reservations.check_record(&unbound, &unbound, &real, &size, META_CHARGE) {
-            Ok(u) if u == uuid => {
-                sample.set(reservations.observation().map(|o| o.observed_at));
-                Ok(uuid.to_owned())
-            }
-            _ => Err("check_record changed before binding".into()),
-        }
+        let (uuid, at) = observe_bound(
+            &mut reservations,
+            id,
+            start,
+            unbound,
+            &size,
+            detached,
+            false,
+        )?;
+        // Checked for each pass's candidate, so both must match the witness.
+        witness_binds(&pinned, &uuid, &intent_line)?;
+        sample.set(at);
+        Ok(uuid)
     };
     let write = |uuid: &str| {
         use drbd_csi::poll::Clock;
@@ -271,7 +402,7 @@ pub fn recover(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<String, Str
     // and is dropped here on return.
 }
 
-fn require_fresh(sample: Option<u64>, now: u64) -> Result<(), String> {
+pub fn require_fresh(sample: Option<u64>, now: u64) -> Result<(), String> {
     match sample.and_then(|t| now.checked_sub(t)) {
         Some(age) if age <= POLICY.max_age => Ok(()),
         _ => Err("capacity sample unavailable or stale before binding".into()),
@@ -443,6 +574,107 @@ mod tests {
             crate::delete::METADATA_ATTEMPT,
             "/root/lifecycle/metadata-attempt"
         );
+    }
+
+    const U1: &str = "UUUUUU-1111-2222-3333-4444-5555-666666";
+    const U2: &str = "VVVVVV-1111-2222-3333-4444-5555-666666";
+
+    fn tmp(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("csi-witness-{tag}-{}", std::process::id()));
+        std::fs::create_dir(&d).unwrap();
+        d
+    }
+
+    fn plain(p: &str) -> R<String> {
+        std::fs::read_to_string(p).map_err(|_| "read".into())
+    }
+
+    fn pin(p: &std::path::Path) -> R<Option<Witness>> {
+        witness_at(p.to_str().unwrap(), plain)
+    }
+
+    fn wit(body: &str) -> Option<Witness> {
+        Some(Witness {
+            dev: 0,
+            ino: 0,
+            mode: 0,
+            uid: 0,
+            nlink: 1,
+            len: body.len() as u64,
+            mtime: (0, 0),
+            ctime: (0, 0),
+            body: body.into(),
+        })
+    }
+
+    #[test]
+    fn witness_line_is_exact_and_bounded() {
+        let long = "c".repeat(64);
+        let l = canonical(&long, VG, POOL, BOOT).unwrap();
+        let w = observed_line(U1, &l).unwrap();
+        assert_eq!(w, format!("observed-v1 {U1} {l}"));
+        assert!(w.len() as u64 <= MAX);
+        assert_eq!(w.matches('\n').count(), 1);
+        assert!(observed_line("a b", &l).is_err());
+        assert!(observed_line(U1, l.trim_end()).is_err());
+        assert!(observed_line(U1, &format!("{l}x\n")).is_err());
+    }
+
+    #[test]
+    fn absent_witness_is_the_ambiguous_path() {
+        assert_eq!(witness_binds(&None, U1, "x\n"), Ok(()));
+        let d = tmp("absent");
+        assert_eq!(pin(&d.join("create-observed")), Ok(None));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn witness_blocks_replaced_uuid_and_malformed_bodies() {
+        let l = canonical("csi123", VG, POOL, BOOT).unwrap();
+        let good = observed_line(U1, &l).unwrap();
+        assert_eq!(witness_binds(&wit(&good), U1, &l), Ok(()));
+        // Same-tag same-name replacement: a different UUID before binding.
+        assert!(witness_binds(&wit(&good), U2, &l).is_err());
+        let other = canonical("csi123", VG, POOL, "1123abcd-0123-4567-89ab-0123456789ab");
+        for bad in [
+            good.trim_end().to_owned(),
+            good.replacen("observed-v1", "observed-v2", 1),
+            format!("{good}\n"),
+            observed_line(U1, &other.unwrap()).unwrap(),
+            String::new(),
+        ] {
+            assert!(witness_binds(&wit(&bad), U1, &l).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn changed_linked_or_symlinked_witness_refuses() {
+        let d = tmp("changed");
+        let p = d.join("create-observed");
+        std::fs::write(&p, "observed-v1 a x\n").unwrap();
+        let pinned = pin(&p).unwrap();
+        assert!(pinned.is_some());
+        assert_eq!(pin(&p).unwrap(), pinned);
+        // Same-length rewrite changes bytes and ctime.
+        std::fs::write(&p, "observed-v1 b x\n").unwrap();
+        assert_ne!(pin(&p).unwrap(), pinned);
+        // Keep the old inode allocated even on low resolution filesystems.
+        std::fs::rename(&p, d.join("old")).unwrap();
+        std::fs::write(&p, "observed-v1 a x\n").unwrap();
+        assert_ne!(pin(&p).unwrap(), pinned);
+        // Removal after pinning.
+        std::fs::remove_file(&p).unwrap();
+        assert_ne!(pin(&p).unwrap(), pinned);
+        // Hard link.
+        std::fs::write(&p, "observed-v1 a x\n").unwrap();
+        std::fs::hard_link(&p, d.join("other")).unwrap();
+        assert!(pin(&p).is_err());
+        std::fs::remove_file(d.join("other")).unwrap();
+        // Symlink, even dangling, is not absence.
+        std::fs::remove_file(&p).unwrap();
+        std::os::unix::fs::symlink(d.join("missing"), &p).unwrap();
+        assert!(pin(&p).is_err());
+        std::fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
