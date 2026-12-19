@@ -361,6 +361,22 @@ attempt each refuse without binding or touching the LV. The charge lives
 in memory only and dies with the process. Production persistence of
 charges, admission during resync and real ENOSPC handling remain open.
 
+Both `recover-binding` and `recover-binding-pair` also run the read-only
+kernel pool veto (`monitor::kernel::check_next`, described under "Kernel
+pool veto on the next-volume paths") so a substituted or unhealthy pool
+refuses even when the `lvs` inventory and the create witness (v2, v3 or
+v4 intent) look correct. It runs once after the persisted guards and
+before the charge is reconstructed or admitted, immediately before and
+after each of the two observations, and once more after the final guard
+and detachment check, immediately before the binding write. The sample
+freshness check runs inside the write after that last veto, so a slow
+final veto that outlives the sample refuses. An absent, ambiguous,
+changed, failed or full pool at any of these points, a late timeout, a
+changed UUID or a changed witness refuses without writing the binding,
+releasing the charge or cleaning anything up. Nothing is retried. A
+binding write or sync error leaves the outcome unknown and the guest must
+be discarded.
+
 Recovery refuses missing, malformed, stale or
 already recorded state and never reads `lifecycle/oracle`. The script
 compares the recovered UUID with the oracle. It also checks that a repeated

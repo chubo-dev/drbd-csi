@@ -213,7 +213,7 @@ pub fn check_persisted(host: &str, vg: &str, pool: &str, boot: &str) -> Result<(
 pub const CREATE_OBSERVED: &str = "/root/lifecycle/create-observed";
 
 /// The only accepted witness line: `observed-v1 UUID ` followed by the exact
-/// canonical v2 intent line (including its LF), bounded to [`MAX`].
+/// canonical v2, v3 or v4 intent line (including its LF), bounded to [`MAX`].
 pub fn observed_line(uuid: &str, intent: &str) -> Result<String, String> {
     let one_line = intent.strip_suffix('\n').is_some_and(|l| !l.contains('\n'));
     if !field(uuid) || !one_line {
@@ -446,8 +446,15 @@ pub fn recover(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<String, Str
         absent(crate::delete::METADATA_ATTEMPT)
     };
     guards()?;
+    // Read-only kernel thin-pool veto: the pool named by the verified
+    // inventory must be the live `-tpool` mapping for these UUIDs and must
+    // not be failed, read-only, out of space or under pressure. Checked
+    // before any reservation is reconstructed and again around every
+    // observation; never retried.
+    let veto = || crate::monitor::kernel::check_next(vg_uuid, pool_uuid);
+    veto()?;
     // Reconstruct the one outstanding create charge, validated above by the
-    // exact v2 intent, with a fresh single-owner monitor. The full charge is
+    // exact v2, v3 or v4 intent, with a fresh single-owner monitor. The full charge is
     // admitted even if part of it is already allocated (conservative double
     // count). Never lvcreate here and never release: the process exits. The
     // one admission is held across both passes and the binding sync.
@@ -479,13 +486,14 @@ pub fn recover(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<String, Str
     };
     let write = |uuid: &str| {
         use drbd_csi::poll::Clock;
-        // The last kernel dump can take longer than the sample lifetime.
+        // The last kernel dump and the final pool veto can take longer than
+        // the sample lifetime; checked after every other check.
         require_fresh(sample.get(), Mono(start).now())?;
         create_once(BINDING, &format!("{uuid}\n"))
     };
     // Not atomic: the single-writer fixture assumes no concurrent actor
     // between the final guard check and the exclusive create.
-    two_pass_bind(guards, crate::delete::kernel_detached, observe, write)
+    two_pass_bind(guards, crate::delete::kernel_detached, veto, observe, write)
     // The owner, and with it the charge, was held through the binding sync
     // and is dropped here on return.
 }
@@ -499,11 +507,14 @@ pub fn require_fresh(sample: Option<u64>, now: u64) -> Result<(), String> {
 
 /// Two independent full passes (guards, real detachment, observation) that
 /// must name the exact same UUID, then guards and detachment once more, then
-/// a single binding write. Any error or mismatch refuses before the write;
+/// a single binding write. The mandatory kernel pool `veto` runs immediately
+/// before and after each observation and once more after the final guards,
+/// right before the write. Any error or mismatch refuses before the write;
 /// a write error is returned as-is and never retried.
 fn two_pass_bind(
     mut guards: impl FnMut() -> Result<(), String>,
     mut detached: impl FnMut() -> Result<bool, String>,
+    mut veto: impl FnMut() -> Result<(), String>,
     mut observe: impl FnMut(bool) -> Result<String, String>,
     write: impl FnOnce(&str) -> Result<(), String>,
 ) -> Result<String, String> {
@@ -515,13 +526,18 @@ fn two_pass_bind(
         Ok(())
     };
     proven()?;
+    veto()?;
     let first = observe(true)?;
+    veto()?;
     proven()?;
+    veto()?;
     let second = observe(true)?;
+    veto()?;
     if first != second {
         return Err("candidate UUID changed between passes".into());
     }
     proven()?;
+    veto()?;
     write(&first)?;
     Ok(first)
 }
@@ -546,10 +562,34 @@ mod tests {
         observe: Vec<R<String>>,
         write: R<()>,
     ) -> (R<String>, Vec<&'static str>, usize) {
+        run_v(guards, detached, vec![Ok(()); VETOES], observe, write)
+    }
+
+    /// Veto calls on the success path: around each observation and final.
+    const VETOES: usize = 5;
+
+    fn run_v(
+        guards: Vec<R<()>>,
+        detached: Vec<R<bool>>,
+        vetoes: Vec<R<()>>,
+        observe: Vec<R<String>>,
+        write: R<()>,
+    ) -> (R<String>, Vec<&'static str>, usize) {
+        run_with(guards, detached, vetoes, observe, |_| write)
+    }
+
+    fn run_with(
+        guards: Vec<R<()>>,
+        detached: Vec<R<bool>>,
+        vetoes: Vec<R<()>>,
+        observe: Vec<R<String>>,
+        write: impl FnOnce(&str) -> R<()>,
+    ) -> (R<String>, Vec<&'static str>, usize) {
         let log = RefCell::new(Vec::new());
         let writes = Cell::new(0);
         let g = RefCell::new(guards.into_iter());
         let d = RefCell::new(detached.into_iter());
+        let v = RefCell::new(vetoes.into_iter());
         let o = RefCell::new(observe.into_iter());
         let r = two_pass_bind(
             || {
@@ -560,6 +600,10 @@ mod tests {
                 log.borrow_mut().push("detached");
                 d.borrow_mut().next().expect("unexpected detached")
             },
+            || {
+                log.borrow_mut().push("veto");
+                v.borrow_mut().next().expect("unexpected veto")
+            },
             |det| {
                 assert!(det);
                 log.borrow_mut().push("observe");
@@ -569,10 +613,111 @@ mod tests {
                 assert_eq!(u, "U");
                 log.borrow_mut().push("write");
                 writes.set(writes.get() + 1);
-                write
+                write(u)
             },
         );
         (r, log.into_inner(), writes.get())
+    }
+
+    /// The exact success sequence.
+    const ORDER: [&str; 14] = [
+        "guards", "detached", "veto", "observe", "veto", "guards", "detached", "veto", "observe",
+        "veto", "guards", "detached", "veto", "write",
+    ];
+
+    #[test]
+    fn veto_at_each_position_stops_before_binding() {
+        for k in 0..VETOES {
+            let mut v = vec![Ok(()); k];
+            v.push(Err("kernel veto: pool pressure".into()));
+            let (r, log, n) = run_v(ok3(), yes3(), v, vec![u(), u()], Ok(()));
+            assert_eq!(r, Err("kernel veto: pool pressure".into()), "veto {k}");
+            assert_eq!(n, 0, "veto {k}");
+            // The log is exactly the success order cut at the (k+1)th veto.
+            let cut = ORDER
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| **e == "veto")
+                .nth(k)
+                .unwrap()
+                .0;
+            assert_eq!(log, ORDER[..=cut], "veto {k}");
+        }
+    }
+
+    /// Real `check_next_with` over the existing kernel fake as the veto:
+    /// healthy passes, pressure or a substituted pool identity refuses.
+    #[test]
+    fn kernel_fake_veto_healthy_pressure_and_identity() {
+        use crate::monitor::kernel::{check_next_with, fake};
+        let full =
+            || fake::line("7 100/2048 4096/4096 - rw discard_passdown queue_if_no_space - 1024 ");
+        // Healthy: one status read per veto call, then the write.
+        let k = RefCell::new(fake::active_layout(vec![fake::healthy(); VETOES]));
+        let vetoes = (0..VETOES)
+            .map(|_| check_next_with(&mut *k.borrow_mut(), fake::VU, fake::LU))
+            .collect();
+        let (r, _, n) = run_v(ok3(), yes3(), vetoes, vec![u(), u()], Ok(()));
+        assert_eq!(r, Ok("U".into()));
+        assert_eq!(n, 1);
+        assert_eq!(k.borrow().status_calls, VETOES as u32);
+        // Pressure at the final veto (after the last proven()).
+        let mut st = vec![fake::healthy(); VETOES - 1];
+        st.push(full());
+        let mut k = fake::active_layout(st);
+        let vetoes: Vec<R<()>> = (0..VETOES)
+            .map(|_| check_next_with(&mut k, fake::VU, fake::LU))
+            .collect();
+        assert!(vetoes[VETOES - 1].is_err());
+        let (r, log, n) = run_v(ok3(), yes3(), vetoes, vec![u(), u()], Ok(()));
+        assert!(r.is_err() && n == 0);
+        assert_eq!(log.last(), Some(&"veto"));
+        // Substituted pool: inventory names LU but the kernel mapping does
+        // not carry it, so the veto refuses without reading status.
+        let mut k = fake::active_layout(vec![]);
+        let other = "BBBBBB-BBBB-CCCC-DDDD-EEEE-FFFF-GGGGGG";
+        let e = check_next_with(&mut k, fake::VU, other);
+        assert!(e.is_err());
+        assert_eq!(k.status_calls, 0);
+        let (r, log, n) = run_v(ok3(), yes3(), vec![e], vec![], Ok(()));
+        assert!(r.is_err() && n == 0);
+        assert_eq!(log, ["guards", "detached", "veto"]);
+    }
+
+    /// A slow final veto can outlive the sample; `require_fresh` inside the
+    /// write runs after it and refuses without creating the binding.
+    #[test]
+    fn stale_sample_after_slow_final_veto_refuses() {
+        let now = Cell::new(1u64);
+        let calls = Cell::new(0);
+        let created = Cell::new(false);
+        let log = RefCell::new(Vec::new());
+        let r = two_pass_bind(
+            || Ok(()),
+            || Ok(true),
+            || {
+                calls.set(calls.get() + 1);
+                if calls.get() == VETOES {
+                    now.set(now.get() + POLICY.max_age + 1);
+                }
+                log.borrow_mut().push("veto");
+                Ok(())
+            },
+            |_| {
+                log.borrow_mut().push("observe");
+                Ok("U".into())
+            },
+            |_| {
+                log.borrow_mut().push("write");
+                require_fresh(Some(1), now.get())?;
+                created.set(true);
+                Ok(())
+            },
+        );
+        assert!(r.is_err());
+        assert!(!created.get());
+        assert_eq!(log.borrow().last(), Some(&"write"));
+        assert_eq!(calls.get(), VETOES);
     }
 
     fn ok3() -> Vec<R<()>> {
@@ -599,13 +744,7 @@ mod tests {
         let (r, log, n) = run(ok3(), yes3(), vec![u(), u()], Ok(()));
         assert_eq!(r, Ok("U".into()));
         assert_eq!(n, 1);
-        assert_eq!(
-            log,
-            [
-                "guards", "detached", "observe", "guards", "detached", "observe", "guards",
-                "detached", "write"
-            ]
-        );
+        assert_eq!(log, ORDER);
     }
 
     #[test]
