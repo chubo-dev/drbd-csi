@@ -266,6 +266,11 @@ fn rejects_malformed_replies() {
         ),
         format!("HTTP/1.0 200 OK\r\n\r\n{}", " ".repeat(MAX_REPLY_BYTES + 1)),
         "HTTP/1.0 200 OK\r\nVary: x\r\n".to_owned(),
+        format!("HTTP/1.0 200 OK\r\ntRaNsFeR-eNcOdInG: chunked\r\n\r\n{body}"),
+        format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: {len}\r\n\r\n{body}"
+        ),
+        format!("HTTP/1.0 200 OK\r\nlOcAtIoN: /x\r\n\r\n{body}"),
     ];
     for case in cases {
         assert!(http::parse(case.as_bytes()).is_err(), "{case:.60}");
