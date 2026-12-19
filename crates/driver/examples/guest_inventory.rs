@@ -63,6 +63,23 @@ mod users;
 
 #[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
+    if std::env::args().nth(1).as_deref() == Some("init-pair-path") {
+        let args: Vec<_> = std::env::args().skip(2).collect();
+        let [vg, pool, host, left, right] = args.as_slice() else {
+            eprintln!("guest_inventory: usage: init-pair-path VG_UUID POOL_UUID HOST LEFT RIGHT");
+            return std::process::ExitCode::FAILURE;
+        };
+        return match initialize::init_pair(vg, pool, host, left, right) {
+            Ok(_) => {
+                println!("PairPathDetached");
+                std::process::ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("guest_inventory: init-pair-path refused: {e}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
     if let Some(mode @ ("init-metadata" | "init-attach")) = std::env::args().nth(1).as_deref() {
         let args: Vec<String> = std::env::args().skip(2).collect();
         let [vg, pool, host] = args.as_slice() else {

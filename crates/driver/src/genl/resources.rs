@@ -119,6 +119,8 @@ pub struct ResourceState {
     /// (12) u32 0 io-error, quorum-minimum-redundancy (13) s32 1. A readback
     /// only; it does not prove quorum behavior or authorize anything.
     pub lab_policy: bool,
+    /// Same lab policy with the local node ID set to 1 instead of 0.
+    pub lab_policy_node1: bool,
 }
 
 /// Redacted classification of a device's local backing, from DEVICE_INFO
@@ -278,6 +280,11 @@ fn header(payload: &[u8], cmd: u8) -> io::Result<(u32, &[u8])> {
 /// error. The six policy fields need exact widths and a valid boolean.
 /// Returns true only if all six are present with the lab0.res values.
 fn lab_policy(opts: &[u8]) -> io::Result<bool> {
+    lab_policy_for(opts, 0)
+}
+
+/// The same policy with node-id `node`; any other field difference is false.
+fn lab_policy_for(opts: &[u8], node: u32) -> io::Result<bool> {
     let kinds: [u16; 16] = std::array::from_fn(|i| i as u16 + 1);
     let f = fields(opts, kinds)?;
     let u32_opt = |v: Option<&[u8]>| v.map(u32_field).transpose();
@@ -289,7 +296,7 @@ fn lab_policy(opts: &[u8]) -> io::Result<bool> {
     let min_redundancy = u32_opt(f[12])?.map(|v| v as i32);
     Ok(on_no_data == Some(0)
         && auto_promote == Some(false)
-        && node_id == Some(0)
+        && node_id == Some(node)
         && quorum == Some(1024)
         && on_no_quorum == Some(0)
         && min_redundancy == Some(1))
@@ -336,6 +343,7 @@ fn state_row(payload: &[u8]) -> io::Result<ResourceState> {
         suspended_quorum: flag(req(quorum)?)?,
         fail_io: flag(req(fail_io)?)?,
         lab_policy,
+        lab_policy_node1: lab_policy_for(opts, 1)?,
     })
 }
 
@@ -1196,6 +1204,7 @@ mod tests {
                 suspended_quorum: false,
                 fail_io: false,
                 lab_policy: false,
+                lab_policy_node1: false,
             }]
         );
         assert_eq!(
@@ -1404,6 +1413,10 @@ mod tests {
             p[i] = attr([2, 3, 4, 11, 12, 13][i], value);
             p.concat()
         };
+        let right = set(2, &1u32.to_ne_bytes());
+        assert!(!lab_policy_for(&good, 1).unwrap());
+        assert!(lab_policy_for(&right, 1).unwrap());
+        assert!(!policy_of(&right).unwrap());
         for (i, v) in [
             (0, 1u32.to_ne_bytes().to_vec()),    // on-no-data suspend-io
             (1, vec![1]),                        // auto-promote yes

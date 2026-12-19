@@ -136,7 +136,7 @@ trait Effects {
     fn ports_free(&mut self) -> Result<(), String>;
     /// Wait `SAMPLE_GAP` before the next post-send sample.
     fn pause(&mut self);
-    fn send(&mut self, step: Step, host: &str) -> Result<(), String>;
+    fn send(&mut self, step: Step, host: &str, side: Option<plan::Side>) -> Result<(), String>;
 }
 
 /// One full fresh sample: fixture, identity, profile and joined state.
@@ -195,7 +195,7 @@ fn run_with(g: &mut impl Effects, host: &str) -> Result<(), String> {
         if i == CONNECT {
             g.ports_free()?;
         }
-        g.send(step, host)
+        g.send(step, host, None)
             .map_err(|e| format!("{step:?} uncertain ({e}); stopped without recovery"))?;
         settle(g, i + 1, host)?;
         if matches!(i + 1, 10 | 12) {
@@ -207,6 +207,102 @@ fn run_with(g: &mut impl Effects, host: &str) -> Result<(), String> {
 
 pub fn run(live: &mut Live<'_, '_>, host: &str) -> Result<(), String> {
     run_with(live, host)
+}
+
+/// The fixture supplies both names out of band. The left name is also the
+/// shared resource. Neither a peer's presence nor its storage is inferred.
+pub struct Pair {
+    left: String,
+    right: String,
+    side: plan::Side,
+}
+
+impl Pair {
+    pub fn new(host: &str, left: &str, right: &str) -> Result<Self, String> {
+        if !plan::valid_host(left) || !plan::valid_host(right) || left == right {
+            return Err("invalid pair identities".into());
+        }
+        let side = if host == left {
+            plan::Side::Left
+        } else if host == right {
+            plan::Side::Right
+        } else {
+            return Err("guest outside pair".into());
+        };
+        Ok(Self {
+            left: left.into(),
+            right: right.into(),
+            side,
+        })
+    }
+    pub fn plan(&self, local: &str) -> String {
+        format!(
+            "pair1 {} {} {} {local}",
+            self.left,
+            self.right,
+            self.side.local()
+        )
+    }
+    fn state(&self, stage: usize) -> Drbd934State {
+        let mut s = expected(stage, &self.left);
+        for r in &mut s.resources {
+            r.lab_policy = self.side == plan::Side::Left;
+            r.lab_policy_node1 = self.side == plan::Side::Right;
+        }
+        for c in &mut s.connections {
+            c.peer_node_id = self.side.peer();
+            c.loopback_profile = false;
+            c.pair_left_profile = !c.standalone_profile && self.side == plan::Side::Left;
+            c.pair_right_profile = !c.standalone_profile && self.side == plan::Side::Right;
+        }
+        for d in &mut s.peer_devices {
+            d.peer_node_id = self.side.peer();
+        }
+        s
+    }
+}
+
+// Stages 5 and 7 are identical, with the path present and StandAlone.
+// Skip the loopback Connect and Disconnect entirely. Preserve all original
+// observation and exclusion gates on both sides of the skipped interval.
+pub fn run_pair(g: &mut Live<'_, '_>, host: &str, pair: &Pair) -> Result<(), String> {
+    paired(g, host, pair)
+}
+
+fn paired(g: &mut impl Effects, host: &str, pair: &Pair) -> Result<(), String> {
+    if Pair::new(host, &pair.left, &pair.right)?.side != pair.side {
+        return Err("pair direction changed".into());
+    }
+    g.minor_absent()?;
+    let check = |g: &mut _, stage| -> Result<(), String> {
+        if sample(g, stage, host)? != pair.state(stage) {
+            return Err(format!("unexpected pair state at stage {stage}"));
+        }
+        Ok(())
+    };
+    for i in [0, 1, 2, 3, 4, 7, 8, 9, 10, 11] {
+        let step = SEQUENCE[i];
+        if matches!(
+            step,
+            Step::Admin(plan::Cmd::Connect | plan::Cmd::Disconnect)
+        ) {
+            return Err("connection forbidden".into());
+        }
+        check(g, i)?;
+        match i {
+            0 => g.closed(false)?,
+            2 => g.closed(true)?,
+            3..=9 => g.attached()?,
+            _ => {}
+        }
+        g.send(step, &pair.left, Some(pair.side))
+            .map_err(|e| format!("{step:?} uncertain ({e}); stopped without recovery"))?;
+        check(g, i + 1)?;
+        if matches!(i + 1, 10 | 12) {
+            g.closed(false)?;
+        }
+    }
+    Ok(())
 }
 
 /// Live effects bound to the original `init-attach` context.
@@ -407,9 +503,12 @@ impl Effects for Live<'_, '_> {
         std::thread::sleep(SAMPLE_GAP);
     }
 
-    fn send(&mut self, step: Step, host: &str) -> Result<(), String> {
+    fn send(&mut self, step: Step, host: &str, side: Option<plan::Side>) -> Result<(), String> {
         let r = match step {
-            Step::Admin(cmd) => plan::Guest::send(&mut live::Live, cmd, host),
+            Step::Admin(cmd) => live::exchange_with(
+                |family, port| plan::request_for(cmd, family, port, host, side),
+                |data, sent, family| plan::check_reply(cmd, data, sent, family),
+            ),
             Step::Disk(cmd) => live::exchange_with(
                 |family, port| wire::request(cmd, family, port, host),
                 |data, sent, family| wire::check_reply(cmd, data, sent, family),
@@ -430,6 +529,7 @@ mod tests {
 
     #[derive(Default)]
     struct Fake {
+        side: Option<plan::Side>,
         done: usize,
         calls: Vec<&'static str>,
         sent: Vec<Step>,
@@ -462,7 +562,20 @@ mod tests {
         }
         fn state(&mut self) -> Result<Drbd934State, String> {
             self.hit("state")?;
-            let mut s = expected(self.done, HOST);
+            let mut s = match self.side {
+                Some(side) => Pair {
+                    side,
+                    left: HOST.into(),
+                    right: "csi43".into(),
+                }
+                .state(self.done),
+                None => expected(self.done, HOST),
+            };
+            // The second sample with the path present is the preflight
+            // for DelPath. The pair has no intermediate connection steps.
+            if self.side.is_some() && self.done == 5 && self.reads.0 == 5 {
+                self.done = 7;
+            }
             if let Some((stage, m)) = self.drift
                 && stage == self.done
             {
@@ -513,7 +626,14 @@ mod tests {
         fn attached(&mut self) -> Result<(), String> {
             self.hit("attached")
         }
-        fn send(&mut self, step: Step, _: &str) -> Result<(), String> {
+        fn send(
+            &mut self,
+            step: Step,
+            resource: &str,
+            side: Option<plan::Side>,
+        ) -> Result<(), String> {
+            assert_eq!(side, self.side);
+            assert_eq!(resource, HOST);
             self.sent.push(step);
             if let Err(e) = self.hit("send") {
                 if self.applies {
@@ -523,6 +643,80 @@ mod tests {
             }
             self.done += 1;
             Ok(())
+        }
+    }
+
+    #[test]
+    fn both_sides_are_disconnected_and_exclusive() {
+        for host in ["csi42", "csi43"] {
+            let p = Pair::new(host, "csi42", "csi43").unwrap();
+            let right = host == "csi43";
+            assert_eq!(
+                p.plan("v1 local\n"),
+                format!("pair1 csi42 csi43 {} v1 local\n", u8::from(right))
+            );
+            let mut f = Fake {
+                side: Some(p.side),
+                ..Fake::default()
+            };
+            paired(&mut f, host, &p).unwrap();
+            assert_eq!(f.sent, [&SEQUENCE[..5], &SEQUENCE[7..]].concat());
+            assert_eq!(count(&f, "attached"), 5);
+            assert_eq!(count(&f, "closed+readback"), 1);
+            assert_eq!(count(&f, "fixture"), 20);
+            assert_eq!(count(&f, "ports"), 0);
+            let req = |cmd| plan::request_for(cmd, 31, 42, "csi42", Some(p.side));
+            // csi42 gives a 16-byte resource context. The third option
+            // (after on-no-data and auto-promote) is the local node ID.
+            assert_eq!(
+                &req(plan::Cmd::NewResource)[68..72],
+                &u32::from(right).to_ne_bytes()
+            );
+            for cmd in [
+                plan::Cmd::NewPeer,
+                plan::Cmd::NewPath,
+                plan::Cmd::DelPath,
+                plan::Cmd::DelPeer,
+            ] {
+                assert_eq!(&req(cmd)[48..52], &u32::from(!right).to_ne_bytes());
+            }
+            let path = req(plan::Cmd::NewPath);
+            let endpoints: Vec<_> = path
+                .windows(4)
+                .filter(|w| w[..3] == [10, 99, 0])
+                .map(|w| w[3])
+                .collect();
+            assert_eq!(endpoints, if right { [12, 11] } else { [11, 12] });
+            assert!(
+                req(plan::Cmd::NewPeer)
+                    .windows(10)
+                    .any(|s| s == if right { b"probepeer0" } else { b"probepeer1" })
+            );
+            for (stage, change) in [
+                (
+                    1,
+                    (|s: &mut Drbd934State| s.resources[0].lab_policy_node1 ^= true)
+                        as fn(&mut Drbd934State),
+                ),
+                (4, |s| s.connections[0].peer_node_id ^= 1),
+                (5, |s| s.connections[0].pair_right_profile ^= true),
+                (7, |s| s.devices[0].open = true),
+            ] {
+                let mut bad = Fake {
+                    side: Some(p.side),
+                    drift: Some((stage, change)),
+                    ..Fake::default()
+                };
+                assert!(paired(&mut bad, host, &p).is_err());
+                assert_eq!(bad.sent.len(), stage.min(5));
+            }
+        }
+        for (h, l, r) in [
+            ("csi1", "csi1", "csi1"),
+            ("csi2", "csi1", "bad"),
+            ("csi3", "csi1", "csi2"),
+        ] {
+            assert!(Pair::new(h, l, r).is_err());
         }
     }
 
