@@ -145,6 +145,18 @@ pub fn exchange_with(
     build: impl FnOnce(u16, u32) -> Vec<u8>,
     check: impl FnOnce(&[u8], &[u8], u16) -> io::Result<()>,
 ) -> io::Result<()> {
+    exchange_with_before_recv(build, check, || Ok(()))
+}
+
+/// `exchange_with` with a hook run inside the receive step, only after one
+/// full send and immediately before `recvfrom`. A hook error is returned
+/// unchanged and nothing is received or checked. Socket, timeouts and
+/// validation are identical to `exchange_with`.
+pub(crate) fn exchange_with_before_recv(
+    build: impl FnOnce(u16, u32) -> Vec<u8>,
+    check: impl FnOnce(&[u8], &[u8], u16) -> io::Result<()>,
+    before_recv: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     use nix::sys::socket::{
         self, AddressFamily, MsgFlags, NetlinkAddr, SockFlag, SockProtocol, SockType, sockopt,
     };
@@ -169,7 +181,10 @@ pub fn exchange_with(
         local.pid(),
         build,
         |sent| Ok(socket::sendto(fd, sent, &kernel, MsgFlags::empty())?),
-        |buf| Ok(socket::recvfrom::<NetlinkAddr>(fd, buf)?),
+        |buf| {
+            before_recv()?;
+            Ok(socket::recvfrom::<NetlinkAddr>(fd, buf)?)
+        },
         check,
     )
 }

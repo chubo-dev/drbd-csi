@@ -26,7 +26,12 @@ struct Inputs {
 /// Pure input check; only `DRBD_CSI_LOST_ACK=YES` opts in. Errors never
 /// echo values.
 fn inputs(get: impl Fn(&str) -> Option<String>) -> Result<Inputs, String> {
-    if get(OPT_IN).as_deref() != Some("YES") {
+    inputs_for(OPT_IN, get)
+}
+
+/// Shared input check for one exact opt-in key (`=YES` only).
+fn inputs_for(opt_in: &str, get: impl Fn(&str) -> Option<String>) -> Result<Inputs, String> {
+    if get(opt_in).as_deref() != Some("YES") {
         return Err("explicit opt-in missing".into());
     }
     let need = |k: &str| {
@@ -173,6 +178,17 @@ fn only_exact_terminal_and_record_pass() {
 #[ignore = "disposable guest only; spends the metadata attempt"]
 fn lost_final_del_resource_ack() {
     let i = inputs(|k| std::env::var(k).ok()).unwrap();
+    single_guest_trial(&i, Arm::new, verdict);
+}
+
+/// Shared real-guest body: strict preconditions, one armed `init_attach`,
+/// the mode's verdict, then full independent postchecks. One spend; no
+/// reissue or cleanup.
+fn single_guest_trial(
+    i: &Inputs,
+    arm: fn() -> Result<Arm, String>,
+    verdict: fn(&Result<FreshStructure, String>, &Record) -> Result<(), String>,
+) {
     let (vg, pool, host) = (i.vg.as_str(), i.pool.as_str(), i.host.as_str());
     // Independent preconditions, all before any dispatch.
     assert!(crate::placement::installed().is_none(), "single mode only");
@@ -187,7 +203,7 @@ fn lost_final_del_resource_ack() {
     assert_eq!(intent::read_private(PLAN).unwrap(), line, "stale plan");
 
     // The one spend.
-    let arm = Arm::new().unwrap();
+    let arm = arm().unwrap();
     let r = init_attach(vg, pool, host);
     let rec = arm.finish();
     verdict(&r, &rec).unwrap();
@@ -206,4 +222,107 @@ fn lost_final_del_resource_ack() {
     assert_eq!(intent::read_private(PLAN).unwrap(), line);
     assert_eq!(crate::create::saved_line(BINDING).unwrap(), i.lv);
     proof.check(host, vg, pool, &boot).unwrap();
+}
+
+// ---- Unread final DelResource reply (application socket abandonment). ----
+
+const UNREAD_OPT_IN: &str = "DRBD_CSI_UNREAD_ACK";
+
+/// Only `DRBD_CSI_UNREAD_ACK=YES` opts in; the lost-ACK opt-in does not.
+fn unread_inputs(get: impl Fn(&str) -> Option<String>) -> Result<Inputs, String> {
+    inputs_for(UNREAD_OPT_IN, get)
+}
+
+/// The exact terminal error (same text as a substitution) plus the
+/// unread-mode record. A verified-mode record never passes.
+fn unread_verdict(r: &Result<FreshStructure, String>, rec: &Record) -> Result<(), String> {
+    match r {
+        Ok(_) => return Err("unexpected success".into()),
+        Err(e) if e != TERMINAL => return Err("wrong terminal error".into()),
+        Err(_) => {}
+    }
+    rec.exact_unread()
+}
+
+fn unread_record() -> Record {
+    use crate::attach::loss::{feed_unread_sequence, recovered};
+    let arm = Arm::unread().unwrap();
+    assert_eq!(feed_unread_sequence(), 1);
+    let empty = drbd_csi::genl::Drbd934State {
+        resources: vec![],
+        devices: vec![],
+        connections: vec![],
+        peer_devices: vec![],
+    };
+    let _ = recovered(Ok((empty, drbd_csi::genl::Refresh::Recovery)));
+    arm.finish()
+}
+
+#[test]
+fn unread_opt_in_is_separate() {
+    let swap = |from: &str, to: &'static str| -> Vec<(&'static str, &'static str)> {
+        good()
+            .into_iter()
+            .map(|(k, v)| (if k == from { to } else { k }, v))
+            .collect()
+    };
+    let unread = swap(OPT_IN, UNREAD_OPT_IN);
+    assert!(unread_inputs(env_of(&unread)).is_ok());
+    // Each opt-in enables only its own trial.
+    assert_eq!(
+        inputs(env_of(&unread)),
+        Err("explicit opt-in missing".into())
+    );
+    assert_eq!(
+        unread_inputs(env_of(&good())),
+        Err("explicit opt-in missing".into())
+    );
+    for bad in ["yes", "YES\n", "1", ""] {
+        let e: Vec<_> = unread
+            .iter()
+            .map(|&(k, v)| (k, if k == UNREAD_OPT_IN { bad } else { v }))
+            .collect();
+        assert!(unread_inputs(env_of(&e)).is_err());
+    }
+}
+
+#[test]
+fn unread_and_verified_verdicts_are_disjoint() {
+    let unread = unread_record();
+    let verified = exact_record();
+    assert_eq!(unread_verdict(&Err(TERMINAL.into()), &unread), Ok(()));
+    assert!(unread_verdict(&Err(TERMINAL.into()), &verified).is_err());
+    assert!(verdict(&Err(TERMINAL.into()), &unread).is_err());
+    assert_eq!(verdict(&Err(TERMINAL.into()), &verified), Ok(()));
+    // Never inferred from the dump: success or other errors fail.
+    let bads = [
+        TERMINAL.replace("resources=0", "resources=1"),
+        TERMINAL.replace("Recovery", "Event"),
+        TERMINAL.replace("; attempt spent, discard guest", ""),
+    ];
+    for bad in bads {
+        assert!(unread_verdict(&Err(bad.clone()), &unread).is_err(), "{bad}");
+    }
+    let mut short = unread.clone();
+    crate::attach::loss::truncate(&mut short);
+    assert!(unread_verdict(&Err(TERMINAL.into()), &short).is_err());
+    let mut twice = unread.clone();
+    twice.unread = 2;
+    assert!(unread_verdict(&Err(TERMINAL.into()), &twice).is_err());
+    let mut blocked = unread.clone();
+    blocked.blocked = 1;
+    assert!(unread_verdict(&Err(TERMINAL.into()), &blocked).is_err());
+    assert!(unread_verdict(&Err(TERMINAL.into()), &Record::default()).is_err());
+}
+
+/// Real guest trial: the final single-side DelResource request is fully
+/// sent, then its reply is abandoned before `recvfrom` (kernel result
+/// unknown to the caller). Linux root in one dedicated disposable QEMU guest
+/// only, same preconditions as `lost_final_del_resource_ack`. Calls
+/// `init_attach` exactly once; never retries, repairs or cleans up.
+#[test]
+#[ignore = "disposable guest only; spends the metadata attempt"]
+fn unread_final_del_resource_ack() {
+    let i = unread_inputs(|k| std::env::var(k).ok()).unwrap();
+    single_guest_trial(&i, Arm::unread, unread_verdict);
 }

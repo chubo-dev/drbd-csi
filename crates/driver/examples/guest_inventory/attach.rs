@@ -822,9 +822,16 @@ impl Effects for Live<'_, '_> {
                 #[cfg(test)]
                 loss::before(step)?;
                 let r = match step {
-                    Step::Admin(cmd) => live::exchange_with(
+                    Step::Admin(cmd) => live::exchange_with_before_recv(
                         |family, port| plan::request_for(cmd, family, port, host, side),
                         |data, sent, family| plan::check_reply(cmd, data, sent, family),
+                        // After one full send, immediately before recvfrom.
+                        // Test-only unread mode may abandon the reply here.
+                        || {
+                            #[cfg(test)]
+                            loss::before_recv(step, side)?;
+                            Ok(())
+                        },
                     ),
                     Step::Disk(cmd) => live::exchange_with(
                         |family, port| wire::request(cmd, family, port, host),

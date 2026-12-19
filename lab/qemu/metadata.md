@@ -240,6 +240,42 @@ a kernel that did not apply the command, or recovery dump failure on a
 real guest (the last two are covered only by non-device tests).
 `/var/lib/drbd` keeps the utility files. Discard the guest.
 
+### Unread final DelResource reply
+
+A separate ignored test covers an ambiguous outcome where the kernel result
+is unknown. Prepare a **new** disposable single v2 guest exactly as above,
+then, as root in the guest:
+
+```sh
+DRBD_CSI_UNREAD_ACK=YES VG_UUID=... POOL_UUID=... HOSTNAME=csiN \
+LV_UUID=... cargo test -p drbd-csi --example guest_inventory -- \
+  --ignored --exact initialize::loss::unread_final_del_resource_ack
+```
+
+Only `DRBD_CSI_UNREAD_ACK=YES` enables it. `DRBD_CSI_LOST_ACK` does not, and
+`DRBD_CSI_UNREAD_ACK` does not enable the test above. It shares that test's
+input checks, preconditions, single `init_attach` call and postchecks.
+
+The observer is armed in a separate unread mode. The admin exchange runs
+through `live::exchange_with_before_recv`. Its hook runs only after one full
+send and immediately before `recvfrom`. Only for the 12th send, a
+DelResource with no pair side after the exact 11-step prefix, does the hook
+return `TimedOut`. The reply is never received or checked. A failed or short
+send never reaches the hook. Unread mode never replaces a result after the
+exchange. It counts its injection apart from the suppression injection, so
+neither test can pass on the other's record. Recovery runs once, and any
+later send is blocked.
+
+The test passes only with the same exact terminal error as above, the exact
+12 steps, one unread injection, no suppression injection, no blocked sends
+and one `Recovery` resnapshot with four empty tables. It then runs the same
+independent empty-dump and spent-state checks.
+
+Limits: the test closes the socket with an unread reply. It does not lose
+anything on the network. It never infers success from the dump: an empty
+dump is checked against the terminal error, which is still required. It does
+not cover a kernel that did not apply the command. Discard the guest.
+
 ## Paired creation and binding
 
 Use this setup for each path, hold or connect trial. Start each trial on
