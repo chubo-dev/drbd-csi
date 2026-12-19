@@ -249,6 +249,23 @@ pub fn witness_binds(pinned: &Option<Witness>, uuid: &str, intent: &str) -> Resu
     }
 }
 
+/// Test fixture: a witness with the given body and inode number, for
+/// callers' pure recheck tests. Never constructed outside tests.
+#[cfg(test)]
+pub fn test_witness(body: &str, ino: u64) -> Witness {
+    Witness {
+        dev: 1,
+        ino,
+        mode: 0o100600,
+        uid: 0,
+        nlink: 1,
+        len: body.len() as u64,
+        mtime: (1, 0),
+        ctime: (1, 0),
+        body: body.into(),
+    }
+}
+
 pub type Owner<'a> = drbd_csi::lv::reservation::CreateReservations<'a, LvsRunner, Mono>;
 
 /// One real observation of the created LV by the reservation `owner` that

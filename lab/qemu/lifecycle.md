@@ -266,6 +266,45 @@ any failed recheck, observation or proof reports an uncertain outcome
 (`outcome unknown, do not retry`); the marker is kept. This assumes a
 trusted single writer and settled effects; it is not fencing.
 
+Before reading the attempt, both `apply-delete` and `check-allocation` pin
+the optional private witness `/root/lifecycle/create-observed` once
+(`None` only on `NotFound`; symlinked, hard-linked, non-regular,
+inaccessible or changing records refuse). If present it must byte-match
+`observed-v1 BINDING ` plus the exact canonical intent line, so a binding
+swapped to a same-tag, same-size replacement refuses while the witness
+still names the original, before any attempt, observation or removal.
+Every recheck above, including those after the absence proof and around
+the allocation measurement, requires the same inode identity, metadata and
+bytes, or continued absence; substitution (even with identical bytes),
+appearance or disappearance refuses, and after dispatch is reported as an
+uncertain outcome with the marker kept. Absence of the witness infers no
+identity or authority; it only keeps the existing no-witness path for
+uncertain create recovery under trusted exclusive fixture ownership.
+Errors carry no record payloads.
+
+#### Guest refusal procedure (disposable fixture only)
+
+Run in the identified disposable guest after a successful create and
+binding, with the LV present and no `delete-attempt`. Do not substitute
+any real device; only records are overlaid, and only inside a private mount
+namespace, so the fixture's own `/root/lifecycle` is unchanged.
+
+1. Record the LV UUID, `sha256sum` and `stat -c '%d %i %h %s %Y %Z'` of
+   `create-observed`, `binding` and `intent`.
+2. `unshare --mount --propagation private sh -c '...'`: inside, copy
+   `/root/lifecycle` to a private `tmpfs` mounted over a scratch directory,
+   replace the copy's `binding` with a different well-formed UUID (keeping
+   mode 0600, one line), bind-mount the copy over `/root/lifecycle`, then
+   run `apply-delete VG_UUID POOL_UUID HOSTNAME` and
+   `check-allocation VG_UUID POOL_UUID HOSTNAME`. Both must fail with
+   `create witness does not match candidate` and print no allocation.
+3. Outside the namespace confirm the LV UUID, `lvs` inventory, and every
+   recorded hash and `stat` line are unchanged and no `delete-attempt`
+   exists.
+
+This shows refusal only. Drift between pin and recheck is covered by unit
+tests, not by the guest procedure.
+
 ### Thin allocation check
 
 `guest_inventory check-allocation VG_UUID POOL_UUID HOSTNAME` is
