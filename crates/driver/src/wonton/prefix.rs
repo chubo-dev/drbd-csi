@@ -30,7 +30,7 @@ use super::{
 mod scan;
 mod session;
 
-pub use scan::{MAX_SCAN_PAGES, MAX_SCAN_ROWS, SCAN_PAGE_ROWS, VisibleScan};
+pub use scan::{MAX_SCAN_PAGES, MAX_SCAN_ROWS, SCAN_PAGE_ROWS, ScanSession, ScanStep, VisibleScan};
 pub use session::{PrefixSession, VisibleRecord};
 
 /// Most metadata rows accepted in one list reply.

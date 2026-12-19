@@ -529,7 +529,7 @@ mod watch;
 
 pub use prefix::{
     MAX_PREFIX_ROWS, MAX_SCAN_PAGES, MAX_SCAN_ROWS, PrefixCursor, PrefixSession, PrefixStep,
-    SCAN_PAGE_ROWS, VisibleRecord, VisibleScan,
+    SCAN_PAGE_ROWS, ScanSession, ScanStep, VisibleRecord, VisibleScan,
 };
 pub use watch::{Gap, WatchCursor, WatchStep};
 

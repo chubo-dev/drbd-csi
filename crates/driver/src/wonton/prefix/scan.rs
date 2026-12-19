@@ -18,6 +18,7 @@
 //! are simply absent, so a successful scan never proves absence or ACL
 //! completeness. No stale reads, no values, no writes and no retries.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::num::NonZeroU64;
 
@@ -27,7 +28,7 @@ use super::super::{
     Method, Request, SCRATCH_PREFIX, Transport, Variables, encode_revision, var_path,
 };
 use super::session::{EPOCH_PATH, read_epoch};
-use super::{Gap, parse_row_list};
+use super::{Gap, WATCH_WAIT, parse_row_list};
 
 /// Rows requested and accepted per page.
 pub const SCAN_PAGE_ROWS: usize = 100;
@@ -40,8 +41,9 @@ pub const MAX_SCAN_ROWS: usize = 12545;
 /// Read-only, opaque and redacted. Not authoritative.
 pub struct VisibleScan {
     entries: Vec<(String, Revision)>,
-    // Reserved for a future watch handoff.
-    #[allow(dead_code)]
+    /// `(CreateIndex, ModifyIndex)` per entry, same order. Private; used for
+    /// [`ScanSession`] continuity only.
+    meta: Vec<(NonZeroU64, NonZeroU64)>,
     index: NonZeroU64,
 }
 
@@ -71,6 +73,115 @@ impl fmt::Debug for VisibleScan {
     }
 }
 
+/// Outcome of one [`ScanSession::watch`]. Neither is authoritative.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScanStep {
+    /// Same table index and identical visible rows and revisions.
+    Quiet,
+    /// Higher table index, even with identical rows. Re-read before acting.
+    Dirty,
+}
+
+/// Blocking refresh over complete multi-page scans, pinned to one scratch
+/// epoch. Owns the last successful scan. Any error permanently poisons the
+/// session; later calls fail with [`Gap::Invalid`] without I/O. Never proves
+/// absence, ACL completeness or storage authority.
+pub struct ScanSession<'a, T> {
+    vars: &'a Variables<T>,
+    expected: [u8; 16],
+    revision: Revision,
+    scan: VisibleScan,
+    poisoned: bool,
+}
+
+impl<T> fmt::Debug for ScanSession<'_, T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ScanSession")
+            .field("poisoned", &self.poisoned)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T: Transport> ScanSession<'_, T> {
+    /// The last successful complete scan. [`Gap::Invalid`] once poisoned.
+    pub fn scan(&self) -> Result<&VisibleScan, Gap> {
+        if self.poisoned {
+            return Err(Gap::Invalid);
+        }
+        Ok(&self.scan)
+    }
+
+    /// Sends a pinned epoch `get`, the first list page with
+    /// `index=<previous table index>&wait=2s`, any continuation pages
+    /// without `index`/`wait`, and a final pinned epoch `get`, stopping at
+    /// the first error. All pages must report one unchanged index.
+    ///
+    /// Every previously seen row must remain visible as the same incarnation
+    /// ([`Gap::Missing`], [`Gap::Replaced`], [`Gap::Rollback`] otherwise). At
+    /// the same index anything else that differs is [`Gap::Unavailable`]. At
+    /// a higher index each changed `ModifyIndex` and each new row's
+    /// `CreateIndex` must exceed the previous index ([`Gap::Rollback`]), and
+    /// the result is always [`ScanStep::Dirty`]. The held scan is replaced
+    /// only on success. Nothing is retried.
+    pub fn watch(&mut self) -> Result<ScanStep, Gap> {
+        if self.poisoned {
+            return Err(Gap::Invalid);
+        }
+        self.poisoned = true;
+        read_epoch(self.vars, &self.expected, Some(&self.revision))?;
+        let next = self
+            .vars
+            .scan_pinned(&self.expected, &self.revision, Some(self.scan.index))?;
+        let step = compare(&self.scan, &next)?;
+        self.scan = next;
+        self.poisoned = false;
+        Ok(step)
+    }
+}
+
+fn compare(old: &VisibleScan, new: &VisibleScan) -> Result<ScanStep, Gap> {
+    if new.index < old.index {
+        return Err(Gap::Rollback);
+    }
+    let rows: BTreeMap<&str, (NonZeroU64, NonZeroU64)> = new
+        .entries
+        .iter()
+        .map(|(k, _)| k.as_str())
+        .zip(new.meta.iter().copied())
+        .collect();
+    if rows.len() != new.entries.len() {
+        return Err(Gap::Unavailable);
+    }
+    let mut prior: BTreeMap<&str, (NonZeroU64, NonZeroU64)> = BTreeMap::new();
+    for ((key, _), (create, modify)) in old.entries.iter().zip(old.meta.iter()) {
+        let (c, m) = rows.get(key.as_str()).ok_or(Gap::Missing)?;
+        if c != create {
+            return Err(Gap::Replaced);
+        }
+        if m < modify {
+            return Err(Gap::Rollback);
+        }
+        prior.insert(key.as_str(), (*create, *modify));
+    }
+    if new.index == old.index {
+        // Same index: anything different is ACL visibility drift.
+        return if new.entries == old.entries && new.meta == old.meta {
+            Ok(ScanStep::Quiet)
+        } else {
+            Err(Gap::Unavailable)
+        };
+    }
+    for (key, (create, modify)) in &rows {
+        match prior.get(key) {
+            Some((_, m)) if m == modify => {}
+            Some(_) if *modify <= old.index => return Err(Gap::Rollback),
+            None if *create <= old.index => return Err(Gap::Rollback),
+            _ => {}
+        }
+    }
+    Ok(ScanStep::Dirty)
+}
+
 type Row = (String, NonZeroU64, NonZeroU64);
 
 impl<T: Transport> Variables<T> {
@@ -90,15 +201,45 @@ impl<T: Transport> Variables<T> {
             return Err(Gap::Invalid);
         }
         let revision = read_epoch(self, &expected, None)?;
-        let (index, rows) = self.list_pages()?;
+        self.scan_pinned(&expected, &revision, None)
+    }
+
+    /// Opens a [`ScanSession`]: one [`Variables::scan_visible`] whose result
+    /// the session owns. Same requests and errors as `scan_visible`.
+    pub fn scan_session(&self, expected: [u8; 16]) -> Result<ScanSession<'_, T>, Gap> {
+        if expected == [0; 16] {
+            return Err(Gap::Invalid);
+        }
+        let revision = read_epoch(self, &expected, None)?;
+        let scan = self.scan_pinned(&expected, &revision, None)?;
+        Ok(ScanSession {
+            vars: self,
+            expected,
+            revision,
+            scan,
+            poisoned: false,
+        })
+    }
+
+    /// Pages (blocking on the first one when `wait` is given), the epoch row
+    /// check and the closing epoch `get`. The opening `get` is the caller's.
+    fn scan_pinned(
+        &self,
+        expected: &[u8; 16],
+        revision: &Revision,
+        wait: Option<NonZeroU64>,
+    ) -> Result<VisibleScan, Gap> {
+        let (index, rows) = self.list_pages(wait)?;
         let mut epoch = false;
         let mut entries = Vec::with_capacity(rows.len().saturating_sub(1));
+        let mut meta = Vec::with_capacity(rows.len().saturating_sub(1));
         for (path, create, modify) in rows {
             if path == EPOCH_PATH {
                 if epoch {
                     return Err(Gap::Unavailable);
                 }
-                if create != modify || encode_revision(&self.namespace, &path, modify) != revision {
+                if create != modify || encode_revision(&self.namespace, &path, modify) != *revision
+                {
                     return Err(Gap::Replaced);
                 }
                 epoch = true;
@@ -111,17 +252,24 @@ impl<T: Transport> Variables<T> {
                 .to_owned();
             let rev = encode_revision(&self.namespace, &path, modify);
             entries.push((key, rev));
+            meta.push((create, modify));
         }
         // A hidden epoch row is not proof of deletion.
         if !epoch {
             return Err(Gap::Unavailable);
         }
-        read_epoch(self, &expected, Some(&revision))?;
-        Ok(VisibleScan { entries, index })
+        read_epoch(self, expected, Some(revision))?;
+        Ok(VisibleScan {
+            entries,
+            meta,
+            index,
+        })
     }
 
     /// All pages in wire order, strictly increasing by path, at one index.
-    fn list_pages(&self) -> Result<(NonZeroU64, Vec<Row>), Gap> {
+    /// With `wait`, only the first page carries `index=<wait>&wait=2s`, and a
+    /// first-page index below `wait` is [`Gap::Rollback`] before parsing.
+    fn list_pages(&self, wait: Option<NonZeroU64>) -> Result<(NonZeroU64, Vec<Row>), Gap> {
         let mut header: Option<NonZeroU64> = None;
         let mut rows: Vec<Row> = Vec::new();
         let mut after: Option<String> = None;
@@ -133,6 +281,9 @@ impl<T: Transport> Variables<T> {
             ];
             if let Some(path) = &after {
                 query.push(("next_token", format!("{}.{path}", self.namespace)));
+            } else if let Some(w) = wait {
+                query.push(("index", w.to_string()));
+                query.push(("wait", WATCH_WAIT.to_owned()));
             }
             let request = Request {
                 method: Method::Get,
@@ -152,6 +303,7 @@ impl<T: Transport> Variables<T> {
                 .and_then(NonZeroU64::new)
                 .ok_or(Gap::Unavailable)?;
             match header {
+                None if wait.is_some_and(|w| index < w) => return Err(Gap::Rollback),
                 None => header = Some(index),
                 Some(h) if index < h => return Err(Gap::Rollback),
                 Some(h) if index != h => return Err(Gap::Unavailable),
@@ -571,6 +723,208 @@ mod tests {
         let mut r = vec![epoch_var(&EPOCH, 5, 5)];
         r.extend(list.into_iter().take(take));
         fails(r, Gap::Unavailable);
+    }
+
+    fn wait_shape(index: u64) -> Shape {
+        let mut s = list_shape(None);
+        s.1.push(("index", index.to_string()));
+        s.1.push(("wait", "2s".to_owned()));
+        s
+    }
+
+    fn assert_poisoned(sess: &mut ScanSession<'_, &Script>, s: &Script) {
+        let n = s.count();
+        assert_eq!(sess.scan().err(), Some(Gap::Invalid));
+        assert_eq!(sess.watch(), Err(Gap::Invalid));
+        assert_eq!(sess.watch(), Err(Gap::Invalid));
+        assert_eq!(s.count(), n, "I/O after poison");
+    }
+
+    #[test]
+    fn session_eleven_pages_quiet_then_unrelated_dirty() {
+        let s = Script::default();
+        let vars = Variables::new(NS, &s).unwrap();
+        let (list, _) = pages(1001, 100, 40);
+        s.push(epoch_var(&EPOCH, 5, 5));
+        list.into_iter().for_each(|r| s.push(r));
+        s.push(epoch_var(&EPOCH, 5, 5));
+        let mut sess = vars.scan_session(EPOCH).expect("open");
+        assert_eq!(sess.scan().unwrap().len(), 1001);
+        let opened = s.count();
+        assert_eq!(opened, 13);
+
+        // Quiet: same index and rows.
+        let (list, tokens) = pages(1001, 100, 40);
+        s.push(epoch_var(&EPOCH, 5, 5));
+        list.into_iter().for_each(|r| s.push(r));
+        s.push(epoch_var(&EPOCH, 5, 5));
+        assert_eq!(sess.watch(), Ok(ScanStep::Quiet));
+        let mut want = vec![get_shape(), wait_shape(40)];
+        want.extend(tokens.iter().map(|t| list_shape(Some(t))));
+        want.push(get_shape());
+        assert_eq!(s.shapes()[opened..], want[..]);
+
+        // Unrelated advance: identical rows, still dirty; next wait uses 45.
+        let (list, _) = pages(1001, 100, 45);
+        s.push(epoch_var(&EPOCH, 5, 5));
+        list.into_iter().for_each(|r| s.push(r));
+        s.push(epoch_var(&EPOCH, 5, 5));
+        assert_eq!(sess.watch(), Ok(ScanStep::Dirty));
+        assert_eq!(sess.scan().unwrap().index.get(), 45);
+        let (list, _) = pages(1001, 100, 45);
+        let at = s.count();
+        s.push(epoch_var(&EPOCH, 5, 5));
+        list.into_iter().for_each(|r| s.push(r));
+        s.push(epoch_var(&EPOCH, 5, 5));
+        assert_eq!(sess.watch(), Ok(ScanStep::Quiet));
+        assert_eq!(s.shapes()[at + 1], wait_shape(45));
+        assert!(s.replies.borrow().is_empty());
+
+        let dbg = format!("{sess:?} {:?}", sess.scan().unwrap());
+        for needle in ["CANARY", NS, "k00", "drbd-csi", "epoch"] {
+            assert!(!dbg.contains(needle), "{needle} leaked: {dbg}");
+        }
+    }
+
+    /// Opens on `a`(3,7) + epoch at index 9, then runs one watch.
+    fn session_case(after: Vec<Result<Reply, TransportFailure>>, want: Result<ScanStep, Gap>) {
+        let s = Script::default();
+        let vars = Variables::new(NS, &s).unwrap();
+        s.push(epoch_var(&EPOCH, 5, 5));
+        s.push(page(&[row(&path(0), 3, 7), row(EPOCH_PATH, 5, 5)], 9, None));
+        s.push(epoch_var(&EPOCH, 5, 5));
+        let mut sess = vars.scan_session(EPOCH).expect("open");
+        let n = after.len();
+        after.into_iter().for_each(|r| s.push(r));
+        assert_eq!(sess.watch(), want);
+        assert_eq!(s.count(), 3 + n, "request count");
+        assert!(s.replies.borrow().is_empty());
+        match want {
+            Ok(_) => assert!(sess.scan().is_ok()),
+            Err(_) => assert_poisoned(&mut sess, &s),
+        }
+    }
+
+    fn one(rows: &[(usize, u64, u64)], index: u64) -> Vec<Result<Reply, TransportFailure>> {
+        let mut r: Vec<String> = rows.iter().map(|&(i, c, m)| row(&path(i), c, m)).collect();
+        r.push(row(EPOCH_PATH, 5, 5));
+        vec![
+            epoch_var(&EPOCH, 5, 5),
+            page(&r, index, None),
+            epoch_var(&EPOCH, 5, 5),
+        ]
+    }
+
+    #[test]
+    fn session_changes_and_continuity() {
+        session_case(one(&[(0, 3, 7)], 9), Ok(ScanStep::Quiet));
+        session_case(one(&[(0, 3, 10)], 12), Ok(ScanStep::Dirty));
+        session_case(one(&[(0, 3, 7), (1, 10, 11)], 12), Ok(ScanStep::Dirty));
+        // Changed ModifyIndex not above the old table index.
+        session_case(one(&[(0, 3, 8)], 12), Err(Gap::Rollback));
+        // Addition created at or before the old table index.
+        session_case(one(&[(0, 3, 7), (1, 4, 4)], 12), Err(Gap::Rollback));
+        // Loss is never compensated by a new row.
+        session_case(one(&[(1, 11, 11)], 12), Err(Gap::Missing));
+        session_case(one(&[(0, 11, 11)], 12), Err(Gap::Replaced));
+        session_case(one(&[(0, 3, 6)], 12), Err(Gap::Rollback));
+        // Same index: ACL drift, loss, recreation, regression.
+        session_case(one(&[(0, 3, 7), (1, 4, 4)], 9), Err(Gap::Unavailable));
+        session_case(one(&[], 9), Err(Gap::Missing));
+        session_case(one(&[(0, 8, 8)], 9), Err(Gap::Replaced));
+        session_case(one(&[(0, 3, 6)], 9), Err(Gap::Rollback));
+    }
+
+    #[test]
+    fn session_failures_poison() {
+        let e = || epoch_var(&EPOCH, 5, 5);
+        // First-page rollback refused before anything else is sent.
+        session_case(
+            vec![e(), page(&[row(&path(0), 3, 7)], 8, Some("x"))],
+            Err(Gap::Rollback),
+        );
+        // Epoch changed with the same value (recreated), at either GET.
+        session_case(vec![epoch_var(&EPOCH, 10, 10)], Err(Gap::Replaced));
+        let mut r = one(&[(0, 3, 7)], 12);
+        r[2] = epoch_var(&EPOCH, 10, 10);
+        session_case(r, Err(Gap::Replaced));
+        session_case(
+            vec![Ok(Reply::indexed(404, Vec::new(), 9))],
+            Err(Gap::Missing),
+        );
+        // Timeout on the blocking page.
+        session_case(vec![e(), Err(TransportFailure)], Err(Gap::Interrupted));
+        let tok = format!("{NS}.{}", path(1));
+        let first = || page(&[row(&path(0), 3, 7)], 12, Some(&tok));
+        // Advance between pages.
+        session_case(
+            vec![
+                e(),
+                first(),
+                page(&[row(&path(1), 10, 10), row(EPOCH_PATH, 5, 5)], 13, None),
+            ],
+            Err(Gap::Unavailable),
+        );
+        // Timeout between pages.
+        session_case(
+            vec![e(), first(), Err(TransportFailure)],
+            Err(Gap::Interrupted),
+        );
+        // Conflicting continuation.
+        session_case(
+            vec![
+                e(),
+                first(),
+                page(&[row(&path(2), 10, 10), row(EPOCH_PATH, 5, 5)], 12, None),
+            ],
+            Err(Gap::Unavailable),
+        );
+        session_case(
+            vec![
+                e(),
+                page(
+                    &[row(&path(0), 3, 7)],
+                    12,
+                    Some(&format!("{NS}.{}", path(0))),
+                ),
+            ],
+            Err(Gap::Unavailable),
+        );
+        // Truncated: non-final empty page.
+        session_case(vec![e(), page(&[], 12, Some(&tok))], Err(Gap::Unavailable));
+        // Hidden epoch row.
+        session_case(
+            vec![e(), page(&[row(&path(0), 3, 7)], 12, None)],
+            Err(Gap::Unavailable),
+        );
+        // Continuation pages never carry index/wait.
+        let s = Script::default();
+        let vars = Variables::new(NS, &s).unwrap();
+        for r in one(&[(0, 3, 7)], 9) {
+            s.push(r);
+        }
+        let mut sess = vars.scan_session(EPOCH).unwrap();
+        s.push(e());
+        s.push(first());
+        s.push(page(
+            &[row(&path(1), 10, 10), row(EPOCH_PATH, 5, 5)],
+            12,
+            None,
+        ));
+        s.push(e());
+        assert_eq!(sess.watch(), Ok(ScanStep::Dirty));
+        let shapes = s.shapes();
+        assert_eq!(shapes[4], wait_shape(9));
+        assert_eq!(shapes[5], list_shape(Some(&tok)));
+        assert_eq!(sess.scan().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn session_zero_epoch_rejected_before_io() {
+        let s = Script::default();
+        let vars = Variables::new(NS, &s).unwrap();
+        assert_eq!(vars.scan_session([0; 16]).err(), Some(Gap::Invalid));
+        assert_eq!(s.count(), 0);
     }
 
     #[test]
