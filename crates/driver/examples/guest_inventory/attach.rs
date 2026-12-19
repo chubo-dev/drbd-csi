@@ -849,6 +849,9 @@ mod tests {
         sent: Vec<Step>,
         fail_at: Option<usize>,
         applies: bool,
+        // Exercise the same terminal exchange guard as Live::send.
+        lose_reply: Option<usize>,
+        recoveries: usize,
         minor_present: bool,
         drift: Option<Drift>,
         /// (stage, state reads at that stage, peer state shown on them)
@@ -1043,6 +1046,16 @@ mod tests {
                 return Err(e);
             }
             self.done += 1;
+            if self.lose_reply == Some(self.done) {
+                return uncertain::guarded(
+                    || Err(std::io::ErrorKind::TimedOut.into()),
+                    || {
+                        self.recoveries += 1;
+                        let state = self.state().map_err(std::io::Error::other)?;
+                        Ok((state, drbd_csi::genl::Refresh::Recovery))
+                    },
+                );
+            }
             Ok(())
         }
         fn release(&mut self) -> Result<Option<Release>, String> {
@@ -1223,6 +1236,29 @@ mod tests {
         f.transient = Some((7, 0..2, ConnectionState::Disconnecting));
         run_connect_fake(&mut f, HOST).unwrap();
         assert_eq!(count(&f, "pause"), 2);
+    }
+
+    #[test]
+    fn lost_reply_at_each_paired_step_stops_even_after_matching_refresh() {
+        for host in [HOST, "csi43"] {
+            for done in 1..=SEQUENCE.len() {
+                let mut f = connect_fake(host);
+                f.lose_reply = Some(done);
+                let error = run_connect_fake(&mut f, host).unwrap_err();
+                assert_eq!(f.sent, SEQUENCE[..done]);
+                assert_eq!(f.recoveries, 1);
+                assert!(f.calls.ends_with(&["send", "state"]));
+                assert!(error.contains("TimedOut") && error.contains("Recovery"));
+                assert!(!error.contains(HOST) && !error.contains("csi43"));
+                // After NewPeer all four dumps are populated. Even the
+                // empty result after DelResource cannot certify success.
+                if done == 4 {
+                    assert!(error.contains("resources=1 devices=1 connections=1 peer_devices=1"));
+                } else if done == SEQUENCE.len() {
+                    assert!(error.contains("resources=0 devices=0 connections=0 peer_devices=0"));
+                }
+            }
+        }
     }
 
     #[test]
