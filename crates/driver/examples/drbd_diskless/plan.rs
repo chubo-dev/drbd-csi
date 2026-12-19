@@ -72,7 +72,9 @@ pub fn expected(done: usize, host: &str) -> Drbd934State {
         minor: MINOR,
         disk: DiskState::Diskless,
         intentional_diskless: false,
-        quorum: true,
+        // With majority and minimum redundancy one, neither the diskless
+        // minor alone nor a pathless peer supplies a data replica.
+        quorum: false,
         open: false,
     };
     let connection = PeerConnection {
@@ -462,7 +464,7 @@ mod tests {
         let s = expected(2, HOST);
         let d = &s.devices[0];
         assert_eq!((d.volume, d.minor, d.disk), (0, 100, DiskState::Diskless));
-        assert!(d.quorum && !d.open && !d.intentional_diskless);
+        assert!(!d.quorum && !d.open && !d.intentional_diskless);
         assert_eq!(s.resources[0].role, Role::Secondary);
         assert!(s.connections.is_empty() && s.peer_devices.is_empty());
         assert_eq!(expected(6, HOST), expected(0, HOST));
@@ -623,6 +625,16 @@ mod tests {
             let r = request(cmd, 30, 77, HOST);
             assert!(!r.windows(2).any(|w| w == 0x8004u16.to_ne_bytes()));
         }
+    }
+
+    #[test]
+    fn unexpected_diskless_quorum_stops_before_peer_removal() {
+        let mut f = Fake {
+            at_stage3: Some(|s| s.devices[0].quorum = true),
+            ..Fake::default()
+        };
+        assert!(run(&mut f, HOST).is_err());
+        assert_eq!(sends(&f), ["claim", "send 7", "send 5", "send 44"]);
     }
 
     #[test]
