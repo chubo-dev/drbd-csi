@@ -154,7 +154,8 @@ mod tests {
         let got = request(DiskCmd::Detach, 30, 77, HOST);
         assert_eq!(got, want);
         assert!(!got.windows(2).any(|w| w == 0x8003u16.to_ne_bytes()));
-        assert!(!got.windows(2).any(|w| w == 0x8009u16.to_ne_bytes()));
+        // DETACH_PARMS (13 | NESTED); exact header equality already excludes it.
+        assert!(!got.windows(2).any(|w| w == 0x800du16.to_ne_bytes()));
     }
 
     fn reply(sent: &[u8], family: u16, code: i32) -> Vec<u8> {

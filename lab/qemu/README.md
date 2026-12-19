@@ -185,3 +185,14 @@ between datagrams. Deleting a resource during the dump can silently skip
 entries or end the walk early without an interrupt flag. The before and after
 profile checks cannot detect that, or a reload that keeps the same ID. Never
 use this listing to authorize a change.
+
+`--state-934` and `--watch-934` print each device's `backing` classification
+and never a path, metadata index or raw attribute. `NoBacking` means no nested
+`disk_conf` (`0x8003`) and an empty `device_info` backing path, whatever the
+disk state. `TrialFlexInternal` means the `disk_conf` backing (1) and metadata
+(2) paths and the `device_info` path are all exactly `/dev/csilab/trial`, with
+signed metadata index (3) -3. Everything else that parses is `Other`. The
+`disk_conf` fields must be plain, unique, known and of the pinned 9.3.4 width;
+one empty type-0 pad is allowed only immediately before field 4. Anything
+malformed aborts the dump. A match is an observation and never authorizes an
+attach. The diskless lifecycle requires `NoBacking` at every device stage.

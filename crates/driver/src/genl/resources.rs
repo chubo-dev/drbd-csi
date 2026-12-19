@@ -121,8 +121,22 @@ pub struct ResourceState {
     pub lab_policy: bool,
 }
 
-/// One local device row. The backing path is validated and discarded.
-/// Quorum here never grants writes.
+/// Redacted classification of a device's local backing, from DEVICE_INFO
+/// backing path (4) and the optional nested DISK_CONF. No path, index or
+/// frame is stored. A lab observation: a match never authorizes attachment.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BackingEvidence {
+    /// No DISK_CONF and an empty DEVICE_INFO path, whatever the disk state.
+    NoBacking,
+    /// DISK_CONF backing and meta paths and the DEVICE_INFO path are all
+    /// exactly `/dev/csilab/trial`, with meta index -3 (flex-internal).
+    TrialFlexInternal,
+    /// Any other valid combination, including partial agreement.
+    Other,
+}
+
+/// One local device row. Backing paths are validated, classified and
+/// discarded. Quorum here never grants writes.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct DeviceState {
     /// Owning resource name.
@@ -139,6 +153,8 @@ pub struct DeviceState {
     pub quorum: bool,
     /// dev_is_open
     pub open: bool,
+    /// Redacted backing classification.
+    pub backing: BackingEvidence,
 }
 
 /// Four consecutive, non-atomic dumps joined by resource, peer and volume.
@@ -338,12 +354,121 @@ fn disk_state(value: u32) -> io::Result<DiskState> {
     })
 }
 
-/// Validates the backing path shape; the content is discarded.
-fn check_path(value: &[u8]) -> io::Result<()> {
+/// Validates a path shape and returns the bytes before the NUL.
+fn check_path(value: &[u8]) -> io::Result<&[u8]> {
     match value.split_last() {
-        Some((&0, rest)) if value.len() <= MAX_PATH && !rest.contains(&0) => Ok(()),
+        Some((&0, rest)) if value.len() <= MAX_PATH && !rest.contains(&0) => Ok(rest),
         _ => Err(invalid()),
     }
+}
+
+/// The only backing path that may classify as the lab trial.
+const TRIAL_PATH: &[u8] = b"/dev/csilab/trial";
+/// DRBD_MD_INDEX_FLEX_INT.
+const FLEX_INTERNAL: i32 = -3;
+const DISK_PAD: u16 = 0;
+const DISK_SIZE: u16 = 4;
+
+/// Expected value width (or flag) for each known pinned 9.3.4 disk_conf
+/// field (disk_conf_to_skb). None for unknown kinds.
+enum Width {
+    Path,
+    Bytes(usize),
+    Flag,
+}
+
+fn disk_conf_width(kind: u16) -> Option<Width> {
+    Some(match kind {
+        1 | 2 => Width::Path,
+        3 | 6 | 9 | 10 | 20 | 21 | 22 | 25 => Width::Bytes(4),
+        4 => Width::Bytes(8),
+        16..=19 | 23 | 24 | 26 | 27 => Width::Flag,
+        _ => return None,
+    })
+}
+
+/// Parses nested DISK_CONF strictly: plain unique known fields, zero
+/// alignment padding, and at most one empty type-0 pad that must
+/// immediately precede the u64 field 4. Returns whether backing (1), meta
+/// (2) and index (3) are exactly the trial flex-internal configuration.
+fn trial_disk_conf(data: &[u8]) -> io::Result<bool> {
+    let mut seen = [false; 28];
+    let (mut backing, mut meta, mut index) = (None, None, None);
+    let mut rest = data;
+    let mut pad_pending = false;
+    let mut pad_used = false;
+    while !rest.is_empty() {
+        if rest.len() < 4 {
+            return Err(invalid());
+        }
+        let len = usize::from(u16_at(rest, 0));
+        let kind = u16_at(rest, 2);
+        let value = rest.get(4..len).ok_or_else(invalid)?;
+        let aligned = len.next_multiple_of(4);
+        let padding = rest.get(len..aligned).ok_or_else(invalid)?;
+        if padding.iter().any(|&b| b != 0) {
+            return Err(invalid());
+        }
+        rest = &rest[aligned..];
+        if pad_pending && kind != DISK_SIZE {
+            return Err(invalid());
+        }
+        if kind == DISK_PAD {
+            if pad_used || !value.is_empty() {
+                return Err(invalid());
+            }
+            pad_used = true;
+            pad_pending = true;
+            continue;
+        }
+        pad_pending = false;
+        let width = disk_conf_width(kind).ok_or_else(invalid)?;
+        let slot = &mut seen[usize::from(kind)];
+        if std::mem::replace(slot, true) {
+            return Err(invalid());
+        }
+        match width {
+            Width::Path => {
+                let p = check_path(value)?;
+                if kind == 1 {
+                    backing = Some(p);
+                } else {
+                    meta = Some(p);
+                }
+            }
+            Width::Bytes(n) if value.len() == n => {
+                if kind == 3 {
+                    index = Some(u32_at(value, 0) as i32);
+                }
+            }
+            Width::Bytes(_) => return Err(invalid()),
+            Width::Flag => {
+                flag(value)?;
+            }
+        }
+    }
+    if pad_pending {
+        return Err(invalid());
+    }
+    let (Some(backing), Some(meta), Some(index)) = (backing, meta, index) else {
+        return Err(invalid());
+    };
+    Ok(backing == TRIAL_PATH && meta == TRIAL_PATH && index == FLEX_INTERNAL)
+}
+
+fn backing_evidence(info_path: &[u8], disk_conf: Option<&[u8]>) -> io::Result<BackingEvidence> {
+    let path = check_path(info_path)?;
+    Ok(match disk_conf {
+        None if path.is_empty() => BackingEvidence::NoBacking,
+        None => BackingEvidence::Other,
+        Some(d) => {
+            if trial_disk_conf(d)? && path == TRIAL_PATH {
+                BackingEvidence::TrialFlexInternal
+            } else {
+                BackingEvidence::Other
+            }
+        }
+    })
 }
 
 fn device_row(payload: &[u8]) -> io::Result<DeviceState> {
@@ -369,12 +494,10 @@ fn device_row(payload: &[u8]) -> io::Result<DeviceState> {
     let resource = safe_name(req(name)?)?;
     framed(req(conf)?)?;
     framed(req(stats)?)?;
-    if let Some(d) = disk_conf {
-        framed(d)?;
-    }
     let [disk, intentional, quorum, path, open] = fields(req(info)?, [1, 2, 3, 4, 5])?;
-    check_path(req(path)?)?;
+    let backing = backing_evidence(req(path)?, disk_conf)?;
     Ok(DeviceState {
+        backing,
         resource,
         volume,
         minor,
@@ -845,7 +968,156 @@ mod tests {
         volume: u32,
         name: &'a [u8],
         info: Vec<u8>,
-        disk_conf: bool,
+        disk_conf: Option<Vec<u8>>,
+    }
+
+    fn path_attr(kind: u16, p: &[u8]) -> Vec<u8> {
+        attr(kind, &[p, b"\0"].concat())
+    }
+
+    /// disk_conf as emitted for `disk /dev/csilab/trial; meta-disk internal`,
+    /// with the 64-bit pad before disk_size (4) and some optional fields.
+    fn trial_conf() -> Vec<u8> {
+        [
+            path_attr(1, TRIAL_PATH),
+            path_attr(2, TRIAL_PATH),
+            attr(3, &FLEX_INTERNAL.to_ne_bytes()),
+            attr(0, &[]),
+            attr(4, &0u64.to_ne_bytes()),
+            attr(6, &1u32.to_ne_bytes()),
+            attr(9, &(-1i32).to_ne_bytes()),
+            attr(16, &[1]),
+            attr(27, &[0]),
+        ]
+        .concat()
+    }
+
+    fn trial_dev(info_path: &[u8], conf: Vec<u8>) -> Dev<'static> {
+        Dev {
+            minor: 100,
+            volume: 0,
+            name: b"r0\0",
+            info: dinfo(5, 0, 1, &[info_path, b"\0"].concat(), 0),
+            disk_conf: Some(conf),
+        }
+    }
+
+    fn backing_of(d: &Dev) -> io::Result<BackingEvidence> {
+        Ok(run_with(device_row, &[[dev_msg(d), done()].concat()])?[0].backing)
+    }
+
+    #[test]
+    fn classifies_backing() {
+        // Exact trial, with and without the pad and optional fields.
+        assert_eq!(
+            backing_of(&trial_dev(TRIAL_PATH, trial_conf())).unwrap(),
+            BackingEvidence::TrialFlexInternal
+        );
+        let minimal = trial_conf()[..trial_conf().len() - 48].to_vec();
+        assert_eq!(minimal.len(), 2 * 24 + 8);
+        assert_eq!(
+            backing_of(&trial_dev(TRIAL_PATH, minimal)).unwrap(),
+            BackingEvidence::TrialFlexInternal
+        );
+        // No config and an empty path is NoBacking for any disk state.
+        for disk in [0, 1, 3, 9] {
+            let d = Dev {
+                info: dinfo(disk, 1, 0, b"\0", 0),
+                ..observed(1, 0, b"r0\0")
+            };
+            assert_eq!(backing_of(&d).unwrap(), BackingEvidence::NoBacking);
+        }
+        // Foreign or partial agreement is Other.
+        let conf = |b: &[u8], m: &[u8], i: i32| {
+            [path_attr(1, b), path_attr(2, m), attr(3, &i.to_ne_bytes())].concat()
+        };
+        let t = TRIAL_PATH;
+        for (info, c) in [
+            (&b"/dev/vdb"[..], conf(b"/dev/vdb", b"/dev/vdb", -3)),
+            (t, conf(t, b"/dev/mapper/csilab-trial", -3)), // meta alias
+            (t, conf(b"/dev/mapper/csilab-trial", t, -3)),
+            (t, conf(t, t, -1)), // internal, not flex
+            (t, conf(t, t, 0)),
+            (t, conf(t, t, 3)),
+            (&b"/dev/csilab/trial2"[..], conf(t, t, -3)),
+            (&b""[..], conf(t, t, -3)),
+            (t, conf(b"", b"", -3)),
+            (&b"/dev/csilab/Trial"[..], conf(t, t, -3)),
+        ] {
+            assert_eq!(
+                backing_of(&trial_dev(info, c)).unwrap(),
+                BackingEvidence::Other
+            );
+        }
+        // A path without config is never NoBacking or a trial match.
+        let d = Dev {
+            info: dinfo(0, 0, 1, b"/dev/csilab/trial\0", 0),
+            ..observed(1, 0, b"r0\0")
+        };
+        assert_eq!(backing_of(&d).unwrap(), BackingEvidence::Other);
+        // The classification is all that Debug shows.
+        let rows = run_with(
+            device_row,
+            &[[dev_msg(&trial_dev(TRIAL_PATH, trial_conf())), done()].concat()],
+        )
+        .unwrap();
+        let shown = format!("{:?}", rows[0]);
+        assert!(shown.contains("backing: TrialFlexInternal"));
+        assert!(!shown.contains("csilab") && !shown.contains("-3"));
+    }
+
+    #[test]
+    fn rejects_malformed_disk_conf() {
+        let t = TRIAL_PATH;
+        let head = [
+            path_attr(1, t),
+            path_attr(2, t),
+            attr(3, &(-3i32).to_ne_bytes()),
+        ];
+        let with = |extra: &[Vec<u8>]| [head.concat(), extra.concat()].concat();
+        let mut nonzero_align = attr(16, &[0]);
+        *nonzero_align.last_mut().unwrap() = 1;
+        let bad = [
+            head[1..].concat(),                          // missing backing
+            [head[0].clone(), head[2].clone()].concat(), // missing meta
+            head[..2].concat(),                          // missing index
+            with(&[path_attr(1, t)]),                    // duplicate
+            with(&[attr(3, &(-3i32).to_ne_bytes())]),    // duplicate index
+            with(&[attr(6, &1u32.to_ne_bytes()), attr(6, &1u32.to_ne_bytes())]),
+            [attr(1 | 0x4000, b"/x\0"), head[1..].concat()].concat(), // flagged
+            with(&[attr(6 | 0x4000, &1u32.to_ne_bytes())]),
+            with(&[attr(5, &0u32.to_ne_bytes())]), // unknown
+            with(&[attr(28, &[0])]),
+            with(&[attr(4, &0u32.to_ne_bytes())]), // widths
+            with(&[attr(6, &[0; 8])]),
+            with(&[attr(9, &[0; 2])]),
+            with(&[attr(16, &[2])]),
+            with(&[attr(23, &[0; 4])]),
+            [path_attr(1, t), path_attr(2, t), attr(3, &[0xfd, 0xff])].concat(),
+            [attr(1, t), head[1..].concat()].concat(), // no NUL
+            [attr(1, b"/a\0b\0"), head[1..].concat()].concat(),
+            [path_attr(1, &[b'p'; 128]), head[1..].concat()].concat(),
+            with(&[attr(0, &[])]), // stray pad at end
+            with(&[attr(0, &[]), attr(6, &1u32.to_ne_bytes())]), // pad not before 4
+            with(&[attr(0, &[]), attr(0, &[]), attr(4, &[0; 8])]), // double pad
+            with(&[attr(0, &[0; 4]), attr(4, &[0; 8])]), // nonempty pad
+            with(&[attr(0, &[]), attr(4, &[0; 8]), attr(0, &[])]),
+            [attr(0, &[]), head.concat()].concat(),
+            with(&[nonzero_align]),
+            with(&[vec![9, 0]]), // framing
+            with(&[vec![8, 0, 1, 0]]),
+        ];
+        for (i, c) in bad.into_iter().enumerate() {
+            assert!(backing_of(&trial_dev(t, c)).is_err(), "bad {i}");
+        }
+        // Path and malformed padding in DEVICE_INFO still abort.
+        let mut d = trial_dev(t, trial_conf());
+        d.info = dinfo(5, 0, 1, b"/dev/csilab/trial", 0);
+        assert!(backing_of(&d).is_err());
+        // An aborted row aborts the whole dump.
+        let good = dev_msg(&observed(1, 0, b"r0\0"));
+        let broken = dev_msg(&trial_dev(t, with(&[attr(5, &[0; 4])])));
+        assert!(run_with(device_row, &[[good, broken, done()].concat()]).is_err());
     }
 
     fn dinfo(disk: u32, intentional: u8, quorum: u8, path: &[u8], open: u8) -> Vec<u8> {
@@ -865,7 +1137,7 @@ mod tests {
             volume,
             name,
             info: dinfo(0, 0, 1, b"\0", 0),
-            disk_conf: false,
+            disk_conf: None,
         }
     }
 
@@ -890,8 +1162,8 @@ mod tests {
             attr(DEVICE_STATS, &attr(1, &[0; 8])),
         ]
         .concat();
-        if d.disk_conf {
-            a.extend(attr(DISK_CONF, &attr(1, b"/dev/x\0")));
+        if let Some(c) = &d.disk_conf {
+            a.extend(attr(DISK_CONF, c));
         }
         a
     }
@@ -936,6 +1208,7 @@ mod tests {
                 intentional_diskless: false,
                 quorum: true,
                 open: false,
+                backing: BackingEvidence::NoBacking,
             }]
         );
     }
@@ -965,7 +1238,15 @@ mod tests {
             volume: MAX_VOLUME,
             name: b"r1\0",
             info: dinfo(9, 0, 1, &path, 1),
-            disk_conf: true,
+            // Arbitrary valid foreign backing: classified Other.
+            disk_conf: Some(
+                [
+                    attr(1, b"/dev/x\0"),
+                    attr(2, b"/dev/x\0"),
+                    attr(3, &(-3i32).to_ne_bytes()),
+                ]
+                .concat(),
+            ),
         };
         let s = state(
             &[
@@ -984,6 +1265,8 @@ mod tests {
             (MAX_MINOR, MAX_VOLUME, DiskState::UpToDate)
         );
         assert!(d.open && d.quorum && !d.intentional_diskless);
+        assert_eq!(d.backing, BackingEvidence::Other);
+        assert_eq!(s.devices[0].backing, BackingEvidence::NoBacking);
         for (raw, want) in [
             (1, DiskState::Attaching),
             (2, DiskState::Detaching),
