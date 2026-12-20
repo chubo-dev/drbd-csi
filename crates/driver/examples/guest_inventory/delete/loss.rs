@@ -26,7 +26,7 @@
 //!
 //! ```text
 //! DRBD_CSI_DISPOSABLE_HOST=csiNNN DRBD_CSI_VG_UUID=... DRBD_CSI_POOL_UUID=... \
-//!   DRBD_CSI_LV_UUID=... DRBD_CSI_DELETE_LOSS=yes \
+//!   DRBD_CSI_CREATE_BOOT=... DRBD_CSI_LV_UUID=... DRBD_CSI_DELETE_LOSS=yes \
 //!   cargo test --example guest_inventory \
 //!   delete::loss::tests::lost_lvremove_result -- --ignored --exact
 //! ```
@@ -215,7 +215,15 @@ pub(super) fn probe<E: Effects>(
 }
 
 /// Explicit opt-in, checked before any guest observation.
-fn opt_in() -> Result<(String, String, String, String), String> {
+struct Inputs {
+    host: String,
+    vg: String,
+    pool: String,
+    create_boot: String,
+    lv: String,
+}
+
+fn opt_in() -> Result<Inputs, String> {
     if std::env::var_os("DRBD_CSI_PAIR_LEFT").is_some()
         || std::env::var_os("DRBD_CSI_PAIR_RIGHT").is_some()
     {
@@ -231,6 +239,7 @@ fn opt_in() -> Result<(String, String, String, String), String> {
     let host = get("DRBD_CSI_DISPOSABLE_HOST")?;
     let vg = get("DRBD_CSI_VG_UUID")?;
     let pool = get("DRBD_CSI_POOL_UUID")?;
+    let create_boot = get("DRBD_CSI_CREATE_BOOT")?;
     let lv = get("DRBD_CSI_LV_UUID")?;
     if !valid_uuid(&lv) {
         return Err("DRBD_CSI_LV_UUID malformed; refusing".into());
@@ -238,7 +247,13 @@ fn opt_in() -> Result<(String, String, String, String), String> {
     if crate::placement::installed().is_some() {
         return Err("single placement only".into());
     }
-    Ok((host, vg, pool, lv))
+    Ok(Inputs {
+        host,
+        vg,
+        pool,
+        create_boot,
+        lv,
+    })
 }
 
 #[cfg(test)]
@@ -459,15 +474,14 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "dedicated fresh v2 guest only; requires DRBD_CSI_DISPOSABLE_HOST, DRBD_CSI_VG_UUID, DRBD_CSI_POOL_UUID, DRBD_CSI_LV_UUID and DRBD_CSI_DELETE_LOSS=yes"]
+    #[ignore = "dedicated fresh v2 guest only; requires DRBD_CSI_DISPOSABLE_HOST, DRBD_CSI_VG_UUID, DRBD_CSI_POOL_UUID, DRBD_CSI_CREATE_BOOT, DRBD_CSI_LV_UUID and DRBD_CSI_DELETE_LOSS=yes"]
     fn lost_lvremove_result() {
-        let (host, vg, pool, lv) =
-            opt_in().unwrap_or_else(|e| panic!("refused before any observation: {e}"));
-        let probe_fn: Probe = Box::new(move |live, prior| {
-            let pinned = live.pinned;
-            probe(live, prior, &pinned.uuid, pinned.witness.is_some(), &lv)
-        });
-        match pin_and_run(&vg, &pool, &host, Mode::Probe(probe_fn)) {
+        let i = opt_in().unwrap_or_else(|e| panic!("refused before any observation: {e}"));
+        let expected = Expected {
+            create_boot: &i.create_boot,
+            lv: &i.lv,
+        };
+        match pin_and_run(&i.vg, &i.pool, &i.host, Mode::Probe(expected)) {
             Ok(Done::Probed) => {}
             Ok(_) => panic!("unexpected mode result"),
             Err(e) => panic!("{e}"),

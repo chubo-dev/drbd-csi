@@ -490,7 +490,10 @@ separately on the same fresh guest:
 #### Simulated result loss after a real `lvremove`
 
 The ignored test `delete::loss::tests::lost_lvremove_result` shares the
-guest-side pins with `apply-delete` but takes no external create boot.
+same caller-retained history and guest-side pins as `apply-delete`.
+Supply the original boot and LV UUID retained outside the guest at create.
+A coherent rewrite of the saved boot, intent and witness must stop before
+attempt lookup even if the binding still names the expected LV.
 It still checks the live gates (identity, changed
 boot, canonical v2 intent, binding, create witness, users, mapping and all
 rechecks). Before any effect it requires no prior delete attempt, the
@@ -511,7 +514,7 @@ formatting and no metadata plan or attempt:
 
 ```sh
 DRBD_CSI_DISPOSABLE_HOST=csiNNN DRBD_CSI_VG_UUID=... DRBD_CSI_POOL_UUID=... \
-  DRBD_CSI_LV_UUID=... DRBD_CSI_DELETE_LOSS=yes \
+  DRBD_CSI_CREATE_BOOT=... DRBD_CSI_LV_UUID=... DRBD_CSI_DELETE_LOSS=yes \
   cargo test --example guest_inventory \
   delete::loss::tests::lost_lvremove_result -- --ignored --exact
 ```
