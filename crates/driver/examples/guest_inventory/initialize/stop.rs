@@ -397,3 +397,248 @@ fn lost_drbdmeta_success() {
     proof.check(host, vg, pool, &boot).unwrap();
     idle_after_success().unwrap();
 }
+
+// Partial drbdmeta write (#11). The real utility runs once under a fixed
+// strace fault schedule that fails its second pwrite64 with EIO. The closure
+// always returns the fixed PARTIAL refusal, even after unexpected success.
+// A tracer failure is indistinguishable from an injected failure here, so a
+// passing verdict alone never establishes a partial write; the supervisor's
+// independent postchecks do.
+
+const PARTIAL: &str = "partial-drbdmeta-write: fault-injected run refused by test closure";
+const PARTIAL_OPT_IN: &str = "DRBD_CSI_PARTIAL_METADATA";
+const STRACE: &str = "/usr/bin/strace";
+const STRACE_FIXED: [&str; 8] = [
+    "--kill-on-exit",
+    "-qq",
+    "-e",
+    "trace=none",
+    "-e",
+    "inject=pwrite64:error=EIO:when=2",
+    "--",
+    DRBDMETA,
+];
+
+/// The exact fixed argv: tracer options, utility path, then `DRBDMETA_ARGS`.
+fn partial_args() -> Vec<&'static str> {
+    STRACE_FIXED
+        .iter()
+        .chain(DRBDMETA_ARGS.iter())
+        .copied()
+        .collect()
+}
+
+/// The only accepted wait result: a nonzero exit as reported by `run_tool`.
+fn nonzero_exit() -> String {
+    format!("{STRACE} failed; outcome unknown, do not retry")
+}
+
+/// Runs `run(STRACE, partial_args())` exactly once, records its result and
+/// always returns the fixed `PARTIAL` refusal. Never returns `Ok`.
+fn inject_partial<'a>(
+    calls: &'a Cell<u32>,
+    seen: &'a std::cell::RefCell<Option<Result<(), String>>>,
+    run: impl FnOnce(&str, &[&str]) -> Result<(), String> + 'a,
+) -> impl FnOnce() -> Result<(), String> + 'a {
+    move || {
+        calls.set(calls.get() + 1);
+        let args = partial_args();
+        *seen.borrow_mut() = Some(run(STRACE, &args));
+        Err(PARTIAL.to_owned())
+    }
+}
+
+/// The only accepted partial attempt: exactly one dispatch, the exact
+/// nonzero-exit result from `run_tool` and the exact spent `PARTIAL` error.
+/// Success, timeout, spawn failure or any other error is rejected.
+fn partial(
+    r: &Result<FreshStructure, String>,
+    calls: u32,
+    seen: &Option<Result<(), String>>,
+) -> Result<(), String> {
+    match (r, seen) {
+        (Ok(_), _) => Err("unexpected success".into()),
+        (Err(_), _) if calls != 1 => Err("dispatch count is not exactly one".into()),
+        (Err(_), Some(Ok(()))) => Err("utility unexpectedly succeeded; discard guest".into()),
+        (Err(_), Some(Err(w))) if *w != nonzero_exit() => {
+            Err("utility did not exit nonzero; discard guest".into())
+        }
+        (Err(_), None) => Err("utility result missing".into()),
+        (Err(e), _) if *e == format!("{PARTIAL}; attempt spent, discard guest") => Ok(()),
+        (Err(_), _) => Err("wrong partial-write error".into()),
+    }
+}
+
+fn partial_good() -> Vec<(&'static str, &'static str)> {
+    good()
+        .into_iter()
+        .map(|(k, v)| (if k == OPT_IN { PARTIAL_OPT_IN } else { k }, v))
+        .collect()
+}
+
+#[test]
+fn partial_argv_is_exact() {
+    assert_eq!(
+        partial_args(),
+        [
+            "--kill-on-exit",
+            "-qq",
+            "-e",
+            "trace=none",
+            "-e",
+            "inject=pwrite64:error=EIO:when=2",
+            "--",
+            "/usr/sbin/drbdmeta",
+            "/dev/drbd100",
+            "v09",
+            "/dev/csilab/trial",
+            "flex-internal",
+            "create-md",
+            "2",
+        ]
+    );
+    // No output or trace files.
+    assert!(
+        !partial_args()
+            .iter()
+            .any(|a| *a == "-o" || a.starts_with("--output"))
+    );
+}
+
+#[test]
+fn partial_opt_in_is_exact_and_isolated() {
+    assert!(inputs_for(PARTIAL_OPT_IN, env_of(&partial_good())).is_ok());
+    assert!(inputs(env_of(&partial_good())).is_err());
+    assert!(inputs_for(LOST_OPT_IN, env_of(&partial_good())).is_err());
+    assert!(inputs_for(PARTIAL_OPT_IN, env_of(&good())).is_err());
+    assert!(inputs_for(PARTIAL_OPT_IN, env_of(&lost_good())).is_err());
+    for bad in ["yes", "YES\n", "1", ""] {
+        let e: Vec<_> = partial_good()
+            .into_iter()
+            .map(|(a, v)| (a, if a == PARTIAL_OPT_IN { bad } else { v }))
+            .collect();
+        assert!(inputs_for(PARTIAL_OPT_IN, env_of(&e)).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn partial_closure_runs_once_with_exact_argv_and_always_refuses() {
+    use std::cell::RefCell;
+    let timeout = format!("{STRACE} timed out; outcome unknown, do not retry");
+    let spawn = format!("{STRACE} spawn failed");
+    for out in [Err(nonzero_exit()), Ok(()), Err(timeout), Err(spawn)] {
+        let (calls, seen, ran) = (Cell::new(0), RefCell::new(None), Cell::new(0));
+        let r = inject_partial(&calls, &seen, |cmd, args| {
+            ran.set(ran.get() + 1);
+            assert_eq!(cmd, "/usr/bin/strace");
+            assert_eq!(args, partial_args().as_slice());
+            out.clone()
+        })();
+        assert_eq!(r, Err(PARTIAL.to_owned()));
+        assert_eq!((calls.get(), ran.get()), (1, 1));
+        assert_eq!(seen.into_inner(), Some(out));
+    }
+}
+
+#[test]
+fn only_the_exact_partial_attempt_is_accepted() {
+    let spent = Err(format!("{PARTIAL}; attempt spent, discard guest"));
+    let exit = Some(Err(nonzero_exit()));
+    assert_eq!(partial(&spent, 1, &exit), Ok(()));
+    // Count mismatch.
+    assert!(partial(&spent, 0, &exit).is_err());
+    assert!(partial(&spent, 2, &exit).is_err());
+    assert!(partial(&spent, 0, &None).is_err());
+    // Unexpected success, timeout, spawn and other utility errors.
+    assert!(partial(&spent, 1, &Some(Ok(()))).is_err());
+    for w in [
+        format!("{STRACE} timed out; outcome unknown, do not retry"),
+        format!("{STRACE} spawn failed"),
+        format!("{DRBDMETA} failed; outcome unknown, do not retry"),
+        String::new(),
+    ] {
+        assert!(partial(&spent, 1, &Some(Err(w))).is_err());
+    }
+    assert!(partial(&spent, 1, &None).is_err());
+    // Wrong terminal errors.
+    assert!(partial(&Err(PARTIAL.to_owned()), 1, &exit).is_err());
+    assert!(
+        partial(
+            &Err(format!("{STOP}; attempt spent, discard guest")),
+            1,
+            &exit
+        )
+        .is_err()
+    );
+    assert!(
+        partial(
+            &Err(format!("{LOST}; attempt spent, discard guest")),
+            1,
+            &exit
+        )
+        .is_err()
+    );
+    assert!(partial(&Err("not dispatched: X".into()), 0, &None).is_err());
+    assert!(
+        partial(
+            &Err("attempt marker uncertain; discard guest".into()),
+            0,
+            &None
+        )
+        .is_err()
+    );
+    // Other verdicts do not accept a partial attempt.
+    assert!(interrupted(&spent, 1).is_err());
+    assert!(lost(&spent, 1, 1).is_err());
+    assert!(refused_spent(&spent, 0).is_err());
+}
+
+/// Real guest trial of a fault-injected partial `drbdmeta` write. Same
+/// preparation as `stop_before_drbdmeta`, in a different new disposable
+/// guest with `/usr/bin/strace`. One guarded invocation; never attaches,
+/// retries, resumes or reinitializes. Any unknown outcome means discard.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "disposable guest only; spends the metadata attempt and may write partial metadata"]
+fn partial_drbdmeta_write() {
+    use std::cell::RefCell;
+    let i = inputs_for(PARTIAL_OPT_IN, |k| std::env::var(k).ok()).unwrap();
+    let (vg, pool, host) = (i.vg.as_str(), i.pool.as_str(), i.host.as_str());
+    // Independent preconditions; every real init guard still runs after.
+    assert!(crate::placement::installed().is_none(), "single mode only");
+    intent::absent(ATTEMPT).unwrap();
+    let boot = crate::create::check_guest(vg, pool, host).unwrap();
+    let proof = CreateProof::pin(host, vg, pool, &boot).unwrap();
+    assert!(proof.witnessed(), "mandatory v2 create witness missing");
+    assert_eq!(proof.binding(), i.lv, "binding differs from LV_UUID");
+    assert_eq!(crate::create::saved_line(BINDING).unwrap(), i.lv);
+    let line = plan_line(host, vg, pool, &i.lv, &boot);
+    assert_eq!(intent::read_private(PLAN).unwrap(), line, "stale plan");
+
+    // The one spend and the one traced utility call: attach=true, pair=None
+    // for the full outer charge.
+    let (calls, seen) = (Cell::new(0), RefCell::new(None));
+    let r = init_with(
+        vg,
+        pool,
+        host,
+        true,
+        None,
+        inject_partial(&calls, &seen, crate::create::run_tool),
+    );
+    partial(&r, calls.get(), &seen.borrow()).unwrap();
+    assert_eq!(intent::read_private(ATTEMPT).unwrap(), line);
+    assert_eq!(crate::create::saved_line(BINDING).unwrap(), i.lv);
+    proof.check(host, vg, pool, &boot).unwrap();
+    check_drbd_idle().unwrap();
+
+    // Same-boot refusal with the refusal-only closure; never a second real
+    // utility call. No deletion, resume or cleanup.
+    let again = Cell::new(0);
+    let r = init_with(vg, pool, host, true, None, refusal(&again));
+    refused_spent(&r, again.get()).unwrap();
+    assert_eq!(intent::read_private(ATTEMPT).unwrap(), line);
+    assert_eq!(crate::create::saved_line(BINDING).unwrap(), i.lv);
+    proof.check(host, vg, pool, &boot).unwrap();
+    check_drbd_idle().unwrap();
+}

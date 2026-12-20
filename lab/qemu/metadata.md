@@ -193,6 +193,52 @@ the attempt is still present. Do not log raw device bytes. Never retry a
 mutation to check refusal. This does not cover an interruption during the
 write, restore fencing, `AL_CLEAN` or reattachment. Discard the guest.
 
+## Partial drbdmeta write
+
+This ignored Linux test (#11) fails the real `drbdmeta create-md` during its
+write. Use one witnessed v2 trial LV in a new disposable single guest with
+`/usr/bin/strace`, prepared exactly as for the interruption test above.
+Never reuse a guest, and never use one that has run any `init-*` mode or
+another test in this file.
+
+Record the same independent preconditions as above. Then, as root:
+
+```sh
+DRBD_CSI_PARTIAL_METADATA=YES VG_UUID=... POOL_UUID=... HOSTNAME=csiN \
+LV_UUID=... cargo test -p drbd-csi --example guest_inventory -- \
+  --ignored --exact initialize::stop::partial_drbdmeta_write
+```
+
+Only the exact `DRBD_CSI_PARTIAL_METADATA=YES` enables this test, and it
+enables no other. Inputs and preconditions are refused before dispatch as
+for the lost-success test. The test then runs `init-attach`'s path with every
+real guard and the full outer charge. At the utility site a closure calls
+`run_tool` once with the fixed command
+
+```
+/usr/bin/strace --kill-on-exit -qq -e trace=none \
+  -e inject=pwrite64:error=EIO:when=2 -- \
+  /usr/sbin/drbdmeta /dev/drbd100 v09 /dev/csilab/trial flex-internal create-md 2
+```
+
+with no output or trace files. Whatever the result, including an
+unexpected success, the closure returns the fixed error
+`partial-drbdmeta-write: fault-injected run refused by test closure`; there
+is no fallback or second call. The test requires exactly one call, the
+exact nonzero-exit result from `run_tool` (not a timeout, spawn failure or
+success) and the fixed error with `; attempt spent, discard guest`
+appended. It then requires the attempt marker equal to the plan, an
+unchanged binding and witness, and `check_drbd_idle`. Same-boot refusal is
+checked only with the refusal-only closure, with zero calls.
+
+A nonzero exit alone is never evidence of a partial write: a missing
+tracer, unsupported option or utility failure before the second write looks
+the same to the test. Only the supervisor's independent read-only postchecks
+establish it: a nonzero activity log region and a zero superblock, then the
+identical partial state, attempt marker and binding after a reboot. The test
+never reads or logs device bytes. No retry, resume or reinitialization. Any
+unknown outcome means discard the guest.
+
 ## Lost final DelResource acknowledgement
 
 This ignored Linux test shows how the real single-guest diskful
