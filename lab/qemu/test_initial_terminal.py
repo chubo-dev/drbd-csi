@@ -43,6 +43,7 @@ def inert(args):
 def tchild(args):
     import initial_terminal as it
     k, pins, mdir, mode = int(args[0]), json.loads(args[1]), args[2], args[3]
+    drain = (int(args[4]),) if len(args) > 4 else ()  # inert drain write end, kept to exit
     _, ready = it.derive(k, pins)
     line = ("Stop-v1 %d %s" % (k, pins["plan"])).encode("ascii")
     rec = {}
@@ -59,7 +60,8 @@ def tchild(args):
         rec["p"] = subprocess.Popen(
             [sys.executable, "-I", "-B", os.path.abspath(__file__), "inert",
              ready.encode().hex(), line.hex(), mode], bufsize=0, stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, close_fds=True, cwd="/",
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, close_fds=True, pass_fds=drain,
+            cwd="/",
             env=dict(it._LVM_ENV))
         return rec["p"]
 
@@ -126,9 +128,14 @@ class TerminalChannel(unittest.TestCase):
     def popen(self, args, **kw):
         self.targvs.append(tuple(args))
         k = {EP[0][0]: 0, EP[1][0]: 1}[int(args[args.index("-p") + 1])]
+        extra = ()
+        drain = getattr(self, "drain_fd", None)
+        if drain is not None:  # inert drain: pass only this fd, and its number to tchild
+            kw = dict(kw, pass_fds=(drain,), close_fds=True)
+            extra = (str(drain),)
         p = tis_ssh.REAL_POPEN([sys.executable, "-I", "-B", os.path.abspath(__file__), "tchild",
                                 str(k), json.dumps(self.terminal_pins(k)), self.mdir,
-                                self.modes.get(k, "")], **kw)
+                                self.modes.get(k, ""), *extra], **kw)
         self.tprocs.append(p)
         return p
 

@@ -384,6 +384,9 @@ def run_terminal(tc, window=30.0, stop=None, fn=None, custody=None):
         tc.argvs.append(tuple(args))
         tc.kws.append(kw)
         k = ports[int(args[args.index("-p") + 1])]
+        drain = getattr(tc, "drain_fd", None)
+        if drain is not None:  # inert drain: pass exactly this one extra fd
+            kw = dict(kw, pass_fds=(drain,), close_fds=True)
         p = REAL_POPEN([sys.executable, "-I", "-B", os.path.abspath(__file__), "child",
                         str(k), json.dumps(tc.pins), "", ""], **kw)
         tc.children.append(p)

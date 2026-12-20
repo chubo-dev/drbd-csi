@@ -50,7 +50,8 @@ def wpeer(args):
 
 
 def wcontroller(args):
-    mode, tempfile.tempdir, dl = args
+    mode, tempfile.tempdir, dl = args[:3]
+    drain_fd = int(args[3]) if len(args) > 3 else None  # optional for legacy direct tests
     deadline = float.fromhex(dl)  # the parent's own absolute monotonic deadline
     r, w = os.dup(0), os.dup(1)
     null = os.open(os.devnull, os.O_RDWR)
@@ -86,6 +87,9 @@ def wcontroller(args):
 
     tc = tit.TerminalChannel("test_two_inert_children_exact_schedule")
     tc.setUp()
+    if mode == "surplus" and drain_fd is not None:
+        os.write(drain_fd, b"x")  # private seam: data on the drain is never success
+    tc.drain_fd = drain_fd  # helpers inherit only this; heartbeat fds stay private
     real = {n: getattr(it.Channels, n) for n in ("launch", "observe", "stop", "close")}
     real_oib = tc.oib
 
@@ -97,6 +101,10 @@ def wcontroller(args):
     def observe(self, i):
         if mode == "observe":
             stall()
+        if mode == "die":  # private seam: lose the controller while helpers live
+            with open(os.path.join(tempfile.tempdir, "died"), "x") as f:
+                f.write(str(len(tc.tprocs)))
+            os._exit(9)
         return real["observe"](self, i)
 
     def stop(self, i, line):

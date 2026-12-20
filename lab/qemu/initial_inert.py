@@ -14,6 +14,7 @@ and proves no VM identity, exclusion or synchronization.
 
 import os
 import secrets
+import selectors
 import shutil
 import socket
 import subprocess
@@ -47,7 +48,7 @@ def run_inert(window=30.0):
     deadline = time.monotonic() + window
     run, vms = _ids()
     tmp = tempfile.mkdtemp(prefix="inert-")  # private (0700), fresh
-    procs, socks, ctl, watched = [], [], None, False
+    procs, socks, ctl, watched, drain = [], [], None, False, None
     try:
         for vm in vms:
             a, b = socket.socketpair()
@@ -63,18 +64,42 @@ def run_inert(window=30.0):
                 or not all(wd._quiet(s) for s in m.chans)
                 or deadline - time.monotonic() <= START):
             wd._fail()  # no controller; cleanup below closes and reaps by handle
-        ctl = _popen(_argv("wcontroller", "ok", tmp, deadline.hex()), bufsize=0,
-                     stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                     stderr=subprocess.DEVNULL, close_fds=True)
+        drain, dw = os.pipe()  # private; parent keeps only the read end
+        try:
+            ctl = _popen(_argv("wcontroller", _MODE, tmp, deadline.hex(), str(dw)), bufsize=0,
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.DEVNULL, close_fds=True, pass_fds=(dw,))
+        finally:
+            os.close(dw)  # even if the spawn failed
         w.attach(ctl)
         watched = True
         return w.watch()
     finally:
-        _cleanup(procs, socks, ctl, tmp, watched)
+        _cleanup(procs, socks, ctl, tmp, watched, drain)
 
 
-def _cleanup(procs, socks, ctl, tmp, watched):
-    """Bounded: close every channel, revoke, reap each owned child, kill via handle."""
+_MODE = "ok"  # private test seam (e.g. "die": controller exits while helpers live)
+
+
+def _drained(fd, budget):
+    """True only on EOF with no data within an absolute monotonic deadline."""
+    end = time.monotonic() + budget
+    with selectors.DefaultSelector() as sel:
+        sel.register(fd, selectors.EVENT_READ)
+        left = end - time.monotonic()
+        if left <= 0 or not sel.select(left):
+            return False
+        return os.read(fd, 1) == b"" and time.monotonic() < end
+
+
+
+def _cleanup(procs, socks, ctl, tmp, watched, drain=None):
+    """Bounded: close every channel, revoke, reap each owned child, kill via handle.
+
+    Then require quiet EOF on the private drain pipe (every fixed helper that
+    inherited its write end has exited or closed it) before removing `tmp`.
+    On any uncertainty `tmp` is preserved and WatchdogError raised.
+    """
     failed = False
     for s in socks:
         try:
@@ -102,6 +127,23 @@ def _cleanup(procs, socks, ctl, tmp, watched):
             p.wait(wd.REAP)
         except Exception:
             failed = True
-    shutil.rmtree(tmp)
+    if drain is not None:
+        try:
+            if not _drained(drain, wd.REAP):
+                failed = True
+        except (OSError, ValueError):
+            failed = True
+        finally:
+            try:
+                os.close(drain)
+            except OSError:
+                failed = True
+    elif ctl is not None:
+        failed = True  # a controller without a drain pipe is never proven quiet
+    if not failed:
+        try:
+            shutil.rmtree(tmp)
+        except OSError:
+            failed = True
     if failed:
         raise wd.WatchdogError("inert cleanup uncertain")

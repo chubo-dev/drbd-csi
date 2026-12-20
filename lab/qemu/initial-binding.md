@@ -722,10 +722,20 @@ includes controller startup), plus `DISPOSE_BOUND`, plus `REAP` before and
 after the controller kill, plus up to `REAP` per peer when cleanup has to kill
 it.
 
-Residual limits: a peer can exit between the final poll and `send` (a narrow
-race, so `DISPOSE` may still reach an inherited endpoint). Descendants of a
-child are not tracked (no process groups). If the supervising parent dies,
-nothing cleans up. A `Report` never grants authority.
+Before the controller starts, `run_inert` creates a private pipe. It passes
+the write end to the controller and closes its own copy immediately after
+the launch attempt. Only the drain descriptor passes on to the inert
+observers, terminal helpers and their callers. Each keeps it until exit.
+After reaping direct children the parent waits at most one more `REAP`
+for EOF with no data. A byte, late or missing EOF or uncertain reap
+leaves the directory in place and raises `WatchdogError`. A removal error
+also raises and may leave partial contents.
+
+This relies on the fixed helpers keeping their descriptors open. EOF
+only establishes closure of the writers. If the parent dies, the directory
+and orphans may remain. A peer can exit even after receiving `DISPOSE`
+while another holder of its endpoint acknowledges and closes. The fixed
+launcher forbids such inheritance. A `Report` never grants authority.
 
 Tests (`test_initial_watchdog.py`) run the real
 `observe_terminal_channels` path in a controller subprocess with inert
@@ -741,7 +751,10 @@ complete read, and the tests assert that read happened. They also cover an
 expired deadline and deadline refusals. `test_initial_inert.py` runs the real
 fixed launch through `observe_terminal_channels`, and checks bad identity
 (no controller), second-peer, controller-spawn and attach failures (no leaked
-children or fds) and window refusals.
+children or fds) and window refusals. It also checks the drain fd is the only
+one passed to the controller and closed in the parent, and that a lost
+controller with a live writer, a surplus byte, heartbeat pipe loss and a
+removal failure never report success.
 
 This is not proof of VM identity or QEMU custody. No QEMU adapter exists.
 Before real guests: review the pinned QEMU launch and monitor adapter, prove
