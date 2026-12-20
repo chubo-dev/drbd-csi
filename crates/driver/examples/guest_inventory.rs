@@ -15,7 +15,8 @@
 //! including `Deleted` after absence, still use simulated clear users.
 //!
 //! The separate `apply-create VG_UUID POOL_UUID HOSTNAME` and
-//! `apply-delete VG_UUID POOL_UUID HOSTNAME` modes are the only LVM
+//! `apply-delete VG_UUID POOL_UUID HOSTNAME CREATE_BOOT LV_UUID` modes
+//! (the last two retained by the caller outside the guest) are the only LVM
 //! mutations. `recover-binding VG_UUID POOL_UUID HOSTNAME` writes only
 //! the private binding record after a reboot. The read-only
 //! `monitor-pool VG_UUID POOL_UUID HOSTNAME SAMPLES` mode probes capacity
@@ -31,7 +32,8 @@
 //! `monitor-next VG_UUID POOL_UUID HOSTNAME SAMPLES` repeats it periodically.
 //! The read-only `check-allocation VG_UUID POOL_UUID HOSTNAME` mode prints
 //! `mapped_bytes=N budget_bytes=B` for the bound trial LV under the delete
-//! pinning (`guest_inventory/delete.rs`).
+//! pinning (`guest_inventory/delete.rs`); unlike `apply-delete` it takes no
+//! caller-retained history because it never mutates.
 //! `apply-create-pair` and `recover-binding-pair`, like the `init-pair-*`
 //! modes, take `VG_UUID POOL_UUID HOST LEFT RIGHT` and first install one
 //! immutable pair placement (`guest_inventory/placement.rs`): the v3 intent,
@@ -446,11 +448,16 @@ fn main() -> std::process::ExitCode {
     }
     if std::env::args().nth(1).as_deref() == Some("apply-delete") {
         let args: Vec<String> = std::env::args().skip(2).collect();
-        let [vg, pool, host] = args.as_slice() else {
-            eprintln!("guest_inventory: usage: apply-delete VG_UUID POOL_UUID HOSTNAME");
+        // CREATE_BOOT and LV_UUID come from the supervising caller's own
+        // record kept outside the guest, never from the restored guest.
+        let [vg, pool, host, create_boot, lv] = args.as_slice() else {
+            eprintln!(
+                "guest_inventory: usage: apply-delete VG_UUID POOL_UUID HOSTNAME CREATE_BOOT LV_UUID"
+            );
             return std::process::ExitCode::FAILURE;
         };
-        return match delete::apply_delete(vg, pool, host) {
+        let expected = initialize::Expected { create_boot, lv };
+        return match delete::apply_delete(vg, pool, host, expected) {
             Ok(()) => {
                 println!("Deleted");
                 std::process::ExitCode::SUCCESS

@@ -1,11 +1,17 @@
-//! `guest_inventory apply-delete VG_UUID POOL_UUID HOSTNAME`: the only LVM
-//! removal. Lab use in one disposable single-writer QEMU guest only.
+//! `guest_inventory apply-delete VG_UUID POOL_UUID HOSTNAME CREATE_BOOT
+//! LV_UUID`: the only LVM removal. Lab use in one disposable single-writer
+//! QEMU guest only.
 //!
 //! Before any effect it repeats the guest identity checks, requires a changed
 //! boot and the exact canonical persisted intent (as recovery does), and
-//! derives the LV UUID solely from the private one-line
-//! `/root/lifecycle/binding`. It never reads `lifecycle/oracle` and takes no
-//! LV UUID argument. The explicit request is the fixed intent with
+//! derives the LV UUID from the private one-line `/root/lifecycle/binding`.
+//! It never reads `lifecycle/oracle`. `CREATE_BOOT` and `LV_UUID` are the
+//! caller's create history retained outside the guest (shape-checked before
+//! IO); after pinning the saved original boot, binding and witness, and
+//! before reading the attempt, the pinned original boot and binding must
+//! equal them and the current boot must be a valid, different boot. A
+//! coherently replaced boot or LV thus spends no attempt and removes
+//! nothing; a full identical rollback is not detected. The explicit request is the fixed intent with
 //! `BootId(2)`, `Op::Delete` and that binding.
 //!
 //! A fresh poll and inventory must hold exactly the pool plus at most `trial`.
@@ -71,6 +77,7 @@
 //! metadata and other users.
 
 use crate::create::Mono;
+use crate::initialize::Expected;
 use drbd_csi::lv::{self, Binding, Decision, Intent, Observation, Op, Users};
 use drbd_csi::lvs::PoolIdentity;
 use drbd_csi::poll::PoolPoller;
@@ -621,17 +628,24 @@ fn allocation(e: &mut (impl Effects + Measure), prior: bool, budget: u64) -> Res
     mapped_bytes(sectors, budget)
 }
 
-/// Test-only probe over the live effects under the original pin: receives
-/// the pinned `Live` and the attempt presence found at pin time.
-#[cfg(test)]
-type Probe = Box<dyn FnOnce(&mut Live<'_>, bool) -> Result<(), String>>;
-
-enum Mode {
-    Delete,
+enum Mode<'a> {
+    /// Carries the caller-retained create history (never read from guest).
+    Delete(Expected<'a>),
     CheckAllocation,
     /// Test only: the loss probe in `delete::loss`.
     #[cfg(test)]
-    Probe(Probe),
+    Probe(Expected<'a>),
+}
+
+impl<'a> Mode<'a> {
+    fn history(&self) -> Option<Expected<'a>> {
+        match self {
+            Self::Delete(e) => Some(*e),
+            #[cfg(test)]
+            Self::Probe(e) => Some(*e),
+            Self::CheckAllocation => None,
+        }
+    }
 }
 
 enum Done {
@@ -644,16 +658,45 @@ enum Done {
     Probed,
 }
 
-/// Returns `Ok(())` only for verified absence of the bound LV.
-pub fn apply_delete(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<(), String> {
-    match pin_and_run(vg_uuid, pool_uuid, host, Mode::Delete)? {
+/// Pure comparison of the pinned saved original boot, pinned binding and
+/// current boot against the caller-retained create history. Fixed errors,
+/// no values. A full identical rollback (boot and LV) is not detected.
+fn history_matches(
+    expected: &Expected<'_>,
+    original: &str,
+    uuid: &str,
+    boot: &str,
+) -> Result<(), String> {
+    if original != expected.create_boot {
+        return Err("create boot differs from retained history".into());
+    }
+    if uuid != expected.lv {
+        return Err("binding differs from retained history".into());
+    }
+    if !crate::intent::valid_boot(boot) || boot == expected.create_boot {
+        return Err("current boot not a valid later boot".into());
+    }
+    Ok(())
+}
+
+/// Returns `Ok(())` only for verified absence of the bound LV. `expected`
+/// is the caller-retained create history; its shape is validated before
+/// any IO and it is compared before the attempt record is read.
+pub fn apply_delete(
+    vg_uuid: &str,
+    pool_uuid: &str,
+    host: &str,
+    expected: Expected<'_>,
+) -> Result<(), String> {
+    match pin_and_run(vg_uuid, pool_uuid, host, Mode::Delete(expected))? {
         Done::Deleted => Ok(()),
         #[allow(unreachable_patterns)]
         _ => Err("unexpected mode result".into()),
     }
 }
 
-/// `check-allocation VG_UUID POOL_UUID HOSTNAME`: read-only. Returns
+/// `check-allocation VG_UUID POOL_UUID HOSTNAME`: read-only, so unlike
+/// `apply-delete` it takes no caller-retained history. Returns
 /// `(mapped_bytes, budget_bytes)` for the detached, idle bound trial LV at
 /// one point in time. Excludes pool metadata and other users; releases no
 /// charge.
@@ -665,8 +708,8 @@ pub fn check_allocation(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<(u
     }
 }
 
-/// Shared pinning for both modes; see the module documentation.
-fn pin_and_run(vg_uuid: &str, pool_uuid: &str, host: &str, mode: Mode) -> Result<Done, String> {
+/// Every mode that can remove an LV must carry independent history.
+fn pin_and_run(vg_uuid: &str, pool_uuid: &str, host: &str, mode: Mode<'_>) -> Result<Done, String> {
     let id = PoolIdentity {
         vg_name: "csilab",
         vg_uuid,
@@ -674,6 +717,9 @@ fn pin_and_run(vg_uuid: &str, pool_uuid: &str, host: &str, mode: Mode) -> Result
         lv_uuid: pool_uuid,
     };
     id.validate().map_err(|_| "invalid identity")?;
+    if let Some(expected) = mode.history() {
+        expected.validate()?;
+    }
     let boot = crate::create::check_guest(vg_uuid, pool_uuid, host)?;
     let original = crate::create::saved_line(SAVED_BOOT)?;
     if !crate::intent::valid_boot(&original) {
@@ -692,6 +738,11 @@ fn pin_and_run(vg_uuid: &str, pool_uuid: &str, host: &str, mode: Mode) -> Result
     // Absence refuses (quarantine), including already-deleted reconciliation.
     let witness = crate::intent::pin_witness()?;
     crate::intent::witness_binds(&witness, &uuid, &intent_line)?;
+    // Caller-retained history gate: a coherently replaced original boot or
+    // LV refuses here, before the attempt is read, spent, removed or absent.
+    if let Some(expected) = mode.history() {
+        history_matches(&expected, &original, &uuid, &boot)?;
+    }
     let attempt = attempt_line(&uuid, &intent_line)?;
     let prior = prior_attempt(&attempt)?;
     let pinned = Pinned {
@@ -717,14 +768,21 @@ fn pin_and_run(vg_uuid: &str, pool_uuid: &str, host: &str, mode: Mode) -> Result
         attempt: &attempt,
     };
     match mode {
-        Mode::Delete => run(&mut live, prior).map(|()| Done::Deleted),
+        Mode::Delete(_) => run(&mut live, prior).map(|()| Done::Deleted),
         Mode::CheckAllocation => {
             let budget = crate::create::fixed_size()?.data_charge_bytes();
             let mapped = allocation(&mut live, prior, budget)?;
             Ok(Done::Allocation { mapped, budget })
         }
         #[cfg(test)]
-        Mode::Probe(f) => f(&mut live, prior).map(|()| Done::Probed),
+        Mode::Probe(expected) => loss::probe(
+            &mut live,
+            prior,
+            &pinned.uuid,
+            pinned.witness.is_some(),
+            expected.lv,
+        )
+        .map(|()| Done::Probed),
     }
 }
 
@@ -739,6 +797,69 @@ mod tests {
     const VG: &str = "aBcDeF-gHiJ-kLmN-oPqR-sTuV-wXyZ-012345";
     const POOL: &str = "Po0l00-0000-0000-0000-0000-0000-000000";
     const LV: &str = "Lv0123-4567-89ab-cdef-ghij-klmn-opqrst";
+    const OTHER_LV: &str = "Zz0123-4567-89ab-cdef-ghij-klmn-opqrst";
+    const BOOT1: &str = "11111111-1111-4111-8111-111111111111";
+    const BOOT2: &str = "22222222-2222-4222-8222-222222222222";
+    const BOOT3: &str = "33333333-3333-4333-8333-333333333333";
+
+    fn exp<'a>(create_boot: &'a str, lv: &'a str) -> Expected<'a> {
+        Expected { create_boot, lv }
+    }
+
+    #[test]
+    fn loss_probe_requires_the_same_history_as_delete() {
+        let expected = exp(BOOT1, LV);
+        for mode in [Mode::Probe(expected), Mode::Delete(expected)] {
+            let history = mode.history().expect("removal requires external history");
+            assert!(history_matches(&history, BOOT1, LV, BOOT2).is_ok());
+            assert!(history_matches(&history, BOOT3, LV, BOOT2).is_err());
+            assert!(history_matches(&history, BOOT1, OTHER_LV, BOOT2).is_err());
+        }
+        let bad = Mode::Probe(exp("bad", LV));
+        assert!(matches!(pin_and_run(VG, POOL, "h", bad),
+            Err(e) if e == "invalid expected create boot"));
+    }
+
+    #[test]
+    fn history_matching_tuple_passes() {
+        assert!(history_matches(&exp(BOOT1, LV), BOOT1, LV, BOOT2).is_ok());
+    }
+
+    #[test]
+    fn history_refuses_coherent_replacement_and_same_boot() {
+        let e = exp(BOOT1, LV);
+        // Substituted valid original boot (coherent replacement records).
+        assert!(history_matches(&e, BOOT3, LV, BOOT2).is_err());
+        // Substituted valid LV binding.
+        assert!(history_matches(&e, BOOT1, OTHER_LV, BOOT2).is_err());
+        // Current boot equals create boot.
+        assert!(history_matches(&e, BOOT1, LV, BOOT1).is_err());
+        // Malformed current boot.
+        assert!(history_matches(&e, BOOT1, LV, "not-a-boot").is_err());
+        assert!(history_matches(&e, BOOT1, LV, "").is_err());
+        // Errors carry no values.
+        let err = history_matches(&e, BOOT3, OTHER_LV, BOOT2).unwrap_err();
+        assert!(!err.contains(BOOT3) && !err.contains(OTHER_LV) && !err.contains(BOOT1));
+    }
+
+    /// Malformed caller history refuses on shape before any guest IO: the
+    /// error is the fixed shape error, not a guest/identity read failure.
+    #[test]
+    fn apply_delete_refuses_malformed_history_before_io() {
+        for (b, l) in [
+            ("", LV),
+            ("bad", LV),
+            (BOOT1, ""),
+            (BOOT1, "bad"),
+            ("bad", "bad"),
+        ] {
+            let err = apply_delete(VG, POOL, "h", exp(b, l)).unwrap_err();
+            assert!(
+                err == "invalid expected create boot" || err == "invalid expected binding",
+                "{err}"
+            );
+        }
+    }
 
     #[test]
     fn dm_prefix_matches_lvm_encoding() {

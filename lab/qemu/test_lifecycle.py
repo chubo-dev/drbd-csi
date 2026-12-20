@@ -169,6 +169,7 @@ class GuardBehaviour(unittest.TestCase):
             self.mock(name, f'case "$*" in\n{cases}esac\nexit 96\n')
 
     def run_shell(self, steps, uuid="u-1"):
+        (self.work / "sentinel").unlink(missing_ok=True)
         self.write_mocks()
         program = ("set -eu\nset -o pipefail\nhost=csi1\n"
                    "LVM_SYSTEM_DIR=$PWD/lvm\n"
@@ -190,6 +191,116 @@ class GuardBehaviour(unittest.TestCase):
         rc, sentinel = self.run_shell(steps)
         self.assertNotEqual(rc, 0)
         self.assertFalse(sentinel)
+
+    # Caller-retained history guard for recover. Saved guest records are
+    # written coherently; only the literal arguments vary.
+    H_VG = "aBcDeF-gHiJ-kLmN-oPqR-sTuV-wXyZ-012345"
+    H_POOL = "Po0l00-0000-0000-0000-0000-0000-000000"
+    H_LV = "Lv0123-4567-89ab-cdef-ghij-klmn-opqrst"
+    H_BOOT = "a1111111-1111-4111-8111-111111111111"
+    H_NOW = "22222222-2222-4222-8222-222222222222"
+    H_OTHER_BOOT = "33333333-3333-4333-8333-333333333333"
+    H_OTHER_LV = "Zz0123-4567-89ab-cdef-ghij-klmn-opqrst"
+
+    def history(self, args, saved=None, now=None):
+        lc = self.work / "lifecycle"
+        vg, pool, boot, lv = saved or (self.H_VG, self.H_POOL, self.H_BOOT,
+                                        self.H_LV)
+        (lc / "identity").write_text(f"{vg} {pool}\n")
+        (lc / "boot").write_text(f"{boot}\n")
+        (lc / "oracle").write_text(f"  {lv}\n")
+        quoted = " ".join("'" + a + "'" for a in args)
+        return self.run_shell(f"boot='{self.H_NOW if now is None else now}'\n"
+                              f"retained_history {quoted}\n"
+                              # Literal values retained unchanged.
+                              f'[ "$rboot" = "{args[4] if len(args) > 4 else ""}" ]')
+
+    def good(self):
+        return ["recover", "csi1", self.H_VG, self.H_POOL, self.H_BOOT,
+                self.H_LV]
+
+    def test_history_matching_passes(self):
+        rc, sentinel = self.history(self.good())
+        self.assertEqual(rc, 0)
+        self.assertTrue(sentinel)
+
+    def assert_history_stops(self, args, **kw):
+        rc, sentinel = self.history(args, **kw)
+        self.assertNotEqual(rc, 0, args)
+        self.assertFalse(sentinel, args)
+
+    def test_history_arity(self):
+        g = self.good()
+        self.assert_history_stops(g[:2])  # old CLI
+        self.assert_history_stops(g[:5])
+        self.assert_history_stops(g + ["x"])
+        self.assert_history_stops(["create"] + g[1:])
+
+    def test_history_malformed_or_empty(self):
+        for i, bad in [(2, ""), (3, ""), (4, ""), (5, ""),
+                       (2, "bad"), (5, "bad"), (4, "bad"),
+                       (4, self.H_BOOT.upper()), (5, self.H_LV + "x"),
+                       (2, "aBcDeF-gHiJ-kLmN-oPqR-sTuV-wXyZ-01234;")]:
+            args = self.good()
+            args[i] = bad
+            self.assert_history_stops(args)
+
+    def test_history_malformed_even_when_saved_matches(self):
+        for i in range(2, 6):
+            args = self.good()
+            args[i] = "-" + args[i][1:]
+            self.assert_history_stops(args, saved=args[2:])
+        self.assert_history_stops(self.good(), now="bad")
+        self.assert_history_stops(self.good(), now="-" + self.H_NOW[1:])
+
+    def test_history_switched_fields(self):
+        g = self.good()
+        self.assert_history_stops([g[0], g[1], g[3], g[2], g[4], g[5]])
+        self.assert_history_stops([g[0], g[1], g[2], g[5], g[4], g[3]])
+        self.assert_history_stops([g[0], g[1], g[2], g[3], g[5], g[4]])
+
+    def test_history_coherent_replacement(self):
+        # Guest records coherently replaced with other valid values: the
+        # externally retained literals no longer match.
+        self.assert_history_stops(
+            self.good(), saved=(self.H_VG, self.H_POOL, self.H_OTHER_BOOT,
+                                self.H_LV))
+        self.assert_history_stops(
+            self.good(), saved=(self.H_VG, self.H_POOL, self.H_BOOT,
+                                self.H_OTHER_LV))
+        self.assert_history_stops(
+            self.good(), saved=(self.H_POOL, self.H_VG, self.H_BOOT,
+                                self.H_LV))
+
+    def test_history_same_boot(self):
+        self.assert_history_stops(self.good(), now=self.H_BOOT)
+        self.assert_history_stops(self.good(), now="")
+
+    def test_history_missing_record(self):
+        rc, _ = self.history(self.good())
+        self.assertEqual(rc, 0)
+        (self.work / "lifecycle" / "oracle").unlink()
+        rc, sentinel = self.run_shell(
+            f"boot='{self.H_NOW}'\nretained_history "
+            + " ".join("'" + a + "'" for a in self.good()))
+        self.assertNotEqual(rc, 0)
+        self.assertFalse(sentinel)
+
+    def test_history_precedes_recovery_and_retained_args(self):
+        text = SCRIPT.read_text()
+        body = text.split("recover)\n", 1)[1].split("\n    ;;\n", 1)[0]
+        lines = [s.strip() for s in body.splitlines() if s.strip()]
+        self.assertEqual(lines[1], 'retained_history "$@"')
+        first_call = next(i for i, s in enumerate(lines)
+                          if "./guest_inventory" in s)
+        self.assertGreater(first_call, 1)
+        for s in lines:
+            if "apply-delete" in s:
+                self.assertNotIn('"$vg"', s)
+                self.assertNotIn('"$pool"', s)
+        fmt = next(i for i, s in enumerate(lines) if s.startswith("mkfs.ext4"))
+        alloc = next(i for i, s in enumerate(lines) if "check-allocation" in s)
+        self.assertLess(alloc, fmt)
 
     def test_valid_padded_row(self):
         self.assert_passes()
