@@ -243,28 +243,33 @@ fn follows(old: &Ledger, new: &Ledger) -> bool {
 /// Locks a fresh empty file and records the initial snapshot of `empty`.
 pub(super) fn initialize(file: File, empty: &Ledger) -> io::Result<Journal> {
     lock(&file)?;
-    let meta = file.metadata()?;
+    // The journal is the lock guard from here on: any early return drops it
+    // and releases this acquisition.
+    let mut journal = Journal { file, len: 0 };
+    let meta = journal.file.metadata()?;
     if !meta.is_file() || meta.len() != 0 {
         return Err(invalid(
             "fixture journal must be a fresh empty regular file",
         ));
     }
     let snap = snapshot(empty).ok_or_else(|| invalid("unrepresentable state"))?;
-    let mut journal = Journal { file, len: 0 };
     journal.append(&format!("{HEADER}{snap}"))?;
     Ok(journal)
 }
 
 /// Locks an existing log and rebuilds the last complete snapshot.
-pub(super) fn reopen(mut file: File) -> io::Result<(Journal, Ledger)> {
+pub(super) fn reopen(file: File) -> io::Result<(Journal, Ledger)> {
     lock(&file)?;
+    // Guard first; `len` is set only from the validated state below.
+    let mut journal = Journal { file, len: 0 };
+    let file = &mut journal.file;
     let meta = file.metadata()?;
     if !meta.is_file() || meta.len() > MAX_BYTES {
         return Err(invalid("fixture journal is not a bounded regular file"));
     }
     file.seek(SeekFrom::Start(0))?;
     let mut buf = Vec::new();
-    (&file).take(MAX_BYTES + 1).read_to_end(&mut buf)?;
+    (&*file).take(MAX_BYTES + 1).read_to_end(&mut buf)?;
     if buf.len() as u64 != meta.len() || !buf.is_ascii() {
         return Err(invalid("fixture journal changed or is not ASCII"));
     }
@@ -288,13 +293,17 @@ pub(super) fn reopen(mut file: File) -> io::Result<(Journal, Ledger)> {
         }
         ledger = next;
     }
-    Ok((
-        Journal {
-            file,
-            len: meta.len(),
-        },
-        ledger,
-    ))
+    journal.len = meta.len();
+    Ok((journal, ledger))
+}
+
+impl Drop for Journal {
+    /// Releases this guard's own acquisition explicitly, so an inherited
+    /// duplicate descriptor of the same description cannot keep it held.
+    /// On failure, rely on close; never retry, panic or assume release.
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
 }
 
 impl Journal {

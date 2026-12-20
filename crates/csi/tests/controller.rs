@@ -1442,6 +1442,101 @@ fn journal_initialize_requires_fresh_exclusive_file() {
     FakeRuntime::reopen_journal(open_rw(&path)).expect("reopen after release");
 }
 
+/// An inert duplicate descriptor (as inherited by a child forked before
+/// exec) must not keep the lock after the last runtime clone drops.
+#[test]
+fn journal_release_ignores_inert_duplicate_descriptors() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("journal");
+    let would_block = |r: Result<FakeRuntime, std::io::Error>| {
+        r.expect_err("lock held").kind() == std::io::ErrorKind::WouldBlock
+    };
+
+    // Initialize path.
+    let fresh = fresh_journal(&path);
+    let dup_init = fresh.try_clone().expect("dup");
+    let runtime = FakeRuntime::initialize_journal(fresh).expect("initialize");
+    let clone = runtime.clone();
+    let before = std::fs::read(&path).expect("read");
+    drop(runtime);
+    assert!(would_block(FakeRuntime::reopen_journal(open_rw(&path))));
+    assert!(would_block(FakeRuntime::reopen_journal(open_rw(&path))));
+    assert_eq!(std::fs::read(&path).expect("read"), before);
+    drop(clone);
+    let file = open_rw(&path);
+    let dup_reopen = file.try_clone().expect("dup");
+    let runtime = FakeRuntime::reopen_journal(file).expect("reopen with dup alive");
+
+    // Reopen path.
+    let clone = runtime.clone();
+    drop(runtime);
+    assert!(would_block(FakeRuntime::reopen_journal(open_rw(&path))));
+    assert!(would_block(FakeRuntime::reopen_journal(open_rw(&path))));
+    assert_eq!(std::fs::read(&path).expect("read"), before);
+    drop(clone);
+    FakeRuntime::reopen_journal(open_rw(&path)).expect("reopen after release");
+    assert_eq!(std::fs::read(&path).expect("read"), before);
+    drop((dup_init, dup_reopen));
+}
+
+/// Failed validation releases its own successful acquisition, even with an
+/// inert duplicate alive, and leaves the bytes untouched.
+#[test]
+fn journal_failed_validation_releases_lock() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // Initialize on a nonempty file.
+    let path = dir.path().join("nonempty");
+    std::fs::write(&path, "x").expect("write");
+    let file = open_rw(&path);
+    let dup = file.try_clone().expect("dup");
+    assert_eq!(
+        FakeRuntime::initialize_journal(file)
+            .expect_err("nonempty")
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert_eq!(
+        FakeRuntime::reopen_journal(open_rw(&path))
+            .expect_err("invalid")
+            .kind(),
+        std::io::ErrorKind::InvalidData,
+        "lock released after failed initialize"
+    );
+    assert_eq!(std::fs::read(&path).expect("read"), b"x");
+    drop(dup);
+
+    // Reopen on an invalid log.
+    let path = dir.path().join("invalid");
+    let body = format!("{JOURNAL_HEADER}garbage\n");
+    std::fs::write(&path, &body).expect("write");
+    let file = open_rw(&path);
+    let dup = file.try_clone().expect("dup");
+    for _ in 0..2 {
+        assert_eq!(
+            FakeRuntime::reopen_journal(open_rw(&path))
+                .expect_err("invalid")
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
+    assert_eq!(
+        FakeRuntime::reopen_journal(file)
+            .expect_err("invalid")
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert_eq!(
+        FakeRuntime::reopen_journal(open_rw(&path))
+            .expect_err("invalid")
+            .kind(),
+        std::io::ErrorKind::InvalidData,
+        "lock released after failed reopen"
+    );
+    assert_eq!(std::fs::read(&path).expect("read"), body.as_bytes());
+    drop(dup);
+}
+
 #[test]
 fn journal_rejects_empty_torn_and_invalid_files() {
     let dir = tempfile::tempdir().expect("tempdir");
