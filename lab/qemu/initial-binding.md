@@ -669,6 +669,23 @@ and external watchdog are in place. The watchdog must dispose of only the
 original isolated VMs on loss of control, even if a guest process blocks.
 A terminal success cannot authorize another trial.
 
+##### Inert paired rehearsal (`test_initial_pair.py`, test only)
+
+One test lifetime (16 s absolute, 6 s reserved for cleanup) runs two original
+`_launch_observed` owners with fake guardians bound to a digest of their
+terminal pins, node and plan, then the real controller (patched on) with its
+14 observer frames and exactly Stop 0 then Stop 1. Guardians are challenged
+with fresh nonces before work, around each Stop and after success; custody
+checks only live owners, pinned descriptors, pins, deadline and sticky poison.
+Only after both Stops is one END sent each, and both original receipts and
+waits must be positive. Any refusal revokes through the parent pipe and sends
+nothing further.
+
+Limits: the guardians are fakes, so actual guardian-to-VM pinning, a real
+guest, simultaneous stalls of both sides and sync remain unexercised. Terminal
+success (trial poisoned) is distinct from historical disposal. This never
+proves continuous exclusion.
+
 #### External watchdog (`initial_watchdog.py`, inert peers only)
 
 The supervising parent owns both original peer handles and the parent end of

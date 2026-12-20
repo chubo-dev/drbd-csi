@@ -32,10 +32,12 @@ def session(mode, cfg, extra=()):
 
     def helper(out, _run, hang):
         # A harmless fake direct helper run through the session's custody
-        # runner (real Popen of this interpreter, never lsof).
-        code = ("import sys,time; time.sleep(60)" if hang else
-                "import sys; sys.stdout.buffer.write(bytes.fromhex(sys.argv[1]))")
-        argv = [sys.executable, "-I", "-c", code, out.hex()]
+        # runner (real Popen, never lsof).
+        # Every pin check launches two processes. Repeated interpreter
+        # startup can exhaust the handshake budget before the injected
+        # fault. Keep real child waits and the original time limits.
+        argv = ([sys.executable, "-I", "-c", "import time; time.sleep(60)"] if hang
+                else ["/usr/bin/printf", "%s", out.decode("ascii")])
         if _run is None:
             return out
         r, o, e = _run(argv, {}, 0.5 if hang else 5.0)
