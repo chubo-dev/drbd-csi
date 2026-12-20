@@ -975,6 +975,14 @@ extra lines, size or device drift, a wrong UUID or a command failure
 exit nonzero without printing that sample and without retrying, even when
 `lvs` reported headroom. The output format is unchanged.
 
+For the lifetime of one `monitor-pool` invocation, the first successful
+guard pins the expected DM UUID, device number, sector count and exact
+data and metadata totals. Both guards must agree with the same LVM
+sample on both totals before admission, revalidation or output. Used
+counters can vary. A change, even an extension, stops this invocation
+without reporting the affected sample. Start a fresh monitor after an
+extension. Changes reversed between observations can escape detection.
+
 On that same decoded read (no extra status read), kernel free data must
 also cover `LV_BYTES + POLICY.data_reserve` and kernel free metadata
 `META_CHARGE + POLICY.meta_reserve`, in exact bytes. The kernel metadata
