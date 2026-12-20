@@ -175,3 +175,31 @@ values, the process-identity format and proof that Ready came from the
 launched process all belong to the callback. Ready shows only that each
 caller reached its pre-release state at the time of observation. It does not
 prove that any future guard will still hold.
+
+### Phase-specific backing exclusion (#12)
+
+Detached phases (before attach) use `users::collect`: no sysfs holders, no
+mount and the device-mapper open count fed to `lv::decide`.
+
+Attached phases, at Ready and through every attached gate, are checked by
+the real native agreement caller through `attach::Live::attached`, which
+calls `users::attached(rdev, dm_uuid, size)` with the held tuple and keeps
+its existing negative cross-checks. An empty tuple field or zero rdev is
+refused before any I/O. The full read-only gate then runs before and after
+exactly one bounded `dmsetup info` open count selected only by the held
+rdev. The gate checks both aliases, the sysfs `dev`, `dm/uuid` and `size`,
+that `drbd100` is the sole holder and its sole slave is the LV, that
+`/sys/block/drbd100/holders` is empty (read errors refuse), that
+`/sys/block/drbd100/dev` is exactly `147:100` LF and that the bounded
+mountinfo names neither the LV nor the DRBD device. The count must be
+exactly 1. Any error, drift or other count refuses with no later
+observation, retry, device open or write.
+
+The count of one for the single DRBD holder with internal metadata is a
+conservative lab precondition that still needs fresh guest validation.
+There is no learning or fallback. These are point-in-time reads. They
+reject an extra opener present at the count read but do not detect
+openers that race the reads, and they are not continuous exclusion.
+Existing time and capacity gates still apply. A phase-aware live
+controller and timing proof are still missing, and the blank-pair sync
+trial stays disabled.

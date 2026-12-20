@@ -45,12 +45,69 @@ pub struct Evidence {
 /// The only holder name accepted while the trial LV is attached.
 pub const DRBD_HOLDER: &str = "drbd100";
 
-/// Read-only evidence while DRBD minor 100 holds the LV by design: both
-/// aliases still name `rdev`, the sysfs `dev`, raw `dm/uuid` and `size`
-/// equal the held values, no mount names it, its only holder is `drbd100`
-/// and that holder's only slave is this device (canonical sysfs paths).
-/// Not a clear-users observation and never fed to `lv::decide`.
+/// Canonical `dev` line of the fixture's DRBD minor 100.
+const DRBD_DEV: (u32, u32) = (147, 100);
+
+/// Read-only evidence while DRBD minor 100 holds the LV by design: the full
+/// `attached_gate`, then exactly one bounded `dmsetup info` open count
+/// selected only by the held rdev, which must be exactly 1, then the full
+/// gate again. The count of one (the single DRBD holder, internal metadata)
+/// is a conservative lab precondition that needs guest validation; there is
+/// no learning or fallback. Point in time: it rejects an extra opener
+/// present at the count read, not openers that race the reads, and is not
+/// continuous exclusion. Not a clear-users observation and never fed to
+/// `lv::decide`.
 pub fn attached(rdev: u64, dm_uuid: &[u8], size: &[u8]) -> Result<(), String> {
+    attached_steps(rdev, dm_uuid, size, attached_gate, dmsetup)
+}
+
+/// Empty-tuple refusal, gate, one open count by the held rdev (exactly 1),
+/// gate. Any error stops all later observation. Injected for tests.
+fn attached_steps(
+    rdev: u64,
+    dm_uuid: &[u8],
+    size: &[u8],
+    mut gate: impl FnMut(u64, &[u8], &[u8]) -> Result<(), String>,
+    info: impl FnOnce(&[&str]) -> Result<Vec<u8>, String>,
+) -> Result<(), String> {
+    if rdev == 0 || dm_uuid.is_empty() || size.is_empty() {
+        return Err("empty held identity".into());
+    }
+    gate(rdev, dm_uuid, size)?;
+    let (maj, min) = split(rdev);
+    let (maj, min) = (maj.to_string(), min.to_string());
+    let buf = info(&open_args(&maj, &min))?;
+    match parse_open(&buf) {
+        Some(1) => {}
+        Some(_) => return Err("unexpected open count".into()),
+        None => return Err("malformed dmsetup output".into()),
+    }
+    gate(rdev, dm_uuid, size).map_err(|_| String::from("device changed during observation"))
+}
+
+/// Exactly `147:100\n`.
+fn parse_drbd_dev(raw: &[u8]) -> Option<(u32, u32)> {
+    parse_dev(raw.strip_suffix(b"\n")?).filter(|d| *d == DRBD_DEV)
+}
+
+/// Neither the LV nor the DRBD device appears in one mountinfo table.
+fn neither_mounted(info: &[u8], lv: (u32, u32), drbd: (u32, u32)) -> Result<(), String> {
+    let m = |(a, b): (u32, u32)| mounted(info, a, b).map_err(|e| format!("mountinfo: {e}"));
+    if m(lv)? {
+        return Err("device is mounted".into());
+    }
+    if m(drbd)? {
+        return Err("DRBD device is mounted".into());
+    }
+    Ok(())
+}
+
+/// Read-only complete attached gate: both aliases still name `rdev`, the
+/// sysfs `dev`, raw `dm/uuid` and `size` equal the held values, its only
+/// holder is `drbd100`, that holder's only slave is this device (canonical
+/// sysfs paths), `drbd100` itself has no holders, and no mount names the LV
+/// or the DRBD device (`/sys/block/drbd100/dev`, exactly `147:100`).
+fn attached_gate(rdev: u64, dm_uuid: &[u8], size: &[u8]) -> Result<(), String> {
     if alias_device()? != rdev {
         return Err("device changed".into());
     }
@@ -80,10 +137,15 @@ pub fn attached(rdev: u64, dm_uuid: &[u8], size: &[u8]) -> Result<(), String> {
     if canon(&format!("{drbd}/slaves/{slave}"))? != dev {
         return Err("holder slave mismatch".into());
     }
-    let info = bounded("/proc/self/mountinfo", MOUNTINFO_LIMIT)?;
-    if mounted(&info, maj, min).map_err(|e| format!("mountinfo: {e}"))? {
-        return Err("device is mounted".into());
+    let mut stacked =
+        std::fs::read_dir(format!("{drbd}/holders")).map_err(|_| "cannot read DRBD holders")?;
+    if stacked.next().is_some() {
+        return Err("DRBD device has holders".into());
     }
+    let drbd_dev = parse_drbd_dev(&bounded(&format!("{drbd}/dev"), SYSFS_LIMIT)?)
+        .ok_or("DRBD dev mismatch")?;
+    let info = bounded("/proc/self/mountinfo", MOUNTINFO_LIMIT)?;
+    neither_mounted(&info, (maj, min), drbd_dev)?;
     if alias_device()? != rdev {
         return Err("device changed during observation".into());
     }
@@ -236,18 +298,23 @@ fn parse_open(raw: &[u8]) -> Option<u32> {
 /// One bounded `dmsetup info` by device number. No retry.
 fn dmsetup_open(maj: u32, min: u32) -> Result<u32, String> {
     let (maj, min) = (maj.to_string(), min.to_string());
-    let buf = dmsetup(&[
+    let buf = dmsetup(&open_args(&maj, &min))?;
+    parse_open(&buf).ok_or_else(|| "malformed dmsetup output".into())
+}
+
+/// Fixed `dmsetup info` open-count arguments selected by device number.
+fn open_args<'a>(maj: &'a str, min: &'a str) -> [&'a str; 9] {
+    [
         "info",
         "-c",
         "--noheadings",
         "-o",
         "open",
         "-j",
-        &maj,
+        maj,
         "-m",
-        &min,
-    ])?;
-    parse_open(&buf).ok_or_else(|| "malformed dmsetup output".into())
+        min,
+    ]
 }
 
 /// Fixed geometry of the trial LV: 128 MiB in 512-byte sectors.
@@ -690,5 +757,182 @@ mod tests {
             );
             assert_eq!(out, Err("empty held identity".into()));
         }
+    }
+
+    /// Held rdev 253:300 (minor uses the split high bits).
+    const ARDEV: u64 = 0x0010_fd2c;
+    const AGOOD: World = (ARDEV, b"LVM-abc\n", b"262144\n");
+
+    /// Runs `attached_steps` against `AGOOD`; `worlds[i]` is the identity
+    /// at gate call `i`. Returns result, gate calls and info requests,
+    /// with a trace of the call order.
+    fn att(
+        worlds: &[World],
+        out: Result<&'static [u8], &'static str>,
+    ) -> (Result<(), String>, Vec<&'static str>, Vec<Vec<String>>) {
+        let trace = std::cell::RefCell::new(Vec::new());
+        let mut gates = 0;
+        let mut reqs = Vec::new();
+        let r = attached_steps(
+            AGOOD.0,
+            AGOOD.1,
+            AGOOD.2,
+            |r, u, s| {
+                trace.borrow_mut().push("gate");
+                let w = worlds[gates];
+                gates += 1;
+                if (w.0, w.1, w.2) != (r, u, s) {
+                    return Err("attached mapping changed".into());
+                }
+                Ok(())
+            },
+            |args| {
+                trace.borrow_mut().push("info");
+                reqs.push(args.iter().map(|a| a.to_string()).collect());
+                out.map(<[u8]>::to_vec).map_err(String::from)
+            },
+        );
+        (r, trace.into_inner(), reqs)
+    }
+
+    fn att_exact() -> Vec<Vec<String>> {
+        vec![
+            [
+                "info",
+                "-c",
+                "--noheadings",
+                "-o",
+                "open",
+                "-j",
+                "253",
+                "-m",
+                "300",
+            ]
+            .map(String::from)
+            .to_vec(),
+        ]
+    }
+
+    #[test]
+    fn attached_requires_one_opener_between_gates() {
+        assert_eq!(split(ARDEV), (253, 300));
+        let (r, trace, reqs) = att(&[AGOOD, AGOOD], Ok(b"    1\n"));
+        assert_eq!(r, Ok(()));
+        assert_eq!(trace, ["gate", "info", "gate"]);
+        assert_eq!(reqs, att_exact());
+    }
+
+    #[test]
+    fn attached_rejects_other_counts_without_postcheck() {
+        for bad in [
+            &b"0\n"[..],
+            b"2\n",
+            b"4294967295\n",
+            b"",
+            b"1",
+            b"1\n1\n",
+            b"01\n",
+            b"x\n",
+        ] {
+            let (r, trace, reqs) = att(&[AGOOD, AGOOD], Ok(bad));
+            assert!(r.is_err(), "{:?}", String::from_utf8_lossy(bad));
+            assert_eq!(trace, ["gate", "info"]);
+            assert_eq!(reqs, att_exact());
+        }
+        let (r, trace, _) = att(&[AGOOD, AGOOD], Err("dmsetup failed"));
+        assert_eq!(r, Err("dmsetup failed".into()));
+        assert_eq!(trace, ["gate", "info"]);
+    }
+
+    #[test]
+    fn attached_pre_failure_never_counts() {
+        for pre in [
+            ((253 << 8) | 4, AGOOD.1, AGOOD.2),
+            (ARDEV, &b"LVM-xyz\n"[..], AGOOD.2),
+            (ARDEV, AGOOD.1, &b"262145\n"[..]),
+        ] {
+            let (r, trace, reqs) = att(&[pre, AGOOD], Ok(b"1\n"));
+            assert!(r.is_err());
+            assert_eq!(trace, ["gate"]);
+            assert!(reqs.is_empty());
+        }
+    }
+
+    #[test]
+    fn attached_post_drift_fails() {
+        for post in [
+            ((253 << 8) | 4, AGOOD.1, AGOOD.2),
+            (ARDEV, &b"LVM-xyz\n"[..], AGOOD.2),
+            (ARDEV, AGOOD.1, &b"0\n"[..]),
+        ] {
+            let (r, trace, reqs) = att(&[AGOOD, post], Ok(b"1\n"));
+            assert_eq!(r, Err("device changed during observation".into()));
+            assert_eq!(trace, ["gate", "info", "gate"]);
+            assert_eq!(reqs, att_exact());
+        }
+    }
+
+    #[test]
+    fn attached_rejects_empty_tuple_before_io() {
+        for (r, u, s) in [
+            (0, AGOOD.1, AGOOD.2),
+            (ARDEV, &b""[..], AGOOD.2),
+            (ARDEV, AGOOD.1, &b""[..]),
+        ] {
+            let out = attached_steps(
+                r,
+                u,
+                s,
+                |_, _, _| panic!("unexpected gate"),
+                |_| panic!("unexpected info request"),
+            );
+            assert_eq!(out, Err("empty held identity".into()));
+        }
+    }
+
+    #[test]
+    fn parses_drbd_dev_exactly() {
+        assert_eq!(parse_drbd_dev(b"147:100\n"), Some((147, 100)));
+        for bad in [
+            &b""[..],
+            b"\n",
+            b"147:100",
+            b"147:100\n\n",
+            b"147:101\n",
+            b"148:100\n",
+            b"0147:100\n",
+            b"147:0100\n",
+            b" 147:100\n",
+            b"147:100 \n",
+            b"147 100\n",
+            b"147:100:0\n",
+            b"253:300\n",
+        ] {
+            assert_eq!(
+                parse_drbd_dev(bad),
+                None,
+                "{:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+    }
+
+    #[test]
+    fn refuses_lv_or_drbd_mount() {
+        let lv = (253, 300);
+        let root = b"1 0 254:0 / / rw - ext4 /dev/vda3 rw\n";
+        let on_lv = b"2 1 253:300 / /m rw - ext4 /dev/dm-3 rw\n";
+        let on_drbd = b"3 1 147:100 / /d rw - ext4 /dev/drbd100 rw\n";
+        assert_eq!(neither_mounted(root, lv, DRBD_DEV), Ok(()));
+        assert_eq!(
+            neither_mounted(&[&root[..], on_lv].concat(), lv, DRBD_DEV),
+            Err("device is mounted".into())
+        );
+        assert_eq!(
+            neither_mounted(&[&root[..], on_drbd].concat(), lv, DRBD_DEV),
+            Err("DRBD device is mounted".into())
+        );
+        assert!(neither_mounted(b"", lv, DRBD_DEV).is_err());
+        assert!(neither_mounted(b"1 0 254:0 / / rw\n", lv, DRBD_DEV).is_err());
     }
 }
