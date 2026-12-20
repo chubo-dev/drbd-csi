@@ -1095,6 +1095,26 @@ shown only by a fresh invocation reporting `Covered` on healthy status.
 The counters say nothing about `ENOSPC` outcomes, repair or production
 geometry, and the identity bracket cannot detect ABA changes.
 
+`guest_inventory inspect-pressure-active VG_UUID POOL_UUID HOSTNAME` is
+the same single-shot report (same validation, guest/boot bracket, 5000 ms
+bound, line, states, exit codes, no `lvs`, no admission, no retry, no
+writes) for the hidden layout. On Alpine, as observed in the lab, the
+`csilab-pool` alias becomes a linear mapping as soon as one thin LV
+exists, even when that thin LV is inactive, so the strict
+`inspect-pressure` read then refuses the alias. The active variant never
+reads the alias: it scans `/sys/block` for the unique `dm-N` carrying the
+exact `-tpool` UUID, requires its name to be `csilab-pool-tpool`, issues
+one `dmsetup status --noflush` by its device number, rereads the same
+name, device number, UUID and size, and decodes the single status line at
+that size with the same classifier. The layout is chosen by the operator
+and never inferred; there is no fallback between the two commands.
+An alias-only layout, the hidden name with a different UUID, a duplicate
+exact UUID, the pool still named `csilab-pool`, name/device/size changes
+across the read, malformed or unhealthy status, boot change, lateness or
+clock rollback all print no line and exit nonzero, with at most one
+status read and none when the first identity read fails. This reports
+injected-status behavior only; physical exhaustion is not demonstrated.
+
 ### Active-layout probe
 
 `guest_inventory monitor-active VG_UUID POOL_UUID HOSTNAME SAMPLES` is

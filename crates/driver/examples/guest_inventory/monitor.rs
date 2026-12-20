@@ -261,7 +261,7 @@ pub fn monitor_pool(
 }
 
 /// `inspect-pressure` core: guest check, one fresh strict kernel read
-/// (`read`, the shared [`kernel::inspect_with`] path), guest check again
+/// (`read`, the shared [`kernel::inspect_layout_with`] path), guest check again
 /// with the same boot, all within inclusive [`POLL_TIMEOUT`] measured by
 /// checked monotonic `now` from before the first guest check through the
 /// final one. Returns the single `pressure-v1` line and whether it reports
@@ -294,10 +294,18 @@ pub fn inspect_pressure_run<B: PartialEq, T: Copy>(
     Ok((line, p != kernel::Pressure::Covered))
 }
 
-/// `guest_inventory inspect-pressure VG_UUID POOL_UUID HOSTNAME`: read-only
-/// kernel pressure report for the inactive fixed pool fixture. Prints the
-/// line only on success; `Ok(true)` means a pressure state was printed.
-pub fn inspect_pressure(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<bool, String> {
+/// `guest_inventory inspect-pressure VG_UUID POOL_UUID HOSTNAME`
+/// ([`Mode::Inactive`]) and `inspect-pressure-active VG_UUID POOL_UUID
+/// HOSTNAME` ([`Mode::Active`]): read-only kernel pressure report for the
+/// fixed pool fixture under the explicitly named layout
+/// ([`kernel::inspect_layout_with`]). Prints the line only on success;
+/// `Ok(true)` means a pressure state was printed.
+pub fn inspect_pressure(
+    mode: Mode,
+    vg_uuid: &str,
+    pool_uuid: &str,
+    host: &str,
+) -> Result<bool, String> {
     let id = PoolIdentity {
         vg_name: "csilab",
         vg_uuid,
@@ -310,7 +318,7 @@ pub fn inspect_pressure(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<bo
             id.validate().map_err(|_| "invalid identity")?;
             check_guest(vg_uuid, pool_uuid, host)
         },
-        || kernel::inspect(vg_uuid, pool_uuid),
+        || kernel::inspect(mode, vg_uuid, pool_uuid),
         Instant::now,
         |end, start| end.checked_duration_since(start),
     )?;
@@ -453,6 +461,158 @@ mod inspect_tests {
         let mut g = kernel::InactiveGuard::default();
         let mut f = big_layout_mapper(vec![big_healthy()]);
         assert!(inactive_totals_with(&mut g, &mut f, VU, LU).is_ok());
+    }
+
+    /// `inspect-pressure-active` dispatch: the same run helper over the
+    /// shared layout read with the explicit [`Mode`].
+    fn go_mode(
+        mode: Mode,
+        boots: &[Result<&str, &str>],
+        f: &mut Fake,
+        times: &[u64],
+    ) -> (Result<(String, bool), String>, usize) {
+        let g = Cell::new(0);
+        let t = Cell::new(0);
+        let r = inspect_pressure_run(
+            || {
+                let i = g.get();
+                g.set(i + 1);
+                boots[i].map(String::from).map_err(String::from)
+            },
+            || kernel::inspect_layout_with(mode, f, VU, LU),
+            || {
+                let i = t.get();
+                t.set(i + 1);
+                times[i]
+            },
+            |end: u64, start: u64| end.checked_sub(start).map(Duration::from_millis),
+        );
+        (r, g.get())
+    }
+
+    #[test]
+    fn active_reports_hidden_target_states_and_counts() {
+        let (d, m) = (data_edge(), meta_edge());
+        for (s, state, pressure) in [
+            (healthy(), "Covered", false),
+            (meta_line(m), "Covered", false),
+            (meta_line(m + 1), "MetaShort", true),
+            (meta_line(2048), "MetaFull", true),
+            (data_line(d + 1), "DataShort", true),
+            (data_line(4096), "DataFull", true),
+        ] {
+            let mut f = active_layout(vec![s]);
+            let (r, n) = go_mode(Mode::Active, &OK2, &mut f, &[0, POLL_TIMEOUT]);
+            let (line, p) = r.unwrap();
+            assert!(line.starts_with("pressure-v1 data_used="), "{line}");
+            assert!(line.ends_with(&format!(" {state}")), "{line}");
+            assert_eq!(line.split(' ').count(), 6);
+            assert_eq!((p, n, f.status_calls), (pressure, 2, 1));
+        }
+        // Full metadata with data below total: exhaustion, not a shortfall.
+        let mut f = active_layout(vec![meta_line(2048)]);
+        let line = go_mode(Mode::Active, &OK2, &mut f, &[0, 1]).0.unwrap().0;
+        let used = 400 * kernel::CHUNK_BYTES;
+        let total = 4096 * kernel::CHUNK_BYTES;
+        assert!(line.contains(&format!("data_used={used} data_total={total} ")));
+        // Recovery: a fresh invocation on extended geometry is Covered.
+        let mut f = big_layout(vec![big_healthy()]);
+        let (line, p) = go_mode(Mode::Active, &OK2, &mut f, &[0, 1]).0.unwrap();
+        assert!(!p && line.ends_with(" Covered"), "{line}");
+    }
+
+    #[test]
+    fn active_unhealthy_or_malformed_gives_no_line() {
+        for s in [
+            line("7 100/2048 400/4096 - ro discard_passdown queue_if_no_space - 1024 "),
+            line("7 100/2048 400/4096 - rw discard_passdown queue_if_no_space needs_check 1024 "),
+            line("Fail"),
+            Ok(format!(
+                "0 {SECTORS} thin-pool 7 1/2 1/4096 - rw discard_passdown queue_if_no_space - 1 \n0 1 thin-pool x\n"
+            )
+            .into_bytes()),
+            Err("dmsetup failed".into()),
+        ] {
+            let mut f = active_layout(vec![s.clone()]);
+            let (r, n) = go_mode(Mode::Active, &OK2, &mut f, &[0, 1]);
+            assert!(r.is_err(), "{s:?}");
+            assert_eq!((n, f.status_calls), (1, 1), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn wrong_layout_for_either_mode_reads_no_status() {
+        // Active asked, inactive layout present (pool named csilab-pool).
+        let mut f = with_mapper(vec![healthy()]);
+        f.names = vec!["dm-4".into()];
+        let files = good_files("/sys/block/dm-4");
+        f.files.extend(files);
+        let (r, n) = go_mode(Mode::Active, &OK2, &mut f, &[0, 1]);
+        assert_eq!(r, Err("pool mapping not in active layout".into()));
+        assert_eq!((n, f.status_calls), (1, 0));
+        // Inactive asked, active layout present: the alias is refused.
+        let mut f = active_layout(vec![healthy()]);
+        let (r, n) = go_mode(Mode::Inactive, &OK2, &mut f, &[0, 1]);
+        assert!(r.is_err());
+        assert_eq!((n, f.status_calls), (1, 0));
+    }
+
+    #[test]
+    fn active_identity_faults_give_no_line() {
+        let tp = format!("{}\n", kernel::expected_uuid(VU, LU));
+        // Alias only: hidden target absent.
+        let mut f = active_layout(vec![healthy()]);
+        f.names.retain(|n| n != "dm-4");
+        assert!(go_mode(Mode::Active, &OK2, &mut f, &[0, 1]).0.is_err());
+        assert_eq!(f.status_calls, 0);
+        // Same hidden name, wrong UUID.
+        let mut f = active_layout(vec![healthy()]);
+        f.files.insert(
+            "/sys/block/dm-4/dm/uuid".into(),
+            b"LVM-other-tpool\n".to_vec(),
+        );
+        assert!(go_mode(Mode::Active, &OK2, &mut f, &[0, 1]).0.is_err());
+        assert_eq!(f.status_calls, 0);
+        // Duplicate exact UUID.
+        let mut f = active_layout(vec![healthy()]);
+        f.names.push("dm-9".into());
+        f.files
+            .insert("/sys/block/dm-9/dm/uuid".into(), tp.clone().into_bytes());
+        let (r, _) = go_mode(Mode::Active, &OK2, &mut f, &[0, 1]);
+        assert_eq!(r, Err("pool mapping uuid not unique".into()));
+        assert_eq!(f.status_calls, 0);
+        // Name, dev or size changed across the status read.
+        for (k, first, second) in [
+            ("dm/name", "csilab-pool-tpool\n", "csilab-pool\n"),
+            ("dev", "253:4\n", "253:5\n"),
+            ("size", "524288\n", "1048576\n"),
+        ] {
+            let mut f = active_layout(vec![healthy()]);
+            let q = f.drift.entry(format!("/sys/block/dm-4/{k}")).or_default();
+            q.push_back(first.as_bytes().to_vec());
+            q.push_back(second.as_bytes().to_vec());
+            let (r, n) = go_mode(Mode::Active, &OK2, &mut f, &[0, 1]);
+            assert!(r.is_err(), "{k}");
+            assert_eq!((n, f.status_calls), (1, 1), "{k}");
+        }
+    }
+
+    #[test]
+    fn active_boot_and_time_failures_give_no_line() {
+        let mut f = active_layout(vec![meta_line(2048)]);
+        let (r, n) = go_mode(Mode::Active, &[Err("not root")], &mut f, &[0]);
+        assert_eq!((r, n, f.status_calls), (Err("not root".into()), 1, 0));
+        for b in [[Ok("b1"), Err("not root")], [Ok("b1"), Ok("b2")]] {
+            let mut f = active_layout(vec![meta_line(2048)]);
+            let (r, n) = go_mode(Mode::Active, &b, &mut f, &[0, 1]);
+            assert!(r.is_err());
+            assert_eq!((n, f.status_calls), (2, 1));
+        }
+        for times in [[0, POLL_TIMEOUT + 1], [10, 9]] {
+            let mut f = active_layout(vec![meta_line(2048)]);
+            assert!(go_mode(Mode::Active, &OK2, &mut f, &times).0.is_err());
+            assert_eq!(f.status_calls, 1);
+        }
     }
 
     /// Mapper-resolved fixture over the extended 512 MiB pool.

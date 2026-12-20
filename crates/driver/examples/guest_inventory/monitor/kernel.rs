@@ -318,26 +318,65 @@ impl Pressure {
     }
 }
 
-/// `inspect-pressure` read: a fresh unpinned [`inactive_read`], then the
-/// exact [`full`] and single-charge [`covers`] decisions of
-/// [`InactiveGuard`], mapped to a [`Pressure`] state instead of refusing.
-/// Any other error (malformed, unhealthy, identity, command, overflow,
-/// invalid accounting) returns `Err` and no state. No retry, no `lvs`.
+/// Test reference for the inactive `inspect-pressure` read: a fresh
+/// unpinned [`inactive_read`], then [`classify`]. Any other error
+/// (malformed, unhealthy, identity, command, overflow, invalid accounting)
+/// returns `Err` and no state. No retry, no `lvs`.
+#[cfg(test)]
 pub fn inspect_with(
     io: &mut impl Io,
     vg_uuid: &str,
     pool_uuid: &str,
 ) -> Result<(PoolStatus, Pressure), String> {
-    let uuid = expected_uuid(vg_uuid, pool_uuid);
-    let (s, _) = inactive_read(io, &uuid, None)?;
-    let state = match full(&s) {
+    inspect_layout_with(super::Mode::Inactive, io, vg_uuid, pool_uuid)
+}
+
+/// `inspect-pressure` / `inspect-pressure-active` read under the explicit
+/// caller-chosen layout; nothing is inferred and there is no fallback.
+///
+/// - [`super::Mode::Inactive`]: a fresh unpinned [`inactive_read`] through
+///   the strict `csilab-pool` resolver.
+/// - [`super::Mode::Active`]: one unpinned [`next_read_named`] requiring the
+///   unique exact `-tpool` UUID to be named [`ACTIVE_NAME`] on both sides of
+///   the one status read (the alias is never read), then the same strict
+///   single-line [`parse_line`] as [`ActiveGuard`] at the returned size.
+///   On Alpine the alias becomes linear as soon as one thin LV exists, even
+///   inactive, so this is the layout to name then.
+///
+/// Both feed the one [`classify`]. Any identity, layout, command, decode or
+/// health error returns `Err` with at most one status read, none when the
+/// first identity fails. No `lvs`, writes, pin, retry or admission.
+pub fn inspect_layout_with(
+    mode: super::Mode,
+    io: &mut impl Io,
+    vg_uuid: &str,
+    pool_uuid: &str,
+) -> Result<(PoolStatus, Pressure), String> {
+    let s = match mode {
+        super::Mode::Inactive => {
+            let uuid = expected_uuid(vg_uuid, pool_uuid);
+            inactive_read(io, &uuid, None)?.0
+        }
+        super::Mode::Active => {
+            let (raw, id) = next_read_named(io, vg_uuid, pool_uuid, Some(ACTIVE_NAME), None)?;
+            parse_line(&raw, id.size)?
+        }
+    };
+    let state = classify(&s)?;
+    Ok((s, state))
+}
+
+/// The one pressure classifier: [`full`] then single-charge [`covers`],
+/// exactly as the guards order them, mapped to a state instead of refusing.
+fn classify(s: &PoolStatus) -> Result<Pressure, String> {
+    let state = match full(s) {
         Err(e) if e == DATA_FULL => Pressure::DataFull,
         Err(e) if e == META_FULL => Pressure::MetaFull,
         Err(e) => return Err(e),
         Ok(()) => {
             use crate::create::{LV_BYTES, META_CHARGE, POLICY};
             match covers(
-                &s,
+                s,
                 LV_BYTES,
                 POLICY.data_reserve,
                 META_CHARGE,
@@ -350,11 +389,15 @@ pub fn inspect_with(
             }
         }
     };
-    Ok((s, state))
+    Ok(state)
 }
 
-pub fn inspect(vg_uuid: &str, pool_uuid: &str) -> Result<(PoolStatus, Pressure), String> {
-    inspect_with(&mut Real, vg_uuid, pool_uuid)
+pub fn inspect(
+    mode: super::Mode,
+    vg_uuid: &str,
+    pool_uuid: &str,
+) -> Result<(PoolStatus, Pressure), String> {
+    inspect_layout_with(mode, &mut Real, vg_uuid, pool_uuid)
 }
 
 pub const DATA_SHORT: &str = "kernel pool data cannot cover outstanding charge";
