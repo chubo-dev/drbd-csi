@@ -842,6 +842,22 @@ later writes. Any absent identity, nonempty dump, drift on either side,
 malformed status, overflow, excess or output error stops with the attempt
 spent, no success line and no further storage effect.
 
+Kernel agreement (both the joined measurement and this post-detach one):
+the single thin read is bracketed, inside the outer gates, by one fresh
+capacity check immediately before and one immediately after on the same
+pinned held identity. Each check must commit exactly one new lifetime guard
+sample (otherwise stale), and that sample's kernel pool data used must be
+present and exactly equal to MAPPED * 512. The held charge must be the full
+fixed `LV_BYTES`. Any discrepancy, even one 64 KiB chunk on either side or a
+transient mismatch that returns to the original value, a missing or stale
+sample, overflow, changed identity or read error stops before any line is
+printed and before agreement, with no retry, fallback or guard reset. This
+relies on the explicit fixture having no other thins, sharing, snapshots or
+parallel activity, and is taken only at quiescent points, never during a
+moving resync. It does not infer identity or continuous exclusion from the
+counters, and it is not a proof of behaviour under physical pool exhaustion
+or that a sparse resync stays sparse; neither has been demonstrated.
+
 On the single native attach and the `init-pair-connect` trial only (excluding
 agreement, hold, audit, diagnose and path modes), a successful `AfterDetach` is followed by one more
 flushed line from the samples the lifetime guard already kept from its

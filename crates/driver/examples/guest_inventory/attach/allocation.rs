@@ -34,14 +34,14 @@ fn gate(g: &mut impl Effects, host: &str) -> Result<(), String> {
 }
 
 /// Gate, measure, gate, check and emit exactly one flushed line.
-pub(super) fn measure(
-    g: &mut impl Effects,
+pub(super) fn measure<G: Effects>(
+    g: &mut G,
     host: &str,
     budget: u64,
-    sectors: impl FnOnce() -> Result<u64, String>,
+    sectors: impl FnOnce(&mut G) -> Result<u64, String>,
 ) -> Result<(), String> {
     gate(g, host)?;
-    let mapped = sectors().map_err(|e| format!("thin allocation: {e}"))?;
+    let mapped = sectors(g).map_err(|e| format!("thin allocation: {e}"))?;
     gate(g, host)?;
     let bytes = mapped
         .checked_mul(SECTOR)
@@ -54,6 +54,34 @@ pub(super) fn measure(
     g.ready(&format!(
         "AfterDetach mapped_bytes={bytes} budget_bytes={budget}\n"
     ))
+}
+
+/// Kernel agreement bracket for the exclusive single-thin fixture: `gate`
+/// (one fresh capacity check returning the verified kernel pool data used),
+/// exactly one `read` of the held thin's mapped sectors, `gate` again. Both
+/// kernel figures must be present and exactly equal to the checked mapped
+/// bytes; any discrepancy (even one chunk, even a transient one that
+/// returns) fails closed with no retry. Returns the mapped sectors only on
+/// agreement. Valid only at quiescent points with no other thins, sharing,
+/// snapshots or parallel activity; it proves no identity or continuous
+/// exclusion.
+fn agree_bracket<S>(
+    s: &mut S,
+    mut gate: impl FnMut(&mut S) -> Result<u64, String>,
+    read: impl FnOnce(&mut S) -> Result<u64, String>,
+) -> Result<u64, String> {
+    let before = gate(s)?;
+    let sectors = read(s)?;
+    let after = gate(s)?;
+    let bytes = sectors
+        .checked_mul(SECTOR)
+        .ok_or("thin allocation overflow")?;
+    if before != bytes || after != bytes {
+        return Err(format!(
+            "thin allocation disagrees with kernel pool: mapped_bytes={bytes} kernel_before={before} kernel_after={after}"
+        ));
+    }
+    Ok(sectors)
 }
 
 /// The `NativeUsage` line from the lifetime guard's accumulated samples,
@@ -86,6 +114,18 @@ pub(super) fn native_usage_line(u: &crate::monitor::Usage) -> Result<String, Str
         "NativeUsage reads={} data_first={} data_peak={} data_last={} data_peak_growth={dg} meta_first={} meta_peak={} meta_last={} meta_peak_growth={mg}\n",
         u.reads, d.first, d.peak, d.last, m.first, m.peak, m.last
     ))
+}
+
+/// Kernel data used of the guard sample committed by the capacity gate that
+/// just succeeded: the read count must have advanced by exactly one from
+/// `before` (otherwise the sample is stale) and the last sample must exist.
+fn pool_data_after(before: u32, u: &crate::monitor::Usage) -> Result<u64, String> {
+    if before.checked_add(1) != Some(u.reads) {
+        return Err("stale kernel pool sample".into());
+    }
+    u.data
+        .map(|d| d.last)
+        .ok_or_else(|| "kernel pool sample missing".into())
 }
 
 /// Check, then emit exactly one flushed line through `ready`.
@@ -202,12 +242,39 @@ impl super::Live<'_, '_> {
 
     /// Requires the identity pinned during the trial.
     pub fn finish_allocation(&mut self) -> Result<(), String> {
-        let (rdev, dm_uuid, size) = self.held.clone().ok_or("no held identity")?;
+        self.held.as_ref().ok_or("no held identity")?;
         let host = self.host;
         let budget = self.size.data_charge_bytes();
-        measure(self, host, budget, move || {
-            crate::users::held_thin_mapped_sectors(rdev, &dm_uuid, &size)
-        })
+        measure(self, host, budget, |l| l.agreed_mapped_sectors())
+    }
+
+    /// Shared by `joined_allocation` and `finish_allocation`: the held
+    /// thin's mapped sectors, bracketed by two fresh `Effects::capacity`
+    /// checks on the same pinned identity whose kernel data used must equal
+    /// the mapped bytes exactly. Requires the full fixed `LV_BYTES` charge.
+    /// The lifetime guard is never reset.
+    pub(super) fn agreed_mapped_sectors(&mut self) -> Result<u64, String> {
+        use crate::create::LV_BYTES;
+        let held = self.held.clone().ok_or("no held identity")?;
+        if self.size.lv_bytes() != LV_BYTES || self.size.data_charge_bytes() != LV_BYTES {
+            return Err("held charge does not match the fixed profile".into());
+        }
+        let read_held = held.clone();
+        agree_bracket(
+            self,
+            |l| {
+                let reads = l.guard.usage.reads;
+                l.capacity()?;
+                if l.held.as_ref() != Some(&held) {
+                    return Err("backing identity changed".into());
+                }
+                pool_data_after(reads, &l.guard.usage)
+            },
+            move |_| {
+                let (rdev, dm_uuid, size) = read_held;
+                crate::users::held_thin_mapped_sectors(rdev, &dm_uuid, &size)
+            },
+        )
     }
 
     /// After a successful `finish_allocation` on single and connected
@@ -320,6 +387,126 @@ mod audit_tests {
         let (r, log) = diag("");
         assert_eq!(r, Ok(()));
         assert_eq!(log, ["gate1", "read", "gate2", "ready"]);
+    }
+
+    use super::{agree_bracket, pool_data_after};
+    use crate::create::LV_BYTES;
+    use crate::monitor::kernel::CHUNK_BYTES;
+
+    /// Gate results in order, one read; logs every step.
+    fn bracket(
+        gates: [Result<u64, String>; 2],
+        read: Result<u64, String>,
+    ) -> (Result<u64, String>, Vec<&'static str>) {
+        let mut log: Vec<&'static str> = Vec::new();
+        let mut g = gates.into_iter();
+        let r = agree_bracket(
+            &mut log,
+            |l| {
+                l.push("gate");
+                g.next().expect("at most two gates")
+            },
+            |l| {
+                l.push("read");
+                read
+            },
+        );
+        (r, log)
+    }
+
+    #[test]
+    fn bracket_agrees_on_zero_and_exact_full_lv() {
+        for bytes in [0, LV_BYTES] {
+            let (r, log) = bracket([Ok(bytes), Ok(bytes)], Ok(bytes / 512));
+            assert_eq!(r, Ok(bytes / 512));
+            assert_eq!(log, ["gate", "read", "gate"]);
+        }
+    }
+
+    #[test]
+    fn bracket_refuses_any_discrepancy_without_retry() {
+        let full = LV_BYTES;
+        let s = full / 512;
+        for (gates, read) in [
+            // One chunk either side, before or after.
+            ([Ok(full - CHUNK_BYTES), Ok(full)], s),
+            ([Ok(full + CHUNK_BYTES), Ok(full)], s),
+            ([Ok(full), Ok(full - CHUNK_BYTES)], s),
+            ([Ok(full), Ok(full + CHUNK_BYTES)], s),
+            // Transient: kernel back to the original, thin differs.
+            ([Ok(full), Ok(full)], s - CHUNK_BYTES / 512),
+            // Within budget but unrelated pool accounting.
+            (
+                [Ok(2 * CHUNK_BYTES), Ok(2 * CHUNK_BYTES)],
+                CHUNK_BYTES / 512,
+            ),
+        ] {
+            let (r, log) = bracket(gates, Ok(read));
+            assert!(r.is_err());
+            assert_eq!(log, ["gate", "read", "gate"]);
+        }
+        // Overflow of the mapped sectors.
+        let (r, log) = bracket([Ok(0), Ok(0)], Ok(u64::MAX / 512 + 1));
+        assert_eq!(r, Err("thin allocation overflow".into()));
+        assert_eq!(log, ["gate", "read", "gate"]);
+    }
+
+    #[test]
+    fn bracket_failures_stop_in_order() {
+        let (r, log) = bracket([Err("stale".into()), Ok(0)], Ok(0));
+        assert!(r.is_err());
+        assert_eq!(log, ["gate"]);
+        let (r, log) = bracket([Ok(0), Ok(0)], Err("io".into()));
+        assert!(r.is_err());
+        assert_eq!(log, ["gate", "read"]);
+        // Late failure after an agreeing read.
+        let (r, log) = bracket([Ok(0), Err("identity changed".into())], Ok(0));
+        assert!(r.is_err());
+        assert_eq!(log, ["gate", "read", "gate"]);
+    }
+
+    #[test]
+    fn bracket_result_gates_both_sequences_output() {
+        // Joined and post-detach both consume the bracket before any line:
+        // emit only on agreement, exactly once.
+        for (gates, read, emitted) in [
+            ([Ok(LV_BYTES), Ok(LV_BYTES)], Ok(LV_BYTES / 512), 1),
+            ([Ok(LV_BYTES), Ok(LV_BYTES)], Ok(LV_BYTES / 512 - 1), 0),
+            ([Ok(0), Err("late".into())], Ok(0), 0),
+        ] {
+            let mut lines = Vec::new();
+            if let Ok(s) = bracket(gates, read).0 {
+                lines.push(format!("mapped_bytes={}", s * 512));
+            }
+            assert_eq!(lines.len(), emitted);
+        }
+    }
+
+    fn usage(reads: u32, last: Option<u64>) -> crate::monitor::Usage {
+        let t = last.map(|v| crate::monitor::Track {
+            first: 0,
+            peak: v,
+            last: v,
+        });
+        crate::monitor::Usage {
+            reads,
+            data: t,
+            meta: t,
+        }
+    }
+
+    #[test]
+    fn pool_sample_must_be_fresh_and_present() {
+        assert_eq!(pool_data_after(3, &usage(4, Some(LV_BYTES))), Ok(LV_BYTES));
+        assert_eq!(pool_data_after(0, &usage(1, Some(0))), Ok(0));
+        for (before, u) in [
+            (4, usage(4, Some(1))),
+            (3, usage(5, Some(1))),
+            (u32::MAX, usage(0, Some(1))),
+            (3, usage(4, None)),
+        ] {
+            assert!(pool_data_after(before, &u).is_err());
+        }
     }
 
     #[test]

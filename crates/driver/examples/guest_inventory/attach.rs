@@ -1007,8 +1007,7 @@ impl Effects for Live<'_, '_> {
     }
 
     fn joined_allocation(&mut self) -> Result<(u64, u64), String> {
-        let (rdev, dm_uuid, size) = self.held.as_ref().ok_or("no held identity")?;
-        let sectors = crate::users::held_thin_mapped_sectors(*rdev, dm_uuid, size)?;
+        let sectors = self.agreed_mapped_sectors()?;
         Ok((sectors, self.size.data_charge_bytes()))
     }
 
@@ -3976,7 +3975,7 @@ mod tests {
             }
             for (host, mut f) in runs {
                 let before = f.readies.len();
-                measure(&mut f, host, 4096, || Ok(1)).unwrap();
+                measure(&mut f, host, 4096, |_| Ok(1)).unwrap();
                 let u = &f.guard.usage;
                 assert_eq!(u.reads as usize, status_calls(&f), "{host}");
                 let line = native_usage_line(u).unwrap();
@@ -3996,7 +3995,7 @@ mod tests {
         fn success_brackets_measurement_and_emits_one_line() {
             let mut f = Fake::default();
             let mut measured = false;
-            measure(&mut f, HOST, 4096, || {
+            measure(&mut f, HOST, 4096, |_| {
                 measured = true;
                 Ok(8)
             })
@@ -4021,7 +4020,7 @@ mod tests {
                 };
                 let mut measured = false;
                 assert!(
-                    measure(&mut f, HOST, 4096, || {
+                    measure(&mut f, HOST, 4096, |_| {
                         measured = true;
                         Ok(1)
                     })
@@ -4039,14 +4038,14 @@ mod tests {
                 done: 1,
                 ..Fake::default()
             };
-            assert!(measure(&mut f, HOST, 4096, || panic!("measured")).is_err());
+            assert!(measure(&mut f, HOST, 4096, |_| panic!("measured")).is_err());
             assert!(f.readies.is_empty());
         }
 
         #[test]
         fn measurement_error_stops_without_second_gate() {
             let mut f = Fake::default();
-            assert!(measure(&mut f, HOST, 4096, || Err("malformed".into())).is_err());
+            assert!(measure(&mut f, HOST, 4096, |_| Err("malformed".into())).is_err());
             assert_eq!(f.calls.len(), 9);
             assert!(f.readies.is_empty());
         }
@@ -4059,7 +4058,7 @@ mod tests {
                 (9, 4096),
             ] {
                 let mut f = Fake::default();
-                assert!(measure(&mut f, HOST, budget, || Ok(sectors)).is_err());
+                assert!(measure(&mut f, HOST, budget, |_| Ok(sectors)).is_err());
                 assert!(!f.calls.contains(&"ready"));
                 assert!(f.readies.is_empty());
             }
@@ -4071,7 +4070,7 @@ mod tests {
                 fail_at: Some(18),
                 ..Fake::default()
             };
-            assert!(measure(&mut f, HOST, 4096, || Ok(0)).is_err());
+            assert!(measure(&mut f, HOST, 4096, |_| Ok(0)).is_err());
             assert_eq!(f.calls.last(), Some(&"ready"));
         }
     }
