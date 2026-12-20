@@ -416,23 +416,25 @@ fn check_initial(a: &Sample, b: &Sample, expected: &Drbd934State, sectors: u64) 
 /// complete samples, no mutation, no retry.
 #[cfg(target_os = "linux")]
 pub fn check_drbd_934_initial(expected: &Drbd934State, sectors: u64) -> io::Result<()> {
-    let id = super::super::fresh_drbd_934_id()?;
-    let first = sample(id)?;
-    let second = sample(id)?;
+    let pin = super::super::fresh_drbd_934_events()?;
+    let first = sample(pin)?;
+    let second = sample(pin)?;
     check_initial(&first, &second, expected, sectors)
 }
 
+// `pin` is (family ID, `events` group); only the family ID goes on the wire.
 #[cfg(target_os = "linux")]
-fn sample(id: u16) -> io::Result<Sample> {
+fn sample(pin: (u16, u32)) -> io::Result<Sample> {
     use super::{GET_RESOURCES, dump, same_family, state_row};
+    let id = pin.0;
     let resources = dump(id, GET_RESOURCES, state_row)?;
-    same_family(id)?;
+    same_family(pin)?;
     let devices = dump(id, GET_DEVICES, device_lineage)?;
-    same_family(id)?;
+    same_family(pin)?;
     let connections = dump(id, peers::GET_CONNECTIONS, peers::connection_row)?;
-    same_family(id)?;
+    same_family(pin)?;
     let peer_devices = dump(id, peers::GET_PEER_DEVICES, peer_lineage)?;
-    same_family(id)?;
+    same_family(pin)?;
     assemble(resources, devices, connections, peer_devices)
 }
 
@@ -441,9 +443,9 @@ fn sample(id: u16) -> io::Result<Sample> {
 /// output, no mutation and no retry. Authorizes nothing; never cache it.
 #[cfg(target_os = "linux")]
 pub fn dump_drbd_934_lineage() -> io::Result<Lineage934> {
-    let id = super::super::fresh_drbd_934_id()?;
-    let first = sample(id)?;
-    let second = sample(id)?;
+    let pin = super::super::fresh_drbd_934_events()?;
+    let first = sample(pin)?;
+    let second = sample(pin)?;
     summary(&first, &second)
 }
 

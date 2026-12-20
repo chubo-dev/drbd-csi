@@ -30,8 +30,9 @@ pub(super) trait Ops {
     fn subscribe(&mut self, group: u32) -> io::Result<()>;
     /// Wait once; socket errors other than timeout/ENOBUFS fail.
     fn wait(&mut self) -> io::Result<Refresh>;
-    /// All four dumps on fresh sockets.
-    fn dump(&mut self) -> io::Result<Self::State>;
+    /// All four dumps on fresh sockets, each checkpoint (including before the
+    /// first dump) required to see exactly `pin` = (family ID, group ID).
+    fn dump(&mut self, pin: (u16, u32)) -> io::Result<Self::State>;
 }
 
 fn changed() -> io::Error {
@@ -45,7 +46,7 @@ fn refresh<O: Ops>(ops: &mut O, expected: (u16, u32)) -> io::Result<O::State> {
     if ops.group()? != expected {
         return Err(changed());
     }
-    let state = ops.dump()?;
+    let state = ops.dump(expected)?;
     if ops.group()? != expected {
         return Err(changed());
     }
@@ -169,8 +170,8 @@ impl Ops for Live {
         }
     }
 
-    fn dump(&mut self) -> io::Result<Self::State> {
-        super::dump_drbd_934_state()
+    fn dump(&mut self, pin: (u16, u32)) -> io::Result<Self::State> {
+        super::resources::dump_state_pinned(pin)
     }
 }
 
@@ -189,6 +190,10 @@ mod tests {
         wake: Option<io::Result<Refresh>>,
         dumps: Vec<io::Result<u32>>,
         subscribe: Option<io::Error>,
+        /// Pins delivered to each dump, in order.
+        pins: Vec<(u16, u32)>,
+        /// What the dump's inner checkpoints observe; `None` means the pin.
+        inner: Option<(u16, u32)>,
     }
 
     impl Mock {
@@ -200,6 +205,8 @@ mod tests {
                 wake: Some(wake),
                 dumps,
                 subscribe: None,
+                pins: Vec::new(),
+                inner: None,
             }
         }
 
@@ -224,8 +231,11 @@ mod tests {
             self.push("wait");
             self.wake.take().unwrap()
         }
-        fn dump(&mut self) -> io::Result<u32> {
+        fn dump(&mut self, pin: (u16, u32)) -> io::Result<u32> {
             self.push("dump");
+            self.pins.push(pin);
+            // Same shared comparison the real inner checkpoints use.
+            super::super::same_pin(pin, self.inner.unwrap_or(pin))?;
             self.dumps.remove(0)
         }
     }
@@ -241,6 +251,40 @@ mod tests {
         "dump",
         "group",
     ];
+
+    #[test]
+    fn dump_receives_exact_outer_pin() {
+        let mut ops = Mock::new(5, Ok(Refresh::Event), vec![Ok(1), Ok(2)]);
+        assert_eq!(watch(&mut ops).unwrap(), (2, Refresh::Event));
+        assert_eq!(ops.pins, [(35, 9), (35, 9)]);
+
+        let mut ops = Mock::new(3, Ok(Refresh::Event), vec![Ok(7)]);
+        assert_eq!(recover(&mut ops).unwrap(), (7, Refresh::Recovery));
+        assert_eq!(ops.pins, [(35, 9)]);
+    }
+
+    #[test]
+    fn inner_group_drift_discards_despite_matching_outer() {
+        // Outer checks always see (35, 9); an inner checkpoint sees a
+        // group-only rotation (or family-only drift) under the other ID.
+        for inner in [(35, 10), (36, 9)] {
+            let mut ops = Mock::new(5, Ok(Refresh::Event), vec![Ok(1), Ok(2)]);
+            ops.inner = Some(inner);
+            let err = watch(&mut ops).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Interrupted);
+            assert_eq!(ops.log, ["group", "subscribe", "group", "dump"]);
+            assert_eq!(ops.dumps.len(), 2, "no second dump");
+            assert!(ops.wake.is_some());
+
+            let mut ops = Mock::new(3, Ok(Refresh::Event), vec![Ok(7)]);
+            ops.inner = Some(inner);
+            assert_eq!(
+                recover(&mut ops).unwrap_err().kind(),
+                ErrorKind::Interrupted
+            );
+            assert_eq!(ops.log, ["group", "group", "dump"]);
+        }
+    }
 
     #[test]
     fn every_wakeup_only_invalidates_and_redumps() {
@@ -505,9 +549,9 @@ mod tests {
         fn wait(&mut self) -> io::Result<Refresh> {
             self.live.wait()
         }
-        fn dump(&mut self) -> io::Result<Self::State> {
+        fn dump(&mut self, pin: (u16, u32)) -> io::Result<Self::State> {
             self.dumps += 1;
-            self.live.dump()
+            self.live.dump(pin)
         }
     }
 

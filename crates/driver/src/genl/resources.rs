@@ -626,23 +626,17 @@ impl<R> Dump<R> {
 }
 
 #[cfg(target_os = "linux")]
-fn same_family(id: u16) -> io::Result<()> {
-    if super::fresh_drbd_934_id()? != id {
-        return Err(io::Error::new(
-            io::ErrorKind::Interrupted,
-            "DRBD family changed during dump",
-        ));
-    }
-    Ok(())
+fn same_family(pin: (u16, u32)) -> io::Result<()> {
+    super::same_pin(pin, super::fresh_drbd_934_events()?)
 }
 
 /// Lab-only: list DRBD resource names on the isolated 9.3.4 guest.
 /// The result is an unauthoritative snapshot and authorizes nothing.
 #[cfg(target_os = "linux")]
 pub fn dump_drbd_934_resource_names() -> io::Result<Vec<String>> {
-    let id = super::fresh_drbd_934_id()?;
-    let names = dump(id, GET_RESOURCES, name_row)?;
-    same_family(id)?;
+    let pin = super::fresh_drbd_934_events()?;
+    let names = dump(pin.0, GET_RESOURCES, name_row)?;
+    same_family(pin)?;
     unique_names(names)
 }
 
@@ -653,15 +647,23 @@ pub fn dump_drbd_934_resource_names() -> io::Result<Vec<String>> {
 /// unauthoritative observation; quorum cannot grant writes. Never cache it.
 #[cfg(target_os = "linux")]
 pub fn dump_drbd_934_state() -> io::Result<Drbd934State> {
-    let id = super::fresh_drbd_934_id()?;
+    dump_state_pinned(super::fresh_drbd_934_events()?)
+}
+
+/// Four dumps with the (family, `events` group) `pin` checked immediately
+/// before the first and after each. Only the family ID goes on the wire.
+#[cfg(target_os = "linux")]
+pub(super) fn dump_state_pinned(pin: (u16, u32)) -> io::Result<Drbd934State> {
+    same_family(pin)?;
+    let id = pin.0;
     let resources = dump(id, GET_RESOURCES, state_row)?;
-    same_family(id)?;
+    same_family(pin)?;
     let devices = dump(id, GET_DEVICES, device_row)?;
-    same_family(id)?;
+    same_family(pin)?;
     let connections = dump(id, peers::GET_CONNECTIONS, peers::connection_row)?;
-    same_family(id)?;
+    same_family(pin)?;
     let peer_devices = dump(id, peers::GET_PEER_DEVICES, peers::peer_device_row)?;
-    same_family(id)?;
+    same_family(pin)?;
     peers::join_peers(join(resources, devices)?, connections, peer_devices)
 }
 
