@@ -117,12 +117,227 @@ pub fn run<R: Runner, C: Clock>(
     Ok(pressure)
 }
 
+/// Which kernel veto the guards run. Fixed for the whole invocation: never
+/// retried or switched on failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// `monitor-pool`: strict `csilab-pool` name lookup ([`kernel::check`]).
+    Inactive,
+    /// `monitor-active`: hidden `csilab-pool-tpool` by exact UUID
+    /// ([`kernel::ActiveGuard`]), pinned to the first verified target and
+    /// geometry for the whole invocation; the alias is never read.
+    Active,
+}
+
+impl Mode {
+    /// `active` is the invocation-local pin; only [`Mode::Active`] uses it.
+    pub fn kernel_check(
+        self,
+        active: &mut kernel::ActiveGuard,
+        vg_uuid: &str,
+        pool_uuid: &str,
+    ) -> Result<(), String> {
+        match self {
+            Mode::Inactive => kernel::check(vg_uuid, pool_uuid),
+            Mode::Active => active.check(vg_uuid, pool_uuid),
+        }
+    }
+}
+
 pub fn monitor_pool(
     vg_uuid: &str,
     pool_uuid: &str,
     host: &str,
     samples: &str,
 ) -> Result<bool, String> {
+    monitor_mode(Mode::Inactive, vg_uuid, pool_uuid, host, samples, None)
+}
+
+/// Growth of kernel data used above the first guard's reading exceeded one
+/// full `create::LV_BYTES` charge.
+pub const USAGE_DATA_GROWTH: &str = "kernel pool data growth exceeds lab charge";
+/// Growth of kernel metadata used above the first guard's reading exceeded
+/// `create::META_CHARGE`.
+pub const USAGE_META_GROWTH: &str = "kernel pool metadata growth exceeds lab charge";
+
+/// First, peak and last kernel bytes of one used counter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Track {
+    pub first: u64,
+    pub peak: u64,
+    pub last: u64,
+}
+
+impl Track {
+    fn new(v: u64) -> Self {
+        Track {
+            first: v,
+            peak: v,
+            last: v,
+        }
+    }
+    /// Checked growth above `first`; decreases count as zero growth.
+    fn exceeds(&self, v: u64, budget: u64) -> bool {
+        v.saturating_sub(self.first) > budget
+    }
+    fn push(&mut self, v: u64) {
+        self.peak = self.peak.max(v);
+        self.last = v;
+    }
+}
+
+/// `monitor-usage` accumulator over every successful active guard, on both
+/// sides of every poll. The first successful guard is the baseline and is
+/// never reset. Each later reading is refused when data used grew above the
+/// baseline by more than `create::LV_BYTES` or metadata used by more than
+/// `create::META_CHARGE` (equality passes, decreases pass). A refused
+/// reading is not recorded.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub reads: u32,
+    pub data: Option<Track>,
+    pub meta: Option<Track>,
+}
+
+impl Usage {
+    pub fn observe(&mut self, s: &drbd_csi::pool::status::PoolStatus) -> Result<(), String> {
+        use crate::create::LV_BYTES;
+        match (&mut self.data, &mut self.meta) {
+            (Some(d), Some(m)) => {
+                if d.exceeds(s.data_used, LV_BYTES) {
+                    return Err(USAGE_DATA_GROWTH.into());
+                }
+                if m.exceeds(s.meta_used, META_CHARGE) {
+                    return Err(USAGE_META_GROWTH.into());
+                }
+                d.push(s.data_used);
+                m.push(s.meta_used);
+            }
+            (None, None) => {
+                self.data = Some(Track::new(s.data_used));
+                self.meta = Some(Track::new(s.meta_used));
+            }
+            _ => return Err("usage accounting invalid".into()),
+        }
+        self.reads = self.reads.checked_add(1).ok_or("usage read overflow")?;
+        Ok(())
+    }
+
+    /// The single summary line, only with exactly `2 * samples` readings.
+    pub fn summary(&self, samples: u32) -> Result<String, String> {
+        let (Some(d), Some(m)) = (self.data, self.meta) else {
+            return Err("usage observations missing".into());
+        };
+        if Some(self.reads) != samples.checked_mul(2) {
+            return Err("usage observations missing".into());
+        }
+        Ok(format!(
+            "usage reads={} data_first={} data_peak={} data_last={} meta_first={} meta_peak={} meta_last={}",
+            self.reads, d.first, d.peak, d.last, m.first, m.peak, m.last
+        ))
+    }
+}
+
+/// Invocation-owned lifetime veto for the native attach caller: one
+/// [`kernel::ActiveGuard`] (active hidden name mandatory, pinned target and
+/// geometry) composed with one [`Usage`] fed the very same verified status.
+/// Each check is exactly one kernel read with strict charge plus reserve,
+/// then growth above the original baseline is bounded by one charge. Never
+/// reset: not on idle ticks, decreased usage or teardown. Recovery is by a
+/// fresh invocation only. Point checks; this does not prove resync fits.
+#[derive(Debug, Default)]
+pub struct Lifetime {
+    pub(crate) active: kernel::ActiveGuard,
+    pub(crate) usage: Usage,
+}
+
+impl Lifetime {
+    pub fn check_with(
+        &mut self,
+        io: &mut impl kernel::Io,
+        vg_uuid: &str,
+        pool_uuid: &str,
+    ) -> Result<(), String> {
+        let s = self.active.status_with(io, vg_uuid, pool_uuid)?;
+        self.usage.observe(&s)
+    }
+
+    pub fn check(&mut self, vg_uuid: &str, pool_uuid: &str) -> Result<(), String> {
+        self.check_with(&mut kernel::Real, vg_uuid, pool_uuid)
+    }
+}
+
+/// After [`run`]: on success without pressure, append the summary through
+/// `out` (its failure propagates). Pressure or failure prints nothing more.
+pub fn finish(
+    res: Result<bool, String>,
+    usage: &Usage,
+    samples: u32,
+    out: impl FnOnce(String) -> Result<(), String>,
+) -> Result<bool, String> {
+    match res? {
+        true => Ok(true),
+        false => {
+            out(usage.summary(samples)?)?;
+            Ok(false)
+        }
+    }
+}
+
+/// `monitor-usage VG_UUID POOL_UUID HOSTNAME SAMPLES`: `monitor-active`
+/// that also tracks kernel data and metadata used bytes across every guard
+/// via [`Usage`], refuses growth above one lab charge, and on full success
+/// without pressure appends one flushed `usage` summary line.
+pub fn monitor_usage(
+    vg_uuid: &str,
+    pool_uuid: &str,
+    host: &str,
+    samples: &str,
+) -> Result<bool, String> {
+    let n = parse_samples(samples)?;
+    let mut usage = Usage::default();
+    let res = monitor_mode(
+        Mode::Active,
+        vg_uuid,
+        pool_uuid,
+        host,
+        samples,
+        Some(&mut usage),
+    );
+    finish(res, &usage, n, emit)
+}
+
+fn emit(line: String) -> Result<(), String> {
+    use std::io::Write;
+    let mut so = std::io::stdout().lock();
+    writeln!(so, "{line}")
+        .and_then(|()| so.flush())
+        .map_err(|_| "output failed".to_string())
+}
+
+/// `monitor-active VG_UUID POOL_UUID HOSTNAME SAMPLES`: `monitor-pool` with
+/// the active-layout kernel veto, for a thin LV active in the lab fixture.
+pub fn monitor_active(
+    vg_uuid: &str,
+    pool_uuid: &str,
+    host: &str,
+    samples: &str,
+) -> Result<bool, String> {
+    monitor_mode(Mode::Active, vg_uuid, pool_uuid, host, samples, None)
+}
+
+/// `usage` is only `Some` for `monitor-usage`, always with [`Mode::Active`].
+fn monitor_mode(
+    mode: Mode,
+    vg_uuid: &str,
+    pool_uuid: &str,
+    host: &str,
+    samples: &str,
+    mut usage: Option<&mut Usage>,
+) -> Result<bool, String> {
+    if usage.is_some() && mode != Mode::Active {
+        return Err("usage requires active mode".into());
+    }
     let samples = parse_samples(samples)?;
     let id = PoolIdentity {
         vg_name: "csilab",
@@ -140,6 +355,8 @@ pub fn monitor_pool(
     let poller = PoolPoller::new(id, LvsRunner, Mono(start), POLL_TIMEOUT).map_err(|_| "poller")?;
     let mut m = PoolMonitor::new(poller, POLICY, INTERVAL).map_err(|_| "monitor")?;
     let mut clock = Mono(start);
+    // One pin per invocation: never reset, so drift ends the run.
+    let mut active = kernel::ActiveGuard::default();
     run(
         &mut m,
         samples,
@@ -150,17 +367,15 @@ pub fn monitor_pool(
                 _ => return Err("boot changed".into()),
             }
             // Independent kernel veto on both sides of each poll.
-            kernel::check(vg_uuid, pool_uuid)
+            match usage.as_deref_mut() {
+                // Same pinned active guard; its verified status, no re-read.
+                Some(u) => u.observe(&active.status(vg_uuid, pool_uuid)?),
+                None => mode.kernel_check(&mut active, vg_uuid, pool_uuid),
+            }
         },
         || clock.now(),
         |ms| std::thread::sleep(Duration::from_millis(ms)),
-        |line| {
-            use std::io::Write;
-            let mut so = std::io::stdout().lock();
-            writeln!(so, "{line}")
-                .and_then(|()| so.flush())
-                .map_err(|_| "output failed".to_string())
-        },
+        emit,
     )
 }
 
@@ -649,6 +864,485 @@ mod tests {
         assert_eq!(f.borrow().status_calls, 4);
         let e = format!("{:?}", shorts.map(|(_, e)| e));
         assert!(!e.contains(VU) && !e.contains(LU) && !e.contains("253"));
+    }
+
+    fn active_guard(
+        f: Rc<RefCell<kernel::fake::Fake>>,
+    ) -> impl FnMut(u32, &Cell<Millis>) -> Result<(), String> {
+        active_edit(f, 0, |_| {})
+    }
+
+    /// The real invocation-local [`kernel::ActiveGuard`] across every guard
+    /// call; `edit` mutates the kernel fake just before guard call `at`
+    /// (1-based: odd = pre-poll, even = post-poll).
+    fn active_edit(
+        f: Rc<RefCell<kernel::fake::Fake>>,
+        at: u32,
+        edit: impl Fn(&mut kernel::fake::Fake),
+    ) -> impl FnMut(u32, &Cell<Millis>) -> Result<(), String> {
+        let mut g = kernel::ActiveGuard::default();
+        move |k, _| {
+            if k == at {
+                edit(&mut f.borrow_mut());
+            }
+            g.check_with(&mut *f.borrow_mut(), VU, LU)
+        }
+    }
+
+    #[test]
+    fn active_varying_usage_with_fixed_geometry_stays_held() {
+        use kernel::fake::*;
+        let f = Rc::new(RefCell::new(active_layout(vec![
+            data_line(500),
+            data_line(600),
+            meta_line(200),
+            healthy(),
+        ])));
+        let mut r = rig(vec![fits(), fits()]);
+        let (res, lines) = go_with(&mut r, 2, active_guard(f.clone()));
+        assert_eq!(res, Ok(false));
+        assert_eq!(statuses(&lines), ["Held", "Held"]);
+        assert_eq!(f.borrow().status_calls, 4);
+    }
+
+    #[test]
+    fn active_target_or_geometry_drift_stops_before_next_sample() {
+        use kernel::fake::Fake;
+        use kernel::fake::*;
+        let grow = |g: &mut Fake| {
+            g.files.insert(
+                "/sys/block/dm-4/size".into(),
+                format!("{BIG_SECTORS}\n").into_bytes(),
+            );
+        };
+        let rebind = |g: &mut Fake| {
+            // Same UUID and exact name, other valid minor.
+            for k in ["dev", "dm/name", "dm/uuid", "size"] {
+                let v = g.files.remove(&format!("/sys/block/dm-4/{k}")).unwrap();
+                g.files.insert(format!("/sys/block/dm-5/{k}"), v);
+            }
+            g.files
+                .insert("/sys/block/dm-5/dev".into(), b"253:5\n".to_vec());
+            g.names.retain(|n| n != "dm-4");
+            g.names.push("dm-5".into());
+        };
+        let tp = format!("{}\n", kernel::expected_uuid(VU, LU)).into_bytes();
+        type Case = (
+            &'static str,
+            u32,
+            Box<dyn Fn(&mut Fake)>,
+            Option<&'static str>,
+        );
+        let cases: Vec<Case> = vec![
+            // Between ticks: pre-poll guard of sample 2.
+            (
+                "grow between ticks",
+                3,
+                Box::new(grow),
+                Some(kernel::ACTIVE_DRIFT),
+            ),
+            (
+                "rebind between ticks",
+                3,
+                Box::new(rebind),
+                Some(kernel::ACTIVE_DRIFT),
+            ),
+            (
+                "missing",
+                3,
+                Box::new(|g: &mut Fake| g.names.retain(|n| n != "dm-4")),
+                None,
+            ),
+            (
+                "duplicate",
+                3,
+                Box::new(move |g: &mut Fake| {
+                    g.files.insert("/sys/block/dm-0/dm/uuid".into(), tp.clone());
+                }),
+                None,
+            ),
+            (
+                "wrong name",
+                3,
+                Box::new(|g: &mut Fake| {
+                    g.files
+                        .insert("/sys/block/dm-4/dm/name".into(), b"csilab-pool\n".to_vec());
+                }),
+                None,
+            ),
+            // Within one poll: post-poll guard of sample 2.
+            (
+                "grow within poll",
+                4,
+                Box::new(grow),
+                Some(kernel::ACTIVE_DRIFT),
+            ),
+            (
+                "rebind within poll",
+                4,
+                Box::new(rebind),
+                Some(kernel::ACTIVE_DRIFT),
+            ),
+        ];
+        for (what, at, edit, want) in cases {
+            let f = Rc::new(RefCell::new(active_layout(vec![healthy(); 4])));
+            let mut r = rig(vec![fits(), fits(), fits()]);
+            let (res, lines) = go_with(&mut r, 3, active_edit(f.clone(), at, edit));
+            let e = res.unwrap_err();
+            if let Some(w) = want {
+                assert_eq!(e, w, "{what}");
+            }
+            assert_eq!(statuses(&lines), ["Held"], "{what}: no later sample");
+            assert_eq!(
+                f.borrow().status_calls,
+                at - 1,
+                "{what}: no status on drift"
+            );
+            let left = if at == 3 { 2 } else { 1 };
+            assert_eq!(r.script.borrow().len(), left, "{what}");
+        }
+        // Each changed target is individually healthy: a fresh invocation
+        // after verified expansion passes.
+        let f = Rc::new(RefCell::new(big_layout(vec![big_healthy(); 4])));
+        let mut r = rig(vec![fits(), fits()]);
+        let (res, lines) = go_with(&mut r, 2, active_guard(f.clone()));
+        assert_eq!(res, Ok(false));
+        assert_eq!(statuses(&lines), ["Held", "Held"]);
+        assert_eq!(f.borrow().status_calls, 4);
+    }
+
+    #[test]
+    fn active_metadata_growth_with_headroom_is_refused() {
+        use kernel::fake::*;
+        // Same dev, name and sectors; same data total; larger metadata
+        // total with full headroom, first within one poll, then between ticks.
+        let bigger = || line("7 100/4096 400/4096 - rw discard_passdown queue_if_no_space - 1024 ");
+        for (st, held, polls_left) in [
+            (vec![healthy(), bigger()], 0, 1),
+            (vec![healthy(), healthy(), bigger()], 1, 1),
+        ] {
+            let n = st.len() as u32;
+            let f = Rc::new(RefCell::new(active_layout(st)));
+            let mut r = rig(vec![fits(), fits()]);
+            let (res, lines) = go_with(&mut r, 2, active_guard(f.clone()));
+            assert_eq!(res, Err(kernel::ACTIVE_DRIFT.into()));
+            assert_eq!(lines.len(), held, "no Held on drift");
+            assert_eq!(f.borrow().status_calls, n, "no extra status");
+            assert_eq!(r.script.borrow().len(), polls_left);
+        }
+        // A fresh guard accepts the larger geometry on its own.
+        let mut f = active_layout(vec![bigger()]);
+        assert_eq!(
+            kernel::ActiveGuard::default().check_with(&mut f, VU, LU),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn active_mode_reads_hidden_tpool_on_both_sides() {
+        use kernel::fake::*;
+        let f = Rc::new(RefCell::new(active_layout(vec![healthy(); 4])));
+        let mut r = rig(vec![fits(), fits()]);
+        let (res, lines) = go_with(&mut r, 2, active_guard(f.clone()));
+        assert_eq!(res, Ok(false));
+        assert_eq!(statuses(&lines), ["Held", "Held"]);
+        assert_eq!(f.borrow().status_calls, 4);
+        assert!(r.script.borrow().is_empty());
+    }
+
+    #[test]
+    fn active_identity_failure_precedes_status_and_poll() {
+        use kernel::fake::*;
+        let f = Rc::new(RefCell::new(active_layout(vec![healthy()])));
+        f.borrow_mut()
+            .files
+            .insert("/sys/block/dm-4/dm/name".into(), b"csilab-pool\n".to_vec());
+        let mut r = rig(vec![fits()]);
+        let (res, lines) = go_with(&mut r, 1, active_guard(f.clone()));
+        assert!(res.is_err());
+        assert!(lines.is_empty());
+        assert_eq!(f.borrow().status_calls, 0);
+        assert_eq!(r.script.borrow().len(), 1, "no poll");
+    }
+
+    #[test]
+    fn active_post_poll_pressure_masks_good_lvs_then_fresh_run_recovers() {
+        use kernel::fake::*;
+        for (b, e) in [
+            (data_line(data_edge() + 1), kernel::DATA_SHORT),
+            (meta_line(meta_edge() + 1), kernel::META_SHORT),
+            (data_line(4096), "kernel pool data full"),
+            (meta_line(2048), "kernel pool metadata full"),
+        ] {
+            let f = Rc::new(RefCell::new(active_layout(vec![
+                healthy(),
+                healthy(),
+                healthy(),
+                b,
+            ])));
+            let mut r = rig(vec![fits(), fits(), fits()]);
+            let (res, lines) = go_with(&mut r, 3, active_guard(f.clone()));
+            assert_eq!(res, Err(e.into()));
+            assert_eq!(statuses(&lines), ["Held"], "no Held for vetoed tick");
+            assert_eq!(f.borrow().status_calls, 4, "never retried");
+            assert_eq!(r.script.borrow().len(), 1, "no subsequent sample");
+        }
+        // Fresh invocation after fixture expansion (bigger pool) recovers.
+        let f = Rc::new(RefCell::new(big_layout(vec![big_healthy(); 4])));
+        let mut r = rig(vec![fits(), fits()]);
+        let (res, lines) = go_with(&mut r, 2, active_guard(f.clone()));
+        assert_eq!(res, Ok(false));
+        assert_eq!(statuses(&lines), ["Held", "Held"]);
+    }
+
+    #[test]
+    fn active_drift_across_post_poll_status_stops() {
+        use kernel::fake::*;
+        let f = Rc::new(RefCell::new(active_layout(vec![healthy(); 2])));
+        {
+            let mut g = f.borrow_mut();
+            let q = g.drift.entry("/sys/block/dm-4/dm/name".into()).or_default();
+            // Pre-poll guard: two identity reads; post-poll: first ok, then renamed.
+            for _ in 0..3 {
+                q.push_back(b"csilab-pool-tpool\n".to_vec());
+            }
+            q.push_back(b"csilab-pool\n".to_vec());
+        }
+        let mut r = rig(vec![fits(), fits()]);
+        let (res, lines) = go_with(&mut r, 2, active_guard(f.clone()));
+        assert!(res.unwrap_err().contains("changed"));
+        assert!(lines.is_empty());
+        assert_eq!(f.borrow().status_calls, 2);
+        assert_eq!(r.m.admit(ID, D), Ok(()), "no charge taken");
+    }
+
+    /// Actual [`run`] plus [`finish`] with the real pinned guard feeding a
+    /// [`Usage`] accumulator, as `monitor-usage` does. `fail_out` makes the
+    /// summary write fail.
+    fn go_usage(
+        r: &mut Rig,
+        n: u32,
+        f: Rc<RefCell<kernel::fake::Fake>>,
+        fail_out: bool,
+    ) -> (Result<bool, String>, Vec<String>, Usage) {
+        let mut g = kernel::ActiveGuard::default();
+        let mut u = Usage::default();
+        let mut lines = Vec::new();
+        let (c1, c2) = (r.clk.0.clone(), r.clk.0.clone());
+        let res = run(
+            &mut r.m,
+            n,
+            D,
+            || u.observe(&g.status_with(&mut *f.borrow_mut(), VU, LU)?),
+            || c1.get(),
+            |ms| c2.set(c2.get() + ms),
+            |l| {
+                lines.push(l);
+                Ok(())
+            },
+        );
+        let res = finish(res, &u, n, |l| {
+            if fail_out {
+                return Err("output failed".into());
+            }
+            lines.push(l);
+            Ok(())
+        });
+        (res, lines, u)
+    }
+
+    /// Decoded kernel status of one big-pool line through a fresh guard.
+    fn big_st(l: Result<Vec<u8>, String>) -> drbd_csi::pool::status::PoolStatus {
+        kernel::ActiveGuard::default()
+            .status_with(&mut kernel::fake::big_layout(vec![l]), VU, LU)
+            .unwrap()
+    }
+
+    /// Data chunks per lab charge and metadata blocks per META_CHARGE.
+    fn budgets() -> (u64, u64) {
+        use crate::create::LV_BYTES;
+        use kernel::fake::*;
+        let c = LV_BYTES / kernel::CHUNK_BYTES;
+        assert_eq!(c * kernel::CHUNK_BYTES, LV_BYTES);
+        let block = big_st(big_line(400, 101)).meta_used - big_st(big_line(400, 100)).meta_used;
+        let m = META_CHARGE / block;
+        assert_eq!(m * block, META_CHARGE);
+        (c, m)
+    }
+
+    #[test]
+    fn usage_tracks_first_peak_last_and_allows_equality() {
+        use kernel::fake::*;
+        let (c, m) = budgets();
+        // Data peak exactly at budget on a post-poll, metadata peak exactly
+        // at budget on a pre-poll; both later drop below the baseline.
+        let st4 = [
+            big_line(400, 100),
+            big_line(400 + 10, 100),
+            big_line(400 + 20, 100 + m),
+            big_line(400 + c, 100 + 1),
+            big_line(500, 99),
+            big_line(300, 90),
+        ];
+        let want: Vec<_> = st4.iter().cloned().map(big_st).collect();
+        let f = Rc::new(RefCell::new(big_layout(st4.to_vec())));
+        let mut r = rig(vec![fits(), fits(), fits()]);
+        let (res, lines, u) = go_usage(&mut r, 3, f.clone(), false);
+        assert_eq!(res, Ok(false));
+        assert_eq!(lines.len(), 4);
+        assert_eq!(statuses(&lines[..3]), ["Held"; 3]);
+        assert_eq!(f.borrow().status_calls, 6, "exactly one read per guard");
+        assert_eq!(u.reads, 6);
+        assert_eq!(
+            lines[3],
+            format!(
+                "usage reads=6 data_first={} data_peak={} data_last={} meta_first={} meta_peak={} meta_last={}",
+                want[0].data_used,
+                want[3].data_used,
+                want[5].data_used,
+                want[0].meta_used,
+                want[2].meta_used,
+                want[5].meta_used
+            )
+        );
+        assert_eq!(
+            want[3].data_used - want[0].data_used,
+            crate::create::LV_BYTES
+        );
+        assert_eq!(want[2].meta_used - want[0].meta_used, META_CHARGE);
+    }
+
+    #[test]
+    fn usage_one_unit_over_budget_fails_before_printing() {
+        use kernel::fake::*;
+        let (c, m) = budgets();
+        for (at, bad, e) in [
+            // Data over by one chunk on the post-poll guard of sample 2.
+            (4, big_line(400 + c + 1, 100), USAGE_DATA_GROWTH),
+            // Metadata over by one block on the pre-poll guard of sample 2.
+            (3, big_line(400, 100 + m + 1), USAGE_META_GROWTH),
+        ] {
+            let mut q = vec![big_healthy(); at - 1];
+            q.push(bad.clone());
+            // Headroom remains: the full-charge cover alone would pass.
+            assert!(
+                kernel::ActiveGuard::default()
+                    .check_with(&mut big_layout(vec![bad]), VU, LU)
+                    .is_ok()
+            );
+            let f = Rc::new(RefCell::new(big_layout(q)));
+            let mut r = rig(vec![fits(), fits(), fits()]);
+            let (res, lines, u) = go_usage(&mut r, 3, f.clone(), false);
+            assert_eq!(res, Err(e.into()));
+            assert_eq!(statuses(&lines), ["Held"], "no summary, no later sample");
+            assert_eq!(f.borrow().status_calls, at as u32, "never retried");
+            assert_eq!(u.reads, at as u32 - 1, "refused reading not recorded");
+            assert!(!e.contains(VU) && !e.contains(LU) && !e.contains("253"));
+        }
+    }
+
+    #[test]
+    fn usage_failures_and_pressure_never_summarize() {
+        use kernel::fake::Fake;
+        use kernel::fake::*;
+        // Pressure from lvs: nonzero, no summary.
+        let f = Rc::new(RefCell::new(big_layout(vec![big_healthy(); 4])));
+        let mut r = rig(vec![fits(), short_data()]);
+        let (res, lines, _) = go_usage(&mut r, 2, f, false);
+        assert_eq!(res, Ok(true));
+        assert_eq!(statuses(&lines), ["Held", "InsufficientData"]);
+        // Enlarged pool mid-run.
+        let f = Rc::new(RefCell::new(big_layout(vec![big_healthy(); 4])));
+        let mut r = rig(vec![fits(), fits()]);
+        let mut g = kernel::ActiveGuard::default();
+        let mut u = Usage::default();
+        let mut k = 0;
+        let mut lines = Vec::new();
+        let (c1, c2) = (r.clk.0.clone(), r.clk.0.clone());
+        let res = run(
+            &mut r.m,
+            2,
+            D,
+            || {
+                k += 1;
+                if k == 3 {
+                    let g: &mut Fake = &mut f.borrow_mut();
+                    g.files
+                        .insert("/sys/block/dm-4/size".into(), b"2097152\n".to_vec());
+                }
+                u.observe(&g.status_with(&mut *f.borrow_mut(), VU, LU)?)
+            },
+            || c1.get(),
+            |ms| c2.set(c2.get() + ms),
+            |l| {
+                lines.push(l);
+                Ok(())
+            },
+        );
+        let res = finish(res, &u, 2, |l| {
+            lines.push(l);
+            Ok(())
+        });
+        assert_eq!(res, Err(kernel::ACTIVE_DRIFT.into()));
+        assert_eq!(statuses(&lines), ["Held"]);
+        // Stale observation.
+        let f = Rc::new(RefCell::new(big_layout(vec![big_healthy(); 4])));
+        let mut r = rig(vec![fits(), fits()]);
+        let (c0, c1, c2) = (r.clk.0.clone(), r.clk.0.clone(), r.clk.0.clone());
+        let mut g = kernel::ActiveGuard::default();
+        let mut u = Usage::default();
+        let mut k = 0;
+        let res = run(
+            &mut r.m,
+            2,
+            D,
+            || {
+                k += 1;
+                if k == 2 {
+                    c0.set(c0.get() + POLICY.max_age + 1);
+                }
+                u.observe(&g.status_with(&mut *f.borrow_mut(), VU, LU)?)
+            },
+            || c1.get(),
+            |ms| c2.set(c2.get() + ms),
+            |_| Ok(()),
+        );
+        assert_eq!(
+            finish(res, &u, 2, |_| panic!("no summary")),
+            Err("capacity: Stale".into())
+        );
+        // Failed summary output propagates.
+        let f = Rc::new(RefCell::new(big_layout(vec![big_healthy(); 2])));
+        let mut r = rig(vec![fits()]);
+        let (res, lines, _) = go_usage(&mut r, 1, f, true);
+        assert_eq!(res, Err("output failed".into()));
+        assert_eq!(statuses(&lines), ["Held"]);
+        // Missing observations: wrong read count or none at all.
+        let mut u = Usage::default();
+        assert!(u.summary(1).is_err());
+        u.observe(&big_st(big_healthy())).unwrap();
+        assert!(u.summary(1).is_err(), "one of two readings");
+        assert!(finish(Ok(false), &u, 1, |_| panic!("no summary")).is_err());
+        u.observe(&big_st(big_healthy())).unwrap();
+        assert!(u.summary(1).is_ok());
+        assert!(u.summary(2).is_err());
+    }
+
+    #[test]
+    fn active_mode_unchanged_by_usage_plumbing() {
+        use kernel::fake::*;
+        // check_with still passes the same over-budget growth that usage refuses.
+        let (c, _) = budgets();
+        let f = Rc::new(RefCell::new(big_layout(vec![
+            big_healthy(),
+            big_healthy(),
+            big_healthy(),
+            big_line(400 + c + 1, 100),
+        ])));
+        let mut r = rig(vec![fits(), fits()]);
+        let (res, lines) = go_with(&mut r, 2, active_guard(f.clone()));
+        assert_eq!(res, Ok(false));
+        assert_eq!(statuses(&lines), ["Held", "Held"]);
     }
 
     #[test]

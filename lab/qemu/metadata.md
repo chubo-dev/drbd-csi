@@ -25,7 +25,23 @@ hostname, three UUIDs and current Linux boot ID. This is the operator's
 assertion of the package version and creation history. An all-zero read
 alone cannot supply that history.
 
-Run `guest_inventory init-metadata VG_UUID POOL_UUID HOSTNAME` once.
+Before the reboot that follows creation, the supervising caller records
+the create boot ID and the created LV UUID on the host, from its own
+observation of the create run, outside the guest disk and outside any
+snapshot that can be restored with it. Keep that record under the
+caller's exclusive custody through the reboot. Never read either value
+back from the restored or rebooted guest.
+
+Run `guest_inventory init-metadata VG_UUID POOL_UUID HOSTNAME CREATE_BOOT LV_UUID`
+once, passing that host record. There is no shorter form. Missing
+arguments fail before any IO. Immediately after pinning the guest's
+create proof, a malformed or swapped value, a current boot equal to the
+create boot, or any saved create boot, intent, binding or witness that
+differs from the record refuses with a fixed error, even when every saved
+marker agrees with the others. Nothing is attempted, no utility runs and
+nothing attaches. An identical full rollback, including the same boot and
+LV, remains indistinguishable.
+
 Expect `FreshStructure` only after a full admission, two preflight stages,
 one fixed noninteractive drbdmeta invocation, sync and fresh v09 structure
 readback. Between the stages first_use_handoff consumes the plan through
@@ -50,8 +66,9 @@ For this variant start with another new guest and follow the same procedure
 through creation of the private metadata plan. Also require an unused
 `drbd100` minor and a hostname of `csi` followed by 1 to 16 digits. Load
 the matching transport module for the [native profile](README.md).
-Choose `guest_inventory init-attach VG_UUID POOL_UUID HOSTNAME` in place
-of `init-metadata`. Never run it on a previously initialized device.
+Choose `guest_inventory init-attach VG_UUID POOL_UUID HOSTNAME CREATE_BOOT LV_UUID`
+in place of `init-metadata`, with the same host-held create boot and LV
+record and the same refusals. Never run it on a previously initialized device.
 
 The trial holds an additional full reservation from before initialization
 through the last check. Only a successful utility return and fresh readback

@@ -246,7 +246,7 @@ pub(super) fn before_dispatch_value(v: Option<&str>) -> Result<(), String> {
 }
 
 /// Explicit opt-in, checked before any guest observation.
-fn opt_in() -> Result<(String, String, String), String> {
+pub(super) fn opt_in() -> Result<(String, String, String), String> {
     let get = |k: &str| match std::env::var(k) {
         Ok(v) if !v.is_empty() => Ok(v),
         _ => Err(format!("{k} not set; refusing")),
@@ -265,7 +265,7 @@ const PAIR_RIGHT: &str = "DRBD_CSI_PAIR_RIGHT";
 
 /// True if either pair variable is present at all (even empty), so the
 /// single-placement test refuses instead of silently running v2.
-fn pair_env_present() -> bool {
+pub(super) fn pair_env_present() -> bool {
     std::env::var_os(PAIR_LEFT).is_some() || std::env::var_os(PAIR_RIGHT).is_some()
 }
 

@@ -261,6 +261,7 @@ fn with_live(
 
     let mut live = crate::attach::Live {
         vg,
+        guard: Default::default(),
         pool,
         host,
         boot: &boot,

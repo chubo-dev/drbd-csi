@@ -9,6 +9,9 @@ pub mod v1 {
     tonic::include_proto!("csi.v1");
 }
 
+/// Strictly fake Controller conformance fixture; never production.
+pub mod fixture;
+
 /// CSI plugin name reported by `GetPluginInfo`.
 pub const PLUGIN_NAME: &str = "drbd.csi.chubo.dev";
 

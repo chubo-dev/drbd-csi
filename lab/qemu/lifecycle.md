@@ -143,13 +143,22 @@ The same veto now also runs in native DRBD attachment, join and teardown
 disconnected-pair sends including teardown, and the hold, drain and
 late joined gates) first keeps `outer.tick` and `revalidate_capacity`;
 an LVM failure stops there and is never waived by kernel status. Only then
-it runs exactly one fresh `check_charge` for the bound pool, with no
-caching (also on an `Idle` tick) and no retry. A refusal (one data chunk
-or one metadata block short, missing or foreign pool, failed `dmsetup`,
-identity drift) stops before the next send with the attempt spent and no
-compensating effect. Live and fake gates share `kernel_gate`; the example
-tests drive the real `check_charge_with` against the fake kernel at both
-exact edges. Remaining gaps: the gates still observe accounting only, so
+it runs exactly one fresh read through the invocation-owned
+`monitor::Lifetime` guard (`Live::guard`, created with the context and
+never reset, not on an `Idle` tick, decreased usage or teardown): the
+`monitor-active` pin (hidden `csilab-pool-tpool` name mandatory, target
+and geometry pinned) with the strict charge plus reserve, then
+`monitor::Usage` on that same status, refusing growth above the original
+baseline by more than one data charge or `META_CHARGE` (equality passes).
+No caching and no retry. A refusal (one data chunk or one metadata block
+short or over the growth budget, missing or foreign pool, wrong alias,
+failed `dmsetup`, target or geometry drift) stops before the next send with
+the attempt spent and no compensating effect. The freshness check still
+follows the kernel gate. Live and fake gates share `kernel_gate`; the
+example tests drive the real `check_charge_with` against the fake kernel
+at both exact edges, and route the scripted kernel through the same
+`Lifetime` guard for late vetoes. These are point checks only: actual
+resync must still be exercised. Remaining gaps: the gates still observe accounting only, so
 physical exhaustion, actual resync allocation and production use are not
 covered, and guest evidence for the attach-path veto is still to be
 collected.
@@ -332,6 +341,130 @@ authority. As with `check-next`, the charges are in memory only and any
 allocated space is double counted; it says nothing about physical
 exhaustion. `monitor-next-pair` is unchanged and still requires its
 witness.
+
+#### Interrupted VG transaction during a single-guest `lvcreate`
+
+The ignored test `create::interrupt::tests::interrupted_vg_commit` drives
+the real v2 sequence through `Real` with every gate and the one
+reservation owner. Before any observation it requires exactly
+`DRBD_CSI_VG_INTERRUPT=YES`, no `DRBD_CSI_PAIR_LEFT`/`DRBD_CSI_PAIR_RIGHT`
+(not even empty) and the same validated environment as
+`lost_lvcreate_result`. `/root/lifecycle/vg-schedule` must be absent as an
+lstat entry (a symlink refuses) before the sequence and again immediately
+before dispatch.
+
+LVM 2.03.35 initializes `use_aio` from `lvm.conf` in
+`lib/commands/toolcontext.c` before it applies command-line overrides. On
+the previous guest `lvs` still used `io_submit` with `--config` alone, so
+that trial did not exercise synchronous I/O. The test therefore requires a
+dedicated private `/run/drbd-csi/lvm/lvm.conf` (the fixed
+`LVM_SYSTEM_DIR`) whose bytes are exactly the step 3 file followed by one
+final line:
+
+```
+global { use_aio=0 }
+```
+
+with a final newline and nothing else (only the `/dev/vdb` filters, no
+devices file, no monitoring). It must be a regular root-owned file with
+mode 0600, one link, at most 4096 bytes, not a symlink, in a root-owned
+directory without group or world write. A wrong, missing or duplicated
+setting, any other byte difference, a link, a nonregular or oversized file
+refuses before any intent. The same device, inode and bytes are rechecked
+after the schedule check and immediately before dispatch. A replacement
+or rewrite after persistence refuses without dispatch (the outcome is then
+reported uncertain with a spent intent). There is no fallback and the test
+never writes or repairs the config. Write it in the step 3 shell:
+
+```sh
+cat >"$LVM_SYSTEM_DIR/lvm.conf" <<'CONF'
+devices {
+    use_devicesfile = 0
+    filter = [ "a|^/dev/vdb$|", "r|.*|" ]
+    global_filter = [ "a|^/dev/vdb$|", "r|.*|" ]
+}
+activation {
+    monitoring = 0
+}
+global { use_aio=0 }
+CONF
+chmod 0600 "$LVM_SYSTEM_DIR/lvm.conf"
+```
+
+The config alone is not proof. Before the trial, on the same brand new
+guest and under the same environment and config, the fixture owner must
+trace a read-only `lvs` twice with `strace -f -qq -e raw=all`. Use
+`-e trace=io_setup,io_submit,io_uring_enter,lseek` to exclude asynchronous
+I/O, then `-P /dev/vdb -e trace=lseek,read,pread64,readv,preadv,preadv2`
+to confirm successful plain reads of that PV. Never decode read buffers.
+Otherwise do not run the trial. Also record
+beforehand, without logging device bytes, that slot zero holds a valid
+committed location and slot one (precommit) is empty.
+
+The single dispatch, without a shell, is:
+
+```
+/usr/bin/strace --kill-on-exit -qq -P /dev/vdb -e trace=lseek,write -e raw=write \
+  -e inject=write:error=EIO:signal=SIGKILL:when=3 \
+  -o /root/lifecycle/vg-schedule \
+  /sbin/lvcreate --config 'global { use_aio=0 }' <the fixed lvcreate arguments>
+```
+
+The fixed arguments are the same constant the normal guest `lvcreate` uses.
+A test-only wrapper caps dispatch at one and refuses and counts
+verification and witness. The trial passes only if the sequence stops
+uncertain with exactly the signalled `/usr/bin/strace` error, after one
+dispatch. A zero exit, a nonzero exit, a timeout, a missing tracer, a
+skipped or second dispatch, or any verification or witness attempt fails
+it. It then reruns the read-only post-dispatch guards with the original
+boot and the exact spent intent. It runs no other LVM command and never
+retries, repairs or cleans up.
+
+```sh
+DRBD_CSI_VG_INTERRUPT=YES \
+  DRBD_CSI_DISPOSABLE_HOST=csiNNN DRBD_CSI_VG_UUID=... DRBD_CSI_POOL_UUID=... \
+  cargo test --example guest_inventory \
+  create::interrupt::tests::interrupted_vg_commit -- --ignored --exact
+```
+
+A pass, or a signal on its own, does not show that the VG commit was
+interrupted. The expected write order is a hypothesis for LVM 2.03.35 with
+synchronous bcache: PV metadata text, then precommit, then the commit
+header (`format-text.c` `_vg_commit_raw_rlocn`). It must be proven
+separately on the same fresh guest:
+
+1. Record the exact `lvm version` and `strace -V` versions. Anything other
+   than LVM 2.03.35 invalidates the trial.
+2. From the schedule, using only syscall names, offsets, sizes and return
+   values (no buffer contents), check that exactly three `write`s on
+   `/dev/vdb` were attempted. Require the first two to complete and
+   the third to fail at injection. Account for aligned bcache writes.
+   The first range must cover the new metadata text. Both following
+   ranges must cover the same header and end at its sector boundary.
+   First verify the same injection on a private regular file inside
+   this guest. With strace 6.19 and `raw=write` the third return is
+   `?` followed by `+++ killed by SIGKILL +++` without an `INJECTED`
+   marker. Require this precise outcome on both traces and exactly two
+   completed writes. This does not establish that LVM received EIO.
+   Never infer the targeted write from
+   the signal. Independently verify that slot zero still holds the
+   unchanged original committed location and that slot one, empty
+   before dispatch, now holds the new precommit location, with valid
+   checksums, before and after reboot. Never log device bytes.
+   Incomplete evidence or a different schedule invalidates the trial.
+   An unexpected successful command is a failed trial. If `trial`
+   exists, never bind, replay, delete or initialize it.
+3. Before rebooting, record privately (never share) a digest of the intent,
+   the VG UUID, the pool UUID and the VG seqno. After rebooting, check
+   that the identity and the intent digest are unchanged. Record from a
+   read-only inventory whether `trial` exists, without assuming either
+   outcome. The create outcome stays unknown.
+4. `create-observed`, `binding`, `delete-attempt`, `metadata-plan` and
+   `metadata-attempt` are absent, even as dangling symlinks.
+   `recover-binding VG_UUID POOL_UUID HOST` refuses because the witness is
+   missing and writes no binding. Do not replay the create.
+5. Discard the guest and its disks. Do not repair or tear down in place, and
+   do not run anything on the host.
 
 #### Simulated result loss after a real `lvremove`
 
@@ -567,13 +700,19 @@ The caller checks the records again on both sides of the metadata
 attempt, after blocking observations, before dispatch, around readback
 and throughout native attachment and teardown. A changed witness inode,
 metadata or content, or disappearance stops the run. Consistent
-replacement of the original boot and intent before entry can go undetected.
+replacement of the original boot and intent before entry can go undetected
+by the guest's own markers. The single `init-metadata` and `init-attach`
+modes therefore also require the caller's CREATE_BOOT and LV_UUID, held on
+the host since before the reboot, and refuse a coherent substitute before
+any attempt. Only an identical full rollback remains undetected.
 
 To test refusal in a fresh disposable guest after binding, prepare the
 [metadata fixture](metadata.md). Keep the original witness. In a private
 mount namespace as above, substitute a different valid binding UUID in
-the copy and run `guest_inventory init-metadata VG_UUID POOL_UUID HOSTNAME`.
-Expect `create witness does not bind` before any attempt. Confirm that
+the copy and run
+`guest_inventory init-metadata VG_UUID POOL_UUID HOSTNAME CREATE_BOOT LV_UUID`
+with the host-held values. Expect `create witness does not bind` before
+any attempt. Confirm that
 there is no metadata attempt inside or outside the namespace and that
 the original record hashes and file metadata match. Stop and discard
 the guest on any unexpected result. Once an attempt exists, never retry
@@ -821,6 +960,85 @@ Other naming conventions fail closed. Physical
 metadata exhaustion is not demonstrated: only injected status text is
 tested. The identity reads before and after the status read cannot detect
 ABA changes between them.
+
+### Active-layout probe
+
+`guest_inventory monitor-active VG_UUID POOL_UUID HOSTNAME SAMPLES` is
+`monitor-pool` (same argument validation, `check_guest` with the boot
+pinned at start, `lvs` poller, freshness, single hypothetical charge,
+timing and output) for when a thin LV is active. On Alpine the thin-pool
+target then sits behind the hidden `csilab-pool-tpool` mapping, while
+`csilab-pool` may be a linear alias that `monitor-pool`'s name lookup
+cannot measure. `monitor-pool` is unchanged and still requires the
+inactive layout.
+
+The mode is fixed per invocation; neither command retries or falls back
+to the other. Each guard, before and after every poll, scans `/sys/block`
+for the unique `dm-N` whose `dm/uuid` is exactly
+`LVM-<VG_UUID><POOL_UUID>-tpool` (hyphens removed), requires a canonical
+`dev` with minor `N`, positive `size` and name exactly
+`csilab-pool-tpool` before issuing one bounded
+`dmsetup status --noflush -j MAJ -m MIN`, then requires the same
+identity again. The alias cannot supply status. The lookup uses sysfs
+instead of a mapper node. The alias alone, the inactive name, several matches,
+malformed or missing identity, a rename or `dev`/size drift, unhealthy
+state, full data or metadata, a shortfall of even one block against the
+charge plus reserves, or a status error stops with a terminal error. A
+veto after a good `lvs` poll prints no line for that tick and takes no
+further sample. A fresh invocation after the fixture is expanded may
+succeed.
+
+The first fully successful guard pins, for that one invocation only, the
+verified identity (name, `dev`, sector count) and the decoded data and
+metadata totals. Every later guard, on both sides of every poll, must
+match exactly: a different `dev` (even with the same UUID and name), a
+changed sector count or a changed data or metadata total (even a larger
+one with full headroom) stops with `pool target changed during
+invocation`. Identity drift stops before any status is read from the
+other device; no `Held` is printed for that tick, nothing is retried and
+no later sample is taken. Used counters may vary within the veto. Each
+guard still rescans the exact UUID, reads status once and applies the
+full veto; no admission is cached and no transaction ID is inferred.
+Recovery is by a fresh invocation only, which pins anew. A swap and
+restoration entirely between two observations remains undetectable, and
+the pin grants no write authority.
+
+Preconditions: the exclusive 64 KiB-chunk fixture in one disposable
+guest, a thin LV active, nothing else using `csilab`. A `Held` line is
+read-only evidence of headroom at that instant; it reserves nothing and
+authorizes no create. Measurement procedure: confirm by hand with
+`dmsetup info -c -o name,uuid` that `csilab-pool-tpool` carries the
+`-tpool` UUID, run `monitor-active` and record the exit status and lines.
+Use independent kernel counters to distinguish physical exhaustion from
+a reserve shortfall; physical metadata exhaustion remains untested.
+This monitor alone cannot measure sparse resync, which still needs its
+own test.
+
+### Sampled allocation growth (`monitor-usage`)
+
+`guest_inventory monitor-usage VG_UUID POOL_UUID HOSTNAME SAMPLES` is
+`monitor-active` with the same validation, schedule, deadlines, pinned
+guard, sample lines and nonzero exit on pressure. It additionally records
+kernel `data_used` and `meta_used` in bytes from the same verified status
+read of every guard, on both sides of every poll. The first successful
+guard is the baseline and is never reset. Any later reading whose data used
+exceeds the baseline by more than `create::LV_BYTES`, or whose metadata
+used exceeds it by more than `create::META_CHARGE`, stops the run before
+that sample is printed (equality and decreases pass), even with ample
+headroom. A transient peak counts even if the counter falls later. The
+full-charge kernel cover still applies independently. Only on full success
+without pressure and exactly `2 * SAMPLES` readings is one flushed line
+`usage reads=N data_first=… data_peak=… data_last=… meta_first=…
+meta_peak=… meta_last=…` appended; any failure, drift, stale sample,
+output failure or pressure prints no summary.
+
+Procedure and limits: establish the baseline before the activity being
+measured and take a separate last run after it; a single run does not
+bracket the activity by itself. The counters cover the entire pool,
+including every thin and the kernel metadata reserve, not one volume.
+Sampling at one-second ticks may miss peaks between reads. This is not
+proof of attribution, complete transfer, sparse resync, exhaustion
+behavior, continuous identity between reads or production authority.
 
 ## Next-volume admission after reboot
 

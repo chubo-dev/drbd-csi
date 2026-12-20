@@ -1,4 +1,4 @@
-//! `guest_inventory init-metadata VG_UUID POOL_UUID HOSTNAME`: drive
+//! `guest_inventory init-metadata VG_UUID POOL_UUID HOSTNAME CREATE_BOOT LV_UUID`: drive
 //! `drbd_csi::metadata::first_use_handoff` through one real single-shot
 //! `drbdmeta create-md` on the newly bound trial LV. Lab use only, in one
 //! dedicated disposable single-writer QEMU guest after `recover-binding`.
@@ -162,7 +162,7 @@ fn check_idle_profile() -> Result<(), String> {
 
 #[path = "initialize/proof.rs"]
 mod proof;
-pub use proof::CreateProof;
+pub use proof::{CreateProof, Expected};
 
 #[path = "initialize/audit.rs"]
 mod audit;
@@ -422,8 +422,15 @@ pub fn read_log_tail(rdev: u64, size: &[u8]) -> Result<Vec<u8>, String> {
     Ok(tail)
 }
 
-pub fn init_metadata(vg: &str, pool: &str, host: &str) -> Result<FreshStructure, String> {
-    init(vg, pool, host, false, None)
+/// `expected` is the original create boot and LV UUID retained by the
+/// supervising caller outside the guest; never read from the guest.
+pub fn init_metadata(
+    vg: &str,
+    pool: &str,
+    host: &str,
+    expected: &Expected<'_>,
+) -> Result<FreshStructure, String> {
+    init(vg, pool, host, false, None, Some(expected))
 }
 
 /// `init-attach`: the whole `init-metadata` path under one outer admission
@@ -431,8 +438,13 @@ pub fn init_metadata(vg: &str, pool: &str, host: &str) -> Result<FreshStructure,
 /// readback on this same stack, one guarded native Attach and Detach
 /// sequence (`guest_inventory/attach.rs`). The synced attempt marker stays
 /// the one-shot guard for both; nothing is resumed from a later invocation.
-pub fn init_attach(vg: &str, pool: &str, host: &str) -> Result<FreshStructure, String> {
-    init(vg, pool, host, true, None)
+pub fn init_attach(
+    vg: &str,
+    pool: &str,
+    host: &str,
+    expected: &Expected<'_>,
+) -> Result<FreshStructure, String> {
+    init(vg, pool, host, true, None, Some(expected))
 }
 
 /// Continue with the attach sequence on the original context, request,
@@ -447,6 +459,7 @@ fn continue_attach(
 ) -> Result<(), String> {
     let mut live = crate::attach::Live {
         vg: c.vg,
+        guard: Default::default(),
         pool: c.pool,
         host: c.host,
         boot: c.boot,
@@ -480,7 +493,7 @@ pub fn init_pair(
     right: &str,
 ) -> Result<FreshStructure, String> {
     let pair = crate::attach::Pair::new(host, left, right)?;
-    init(vg, pool, host, true, Some(&pair))
+    init(vg, pool, host, true, Some(&pair), None)
 }
 
 /// `init-pair-hold`: `init-pair-path` with the `hold1` plan, stopping after
@@ -494,7 +507,7 @@ pub fn init_pair_hold(
     right: &str,
 ) -> Result<FreshStructure, String> {
     let pair = crate::attach::Pair::new_hold(host, left, right)?;
-    init(vg, pool, host, true, Some(&pair))
+    init(vg, pool, host, true, Some(&pair), None)
 }
 
 /// `init-pair-connect`: the hold stages with the `connect1` plan, then one
@@ -508,7 +521,7 @@ pub fn init_pair_connect(
     right: &str,
 ) -> Result<FreshStructure, String> {
     let pair = crate::attach::Pair::new_connect(host, left, right)?;
-    init(vg, pool, host, true, Some(&pair))
+    init(vg, pool, host, true, Some(&pair), None)
 }
 
 /// `init-pair-agree`: the connect flow, but the private plan is the
@@ -521,7 +534,7 @@ pub fn init_pair_agree(
     right: &str,
 ) -> Result<FreshStructure, String> {
     let pair = crate::attach::Pair::new_agree(host, left, right)?;
-    init(vg, pool, host, true, Some(&pair))
+    init(vg, pool, host, true, Some(&pair), None)
 }
 
 #[cfg(test)]
@@ -555,6 +568,45 @@ mod pair_placement_tests {
         assert!(pair_matches(p, "csi42", None).is_err());
         assert!(pair_matches(None, "csi42", Some(&ok)).is_err());
         assert_eq!(pair_matches(None, "csi42", None), Ok(()));
+    }
+
+    /// Pure and before any IO: missing, malformed or mixed expectations
+    /// refuse; pair modes take none.
+    #[test]
+    fn single_runs_require_caller_history_and_pairs_take_none() {
+        use super::{Expected, expectation_matches};
+        const BOOT: &str = "0123abcd-0123-4567-89ab-0123456789ab";
+        const LV: &str = "Lv0123-4567-89ab-cdef-ghij-klmn-opqrst";
+        let ok = Expected {
+            create_boot: BOOT,
+            lv: LV,
+        };
+        let pair = Pair::new("csi42", "csi42", "csi43").unwrap();
+        assert_eq!(expectation_matches(None, Some(&ok)), Ok(()));
+        assert_eq!(expectation_matches(Some(&pair), None), Ok(()));
+        assert!(expectation_matches(None, None).is_err());
+        assert!(expectation_matches(Some(&pair), Some(&ok)).is_err());
+        for bad in [
+            Expected {
+                create_boot: LV,
+                lv: BOOT,
+            },
+            Expected {
+                create_boot: "",
+                lv: LV,
+            },
+            Expected {
+                create_boot: BOOT,
+                lv: "",
+            },
+            Expected {
+                create_boot: BOOT,
+                lv: "Lv0123-4567",
+            },
+        ] {
+            let e = expectation_matches(None, Some(&bad)).unwrap_err();
+            assert!(!e.contains(BOOT) && !e.contains(LV), "{e}");
+        }
     }
 }
 
@@ -624,10 +676,49 @@ fn init(
     host: &str,
     attach: bool,
     pair: Option<&crate::attach::Pair>,
+    expected: Option<&Expected<'_>>,
 ) -> Result<FreshStructure, String> {
-    init_with(vg, pool, host, attach, pair, || {
+    init_with_expected(vg, pool, host, attach, pair, expected, || {
         crate::create::run_tool(DRBDMETA, &DRBDMETA_ARGS)
     })
+}
+
+/// Pure, before any IO: a single run needs a well-formed caller history and
+/// a pair run takes none. Mixed modes are refused.
+fn expectation_matches(
+    pair: Option<&crate::attach::Pair>,
+    expected: Option<&Expected<'_>>,
+) -> Result<(), String> {
+    match (pair, expected) {
+        (None, Some(e)) => e.validate(),
+        (Some(_), None) => Ok(()),
+        (None, None) => Err("single initialization requires caller create history".into()),
+        (Some(_), Some(_)) => Err("paired initialization takes no single expectation".into()),
+    }
+}
+
+/// Test-only wrapper for the guest interruption tests. Single runs pass the
+/// original boot and binding from a fresh pin of the guest's own markers;
+/// that proves no external history and only keeps those callsites working.
+#[cfg(all(test, target_os = "linux"))]
+fn init_with(
+    vg: &str,
+    pool: &str,
+    host: &str,
+    attach: bool,
+    pair: Option<&crate::attach::Pair>,
+    tool: impl FnOnce() -> Result<(), String>,
+) -> Result<FreshStructure, String> {
+    if pair.is_some() {
+        return init_with_expected(vg, pool, host, attach, pair, None, tool);
+    }
+    let boot = crate::create::check_guest(vg, pool, host)?;
+    let own = CreateProof::pin(host, vg, pool, &boot)?;
+    let e = Expected {
+        create_boot: own.original(),
+        lv: own.binding(),
+    };
+    init_with_expected(vg, pool, host, attach, None, Some(&e), tool)
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -643,15 +734,24 @@ mod loss;
 /// passes the real utility. Test-only: the guest interruption test passes a
 /// refusal-only closure, and the guest lost-success test passes a closure
 /// that runs the real utility once and always returns a fixed error.
-fn init_with(
+fn init_with_expected(
     vg: &str,
     pool: &str,
     host: &str,
     attach: bool,
     pair: Option<&crate::attach::Pair>,
+    expected: Option<&Expected<'_>>,
     tool: impl FnOnce() -> Result<(), String>,
 ) -> Result<FreshStructure, String> {
-    match init_inner(vg, pool, host, attach, pair, Mode::Normal, tool)? {
+    match init_inner(
+        vg,
+        pool,
+        host,
+        attach,
+        pair,
+        Mode::Normal(expected.copied()),
+        tool,
+    )? {
         Outcome::Fresh(f) => Ok(f),
         // Unreachable in normal mode; never treated as success.
         #[cfg(all(test, target_os = "linux"))]
@@ -660,8 +760,8 @@ fn init_with(
 }
 
 /// Typed caller mode. Only `Normal` exists outside Linux unit tests.
-enum Mode {
-    Normal,
+enum Mode<'a> {
+    Normal(Option<Expected<'a>>),
     /// Observation-only: one full pre-CAS stage, terminal rechecks, then a
     /// distinct success. Never reaches the CAS, the tool or persistence.
     /// Expected binding and the exact expected validated plan line.
@@ -696,9 +796,16 @@ fn init_inner(
     host: &str,
     attach: bool,
     pair: Option<&crate::attach::Pair>,
-    mode: Mode,
+    mode: Mode<'_>,
     tool: impl FnOnce() -> Result<(), String>,
 ) -> Result<Outcome, String> {
+    let expected = match &mode {
+        Mode::Normal(expected) => expected.as_ref(),
+        #[cfg(all(test, target_os = "linux"))]
+        Mode::Blank(..) => None,
+    };
+    // Before any IO: the caller history shape and mode.
+    expectation_matches(pair, expected)?;
     // Before any IO: a pair must equal the installed placement in the same
     // mode, and a single run must not happen in a paired process.
     pair_matches(crate::placement::installed(), host, pair)?;
@@ -712,6 +819,11 @@ fn init_inner(
     let boot = crate::create::check_guest(vg, pool, host)?;
     // Pinned once, before anything can spend the attempt.
     let proof = CreateProof::pin(host, vg, pool, &boot)?;
+    // Single mode: the pinned history must equal the caller's retained
+    // create boot and LV. Never repinned; later rechecks use this proof.
+    if let Some(e) = expected {
+        proof.check_expected(e, &boot)?;
+    }
     intent::absent(ATTEMPT)?;
     if pair.is_some_and(|p| p.holds()) {
         intent::absent(crate::attach::RELEASE)?;
