@@ -848,7 +848,13 @@ capacity check immediately before and one immediately after on the same
 pinned held identity. Each check must commit exactly one new lifetime guard
 sample (otherwise stale), and that sample's kernel pool data used must be
 present and exactly equal to MAPPED * 512. The held charge must be the full
-fixed `LV_BYTES`. Any discrepancy, even one 64 KiB chunk on either side or a
+fixed `LV_BYTES`. The whole check/read/check bracket is also one bounded
+observation: a monotonic clock is sampled immediately before the first check
+and after each check and the read, every sample must be no earlier than the
+previous one, and the last must be at most 5000 ms (inclusive) after the
+first, so individually timely steps cannot hide a delayed thin read. A
+backward or expired sample stops at once with no further read. This bounds
+only the observation, not the time to print or later validity. Any discrepancy, even one 64 KiB chunk on either side or a
 transient mismatch that returns to the original value, a missing or stale
 sample, overflow, changed identity or read error stops before any line is
 printed and before agreement, with no retry, fallback or guard reset. This
