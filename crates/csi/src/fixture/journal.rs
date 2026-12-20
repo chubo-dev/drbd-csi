@@ -337,14 +337,34 @@ pub(super) fn creates_that_fit(ledger: &Ledger, limit: usize, remaining: u64) ->
     limit
 }
 
-/// Whether a new claim of `volume_id` by `owner` at `generation`, followed
-/// by the immediate exact release of that same generation, fits in
-/// `remaining` journal bytes (equality fits). Projects the two canonical
-/// snapshot lines over a private snapshot-only copy, preserving all other
-/// volumes, claims, boots and IDs; no file IO and no mutation of `ledger`.
-/// Overflow or an unrepresentable snapshot is a nonfit (fail closed). This
-/// is admission only: no promise survives an intervening mutation and
-/// nothing is reserved.
+/// Canonical snapshot length, or `None` if unrepresentable.
+fn snap_len(ledger: &Ledger) -> Option<u64> {
+    u64::try_from(snapshot(ledger)?.len()).ok()
+}
+
+/// Cumulative bytes of releasing `order` one after another from `p`
+/// (each release sets only `node = None`, keeping the generation).
+fn release_bytes(p: &Ledger, order: &[&String]) -> Option<u64> {
+    let mut q = projection(p);
+    let mut total: u64 = 0;
+    for id in order {
+        q.claims.get_mut(*id)?.node = None;
+        total = total.checked_add(snap_len(&q)?)?;
+    }
+    Some(total)
+}
+
+/// Whether a new claim of `volume_id` by `owner` at `generation` fits in
+/// `remaining` journal bytes (equality fits) together with the immediate
+/// exact releases of ALL current-boot active claims after it (the new one
+/// and any other live writer), charged at the worst cumulative cost over
+/// either release order. With [`SLOTS`] = 2 at most two orders exist; more
+/// releasable claims than slots is rejected rather than generalized.
+/// A claim stranded on an earlier boot stays in every projected snapshot
+/// and is never released. Projects over a private snapshot-only copy; no
+/// file IO and no mutation of `ledger`. Overflow or an unrepresentable
+/// snapshot is a nonfit (fail closed). Admission only: no promise survives
+/// an intervening mutation and nothing is reserved.
 pub(super) fn claim_cycle_fits(
     ledger: &Ledger,
     volume_id: &str,
@@ -360,19 +380,28 @@ pub(super) fn claim_cycle_fits(
             node: Some(owner),
         },
     );
-    let Some(publish) = snapshot(&p) else {
+    let Some(publish) = snap_len(&p) else {
         return false;
     };
-    if let Some(c) = p.claims.get_mut(volume_id) {
-        c.node = None;
+    let releasable: Vec<&String> = p
+        .claims
+        .iter()
+        .filter(|(_, c)| c.node.is_some_and(|o| p.is_current(o)))
+        .map(|(id, _)| id)
+        .collect();
+    // The proposed claim must itself be releasable, within the slot bound.
+    if releasable.len() > SLOTS || !releasable.iter().any(|id| id.as_str() == volume_id) {
+        return false;
     }
-    let Some(release) = snapshot(&p) else {
-        return false;
+    let worst = match releasable.as_slice() {
+        [a] => release_bytes(&p, &[a]),
+        [a, b] => release_bytes(&p, &[a, b])
+            .zip(release_bytes(&p, &[b, a]))
+            .map(|(x, y)| x.max(y)),
+        _ => None,
     };
-    u64::try_from(publish.len())
-        .ok()
-        .zip(u64::try_from(release.len()).ok())
-        .and_then(|(a, b)| a.checked_add(b))
+    worst
+        .and_then(|w| publish.checked_add(w))
         .is_some_and(|t| t <= remaining)
 }
 
@@ -619,8 +648,111 @@ mod tests {
         let line = snapshot(&p).expect("snap");
         assert_eq!(line, "snap 2 2 a 1 3 lab-b b 2 1 none\n");
         assert_eq!(release, line.len() as u64);
+        // The old single-cycle fit no longer admits: the live other writer
+        // must also remain releasable.
+        assert!(!claim_cycle_fits(&l, V2, 1, owner, publish + release));
+        let need = two_release_need(&l, V2, 1, owner);
+        assert!(need > publish + release);
+        assert!(claim_cycle_fits(&l, V2, 1, owner, need));
+        assert!(!claim_cycle_fits(&l, V2, 1, owner, need - 1));
+        assert!(!l.claims.contains_key(V2), "no mutation");
+    }
+
+    /// Publish plus the worst cumulative order of releasing both claims,
+    /// computed independently by explicit snapshots.
+    fn two_release_need(l: &Ledger, id: &str, generation: u64, owner: (usize, u64)) -> u64 {
+        let mut p = projection(l);
+        p.claims.insert(
+            id.to_owned(),
+            ClaimState {
+                generation,
+                node: Some(owner),
+            },
+        );
+        let publish = snapshot(&p).expect("snap").len() as u64;
+        let ids: Vec<String> = p.claims.keys().cloned().collect();
+        assert_eq!(ids.len(), 2);
+        let mut worst = 0;
+        for order in [[&ids[0], &ids[1]], [&ids[1], &ids[0]]] {
+            let mut q = projection(&p);
+            let mut total = 0;
+            for i in order {
+                q.claims.get_mut(i).expect("claim").node = None;
+                total += snapshot(&q).expect("snap").len() as u64;
+            }
+            worst = worst.max(total);
+        }
+        publish + worst
+    }
+
+    #[test]
+    fn rebooted_longer_token_worst_order_is_charged() {
+        // Original claimant on lab-b (short token); new claimant on a
+        // rebooted lab-a spells "lab-a@<boot>" (longer token).
+        let mut l = with_volumes(&["a", "b"]);
+        l.claims.insert(
+            V1.to_owned(),
+            ClaimState {
+                generation: 1,
+                node: Some((1, NODES[1].1)),
+            },
+        );
+        l.boots[0] = 1;
+        let later = (0, NODES[0].1 + 1);
+        let mut p = projection(&l);
+        p.claims.insert(
+            V2.to_owned(),
+            ClaimState {
+                generation: 1,
+                node: Some(later),
+            },
+        );
+        let publish = snapshot(&p).expect("snap").len() as u64;
+        // Order A: release the short-token V1 first (longer middle line).
+        let mut q = projection(&p);
+        q.claims.get_mut(V1).expect("c").node = None;
+        let a1 = snapshot(&q).expect("snap").len() as u64;
+        q.claims.get_mut(V2).expect("c").node = None;
+        let fin = snapshot(&q).expect("snap").len() as u64;
+        // Order B: release the long-token V2 first.
+        let mut q = projection(&p);
+        q.claims.get_mut(V2).expect("c").node = None;
+        let b1 = snapshot(&q).expect("snap").len() as u64;
+        assert!(a1 > b1, "orders differ");
+        let shorter = publish + b1 + fin;
+        let longer = publish + a1 + fin;
+        assert_eq!(two_release_need(&l, V2, 1, later), longer);
+        // The shorter order would fit, but the longer would poison.
+        assert!(!claim_cycle_fits(&l, V2, 1, later, shorter));
+        assert!(!claim_cycle_fits(&l, V2, 1, later, longer - 1));
+        assert!(claim_cycle_fits(&l, V2, 1, later, longer));
+    }
+
+    #[test]
+    fn stranded_other_claim_is_never_released() {
+        // V1 bound to lab-b's original boot, then lab-b rebooted: stranded.
+        let mut l = with_volumes(&["a", "b"]);
+        l.claims.insert(
+            V1.to_owned(),
+            ClaimState {
+                generation: 2,
+                node: Some((1, NODES[1].1)),
+            },
+        );
+        l.boots[1] = 1;
+        let owner = (0, NODES[0].1);
+        let (publish, release) = cycle_bytes(&l, V2, 1, owner);
+        // Only this claim's release is charged; the stranded one stays in
+        // every snapshot.
         assert!(claim_cycle_fits(&l, V2, 1, owner, publish + release));
         assert!(!claim_cycle_fits(&l, V2, 1, owner, publish + release - 1));
-        assert!(!l.claims.contains_key(V2), "no mutation");
+        assert_eq!(l.claims[V1].node, Some((1, NODES[1].1)), "no mutation");
+    }
+
+    #[test]
+    fn non_current_proposed_owner_is_rejected() {
+        let l = with_volumes(&["v"]);
+        let stale = (0, NODES[0].1 + 1);
+        assert!(!claim_cycle_fits(&l, V1, 1, stale, u64::MAX));
     }
 }

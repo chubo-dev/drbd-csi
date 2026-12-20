@@ -2517,6 +2517,166 @@ async fn publish_admitted_at_exact_fit_and_released_exactly() {
     assert_eq!(bytes(), full.as_bytes());
 }
 
+const TWO_V1: &str = "fake-0000000000000001";
+const TWO_V3: &str = "fake-0000000000000003";
+
+/// Journal with `a` (fake-1) claimed by lab-b at generation 1, a spent
+/// temporary ID 2 whose name length tunes bytes, and `b` (fake-3) after
+/// `k` lab-a publish/release cycles. Returns the seed, the next `b`
+/// generation and the exact bytes of: the new lab-a publish of `b`, the
+/// release of `a` first, the release of `b` first, and the final line.
+/// The seed leaves exactly `need - short` bytes, `need` = publish plus the
+/// worst release order.
+fn two_claim_seed(short: usize) -> (String, u64, [String; 4]) {
+    let lines = |n: u64| {
+        [
+            format!("snap 3 2 a 1 1 lab-b b 3 {n} lab-a\n"),
+            format!("snap 3 2 a 1 1 none b 3 {n} lab-a\n"),
+            format!("snap 3 2 a 1 1 lab-b b 3 {n} none\n"),
+            format!("snap 3 2 a 1 1 none b 3 {n} none\n"),
+        ]
+    };
+    let need = |l: &[String; 4]| l[0].len() + l[1].len().max(l[2].len()) + l[3].len();
+    let head = |t: usize| {
+        format!(
+            "{JOURNAL_HEADER}snap 0 0\nsnap 1 1 a 1 0 none\nsnap 1 1 a 1 1 lab-b\nsnap 2 2 a 1 1 lab-b {} 2 0 none\nsnap 2 1 a 1 1 lab-b\nsnap 3 2 a 1 1 lab-b b 3 0 none\n",
+            "t".repeat(t)
+        )
+    };
+    // A shortfall means the seed plus the projected records exceeds the cap.
+    let target = JOURNAL_MAX_BYTES + short;
+    let mut cycles = String::new();
+    let mut k: u64 = 0;
+    loop {
+        let l = lines(k + 1);
+        let base = head(1).len() + cycles.len() + need(&l);
+        assert!(base <= target, "tuning overshot");
+        let d = target - base;
+        if d < 128 {
+            let seed = format!("{}{cycles}", head(1 + d));
+            assert_eq!(seed.len() + need(&l), target);
+            return (seed, k + 1, l);
+        }
+        k += 1;
+        cycles.push_str(&format!(
+            "snap 3 2 a 1 1 lab-b b 3 {k} lab-a\nsnap 3 2 a 1 1 lab-b b 3 {k} none\n"
+        ));
+    }
+}
+
+/// #17 two writers, one byte short: the new claim's own single cycle would
+/// fit, but both exact releases in the worst order would not. Refused with
+/// `ResourceExhausted` before any mutation; the first claimant stays
+/// releasable; compatible retry succeeds; rival refused; reopen agrees.
+/// Fixture only: admission is not a reservation against later mutations.
+#[tokio::test(flavor = "current_thread")]
+async fn second_claim_refused_when_both_releases_would_not_fit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("journal");
+    let (seed, n, l) = two_claim_seed(1);
+    let remaining = JOURNAL_MAX_BYTES - seed.len();
+    assert_eq!(
+        l[0].len() + l[1].len().max(l[2].len()) + l[3].len(),
+        remaining + 1
+    );
+    // The old single-cycle admission would have accepted this claim.
+    assert!(l[0].len() + l[2].len() <= remaining);
+    write_journal(&path, &seed);
+    let bytes = || std::fs::read(&path).expect("read journal");
+    let runtime = FakeRuntime::reopen_journal(open_rw(&path)).expect("valid seed");
+    let mut a = Server::start(&dir, "two-short.sock", runtime.clone()).await;
+    tokio::time::timeout(BOUND, async {
+        let c = &mut a.client;
+        let pause = runtime.arm_publish().expect("arm publish");
+        assert_eq!(
+            publish(c, preq(TWO_V3, "lab-a")).await,
+            Err(Code::ResourceExhausted)
+        );
+        assert_eq!(bytes(), seed.as_bytes());
+        assert_eq!(runtime.claim(TWO_V3).expect("not poisoned"), None);
+        assert_eq!(
+            runtime.arm_publish().expect_err("still armed").code(),
+            Code::FailedPrecondition
+        );
+        drop(pause);
+        // Compatible retry of the live claim writes nothing; rival refused.
+        assert_eq!(publish(c, preq(TWO_V1, "lab-b")).await, Ok(()));
+        assert_eq!(
+            publish(c, preq(TWO_V1, "lab-a")).await,
+            Err(Code::FailedPrecondition)
+        );
+        assert_eq!(bytes(), seed.as_bytes());
+        // Stale evidence of the refused claim cannot release.
+        assert_eq!(
+            runtime
+                .simulate_release(&evidence(TWO_V3, "lab-a", n))
+                .expect_err("no active claim")
+                .code(),
+            Code::FailedPrecondition
+        );
+        runtime
+            .simulate_release(&evidence(TWO_V1, "lab-b", 1))
+            .expect("first claimant still releasable");
+        assert_eq!(runtime.claim(TWO_V1).expect("claim"), None);
+    })
+    .await
+    .expect("short phase within bound");
+    a.shutdown().await;
+    drop(runtime);
+    let runtime = FakeRuntime::reopen_journal(open_rw(&path)).expect("reopen");
+    assert_eq!(runtime.claim(TWO_V1).expect("claim"), None);
+    assert_eq!(runtime.claim(TWO_V3).expect("claim"), None);
+}
+
+/// #17 two writers at exact equality: the second claim is admitted and both
+/// exact releases succeed in either order, the worst order ending at the
+/// cap; reopen resurrects no claim and stale evidence cannot release.
+#[tokio::test(flavor = "current_thread")]
+async fn second_claim_admitted_at_equality_releases_in_either_order() {
+    for v1_first in [true, false] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("journal");
+        let (seed, n, l) = two_claim_seed(0);
+        write_journal(&path, &seed);
+        let bytes = || std::fs::read(&path).expect("read journal");
+        let runtime = FakeRuntime::reopen_journal(open_rw(&path)).expect("valid seed");
+        let mut a = Server::start(&dir, "two-eq.sock", runtime.clone()).await;
+        let mid = if v1_first { &l[1] } else { &l[2] };
+        let full = format!("{seed}{}{mid}{}", l[0], l[3]);
+        assert!(full.len() <= JOURNAL_MAX_BYTES);
+        if l[1].len() == l[2].len() {
+            assert_eq!(full.len(), JOURNAL_MAX_BYTES);
+        }
+        let v1 = evidence(TWO_V1, "lab-b", 1);
+        let v3 = evidence(TWO_V3, "lab-a", n);
+        tokio::time::timeout(BOUND, async {
+            let c = &mut a.client;
+            assert_eq!(publish(c, preq(TWO_V3, "lab-a")).await, Ok(()));
+            assert_eq!(publish(c, preq(TWO_V3, "lab-a")).await, Ok(()));
+            assert_eq!(bytes(), format!("{seed}{}", l[0]).as_bytes());
+            let order = if v1_first { [&v1, &v3] } else { [&v3, &v1] };
+            for claim in order {
+                runtime.simulate_release(claim).expect("exact release fits");
+            }
+            assert_eq!(bytes(), full.as_bytes());
+        })
+        .await
+        .expect("equality phase within bound");
+        a.shutdown().await;
+        drop(runtime);
+        let runtime = FakeRuntime::reopen_journal(open_rw(&path)).expect("reopen");
+        assert_eq!(runtime.claim(TWO_V1).expect("claim"), None);
+        assert_eq!(runtime.claim(TWO_V3).expect("claim"), None);
+        for stale in [&v1, &v3] {
+            assert_eq!(
+                runtime.simulate_release(stale).expect_err("stale").code(),
+                Code::FailedPrecondition
+            );
+        }
+        assert_eq!(bytes(), full.as_bytes());
+    }
+}
+
 /// #17 historical journal: a log written before the claim-and-release
 /// admission may already hold a claim whose release cannot fit. Reopen
 /// preserves it; compatible retry works; rivals and stale evidence are
