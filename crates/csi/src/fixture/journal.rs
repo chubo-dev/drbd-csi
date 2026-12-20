@@ -297,6 +297,63 @@ pub(super) fn reopen(file: File) -> io::Result<(Journal, Ledger)> {
     Ok((journal, ledger))
 }
 
+/// Unique valid maximum-length dummy name absent from `taken` (existing
+/// names plus earlier dummies). Of `taken.len() + 1` distinct candidates one
+/// is always free, so adversarial existing names cannot exhaust the search.
+fn dummy_name(taken: &Ledger) -> Option<String> {
+    (0..=taken.by_name.len())
+        .map(|i| format!("{i:0>width$}", width = super::MAX_NAME_BYTES))
+        .find(|n| !taken.by_name.contains_key(n))
+}
+
+/// Number of further creates (at most `limit`) whose canonical snapshot
+/// lines fit cumulatively in `remaining` journal bytes, conservatively
+/// charging each a maximum-length name. Builds a private projection with
+/// copies of the snapshot fields only (no hooks, no journal); no file IO and
+/// no mutation of `ledger`. Stops at the first nonfit; overflow or an
+/// unrepresentable snapshot counts as a nonfit (fail closed).
+pub(super) fn creates_that_fit(ledger: &Ledger, limit: usize, remaining: u64) -> usize {
+    let mut p = Ledger {
+        by_name: ledger.by_name.clone(),
+        by_id: ledger.by_id.clone(),
+        last_id: ledger.last_id,
+        claims: ledger
+            .claims
+            .iter()
+            .map(|(id, c)| {
+                let c = ClaimState {
+                    generation: c.generation,
+                    node: c.node,
+                };
+                (id.clone(), c)
+            })
+            .collect(),
+        boots: ledger.boots,
+        ..Default::default()
+    };
+    let mut total: u64 = 0;
+    for n in 0..limit {
+        let Some(seq) = p.last_id.checked_add(1) else {
+            return n;
+        };
+        let Some(name) = dummy_name(&p) else {
+            return n;
+        };
+        let volume = fake_volume(seq);
+        p.last_id = seq;
+        p.by_id.insert(volume.volume_id.clone(), name.clone());
+        p.by_name.insert(name, volume);
+        let fits = snapshot(&p)
+            .and_then(|s| total.checked_add(u64::try_from(s.len()).ok()?))
+            .filter(|t| *t <= remaining);
+        match fits {
+            Some(t) => total = t,
+            None => return n,
+        }
+    }
+    limit
+}
+
 impl Drop for Journal {
     /// Releases this guard's own acquisition explicitly, so an inherited
     /// duplicate descriptor of the same description cannot keep it held.
@@ -307,6 +364,11 @@ impl Drop for Journal {
 }
 
 impl Journal {
+    /// Bytes still available under [`MAX_BYTES`].
+    pub(super) fn remaining(&self) -> u64 {
+        MAX_BYTES.saturating_sub(self.len)
+    }
+
     /// Appends one complete record and syncs it. No retry; on error the
     /// caller must poison the runtime (a torn tail may remain).
     pub(super) fn append(&mut self, record: &str) -> io::Result<()> {
@@ -324,5 +386,97 @@ impl Journal {
         self.file.sync_all()?;
         self.len = total;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Line 1: "snap 1 1" + " <128>" + " 1 0 none" + "\n" = 147 bytes.
+    // Line 2: "snap 2 2" + 2 * (" <128>" + " n 0 none") + "\n" = 285 bytes.
+    const ONE: u64 = 147;
+    const TWO: u64 = ONE + 285;
+
+    #[test]
+    fn exact_fit_and_one_byte_short() {
+        let l = Ledger::default();
+        assert_eq!(creates_that_fit(&l, 1, ONE), 1);
+        assert_eq!(creates_that_fit(&l, 1, ONE - 1), 0);
+        assert_eq!(creates_that_fit(&l, 0, u64::MAX), 0);
+    }
+
+    #[test]
+    fn two_slot_projection_is_cumulative() {
+        let l = Ledger::default();
+        assert_eq!(creates_that_fit(&l, 2, TWO), 2);
+        assert_eq!(creates_that_fit(&l, 2, TWO - 1), 1);
+        // Each line alone would fit; the sum does not.
+        assert_eq!(creates_that_fit(&l, 2, 285), 1);
+        assert!(l.by_name.is_empty() && l.last_id == 0, "no mutation");
+    }
+
+    #[test]
+    fn sequence_digit_rollover_and_id_exhaustion() {
+        let l = Ledger {
+            last_id: 9,
+            ..Default::default()
+        };
+        // "snap 10 1 ... 10 0 none": two more digits than at seq 1.
+        assert_eq!(creates_that_fit(&l, 1, ONE + 2), 1);
+        assert_eq!(creates_that_fit(&l, 1, ONE + 1), 0);
+        let l = Ledger {
+            last_id: u64::MAX - 1,
+            ..Default::default()
+        };
+        assert_eq!(creates_that_fit(&l, 2, u64::MAX), 1);
+        let l = Ledger {
+            last_id: u64::MAX,
+            ..Default::default()
+        };
+        assert_eq!(creates_that_fit(&l, 2, u64::MAX), 0);
+        assert_eq!(l.available_creates().expect("count"), 0);
+    }
+
+    #[test]
+    fn dummies_avoid_adversarial_existing_names() {
+        let mut l = Ledger {
+            last_id: 1,
+            ..Default::default()
+        };
+        let first = dummy_name(&l).expect("dummy");
+        let volume = fake_volume(1);
+        l.by_id.insert(volume.volume_id.clone(), first.clone());
+        l.by_name.insert(first.clone(), volume);
+        let second = dummy_name(&l).expect("dummy");
+        assert_ne!(first, second);
+        assert!(valid_name(&second) && second.len() == super::super::MAX_NAME_BYTES);
+        // Existing claimed volume plus one projected create, exact bytes.
+        l.claims.insert(
+            "fake-0000000000000001".to_owned(),
+            ClaimState {
+                generation: 7,
+                node: Some((0, NODES[0].1)),
+            },
+        );
+        let mut p = Ledger {
+            last_id: 2,
+            ..Default::default()
+        };
+        for (name, seq) in [(first, 1), (second, 2)] {
+            let v = fake_volume(seq);
+            p.by_id.insert(v.volume_id.clone(), name.clone());
+            p.by_name.insert(name, v);
+        }
+        p.claims.insert(
+            "fake-0000000000000001".to_owned(),
+            ClaimState {
+                generation: 7,
+                node: Some((0, NODES[0].1)),
+            },
+        );
+        let need = snapshot(&p).expect("snap").len() as u64;
+        assert_eq!(creates_that_fit(&l, 1, need), 1);
+        assert_eq!(creates_that_fit(&l, 1, need - 1), 0);
     }
 }
