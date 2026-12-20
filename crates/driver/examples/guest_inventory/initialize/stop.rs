@@ -399,7 +399,7 @@ fn lost_drbdmeta_success() {
 }
 
 // Partial drbdmeta write (#11). The real utility runs once under a fixed
-// strace fault schedule that fails its second pwrite64 with EIO. The closure
+// strace fault schedule targeting the second pwritev2 with EIO. The closure
 // always returns the fixed PARTIAL refusal, even after unexpected success.
 // A tracer failure is indistinguishable from an injected failure here, so a
 // passing verdict alone never establishes a partial write; the supervisor's
@@ -408,13 +408,15 @@ fn lost_drbdmeta_success() {
 const PARTIAL: &str = "partial-drbdmeta-write: fault-injected run refused by test closure";
 const PARTIAL_OPT_IN: &str = "DRBD_CSI_PARTIAL_METADATA";
 const STRACE: &str = "/usr/bin/strace";
-const STRACE_FIXED: [&str; 8] = [
+const STRACE_FIXED: [&str; 10] = [
     "--kill-on-exit",
     "-qq",
     "-e",
-    "trace=none",
+    "trace=pwritev2",
     "-e",
-    "inject=pwrite64:error=EIO:when=2",
+    "raw=pwritev2",
+    "-e",
+    "inject=pwritev2:error=EIO:when=2",
     "--",
     DRBDMETA,
 ];
@@ -484,9 +486,11 @@ fn partial_argv_is_exact() {
             "--kill-on-exit",
             "-qq",
             "-e",
-            "trace=none",
+            "trace=pwritev2",
             "-e",
-            "inject=pwrite64:error=EIO:when=2",
+            "raw=pwritev2",
+            "-e",
+            "inject=pwritev2:error=EIO:when=2",
             "--",
             "/usr/sbin/drbdmeta",
             "/dev/drbd100",

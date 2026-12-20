@@ -195,8 +195,8 @@ write, restore fencing, `AL_CLEAN` or reattachment. Discard the guest.
 
 ## Partial drbdmeta write
 
-This ignored Linux test (#11) fails the real `drbdmeta create-md` during its
-write. Use one witnessed v2 trial LV in a new disposable single guest with
+This ignored Linux test (#11) attempts to interrupt a write by the real
+`drbdmeta create-md`. Use one witnessed v2 trial LV in a new disposable single guest with
 `/usr/bin/strace`, prepared exactly as for the interruption test above.
 Never reuse a guest, and never use one that has run any `init-*` mode or
 another test in this file.
@@ -216,12 +216,19 @@ real guard and the full outer charge. At the utility site a closure calls
 `run_tool` once with the fixed command
 
 ```
-/usr/bin/strace --kill-on-exit -qq -e trace=none \
-  -e inject=pwrite64:error=EIO:when=2 -- \
+/usr/bin/strace --kill-on-exit -qq -e trace=pwritev2 -e raw=pwritev2 \
+  -e inject=pwritev2:error=EIO:when=2 -- \
   /usr/sbin/drbdmeta /dev/drbd100 v09 /dev/csilab/trial flex-internal create-md 2
 ```
 
-with no output or trace files. Whatever the result, including an
+with null standard streams and no trace files. Raw syscall formatting avoids
+decoding the write buffers. On Alpine x86-64 with musl 1.2.6-r2, an isolated
+in-memory file probe observed `pwritev2` for positional writes. Targeting
+`pwrite64` missed that probe and allowed a real creation to succeed. The
+syscall and write order are fixture assumptions. Verify the actual partial
+state independently on each new guest.
+
+Whatever the result, including an
 unexpected success, the closure returns the fixed error
 `partial-drbdmeta-write: fault-injected run refused by test closure`; there
 is no fallback or second call. The test requires exactly one call, the
