@@ -847,7 +847,7 @@ storage commands, Ready, pair, SSH or production authority.
 
 `Plan` comes only from the trusted fresh provisioning supervisor. That
 supervisor keeps the private directory fd and the original regular-file fds
-for `vm.qcow2` (preverified SHA512 read-only base backing), new blank
+for `vm.qcow2` (a new writable overlay, never the read-only base), new blank
 `data.qcow2` and `seed.iso` open through exit. Filenames are fixed and none
 come from input. Before spawn, inside `spawn` and on every pins call the
 launcher rechecks several things. The directory must have a canonical absolute
@@ -887,7 +887,17 @@ timeout, swaps before and during, hardlink, symlink, non-private directory,
 field refusals, busy port, parent loss, SIGTERM-ignoring child and a port
 that is not reclaimed.
 
-Missing: no run against real QEMU, hvf, lsof or a guest. External lifetime
+A failed verification inside spawn stops with cause `spawn` and no child.
+The owner requires normal SIGCHLD disposition and exclusive wait ownership.
+Each listener check may delay loss detection by the subprocess timeout plus
+scheduling and cleanup. A bind proves availability only on that endpoint.
+
+Before live use, independently verify the entire backing chain and SHA512
+of the read-only base, exclude backing or external data files on the new
+scratch image, pin the seed as raw read-only media and verify which inodes
+QEMU actually opened. Path checks cannot prove any of these properties.
+
+Missing: no run against real QEMU, hvf or a guest. External lifetime
 containment of the owner and child (for example a watchdog or launchd job)
 and independent live verification of identity, listener and disposal are
 still required.

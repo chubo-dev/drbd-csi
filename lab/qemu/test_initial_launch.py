@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 THIS = os.path.abspath(__file__)
@@ -310,6 +311,30 @@ class Refusals(Base):
             self.refused(self.plan())
         finally:
             s.close()
+
+    def test_swap_inside_spawn(self):
+        real = initial_qmp.run_owned
+
+        def swap(*args):
+            os.rename(os.path.join(self.dir, "data.qcow2"), os.path.join(self.dir, "other"))
+            return real(*args)
+
+        with patch.object(initial_qmp, "run_owned", swap):
+            t = self.trial()
+        self.assertEqual((t.cause, t.identity, t.disposed), ("spawn", None, False))
+        self.assertEqual(self.calls, [])
+
+    def test_lsof_failure(self):
+        good = b"p5\nf3\nn127.0.0.1:9999\n"
+        for code, out, err, expected in (
+                (0, good, b"", good), (0, good, b"warning", None),
+                (1, b"", b"", b""), (1, good, b"", None), (2, b"", b"", None)):
+            result = subprocess.CompletedProcess([], code, out, err)
+            with patch.object(subprocess, "run", return_value=result):
+                self.assertEqual(L.run_lsof(5), expected)
+        for error in (subprocess.TimeoutExpired("lsof", 2), OSError()):
+            with patch.object(subprocess, "run", side_effect=error):
+                self.assertIsNone(L.run_lsof(5))
 
     def test_listeners_parse(self):
         self.assertEqual(L.listeners(b"", 5), [])
