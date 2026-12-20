@@ -54,15 +54,55 @@ pub fn parse_samples(s: &str) -> Result<u32, String> {
     }
 }
 
-/// Run exactly `samples` due polls. Returns whether any pressure was seen.
-///
-/// `guard` runs before each due poll; `now` reads the monitor's monotonic
-/// origin; `sleep` waits the given milliseconds; `out` receives each line.
+/// Run exactly `samples` due polls with a guard that reports no kernel
+/// geometry. Returns whether any pressure was seen.
+#[cfg(test)]
 pub fn run<R: Runner, C: Clock>(
     m: &mut PoolMonitor<'_, R, C>,
     samples: u32,
     demand: Demand,
     mut guard: impl FnMut() -> Result<(), String>,
+    now: impl FnMut() -> Millis,
+    sleep: impl FnMut(Millis),
+    out: impl FnMut(String) -> Result<(), String>,
+) -> Result<bool, String> {
+    run_geom(
+        m,
+        samples,
+        demand,
+        false,
+        || guard().map(|()| None),
+        now,
+        sleep,
+        out,
+    )
+}
+
+/// Kernel totals `(data_total, meta_total)` in bytes from one guard.
+pub type Totals = Option<(u64, u64)>;
+
+/// Fixed error when the kernel geometry from either guard of a sample
+/// differs from the `lvs` observation of that sample.
+pub const GEOMETRY_MISMATCH: &str = "kernel pool geometry differs from lvs";
+/// Fixed error when kernel geometry is missing on one side, or present
+/// when none was expected.
+pub const GEOMETRY_MISSING: &str = "kernel pool geometry missing";
+
+/// Run exactly `samples` due polls. Returns whether any pressure was seen.
+///
+/// `guard` runs before and after each due poll; `now` reads the monitor's
+/// monotonic origin; `sleep` waits the given milliseconds; `out` receives
+/// each line. With `geom`, both guards of every sample must return kernel
+/// totals equal to that sample's `lvs` data and metadata totals before
+/// admission, revalidation or output; without it both must return `None`.
+/// Used counters are never compared (reserve and rounding differ).
+#[allow(clippy::too_many_arguments)]
+pub fn run_geom<R: Runner, C: Clock>(
+    m: &mut PoolMonitor<'_, R, C>,
+    samples: u32,
+    demand: Demand,
+    geom: bool,
+    mut guard: impl FnMut() -> Result<Totals, String>,
     mut now: impl FnMut() -> Millis,
     mut sleep: impl FnMut(Millis),
     mut out: impl FnMut(String) -> Result<(), String>,
@@ -80,7 +120,7 @@ pub fn run<R: Runner, C: Clock>(
                 sleep(due - t);
             }
         }
-        guard()?;
+        let pre = guard()?;
         let o = match m.tick() {
             Tick::Polled(Ok(o)) => o,
             Tick::Polled(Err(e)) => return Err(format!("poll failed: {e:?}")),
@@ -88,7 +128,15 @@ pub fn run<R: Runner, C: Clock>(
         };
         // Bracket the sample: the same guest, boot and pool after `lvs`.
         // Time spent here counts toward freshness in admit/revalidate.
-        guard()?;
+        let post = guard()?;
+        for t in [pre, post] {
+            match (geom, t) {
+                (true, Some(k)) if k == (o.data_total, o.meta_total) => {}
+                (true, Some(_)) => return Err(GEOMETRY_MISMATCH.into()),
+                (false, None) => {}
+                _ => return Err(GEOMETRY_MISSING.into()),
+            }
+        }
         let r = if held {
             m.revalidate(ID, demand)
         } else {
@@ -131,16 +179,46 @@ pub enum Mode {
 
 impl Mode {
     /// `active` is the invocation-local pin; only [`Mode::Active`] uses it.
+    /// Active returns the verified totals of its one status read and feeds
+    /// that same decoded status to `usage` when present; inactive returns
+    /// no totals.
     pub fn kernel_check(
         self,
         active: &mut kernel::ActiveGuard,
+        usage: Option<&mut Usage>,
         vg_uuid: &str,
         pool_uuid: &str,
-    ) -> Result<(), String> {
+    ) -> Result<Totals, String> {
         match self {
-            Mode::Inactive => kernel::check(vg_uuid, pool_uuid),
-            Mode::Active => active.check(vg_uuid, pool_uuid),
+            Mode::Inactive => kernel::check(vg_uuid, pool_uuid).map(|()| None),
+            Mode::Active => {
+                active_totals_with(active, &mut kernel::Real, usage, vg_uuid, pool_uuid)
+            }
         }
+    }
+}
+
+/// The one shared active guard path for `monitor-active` and
+/// `monitor-usage`: one pinned verified status read, the same decoded status
+/// fed to `usage` when present, then its exact totals for the geometry check.
+pub(crate) fn active_totals_with(
+    active: &mut kernel::ActiveGuard,
+    io: &mut impl kernel::Io,
+    usage: Option<&mut Usage>,
+    vg_uuid: &str,
+    pool_uuid: &str,
+) -> Result<Totals, String> {
+    let s = active.status_with(io, vg_uuid, pool_uuid)?;
+    if let Some(u) = usage {
+        u.observe(&s)?;
+    }
+    Ok(Some((s.data_total, s.meta_total)))
+}
+
+impl Mode {
+    /// Whether this mode's guards must report kernel totals.
+    pub fn geometry(self) -> bool {
+        self == Mode::Active
     }
 }
 
@@ -357,21 +435,19 @@ fn monitor_mode(
     let mut clock = Mono(start);
     // One pin per invocation: never reset, so drift ends the run.
     let mut active = kernel::ActiveGuard::default();
-    run(
+    run_geom(
         &mut m,
         samples,
         demand,
+        mode.geometry(),
         || {
             match check_guest(vg_uuid, pool_uuid, host)? {
                 b if b == boot => {}
                 _ => return Err("boot changed".into()),
             }
-            // Independent kernel veto on both sides of each poll.
-            match usage.as_deref_mut() {
-                // Same pinned active guard; its verified status, no re-read.
-                Some(u) => u.observe(&active.status(vg_uuid, pool_uuid)?),
-                None => mode.kernel_check(&mut active, vg_uuid, pool_uuid),
-            }
+            // Independent kernel veto on both sides of each poll; active
+            // totals are compared with the same sample's `lvs` geometry.
+            mode.kernel_check(&mut active, usage.as_deref_mut(), vg_uuid, pool_uuid)
         },
         || clock.now(),
         |ms| std::thread::sleep(Duration::from_millis(ms)),
@@ -1129,11 +1205,12 @@ mod tests {
         let mut u = Usage::default();
         let mut lines = Vec::new();
         let (c1, c2) = (r.clk.0.clone(), r.clk.0.clone());
-        let res = run(
+        let res = run_geom(
             &mut r.m,
             n,
             D,
-            || u.observe(&g.status_with(&mut *f.borrow_mut(), VU, LU)?),
+            Mode::Active.geometry(),
+            || active_totals_with(&mut g, &mut *f.borrow_mut(), Some(&mut u), VU, LU),
             || c1.get(),
             |ms| c2.set(c2.get() + ms),
             |l| {
@@ -1186,7 +1263,7 @@ mod tests {
         ];
         let want: Vec<_> = st4.iter().cloned().map(big_st).collect();
         let f = Rc::new(RefCell::new(big_layout(st4.to_vec())));
-        let mut r = rig(vec![fits(), fits(), fits()]);
+        let mut r = rig(vec![big_fits(), big_fits(), big_fits()]);
         let (res, lines, u) = go_usage(&mut r, 3, f.clone(), false);
         assert_eq!(res, Ok(false));
         assert_eq!(lines.len(), 4);
@@ -1231,7 +1308,7 @@ mod tests {
                     .is_ok()
             );
             let f = Rc::new(RefCell::new(big_layout(q)));
-            let mut r = rig(vec![fits(), fits(), fits()]);
+            let mut r = rig(vec![big_fits(), big_fits(), big_fits()]);
             let (res, lines, u) = go_usage(&mut r, 3, f.clone(), false);
             assert_eq!(res, Err(e.into()));
             assert_eq!(statuses(&lines), ["Held"], "no summary, no later sample");
@@ -1247,7 +1324,7 @@ mod tests {
         use kernel::fake::*;
         // Pressure from lvs: nonzero, no summary.
         let f = Rc::new(RefCell::new(big_layout(vec![big_healthy(); 4])));
-        let mut r = rig(vec![fits(), short_data()]);
+        let mut r = rig(vec![big_fits(), big_short_data()]);
         let (res, lines, _) = go_usage(&mut r, 2, f, false);
         assert_eq!(res, Ok(true));
         assert_eq!(statuses(&lines), ["Held", "InsufficientData"]);
@@ -1313,7 +1390,7 @@ mod tests {
         );
         // Failed summary output propagates.
         let f = Rc::new(RefCell::new(big_layout(vec![big_healthy(); 2])));
-        let mut r = rig(vec![fits()]);
+        let mut r = rig(vec![big_fits()]);
         let (res, lines, _) = go_usage(&mut r, 1, f, true);
         assert_eq!(res, Err("output failed".into()));
         assert_eq!(statuses(&lines), ["Held"]);
@@ -1343,6 +1420,180 @@ mod tests {
         let (res, lines) = go_with(&mut r, 2, active_guard(f.clone()));
         assert_eq!(res, Ok(false));
         assert_eq!(statuses(&lines), ["Held", "Held"]);
+    }
+
+    /// LVM geometry matching `kernel::fake::big_layout` (512 MiB, 8 MiB).
+    fn big_fits() -> Result<Vec<u8>, RunError> {
+        report(512, "10.00", 8, "1.00")
+    }
+    /// 153.6 MiB free < 128 MiB charge + 64 MiB reserve.
+    fn big_short_data() -> Result<Vec<u8>, RunError> {
+        report(512, "70.00", 8, "1.00")
+    }
+
+    /// The real shared active path (pinned guard, optional [`Usage`]) under
+    /// [`run_geom`] with active geometry required, then [`finish`] when
+    /// `usage` is set.
+    fn go_active(
+        r: &mut Rig,
+        n: u32,
+        f: Rc<RefCell<kernel::fake::Fake>>,
+        usage: bool,
+    ) -> (Result<bool, String>, Vec<String>, Usage) {
+        let mut g = kernel::ActiveGuard::default();
+        let mut u = Usage::default();
+        let mut lines = Vec::new();
+        let (c1, c2) = (r.clk.0.clone(), r.clk.0.clone());
+        let res = run_geom(
+            &mut r.m,
+            n,
+            D,
+            Mode::Active.geometry(),
+            || {
+                let u = if usage { Some(&mut u) } else { None };
+                active_totals_with(&mut g, &mut *f.borrow_mut(), u, VU, LU)
+            },
+            || c1.get(),
+            |ms| c2.set(c2.get() + ms),
+            |l| {
+                lines.push(l);
+                Ok(())
+            },
+        );
+        let res = if usage {
+            finish(res, &u, n, |l| {
+                lines.push(l);
+                Ok(())
+            })
+        } else {
+            res
+        };
+        (res, lines, u)
+    }
+
+    #[test]
+    fn active_geometry_matching_with_differing_used_counts_passes() {
+        use kernel::fake::*;
+        for usage in [false, true] {
+            // Kernel used counters differ from lvs percentages throughout.
+            let f = Rc::new(RefCell::new(active_layout(vec![
+                data_line(500),
+                data_line(600),
+                meta_line(200),
+                healthy(),
+            ])));
+            let mut r = rig(vec![
+                report(256, "1.00", 8, "3.00"),
+                report(256, "20.00", 8, "9.00"),
+            ]);
+            let (res, lines, u) = go_active(&mut r, 2, f.clone(), usage);
+            assert_eq!(res, Ok(false));
+            assert_eq!(statuses(&lines[..2]), ["Held", "Held"]);
+            assert_eq!(lines.len(), if usage { 3 } else { 2 });
+            assert_eq!(u.reads, if usage { 4 } else { 0 });
+            assert_eq!(f.borrow().status_calls, 4, "no extra reads");
+            assert!(r.script.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn active_ample_but_conflicting_geometry_stops_before_sample() {
+        use kernel::fake::*;
+        // Kernel 512 MiB / 8 MiB on every guard; lvs ample but different.
+        let wrong_data = || report(768, "10.00", 8, "1.00");
+        let wrong_meta = || report(512, "10.00", 12, "1.00");
+        for bad in [wrong_data, wrong_meta] {
+            for usage in [false, true] {
+                // First sample.
+                let f = Rc::new(RefCell::new(big_layout(vec![big_healthy(); 4])));
+                let mut r = rig(vec![bad(), big_fits()]);
+                let (res, lines, _) = go_active(&mut r, 2, f.clone(), usage);
+                assert_eq!(res, Err(GEOMETRY_MISMATCH.into()));
+                assert!(lines.is_empty(), "no Held, no summary");
+                assert_eq!(f.borrow().status_calls, 2);
+                assert_eq!(r.script.borrow().len(), 1, "no later poll");
+                assert_eq!(r.m.admit(ID, D), Ok(()), "no charge taken");
+
+                // Later sample: the prior line stands, nothing after.
+                let f = Rc::new(RefCell::new(big_layout(vec![big_healthy(); 6])));
+                let mut r = rig(vec![big_fits(), bad(), big_fits()]);
+                let (res, lines, _) = go_active(&mut r, 3, f.clone(), usage);
+                assert_eq!(res, Err(GEOMETRY_MISMATCH.into()));
+                assert_eq!(statuses(&lines), ["Held"]);
+                assert_eq!(f.borrow().status_calls, 4);
+                assert_eq!(r.script.borrow().len(), 1, "no later poll");
+            }
+        }
+        // Mismatch also masks pressure: no InsufficientData line.
+        let f = Rc::new(RefCell::new(big_layout(vec![big_healthy(); 4])));
+        let mut r = rig(vec![big_fits(), report(768, "90.00", 8, "1.00")]);
+        let (res, lines, _) = go_active(&mut r, 2, f, true);
+        assert_eq!(res, Err(GEOMETRY_MISMATCH.into()));
+        assert_eq!(statuses(&lines), ["Held"]);
+        // Same lvs geometry as a small kernel pool also mismatches.
+        let f = Rc::new(RefCell::new(active_layout(vec![healthy(); 2])));
+        let mut r = rig(vec![big_fits()]);
+        let (res, lines, _) = go_active(&mut r, 1, f, false);
+        assert_eq!(res, Err(GEOMETRY_MISMATCH.into()));
+        assert!(lines.is_empty());
+    }
+
+    /// Bounded scripted totals per guard call, through [`run_geom`].
+    fn go_totals(
+        r: &mut Rig,
+        n: u32,
+        geom: bool,
+        t: Vec<Totals>,
+    ) -> (Result<bool, String>, Vec<String>, usize) {
+        let mut q: VecDeque<Totals> = t.into();
+        let mut lines = Vec::new();
+        let (c1, c2) = (r.clk.0.clone(), r.clk.0.clone());
+        let res = run_geom(
+            &mut r.m,
+            n,
+            D,
+            geom,
+            || Ok(q.pop_front().expect("scripted totals")),
+            || c1.get(),
+            |ms| c2.set(c2.get() + ms),
+            |l| {
+                lines.push(l);
+                Ok(())
+            },
+        );
+        (res, lines, q.len())
+    }
+
+    #[test]
+    fn either_side_conflicting_or_missing_totals_refused() {
+        let ok = Some((256 * MIB, 8 * MIB));
+        let bad_d = Some((768 * MIB, 8 * MIB));
+        let bad_m = Some((256 * MIB, 12 * MIB));
+        for (bad, e) in [
+            (bad_d, GEOMETRY_MISMATCH),
+            (bad_m, GEOMETRY_MISMATCH),
+            (None, GEOMETRY_MISSING),
+        ] {
+            // Guard calls 1..=4: sample 1 pre/post, sample 2 pre/post.
+            for at in 0..4 {
+                let mut t = vec![ok; 4];
+                t[at] = bad;
+                let mut r = rig(vec![fits(), fits()]);
+                let (res, lines, left) = go_totals(&mut r, 2, true, t);
+                assert_eq!(res, Err(e.into()), "call {at}");
+                assert_eq!(lines.len(), at / 2, "call {at}");
+                // Refusal comes after the post guard of that sample.
+                let used = (at / 2 + 1) * 2;
+                assert_eq!(left, 4 - used, "no later guard");
+                assert_eq!(r.script.borrow().len(), 1 - at / 2, "no later poll");
+            }
+        }
+        // Inactive: totals are refused, none passes.
+        let mut r = rig(vec![fits()]);
+        let (res, _, _) = go_totals(&mut r, 1, false, vec![None, ok]);
+        assert_eq!(res, Err(GEOMETRY_MISSING.into()));
+        let mut r = rig(vec![fits()]);
+        assert_eq!(go_totals(&mut r, 1, false, vec![None, None]).0, Ok(false));
     }
 
     #[test]

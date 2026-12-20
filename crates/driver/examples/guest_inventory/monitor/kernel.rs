@@ -374,6 +374,7 @@ impl ActiveGuard {
     /// never read or trusted), must match any pinned target, then the same
     /// full/health veto and single-charge cover as [`check_charge_with`].
     /// No retry, no fallback to another layout.
+    #[cfg(test)]
     pub fn check_with(
         &mut self,
         io: &mut impl Io,
@@ -415,14 +416,6 @@ impl ActiveGuard {
             });
         }
         Ok(s)
-    }
-
-    pub fn check(&mut self, vg_uuid: &str, pool_uuid: &str) -> Result<(), String> {
-        self.check_with(&mut Real, vg_uuid, pool_uuid)
-    }
-
-    pub(crate) fn status(&mut self, vg_uuid: &str, pool_uuid: &str) -> Result<PoolStatus, String> {
-        self.status_with(&mut Real, vg_uuid, pool_uuid)
     }
 }
 
