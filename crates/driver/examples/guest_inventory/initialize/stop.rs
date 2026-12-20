@@ -395,18 +395,7 @@ fn stop_before_drbdmeta() {
     let i = inputs(|k| std::env::var(k).ok()).unwrap();
     let (vg, pool, host) = (i.vg.as_str(), i.pool.as_str(), i.host.as_str());
     let expected = i.expected();
-    // Independent preconditions; every real init guard still runs after.
-    assert!(crate::placement::installed().is_none(), "single mode only");
-    let boot = crate::create::check_guest(vg, pool, host).unwrap();
-    let proof = CreateProof::pin(host, vg, pool, &boot).unwrap();
-    // Caller history first, before ATTEMPT is inspected.
-    proof.check_expected(&expected, &boot).unwrap();
-    intent::absent(ATTEMPT).unwrap();
-    assert!(proof.witnessed(), "mandatory v2 create witness missing");
-    assert_eq!(proof.binding(), i.lv, "binding differs from LV_UUID");
-    assert_eq!(crate::create::saved_line(BINDING).unwrap(), i.lv);
-    let line = plan_line(host, vg, pool, &i.lv, &boot);
-    assert_eq!(intent::read_private(PLAN).unwrap(), line, "stale plan");
+    let (boot, proof, line) = prepare_spend(&i);
 
     // The one spend: attach=true, pair=None for the full outer charge.
     let calls = Cell::new(0);
@@ -425,6 +414,110 @@ fn stop_before_drbdmeta() {
     assert_eq!(intent::read_private(ATTEMPT).unwrap(), line);
     proof.check(host, vg, pool, &boot).unwrap();
     check_drbd_idle().unwrap();
+}
+
+/// Strict single-mode preconditions shared by `stop_before_drbdmeta` and
+/// `exit_before_drbdmeta`, through the exact plan verification. Every real
+/// init guard still runs afterwards. Returns (boot, pinned proof, plan line).
+fn prepare_spend(i: &Inputs) -> (String, CreateProof, String) {
+    let (vg, pool, host) = (i.vg.as_str(), i.pool.as_str(), i.host.as_str());
+    let expected = i.expected();
+    assert!(crate::placement::installed().is_none(), "single mode only");
+    let boot = crate::create::check_guest(vg, pool, host).unwrap();
+    let proof = CreateProof::pin(host, vg, pool, &boot).unwrap();
+    // Caller history first, before ATTEMPT is inspected.
+    proof.check_expected(&expected, &boot).unwrap();
+    intent::absent(ATTEMPT).unwrap();
+    assert!(proof.witnessed(), "mandatory v2 create witness missing");
+    assert_eq!(proof.binding(), i.lv, "binding differs from LV_UUID");
+    assert_eq!(crate::create::saved_line(BINDING).unwrap(), i.lv);
+    let line = plan_line(host, vg, pool, &i.lv, &boot);
+    assert_eq!(intent::read_private(PLAN).unwrap(), line, "stale plan");
+    (boot, proof, line)
+}
+
+// Abrupt process exit after the spend, before any utility call (#11). The
+// closure terminates the test process with `EXIT_STATUS` directly: no
+// panic, no unwinding, no Rust destructors, no utility. This is a process
+// exit, not a power failure or SIGKILL. Evidence comes only from the
+// supervisor's independent checks and `reboot_spent_attempt` afterwards.
+
+const EXIT_OPT_IN: &str = "DRBD_CSI_EXIT_METADATA";
+const EXIT_STATUS: i32 = 86;
+
+#[test]
+fn exit_opt_in_is_exact_and_isolated() {
+    let exit_good = with_opt_in(EXIT_OPT_IN);
+    assert!(inputs_for(EXIT_OPT_IN, env_of(&exit_good)).is_ok());
+    // No other opt-in enables this test, nor this one another.
+    for other in [OPT_IN, LOST_OPT_IN, PARTIAL_OPT_IN, REBOOT_OPT_IN] {
+        assert!(inputs_for(EXIT_OPT_IN, env_of(&with_opt_in(other))).is_err());
+        assert!(inputs_for(other, env_of(&exit_good)).is_err());
+    }
+    assert!(inputs_for(EXIT_OPT_IN, env_of(&reboot_good())).is_err());
+    let mut with_init = exit_good.clone();
+    with_init.push((INIT_BOOT, BOOT2));
+    assert!(reboot_inputs(env_of(&with_init)).is_err());
+    for bad in ["yes", "YES\n", "1", "", "NO"] {
+        let e: Vec<_> = exit_good
+            .iter()
+            .map(|&(a, v)| (a, if a == EXIT_OPT_IN { bad } else { v }))
+            .collect();
+        assert!(inputs_for(EXIT_OPT_IN, env_of(&e)).is_err(), "{bad:?}");
+    }
+    for (k, bad) in [
+        ("VG_UUID", "x"),
+        ("POOL_UUID", ""),
+        ("HOSTNAME", "node1"),
+        ("DRBD_CSI_CREATE_BOOT", "garbage"),
+        ("LV_UUID", "Lv0123456789abcdefghijklmnopqrst"),
+    ] {
+        let e: Vec<_> = exit_good
+            .iter()
+            .map(|&(a, v)| (a, if a == k { bad } else { v }))
+            .collect();
+        let err = inputs_for(EXIT_OPT_IN, env_of(&e)).unwrap_err();
+        assert!(bad.is_empty() || !err.contains(bad), "{err}");
+    }
+    // Every existing verdict rejects any result a returning trial could
+    // produce, so a normal return is never accepted as proof.
+    for r in [
+        Err(format!("{STOP}; attempt spent, discard guest")),
+        Err(format!("{ATTEMPT} already exists")),
+    ] {
+        assert!(lost(&r, 1, 1).is_err());
+        assert!(partial(&r, 1, &Some(Err(nonzero_exit()))).is_err());
+    }
+}
+
+/// Real guest trial: abrupt exit of the test process at the final tool
+/// closure, after the one-time authorization is spent. Same preparation as
+/// `stop_before_drbdmeta`, in a different new disposable guest, run as a
+/// single exact filtered test process. Exit status `EXIT_STATUS` is the only
+/// acceptable outcome; any return fails. Follow with a reboot and
+/// `reboot_spent_attempt`. See `lab/qemu/metadata.md` ("Exit before
+/// drbdmeta").
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "disposable guest only; spends the metadata attempt and exits the process"]
+fn exit_before_drbdmeta() {
+    let i = inputs_for(EXIT_OPT_IN, |k| std::env::var(k).ok()).unwrap();
+    let (vg, pool, host) = (i.vg.as_str(), i.pool.as_str(), i.host.as_str());
+    let expected = i.expected();
+    let (_boot, _proof, _line) = prepare_spend(&i);
+
+    // The one spend: attach=true, pair=None, as in `stop_before_drbdmeta`.
+    // Only the final tool closure exits; it never calls the utility.
+    let _r = init_with_expected(
+        vg,
+        pool,
+        host,
+        true,
+        None,
+        Some(&expected),
+        || -> Result<(), String> { std::process::exit(EXIT_STATUS) },
+    );
+    panic!("init returned instead of exiting; trial invalid, discard guest");
 }
 
 // A successful create-md on the pinned version leaves the last-known
