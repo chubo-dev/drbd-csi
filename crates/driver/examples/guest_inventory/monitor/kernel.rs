@@ -1,4 +1,6 @@
-//! Independent kernel pressure veto for `monitor-pool`. Read-only.
+//! Read-only kernel pressure vetoes. CreateGuard pins each side of
+//! creation, NextGuard pins two-charge admission probes, and ActiveGuard
+//! pins the hidden target. The following alias lookup is for monitor-pool.
 //!
 //! Under the exclusive fixed 64 KiB-chunk fixture only: one bounded
 //! `/sbin/dmsetup status --noflush -j MAJ -m MIN`, bracketed by two
@@ -297,7 +299,8 @@ fn next_identity(io: &mut impl Io, uuid: &str) -> Result<NextIdentity, String> {
 
 /// `*-next` veto: [`next_identity`], one status read by its verified device
 /// number, the same identity (name, dev, size, UUID) again, then decode.
-/// No retry.
+/// No retry. Test-only: live create paths use [`CreateGuard`].
+#[cfg(test)]
 pub fn check_next_with(io: &mut impl Io, vg_uuid: &str, pool_uuid: &str) -> Result<(), String> {
     let (raw, sectors) = next_read(io, vg_uuid, pool_uuid)?;
     veto(&raw, sectors).map(|_| ())
@@ -419,10 +422,6 @@ impl ActiveGuard {
     }
 }
 
-pub fn check_next(vg_uuid: &str, pool_uuid: &str) -> Result<(), String> {
-    check_next_with(&mut Real, vg_uuid, pool_uuid)
-}
-
 /// Outstanding-charge veto for the single create charge: the same read and
 /// checks as [`check_next_with`], then kernel-reported remaining space must
 /// independently cover `create::LV_BYTES + POLICY.data_reserve` data and
@@ -447,8 +446,9 @@ pub fn check_charge(vg_uuid: &str, pool_uuid: &str) -> Result<(), String> {
     check_charge_with(&mut Real, vg_uuid, pool_uuid)
 }
 
-/// Two-charge veto for the `*-next` observers (`check-next`, `monitor-next`
-/// and both paired monitors): the same single read and checks as
+/// Unpinned test-only reference for the two-charge veto that the `*-next`
+/// observers (`check-next`, `monitor-next` and both paired monitors) apply
+/// through [`NextGuard`]: the same single read and checks as
 /// [`check_next_with`], then kernel-reported remaining space must cover the
 /// outstanding create and the hypothetical next volume together:
 /// `2 * create::LV_BYTES + POLICY.data_reserve` data and
@@ -518,6 +518,109 @@ impl NextGuard {
 
     pub fn status(&mut self, vg_uuid: &str, pool_uuid: &str) -> Result<PoolStatus, String> {
         self.status_with(&mut Real, vg_uuid, pool_uuid)
+    }
+}
+
+/// Fixed error for a create kernel read beyond the five fixed gates.
+pub const CREATE_SEQUENCE: &str = "kernel gate out of sequence";
+
+/// Fixed error when the `lvs` sample totals differ from the kernel totals
+/// pinned by the create guard.
+pub const LVS_DRIFT: &str = "lvs pool totals differ from kernel totals";
+
+/// Invocation-local kernel veto for `apply-create` and the paired create:
+/// exactly five reads at the five fixed gates of `create::sequence`, no
+/// more. Gate 1 (before admission) applies the full/health veto only; gates
+/// 2-5 also require the exact single-charge cover. Gate 1 pins the verified
+/// identity (either of [`NEXT_NAMES`], dev, sector count) and the decoded
+/// `data_total`/`meta_total`. Gates 2 and 3 (before dispatch) must find the
+/// same identity before any status is issued. `lvcreate` may change the
+/// layout, so gate 4 accepts a fresh identity of the same exact UUID and
+/// pins it; gate 5 must find that same identity. All five must decode the
+/// identical totals (geometry drift is refused before the cover, so a
+/// pressure error never masks it). An extra read is refused without any
+/// I/O. No retry; recovery is by a fresh invocation only. This cannot
+/// detect a swap and restoration between observations, never grants
+/// admission and says nothing about physical exhaustion.
+#[derive(Debug, Default)]
+pub struct CreateGuard {
+    gates: u8,
+    pinned: Option<Pinned>,
+    post: Option<NextIdentity>,
+}
+
+impl CreateGuard {
+    /// One guarded read at the next gate, returning the decoded status only
+    /// after the pin, veto and (gates 2-5) single-charge cover pass.
+    pub(crate) fn gate_with(
+        &mut self,
+        io: &mut impl Io,
+        vg_uuid: &str,
+        pool_uuid: &str,
+    ) -> Result<PoolStatus, String> {
+        if self.gates >= 5 {
+            return Err(CREATE_SEQUENCE.into());
+        }
+        // A refusal at gate 3 must never allow a later call to take
+        // gate 4's layout exception. Only a successful read advances.
+        let gate = self.gates + 1;
+        self.gates = 5;
+        let require = match gate {
+            2 | 3 => self.pinned.as_ref().map(|p| &p.id),
+            5 => self.post.as_ref(),
+            _ => None,
+        };
+        let (raw, id) = next_read_named(io, vg_uuid, pool_uuid, None, require)?;
+        let s = veto(&raw, id.size)?;
+        if let Some(p) = &self.pinned
+            && (p.meta_total != s.meta_total || p.data_total != s.data_total)
+        {
+            return Err(ACTIVE_DRIFT.into());
+        }
+        if gate > 1 {
+            use crate::create::{LV_BYTES, META_CHARGE, POLICY};
+            covers(
+                &s,
+                LV_BYTES,
+                POLICY.data_reserve,
+                META_CHARGE,
+                POLICY.meta_reserve,
+            )?;
+        }
+        match gate {
+            1 => {
+                self.pinned = Some(Pinned {
+                    id,
+                    meta_total: s.meta_total,
+                    data_total: s.data_total,
+                })
+            }
+            4 => self.post = Some(id),
+            _ => {}
+        }
+        self.gates = gate;
+        Ok(s)
+    }
+
+    pub fn gate(&mut self, vg_uuid: &str, pool_uuid: &str) -> Result<PoolStatus, String> {
+        self.gate_with(&mut Real, vg_uuid, pool_uuid)
+    }
+
+    /// The pinned original `(data_total, meta_total)` in bytes.
+    pub fn totals(&self) -> Option<(u64, u64)> {
+        self.pinned.as_ref().map(|p| (p.data_total, p.meta_total))
+    }
+
+    /// Exact comparison of the pinned kernel totals with an `lvs` sample's
+    /// `data_total`/`meta_total` (never rounded usage). A missing pin or
+    /// sample refuses.
+    pub fn match_lvs(&self, obs: Option<drbd_csi::pool::PoolObservation>) -> Result<(), String> {
+        let (d, m) = self.totals().ok_or("kernel totals not pinned")?;
+        let o = obs.ok_or("no lvs pool sample")?;
+        if o.data_total != d || o.meta_total != m {
+            return Err(LVS_DRIFT.into());
+        }
+        Ok(())
     }
 }
 
@@ -1508,6 +1611,211 @@ mod tests {
                 let e = run(&mut f).unwrap_err();
                 assert!(!e.contains("LVM-") && !e.contains("253"), "{e}");
                 assert_eq!(f.status_calls, 1, "never retried");
+            }
+        }
+    }
+
+    mod create_guard {
+        use super::super::fake::*;
+        use super::super::*;
+
+        /// Pre-`lvcreate` layout: `dm-4` named `csilab-pool`, no alias.
+        fn inactive(status: Vec<Result<Vec<u8>, String>>) -> Fake {
+            let mut f = active_layout(status);
+            f.files
+                .insert("/sys/block/dm-4/dm/name".into(), b"csilab-pool\n".to_vec());
+            f.files
+                .insert("/sys/block/dm-3/dm/uuid".into(), b"\n".to_vec());
+            f
+        }
+
+        fn activate(f: &mut Fake) {
+            f.files.insert(
+                "/sys/block/dm-4/dm/name".into(),
+                b"csilab-pool-tpool\n".to_vec(),
+            );
+        }
+
+        fn gate(g: &mut CreateGuard, f: &mut Fake) -> Result<(), String> {
+            g.gate_with(f, VU, LU).map(|_| ())
+        }
+
+        #[test]
+        fn stable_and_switched_post_create_layouts_pass() {
+            for switch in [false, true] {
+                let mut g = CreateGuard::default();
+                let mut f = inactive(vec![healthy(); 5]);
+                for i in 0..5 {
+                    if switch && i == 3 {
+                        activate(&mut f);
+                    }
+                    assert_eq!(gate(&mut g, &mut f), Ok(()), "gate {}", i + 1);
+                }
+                assert_eq!(f.status_calls, 5);
+                // A sixth read is refused without I/O.
+                assert_eq!(gate(&mut g, &mut f), Err(CREATE_SEQUENCE.into()));
+                assert_eq!(f.status_calls, 5);
+            }
+        }
+
+        #[test]
+        fn gate_one_is_health_only_later_gates_cover_one_charge() {
+            let short = data_line(data_edge() + 1);
+            let mut g = CreateGuard::default();
+            let mut f = inactive(vec![short.clone(), short]);
+            assert_eq!(gate(&mut g, &mut f), Ok(()));
+            assert_eq!(gate(&mut g, &mut f), Err(DATA_SHORT.into()));
+            let mut g = CreateGuard::default();
+            let mut f = inactive(vec![healthy(), meta_line(meta_edge() + 1)]);
+            assert_eq!(gate(&mut g, &mut f), Ok(()));
+            assert_eq!(gate(&mut g, &mut f), Err(META_SHORT.into()));
+            // Exact edges pass at every later gate.
+            let mut g = CreateGuard::default();
+            let mut f = inactive(vec![
+                healthy(),
+                data_line(data_edge()),
+                meta_line(meta_edge()),
+                data_line(data_edge()),
+                meta_line(meta_edge()),
+            ]);
+            for _ in 0..5 {
+                assert_eq!(gate(&mut g, &mut f), Ok(()));
+            }
+        }
+
+        #[test]
+        fn pre_dispatch_switch_refuses_before_status() {
+            for at in [1usize, 2] {
+                // Name switch at gate 2 or 3 (allowed only at gate 4).
+                let mut g = CreateGuard::default();
+                let mut f = inactive(vec![healthy(); 5]);
+                for _ in 0..at {
+                    assert_eq!(gate(&mut g, &mut f), Ok(()));
+                }
+                activate(&mut f);
+                assert_eq!(gate(&mut g, &mut f), Err(ACTIVE_DRIFT.into()));
+                assert_eq!(f.status_calls, at as u32);
+                // Never retried: the failed gate is spent.
+                assert_eq!(gate(&mut g, &mut f), Err(CREATE_SEQUENCE.into()));
+                assert_eq!(f.status_calls, at as u32);
+                // Size switch on the same device.
+                let mut g = CreateGuard::default();
+                let mut f = inactive(vec![healthy(); 5]);
+                for _ in 0..at {
+                    assert_eq!(gate(&mut g, &mut f), Ok(()));
+                }
+                f.files
+                    .insert("/sys/block/dm-4/size".into(), b"1048576\n".to_vec());
+                assert_eq!(gate(&mut g, &mut f), Err(ACTIVE_DRIFT.into()));
+                assert_eq!(f.status_calls, at as u32);
+            }
+        }
+
+        #[test]
+        fn switch_between_post_checks_refuses_before_status() {
+            let mut g = CreateGuard::default();
+            let mut f = inactive(vec![healthy(); 5]);
+            for _ in 0..3 {
+                assert_eq!(gate(&mut g, &mut f), Ok(()));
+            }
+            activate(&mut f);
+            assert_eq!(gate(&mut g, &mut f), Ok(()));
+            f.files
+                .insert("/sys/block/dm-4/dm/name".into(), b"csilab-pool\n".to_vec());
+            assert_eq!(gate(&mut g, &mut f), Err(ACTIVE_DRIFT.into()));
+            assert_eq!(f.status_calls, 4);
+        }
+
+        #[test]
+        fn totals_must_match_even_across_lvcreate() {
+            // 400 of 8192 chunks reported on the same 524288 sectors: a
+            // larger data total. And a smaller metadata total.
+            let bigger =
+                line("7 100/2048 400/8192 - rw discard_passdown queue_if_no_space - 1024 ");
+            let smaller =
+                line("7 100/1024 400/4096 - rw discard_passdown queue_if_no_space - 1024 ");
+            for bad in [bigger, smaller] {
+                for at in 1..5usize {
+                    let mut g = CreateGuard::default();
+                    let mut st = vec![healthy(); at];
+                    st.push(bad.clone());
+                    let mut f = inactive(st);
+                    for i in 0..at {
+                        if i == 3 {
+                            activate(&mut f);
+                        }
+                        assert_eq!(gate(&mut g, &mut f), Ok(()));
+                    }
+                    if at == 3 {
+                        activate(&mut f);
+                    }
+                    let r = gate(&mut g, &mut f);
+                    if r.is_ok() {
+                        // Only possible if the line does not decode
+                        // differently; it must.
+                        panic!("gate {} accepted drifted totals", at + 1);
+                    }
+                    assert_eq!(f.status_calls, at as u32 + 1, "never retried");
+                }
+            }
+        }
+
+        #[test]
+        fn geometry_drift_outranks_pressure() {
+            let mut g = CreateGuard::default();
+            let mut f = inactive(vec![
+                healthy(),
+                line("7 100/1024 4000/4096 - rw discard_passdown queue_if_no_space - 1024 "),
+            ]);
+            assert_eq!(gate(&mut g, &mut f), Ok(()));
+            assert_eq!(gate(&mut g, &mut f), Err(ACTIVE_DRIFT.into()));
+        }
+
+        #[test]
+        fn out_of_sequence_and_failed_first_gate_refuse() {
+            let mut g = CreateGuard::default();
+            let mut f = inactive(vec![data_line(4096)]);
+            assert_eq!(gate(&mut g, &mut f), Err("kernel pool data full".into()));
+            assert!(g.totals().is_none());
+            assert_eq!(gate(&mut g, &mut f), Err(CREATE_SEQUENCE.into()));
+            assert_eq!(f.status_calls, 1);
+        }
+
+        #[test]
+        fn lvs_totals_compare_exactly() {
+            use drbd_csi::pool::PoolObservation;
+            let mut g = CreateGuard::default();
+            assert!(g.match_lvs(None).is_err());
+            let mut f = inactive(vec![healthy()]);
+            let s = g.gate_with(&mut f, VU, LU).unwrap();
+            let o = PoolObservation {
+                observed_at: 1,
+                data_total: s.data_total,
+                data_used: 0,
+                meta_total: s.meta_total,
+                meta_used: 0,
+            };
+            assert_eq!(g.match_lvs(Some(o)), Ok(()));
+            assert_eq!(g.match_lvs(None), Err("no lvs pool sample".into()));
+            for o in [
+                PoolObservation {
+                    data_total: s.data_total + 1,
+                    ..o
+                },
+                PoolObservation {
+                    data_total: s.data_total - CHUNK_BYTES,
+                    ..o
+                },
+                PoolObservation {
+                    meta_total: s.meta_total + 1,
+                    ..o
+                },
+                PoolObservation {
+                    meta_total: s.meta_total - 1,
+                    ..o
+                },
+            ] {
+                assert_eq!(g.match_lvs(Some(o)), Err(LVS_DRIFT.into()));
             }
         }
     }
