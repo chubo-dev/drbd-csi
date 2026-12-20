@@ -293,6 +293,51 @@ these checks:
 
 Errors are fixed and redacted.
 
+#### Guest probe adapter (`initial_probe.py`)
+
+`initial_probe.Probe` is the one `probe(i, env)` shared by `preflight_lvs`
+and `start_checked`. Its schedule is fixed: preflight 0 then 1, then six
+binding rounds (`detached`/`detached` twice, `ready`/`detached` twice,
+`ready`/`ready` twice). Before sending, each call is checked against a tuple
+pinned from trusted records: node, host, run, boot (`bound[i][6]`), plan,
+executable SHA-256, phase and raw rdev. A drifted node or env is refused
+before anything is sent. Each call opens a fresh socket from the injected
+exclusive opener and sends one canonical ASCII JSON frame plus LF (at most
+8192 bytes) with a fresh 32-byte challenge, then half-closes. It reads one
+reply to EOF and checks that reply against the challenge, sequence, node,
+run and phase. All of this runs under one absolute monotonic deadline. Any
+refusal, reentry, late reply or exhausted schedule poisons the probe. It
+never retries.
+
+On the guest, `serve_once` uses its own trusted expected request and a
+guest-local set of spent challenges and schedule steps. The guest supervisor
+retains this set across calls and disposes of the trial on any failure.
+It checks boot ID and hostname. It opens `/root/guest-tests` with no symlinks and nonblocking, checks that the
+file is regular, root-owned and private, and hashes it through the same
+descriptor. It then spawns that file through `/proc/self/fd/N` with fixed
+argv `TEST --ignored --exact --test-threads=1 --color never`, the exact env,
+stdin set to DEVNULL and no shell. Stdout is capped at 64 KiB and stderr at
+4 KiB. The call requires exit 0, empty stderr and exactly one `... ok` line
+for the named test, with a summary of 1 passed, 0 failed and 0 ignored. Raw
+child output is never sent back. On failure the guest kills only its own
+test child. There is no endpoint for init, launch, release or general
+commands.
+
+This is still missing (external custody):
+
+- The authenticated per-VM channel and its exclusive, non-retrying opener.
+- The watchdog that stops the trial and disposes of guests when the channel
+  is lost or a deadline passes. A native child that is still running stays
+  quarantined.
+- Continuous invalidation between probes.
+- Evidence from a real Linux guest. Only local socket pairs and fake children
+  are tested.
+
+The controller must set its deadline to expire before the end of the
+native shared 60-second Ready hold. Budget from before the first launch,
+since the native timer starts before Ready is printed. A probe pass authorizes no marker,
+release or copy.
+
 Additional trusted assumptions:
 
 - The transport runs this one test with a deadline. The controller's rdev
