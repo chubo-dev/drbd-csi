@@ -1078,6 +1078,15 @@ without pressure and exactly `2 * SAMPLES` readings is one flushed line
 meta_peak=… meta_last=…` appended; any failure, drift, stale sample,
 output failure or pressure prints no summary.
 
+Geometry cross-check (`monitor-active` and `monitor-usage`): both guards of
+every sample, including the first, must report kernel `data_total` and
+`meta_total` bytes (fixed 64 KiB chunks) exactly equal to that sample's
+`lvs` pool and metadata sizes before admission, revalidation or output.
+A mismatch on either side (for example an ample 768 MiB `lvs` pool against
+512 MiB in the kernel, or 12 MiB against 8 MiB metadata) or a missing
+total stops before that sample with no summary and no later poll; earlier
+lines stand. Used counters are not compared. `monitor-pool` is unchanged.
+
 Procedure and limits: establish the baseline before the activity being
 measured and take a separate last run after it; a single run does not
 bracket the activity by itself. The counters cover the entire pool,
