@@ -1072,6 +1072,44 @@ async fn journal_restart_child() {
             let _hold = (release, server);
             std::process::exit(CRASH_EXIT);
         }
+        "delete" => {
+            let runtime =
+                FakeRuntime::initialize_journal(fresh_journal(&path)).expect("initialize");
+            let server = Server::start(&dir, "cd.sock", runtime.clone()).await;
+            let mut c = server.client.clone();
+            let (a, b) = tokio::time::timeout(BOUND, async {
+                let a = create(&mut c, req("pvc-a")).await.expect("a").volume_id;
+                let b = create(&mut c, req("pvc-b")).await.expect("b").volume_id;
+                assert_eq!(a, "fake-0000000000000001");
+                assert_eq!(b, "fake-0000000000000002");
+                assert_eq!(publish(&mut c, preq(&b, "lab-a")).await, Ok(()));
+                (a, b)
+            })
+            .await
+            .expect("setup within bound");
+            let PostcommitPause { reached, release } = runtime.arm_delete().expect("arm delete");
+            let mut d = c.clone();
+            let target = a.clone();
+            let call = tokio::spawn(async move { delete(&mut d, &target).await });
+            let reached_id = tokio::time::timeout(BOUND, reached)
+                .await
+                .expect("commit within bound")
+                .expect("reached");
+            assert_eq!(reached_id, a);
+            assert!(!call.is_finished(), "reply sent before exit");
+            assert_eq!(runtime.claim(&a).expect("claim"), None);
+            assert_eq!(
+                runtime.claim(&b).expect("claim"),
+                Some(evidence(&b, "lab-a", 1))
+            );
+            let _hold = (release, server, call);
+            std::process::exit(CRASH_EXIT);
+        }
+        "contend" => {
+            let err = FakeRuntime::reopen_journal(open_rw(&path)).expect_err("lock held");
+            assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock, "{err}");
+            std::process::exit(DONE_EXIT);
+        }
         other => panic!("unknown child mode {other}"),
     }
 }
@@ -1217,6 +1255,83 @@ async fn publish_claim_survives_process_exit_before_reply() {
     })
     .await
     .expect("recovery within bound");
+    s.shutdown().await;
+}
+
+/// #17: real process exit after a delete commits and before its reply,
+/// then an independent process is refused the reopened lock. A fresh
+/// runtime keeps the other claim, reuses the name under a new ID, and
+/// concurrent stale deletes neither grow the log nor touch the replacement.
+/// Fixture only: no physical effect, durability or conformance claim.
+#[tokio::test(flavor = "current_thread")]
+async fn delete_survives_process_exit_with_competing_process_and_reused_name() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("journal");
+    assert_eq!(run_child(dir.path(), "delete", "").await, CRASH_EXIT);
+    let a = "fake-0000000000000001";
+    let b = "fake-0000000000000002";
+    let cb = evidence(b, "lab-a", 1);
+
+    let runtime = FakeRuntime::reopen_journal(open_rw(&path)).expect("reopen");
+    // Another independent process is refused while this runtime holds it.
+    assert_eq!(run_child(dir.path(), "contend", "").await, DONE_EXIT);
+    let mut s = Server::start(&dir, "dr1.sock", runtime.clone()).await;
+    let s2 = Server::start(&dir, "dr2.sock", runtime.clone()).await;
+    let (a2, ca2) = tokio::time::timeout(BOUND, async {
+        let c = &mut s.client;
+        assert_eq!(runtime.claim(b).expect("claim"), Some(cb.clone()));
+        assert_eq!(runtime.claim(a).expect("claim"), None);
+        assert_eq!(free(c).await, VOLUME_BYTES, "exactly one free slot");
+        assert_eq!(publish(c, preq(a, "lab-b")).await, Err(Code::NotFound));
+        let a2 = create(c, req("pvc-a")).await.expect("recreate").volume_id;
+        assert_eq!(a2, "fake-0000000000000003");
+        assert_eq!(publish(c, preq(&a2, "lab-b")).await, Ok(()));
+        let ca2 = evidence(&a2, "lab-b", 1);
+        assert_eq!(runtime.claim(&a2).expect("claim"), Some(ca2.clone()));
+        assert_eq!(free(c).await, 0);
+
+        let before = std::fs::read(&path).expect("read journal");
+        // Concurrent stale deletes from independent connections.
+        let mut c1 = c.clone();
+        let mut c2 = s2.client.clone();
+        let (r1, r2) = tokio::join!(delete(&mut c1, a), delete(&mut c2, a));
+        assert_eq!((r1, r2), (Ok(()), Ok(())));
+        assert_eq!(publish(c, preq(a, "lab-a")).await, Err(Code::NotFound));
+        assert_eq!(delete(c, &a2).await, Err(Code::FailedPrecondition));
+        assert_eq!(delete(c, b).await, Err(Code::FailedPrecondition));
+        assert_eq!(
+            create(c, req("pvc-c")).await,
+            Err(Code::ResourceExhausted),
+            "full capacity admits no third volume"
+        );
+        assert_eq!(std::fs::read(&path).expect("read journal"), before);
+        assert_eq!(runtime.claim(b).expect("claim"), Some(cb.clone()));
+        assert_eq!(runtime.claim(&a2).expect("claim"), Some(ca2.clone()));
+        assert_eq!(free(c).await, 0);
+        (a2, ca2)
+    })
+    .await
+    .expect("restart within bound");
+    s2.shutdown().await;
+    s.shutdown().await;
+    drop(runtime);
+
+    // Reopen once more: both claims, no double free, no resurrection.
+    let runtime = FakeRuntime::reopen_journal(open_rw(&path)).expect("reopen");
+    let mut s = Server::start(&dir, "dr3.sock", runtime.clone()).await;
+    tokio::time::timeout(BOUND, async {
+        let c = &mut s.client;
+        assert_eq!(runtime.claim(b).expect("claim"), Some(cb));
+        assert_eq!(runtime.claim(&a2).expect("claim"), Some(ca2));
+        assert_eq!(runtime.claim(a).expect("claim"), None);
+        assert_eq!(free(c).await, 0);
+        assert_eq!(create(c, req("pvc-a")).await.expect("a").volume_id, a2);
+        assert_eq!(create(c, req("pvc-b")).await.expect("b").volume_id, b);
+        assert_eq!(publish(c, preq(a, "lab-a")).await, Err(Code::NotFound));
+        assert_eq!(free(c).await, 0);
+    })
+    .await
+    .expect("final reopen within bound");
     s.shutdown().await;
 }
 
