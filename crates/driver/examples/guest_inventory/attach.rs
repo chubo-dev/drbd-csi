@@ -1115,9 +1115,34 @@ mod tests {
         /// Kernel veto: when set, every passing LVM capacity gate runs the
         /// real `check_charge_with` against this scripted kernel once.
         kernel: Option<crate::monitor::kernel::fake::Fake>,
+        /// Dispatch delay: (sends already recorded, ms spent between send
+        /// entry and the final guard). `None` keeps the default timing.
+        dispatch_ms: Option<(usize, u64)>,
+        /// (send position, pre-delay clock ms, window) seen at each send entry.
+        windows: Vec<(usize, u64, Option<timing::Window>)>,
     }
 
     const FAKE_BUDGET: u64 = 1 << 20;
+
+    /// Every capacity call in a successful trace with the number of sends
+    /// that precede it: a veto at that ordinal must stop with exactly that
+    /// prefix and nothing after the failing call.
+    fn capacity_vetoes(ok: &Fake) -> Vec<(usize, usize)> {
+        let mut sends = 0;
+        let mut k = 0;
+        let mut out = Vec::new();
+        for c in &ok.calls {
+            match *c {
+                "send" => sends += 1,
+                "capacity" => {
+                    out.push((k, sends));
+                    k += 1;
+                }
+                _ => {}
+            }
+        }
+        out
+    }
 
     impl Fake {
         fn hit(&mut self, name: &'static str) -> Result<(), String> {
@@ -1267,8 +1292,17 @@ mod tests {
             // Same pure send-boundary checks as Live::send, on the fake
             // clock without advancing it; a refusal records no send.
             timing::require_window(step, side, window)?;
-            let t = std::time::Duration::from_millis(self.clock_ms);
-            timing::send_guard(t, t, Some(self.clock_ms), window)?;
+            // Pre-delay sample and floor; the guard reads the elapsed time
+            // after any scripted dispatch delay.
+            let sample = self.clock_ms;
+            self.windows.push((self.sent.len(), sample, window));
+            let floor = std::time::Duration::from_millis(sample);
+            let delay = match self.dispatch_ms {
+                Some((at, ms)) if at == self.sent.len() => ms,
+                _ => 0,
+            };
+            let elapsed = std::time::Duration::from_millis(sample + delay);
+            timing::send_guard(elapsed, floor, Some(sample), window)?;
             self.sent.push(step);
             if let Err(e) = self.hit("send") {
                 if self.applies {
@@ -1596,6 +1630,74 @@ mod tests {
     fn run_agree_fake(f: &mut Fake, host: &str) -> Result<(), String> {
         let p = Pair::new_agree(host, HOST, "csi43").unwrap();
         join::connected(f, host, &p, &agree_line(host))
+    }
+
+    #[test]
+    fn late_dispatch_stops_at_the_exact_send() {
+        for host in [HOST, "csi43"] {
+            let mut ok = agree_fake(host);
+            run_agree_fake(&mut ok, host).unwrap();
+            assert_eq!(ok.sent, SEQUENCE);
+            let late = |at: usize, ms: u64| {
+                let mut f = agree_fake(host);
+                f.dispatch_ms = Some((at, ms));
+                let r = run_agree_fake(&mut f, host);
+                (r, f)
+            };
+            let stopped = |f: &Fake, at: usize, what: &str| {
+                assert_eq!(f.sent[..], SEQUENCE[..at], "{host} {at} {what}");
+                assert_eq!(count(f, "send"), at, "{host} {at} {what}");
+                // Refused at entry to send `at`: no call after the guard.
+                assert_eq!(f.windows.last().unwrap().0, at, "{host} {at} {what}");
+                // Identical to the successful trace up to that send; no
+                // earlier check refused and nothing ran afterwards.
+                let s = nth_call(&ok, "send", at);
+                assert_eq!(f.calls[..], ok.calls[..s], "{host} {at} {what}");
+            };
+            use std::time::Duration;
+            for at in 0..SEQUENCE.len() {
+                let (_, _, window) = ok.windows[at];
+                // One millisecond past the freshness policy: refused here.
+                let (r, f) = late(at, 5001);
+                assert!(r.is_err(), "{host} {at} 5001");
+                stopped(&f, at, "5001");
+                // Exactly 5000 is fresh; legal unless the window forbids it.
+                let (r, f) = late(at, 5000);
+                match window {
+                    None => {
+                        r.unwrap();
+                        assert_eq!(f.sent, SEQUENCE, "{host} {at} 5000");
+                    }
+                    Some((_, deadline)) => {
+                        let sample = Duration::from_millis(ok.windows[at].1);
+                        if sample + Duration::from_millis(5000) < deadline {
+                            r.unwrap();
+                            assert_eq!(f.sent, SEQUENCE, "{host} {at} 5000");
+                        } else {
+                            assert!(r.is_err(), "{host} {at} 5000");
+                            stopped(&f, at, "5000 window");
+                        }
+                    }
+                }
+            }
+            // Exact hold deadline with a fresh sample, Connect and Disconnect.
+            let mut timed = 0;
+            for &(at, clock, window) in &ok.windows {
+                let Some((last, deadline)) = window else {
+                    continue;
+                };
+                timed += 1;
+                let now = Duration::from_millis(clock);
+                assert!(last <= now && now < deadline, "{host} {at}");
+                // A full hold can outlast the freshness policy. Isolate
+                // the deadline with a fresh sample in the actual window.
+                let fresh = deadline - Duration::from_millis(1);
+                let ms = u64::try_from(fresh.as_millis()).unwrap();
+                assert!(timing::send_guard(deadline, fresh, Some(ms), window).is_err());
+                timing::send_guard(fresh, fresh, Some(ms), window).unwrap();
+            }
+            assert_eq!(timed, 2, "{host}: Connect and Disconnect");
+        }
     }
 
     #[test]
@@ -2266,27 +2368,34 @@ mod tests {
         check(&mut f, CONNECT + 1, "send");
         // Capacity failure while held joined.
         let mut f = connect_fake(HOST);
-        // Nine forward gates (pre and post checks of stages 0..5) precede.
-        f.fail_named = Some(("capacity", 9 + 8));
+        let mut ok = connect_fake(HOST);
+        run_connect_fake(&mut ok, HOST).unwrap();
+        let joined = nth_call(&ok, "ready", 1);
+        let before = ok.calls[..joined]
+            .iter()
+            .filter(|c| **c == "capacity")
+            .count();
+        f.fail_named = Some(("capacity", before));
         check(&mut f, CONNECT + 1, "capacity");
-        // Forward capacity failure: the pre-send gate of stage n is the
-        // (2n)th capacity call; exact prefix and nothing after it.
+        // Forward capacity failure: every gate before the Connect send,
+        // derived from a successful trace (pre-send, postcheck and both
+        // stage-2 vetoes); exact prefix and nothing after it.
         for host in [HOST, "csi43"] {
-            for n in 0..CONNECT {
+            let mut ok = connect_fake(host);
+            run_connect_fake(&mut ok, host).unwrap();
+            let vetoes = capacity_vetoes(&ok);
+            assert_eq!(
+                vetoes.iter().filter(|v| v.1 == 2).count(),
+                3,
+                "{host}: postcheck of stage 1 and both stage-2 vetoes"
+            );
+            for (k, n) in vetoes.into_iter().filter(|v| v.1 < CONNECT) {
                 let mut f = connect_fake(host);
-                f.fail_named = Some(("capacity", 2 * n));
-                assert!(run_connect_fake(&mut f, host).is_err(), "forward {n}");
-                assert_eq!(f.sent[..], SEQUENCE[..n], "forward {n}");
-                assert_eq!(*f.calls.last().unwrap(), "capacity", "forward {n}");
-                assert!(f.readies.is_empty(), "forward {n}");
-                if n > 0 {
-                    // The postcheck after send n-1 is gated too.
-                    let mut f = connect_fake(host);
-                    f.fail_named = Some(("capacity", 2 * n - 1));
-                    assert!(run_connect_fake(&mut f, host).is_err(), "post {n}");
-                    assert_eq!(f.sent[..], SEQUENCE[..n], "post {n}");
-                    assert_eq!(*f.calls.last().unwrap(), "capacity", "post {n}");
-                }
+                f.fail_named = Some(("capacity", k));
+                assert!(run_connect_fake(&mut f, host).is_err(), "forward {k}");
+                assert_eq!(f.sent[..], SEQUENCE[..n], "forward {k}");
+                assert_eq!(*f.calls.last().unwrap(), "capacity", "forward {k}");
+                assert!(f.readies.is_empty(), "forward {k}");
             }
         }
         // Disconnect race: any other state after Disconnect halts.
