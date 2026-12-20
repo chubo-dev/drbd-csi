@@ -22,6 +22,9 @@
 //! periodically (`guest_inventory/monitor.rs`); the read-only
 //! `monitor-active VG_UUID POOL_UUID HOSTNAME SAMPLES` mode does the same
 //! with a thin LV active, reading the hidden `csilab-pool-tpool` target.
+//! The read-only `monitor-usage VG_UUID POOL_UUID HOSTNAME SAMPLES` mode is
+//! `monitor-active` that also vetoes kernel used growth above one lab charge
+//! and appends a first/peak/last `usage` summary on full success.
 //! The read-only
 //! `check-next VG_UUID POOL_UUID HOSTNAME` mode checks after a reboot that
 //! the outstanding create plus one more volume fit (`guest_inventory/next.rs`);
@@ -326,6 +329,24 @@ fn main() -> std::process::ExitCode {
             }
             Err(e) => {
                 eprintln!("guest_inventory: {mode} refused: {e}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
+    if std::env::args().nth(1).as_deref() == Some("monitor-usage") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        let [vg, pool, host, samples] = args.as_slice() else {
+            eprintln!("guest_inventory: usage: monitor-usage VG_UUID POOL_UUID HOSTNAME SAMPLES");
+            return std::process::ExitCode::FAILURE;
+        };
+        return match monitor::monitor_usage(vg, pool, host, samples) {
+            Ok(false) => std::process::ExitCode::SUCCESS,
+            Ok(true) => {
+                eprintln!("guest_inventory: monitor-usage observed capacity pressure");
+                std::process::ExitCode::FAILURE
+            }
+            Err(e) => {
+                eprintln!("guest_inventory: monitor-usage failed: {e}");
                 std::process::ExitCode::FAILURE
             }
         };
