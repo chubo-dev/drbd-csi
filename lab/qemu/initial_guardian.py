@@ -321,8 +321,11 @@ def _stop_both(procs, natural=(), drain=None):
 
 
 def run_guarded(plan, parent_fd, deadline, *, _popen=subprocess.Popen, _bind=L.bind_free,
-                _session=None):
-    """Validate, spawn the fixed QEMU and one session observer, monitor
+                _session=None, _control_fd=None):
+    """`_control_fd` (test seam, only with `_session`): a socket passed only to
+    the session child, never to QEMU/peer or helpers; this guardian closes its
+    own copy right after the session spawn attempt.
+    Validate, spawn the fixed QEMU and one session observer, monitor
     controller, deadline, status, session and child independently of pins,
     then stop both via _stop_both under one shared REAP budget. The
     session only receives the read-only observer copies from _observer. Raises
@@ -333,6 +336,16 @@ def run_guarded(plan, parent_fd, deadline, *, _popen=subprocess.Popen, _bind=L.b
         initial_qmp._check_args(int, parent_fd, plan.host, plan.uuid, int, deadline)
     except initial_qmp.QmpError as e:
         raise L.LaunchError("qmp: %s" % e) from None
+    if _control_fd is not None:
+        if not _session or type(_control_fd) is not int or _control_fd < 3 \
+                or _control_fd in (parent_fd, plan.dir_fd, plan.vm_fd, plan.data_fd,
+                                   plan.seed_fd, plan.base_fd):
+            raise L.LaunchError("bad control seam")
+        try:
+            if not stat.S_ISSOCK(os.fstat(_control_fd).st_mode):
+                raise L.LaunchError("bad control seam")
+        except OSError:
+            raise L.LaunchError("bad control seam") from None
     if not _bind(plan.port):
         raise L.LaunchError("port busy before spawn")
     L._verify(plan, base)
@@ -349,12 +362,13 @@ def run_guarded(plan, parent_fd, deadline, *, _popen=subprocess.Popen, _bind=L.b
     obs = _observer(plan)
     try:
         return _guard(plan, obs, base, opened, args, parent_fd, deadline, _popen, _bind,
-                      _session)
+                      _session, _control_fd)
     finally:
         _close_all((obs.vm_fd, obs.data_fd, obs.seed_fd, obs.base_fd))
 
 
-def _guard(plan, obs, base, opened, args, parent_fd, deadline, _popen, _bind, _session):
+def _guard(plan, obs, base, opened, args, parent_fd, deadline, _popen, _bind, _session,
+           _control_fd=None):
     """Body of run_guarded. plan keeps the original pinned handles in this
     trusted owner; only obs (read-only copies) reaches the session."""
     L._verify(plan, base)
@@ -394,11 +408,15 @@ def _guard(plan, obs, base, opened, args, parent_fd, deadline, _popen, _bind, _s
             inp, out = proc.stdin.fileno(), proc.stdout.fileno()
             cfg = json.dumps({"plan": dataclasses.asdict(obs), "base": list(base),
                               "pid": proc.pid, "inp": inp, "out": out, "parent": parent_fd,
-                              "status": status_w, "deadline": deadline})
+                              "status": status_w, "deadline": deadline,
+                              **({"control": _control_fd} if _control_fd is not None
+                                 else {})})
             # Only read-only pins, the needed pipes and the directory. The
             # writable originals stay in this trusted owner.
             fds = (inp, out, parent_fd, status_w, obs.dir_fd, obs.vm_fd, obs.data_fd,
                    obs.seed_fd, obs.base_fd)
+            if _control_fd is not None:
+                fds = fds + (_control_fd,)
             cmd = list(_session) if _session is not None else [sys.executable, "-I", "-B", "-c",
                                                                _CODE, HERE]
             try:
@@ -417,6 +435,13 @@ def _guard(plan, obs, base, opened, args, parent_fd, deadline, _popen, _bind, _s
                 cause, pre_refused = "pins", True
             except Exception:
                 cause = "session-spawn"
+            if _control_fd is not None:
+                # Validated socket handed to run_guarded; only the session
+                # keeps a copy from here on.
+                try:
+                    os.close(_control_fd)
+                except OSError:
+                    pass
             if sess is not None and cause is None:
                 try:
                     L._verify(plan, base)

@@ -237,7 +237,11 @@ def run_observed(plan, parent_fd, deadline):
     return _launch_observed(plan, parent_fd, deadline)
 
 
-def _launch_observed(plan, parent_fd, deadline, _guardian=None):
+def _launch_observed(plan, parent_fd, deadline, _guardian=None, _control_fd=None):
+    """`_control_fd` (test seam, only with a custom `_guardian`): a distinct
+    socket fd passed through the owner to the guardian only. The owner closes
+    its copy after spawning the guardian; the caller keeps and closes its own
+    copy after launch. It is never part of the receipt's pinned identities."""
     import initial_launch as L
     if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
         raise L.LaunchError("default SIGCHLD required")
@@ -246,6 +250,19 @@ def _launch_observed(plan, parent_fd, deadline, _guardian=None):
         idents = [_ident(fd) for fd in [parent_fd] + [getattr(plan, f) for f in _FIELDS]]
     except OSError:
         raise L.LaunchError("plan fd unavailable") from None
+    if _control_fd is not None:
+        if not _guardian or type(_control_fd) is not int or _control_fd < 3 \
+                or _control_fd in fds:
+            raise L.LaunchError("bad control seam")
+        try:
+            if not stat.S_ISSOCK(os.fstat(_control_fd).st_mode):
+                raise L.LaunchError("bad control seam")
+        except OSError:
+            raise L.LaunchError("bad control seam") from None
+        # Plan fds (and idents) stay the original ones; only the pass list grows.
+        cfg["control_fd"] = _control_fd
+        fds = sorted(set(fds) | {_control_fd})
+        cfg["fds"] = fds
     r, w = os.pipe()  # fresh, non-inheritable; only the owner gets w
     try:
         reader_id = _ident(r)
@@ -371,6 +388,14 @@ def _owner_main(cfg_json, *, _session=_fresh_session):
         finally:
             if g_r is not None:
                 os.close(g_w)
+            # Test-only control end: the guardian holds its own copy now.
+            # Inherited at this exact number via pass_fds, so it cannot be
+            # an unrelated or reused descriptor here.
+            if cfg.get("control_fd") is not None:
+                try:
+                    os.close(cfg["control_fd"])
+                except OSError:
+                    pass
         _owner_wait(guard, watcher, parent, arm_r, deadline)
         if receipt is not None:
             _owner_report(guard, watcher, parent, arm_r, g_r, receipt, deadline)

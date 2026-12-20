@@ -686,6 +686,14 @@ guest, simultaneous stalls of both sides and sync remain unexercised. Terminal
 success (trial poisoned) is distinct from historical disposal. This never
 proves continuous exclusion.
 
+`test_initial_guarded_pair.py` repeats the paired rehearsal with the real
+guardian (`run_guarded`) and a real QMP `_Session` handshake against inert
+loopback Python peers (hosts `csi7`/`csi8`). Challenges go over a private
+control socket to the session, which rechecks pins and quiet QMP before each
+echo and ends `orderly` only on `END`. Limits: file and listener pins are
+synthetic, and there is no simultaneous-stall proof, independent VM identity,
+live custody or full copy proof. Nothing is activated.
+
 #### External watchdog (`initial_watchdog.py`, inert peers only)
 
 The supervising parent owns both original peer handles and the parent end of
