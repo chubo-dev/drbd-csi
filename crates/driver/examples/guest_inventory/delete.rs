@@ -628,9 +628,27 @@ fn allocation(e: &mut (impl Effects + Measure), prior: bool, budget: u64) -> Res
     mapped_bytes(sectors, budget)
 }
 
+/// Read-only attached-refusal orchestration. Requires no prior attempt and
+/// exactly the first real recheck veto (the metadata plan exists). Never
+/// calls `observe`, `persist`, `remove` or `absence`; any other recheck
+/// result, including success, fails.
+fn attached_refusal(e: &mut impl Effects, prior: bool) -> Result<(), String> {
+    if prior {
+        return Err("delete attempt recorded; refusal not checked".into());
+    }
+    let want = format!("{} already exists", crate::intent::METADATA_PLAN);
+    match e.recheck(false) {
+        Err(got) if got == want => Ok(()),
+        Err(_) => Err("delete preflight refused for an unexpected reason".into()),
+        Ok(()) => Err("delete preflight did not refuse while attached".into()),
+    }
+}
+
 enum Mode<'a> {
     /// Carries the caller-retained create history (never read from guest).
     Delete(Expected<'a>),
+    /// Read-only: history checked like `Delete`, then only the refusal.
+    Attached(Expected<'a>),
     CheckAllocation,
     /// Test only: the loss probe in `delete::loss`.
     #[cfg(test)]
@@ -640,7 +658,7 @@ enum Mode<'a> {
 impl<'a> Mode<'a> {
     fn history(&self) -> Option<Expected<'a>> {
         match self {
-            Self::Delete(e) => Some(*e),
+            Self::Delete(e) | Self::Attached(e) => Some(*e),
             #[cfg(test)]
             Self::Probe(e) => Some(*e),
             Self::CheckAllocation => None,
@@ -650,6 +668,7 @@ impl<'a> Mode<'a> {
 
 enum Done {
     Deleted,
+    Refused,
     Allocation {
         mapped: u64,
         budget: u64,
@@ -690,6 +709,23 @@ pub fn apply_delete(
 ) -> Result<(), String> {
     match pin_and_run(vg_uuid, pool_uuid, host, Mode::Delete(expected))? {
         Done::Deleted => Ok(()),
+        #[allow(unreachable_patterns)]
+        _ => Err("unexpected mode result".into()),
+    }
+}
+
+/// Read-only: `Ok(())` only when the real deletion preflight for the
+/// witnessed, history-matched bound LV refuses with exactly the metadata
+/// plan veto and no delete attempt exists. No attempt, removal or
+/// observation. The separate DRBD and holder vetoes remain the caller's.
+pub fn check_attached_refusal(
+    vg_uuid: &str,
+    pool_uuid: &str,
+    host: &str,
+    expected: Expected<'_>,
+) -> Result<(), String> {
+    match pin_and_run(vg_uuid, pool_uuid, host, Mode::Attached(expected))? {
+        Done::Refused => Ok(()),
         #[allow(unreachable_patterns)]
         _ => Err("unexpected mode result".into()),
     }
@@ -769,6 +805,7 @@ fn pin_and_run(vg_uuid: &str, pool_uuid: &str, host: &str, mode: Mode<'_>) -> Re
     };
     match mode {
         Mode::Delete(_) => run(&mut live, prior).map(|()| Done::Deleted),
+        Mode::Attached(_) => attached_refusal(&mut live, prior).map(|()| Done::Refused),
         Mode::CheckAllocation => {
             let budget = crate::create::fixed_size()?.data_charge_bytes();
             let mapped = allocation(&mut live, prior, budget)?;
@@ -783,6 +820,88 @@ fn pin_and_run(vg_uuid: &str, pool_uuid: &str, host: &str, mode: Mode<'_>) -> Re
             expected.lv,
         )
         .map(|()| Done::Probed),
+    }
+}
+
+#[cfg(test)]
+mod attached_refusal_tests {
+    use super::*;
+
+    /// Scripted recheck result; every other effect is a recorded mutation
+    /// or observation that the refusal path must never reach.
+    struct Veto {
+        recheck: Option<Result<(), String>>,
+        log: Vec<&'static str>,
+    }
+
+    impl Effects for Veto {
+        fn recheck(&mut self, expected: bool) -> Result<(), String> {
+            assert!(!expected);
+            self.log.push("recheck");
+            self.recheck.take().expect("one recheck")
+        }
+        fn observe(&mut self) -> Result<Seen, String> {
+            self.log.push("observe");
+            Ok(Seen::Delete)
+        }
+        fn absence(&mut self) -> Result<(), String> {
+            self.log.push("absence");
+            Ok(())
+        }
+        fn persist(&mut self) -> Result<(), String> {
+            self.log.push("persist");
+            Ok(())
+        }
+        fn remove(&mut self) -> Result<(), String> {
+            self.log.push("remove");
+            Ok(())
+        }
+    }
+
+    fn veto(r: Result<(), String>) -> Veto {
+        Veto {
+            recheck: Some(r),
+            log: Vec::new(),
+        }
+    }
+
+    fn exact() -> String {
+        format!("{} already exists", crate::intent::METADATA_PLAN)
+    }
+
+    #[test]
+    fn exact_metadata_veto_only() {
+        let mut v = veto(Err(exact()));
+        attached_refusal(&mut v, false).unwrap();
+        assert_eq!(v.log, ["recheck"]);
+    }
+
+    #[test]
+    fn prior_attempt_refuses_before_any_effect() {
+        let mut v = veto(Err(exact()));
+        assert!(attached_refusal(&mut v, true).is_err());
+        assert!(v.log.is_empty());
+    }
+
+    #[test]
+    fn unexpected_success_fails() {
+        let mut v = veto(Ok(()));
+        assert!(attached_refusal(&mut v, false).is_err());
+        assert_eq!(v.log, ["recheck"]);
+    }
+
+    #[test]
+    fn wrong_refusals_fail() {
+        for e in [
+            format!("{METADATA_ATTEMPT} already exists"),
+            "binding changed".to_string(),
+            format!("{} already exists ", crate::intent::METADATA_PLAN),
+            String::new(),
+        ] {
+            let mut v = veto(Err(e));
+            assert!(attached_refusal(&mut v, false).is_err());
+            assert_eq!(v.log, ["recheck"]);
+        }
     }
 }
 

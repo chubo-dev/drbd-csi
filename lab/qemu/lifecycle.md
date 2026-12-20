@@ -743,6 +743,27 @@ the original record hashes and file metadata match. Stop and discard
 the guest on any unexpected result. Once an attempt exists, never retry
 initialization or remove the marker.
 
+### Attached deletion refusal
+
+During a single init-attach, exactly once after Attach and the first
+attached check and before NewPeer, the driver runs the actual read-only
+deletion preflight for the witnessed bound LV, using the create boot and
+LV UUID that were matched to external history at entry. It pins the same
+guest state and history as `apply-delete`, refuses if any delete attempt
+exists, and then requires the first recheck to fail with exactly
+`metadata-plan already exists`. Success, any other error or a prior
+attempt stops the run before NewPeer. It never observes, persists an
+attempt or removes anything. Because `absent` cannot tell a read error
+from existence, the fixture checks of both exact markers before and after
+the probe are mandatory. The separate DRBD-device and holder vetoes stay
+mandatory, and are rechecked right after a full re-observation (fixture,
+identity, profile, state) before the capacity gate.
+
+After ordinary teardown, verify read-only that the trial LV still has the
+bound UUID in `lvs -o lv_name,lv_uuid --devices /dev/vdb csilab`, that
+`metadata-plan` and `metadata-attempt` both hold the original exact
+contents, and that there is no delete attempt record.
+
 ### Thin allocation check
 
 `guest_inventory check-allocation VG_UUID POOL_UUID HOSTNAME` is
