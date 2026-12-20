@@ -12,6 +12,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -51,6 +52,65 @@ os.write(w, b"R")
 sys.exit(c._owner_main("{}"))
 '''
 
+# Owner under test with one scripted fault (argv: HERE, mode, cfg).
+OWNER_WRAP = r'''
+import sys, time
+sys.path.insert(0, sys.argv[1])
+import initial_containment as c
+mode = sys.argv[2]
+if mode == "stall":
+    c._owner_wait = lambda *a: time.sleep(HELPER_LIFE)
+elif mode == "nowatch":
+    c._WATCH = "import sys"
+elif mode == "armexit":
+    c._WATCH = "import json, os, sys; os.write(json.loads(sys.argv[2])['arm_fd'], b'A')"
+sys.exit(c._owner_main(sys.argv[3]))
+'''.replace("HELPER_LIFE", str(HELPER_LIFE))
+
+# Runs only as leader of its own isolated session (start_new_session=True),
+# so even a faulty watcher could only signal that isolated group.
+# argv: HERE, mode (wrong|inherited|inner), w
+WATCH_WRAP = r'''
+import json, os, subprocess, sys, time
+sys.path.insert(0, sys.argv[1])
+import initial_containment as c
+mode, w = sys.argv[2], int(sys.argv[3])
+dn = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+def watch(leader):
+    pr, pw = os.pipe(); lr, lw = os.pipe(); ar, aw = os.pipe()
+    cfg = json.dumps({"parent_fd": pr, "live_fd": lr, "arm_fd": aw, "leader": leader,
+                      "deadline": time.monotonic() + 5})
+    p = subprocess.Popen([sys.executable, "-I", "-B", "-c", c._WATCH, sys.argv[1], cfg],
+                         pass_fds=(pr, lr, aw), cwd="/", env={}, **dn)
+    os.close(aw)
+    code = p.wait(timeout=8)
+    return 0 if code == 3 and os.read(ar, 1) == b"" else 1
+
+if mode == "inner":
+    sys.exit(watch(os.getpid()))  # parent matches, but SID/PGID belong to outer
+subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(6)"],
+                 pass_fds=(w,), **dn)
+os.write(w, b"R")
+if mode == "wrong":
+    sys.exit(watch(os.getppid()))
+sys.exit(subprocess.run([sys.executable, "-I", "-B", sys.argv[0], sys.argv[1], "inner",
+                         str(w)], pass_fds=(w,), timeout=10, **dn).returncode)
+'''
+
+
+def _read_all(r, until):
+    """Read r to EOF; return the bytes, or None on timeout."""
+    out = b""
+    while True:
+        left = until - time.monotonic()
+        if left <= 0 or not select.select([r], [], [], left)[0]:
+            return None
+        b = os.read(r, 64)
+        if b == b"":
+            return out
+        out += b
+
 
 def _read_until(r, want_eof, until):
     """Read r until 'R' seen (want_eof False) or EOF (True); False on timeout."""
@@ -69,6 +129,19 @@ def _read_until(r, want_eof, until):
             return False
 
 
+class Clock(unittest.TestCase):
+    def test_per_process_origin_refused_before_spawn(self):
+        with mock.patch.object(sys, "platform", "darwin"), mock.patch.object(
+                sys, "version_info", (3, 9, 6)), mock.patch.object(subprocess, "Popen") as spawn:
+            with self.assertRaisesRegex(L.LaunchError, "shared monotonic"):
+                C.run_contained(None, -1, time.monotonic() + 1)
+            session = mock.Mock()
+            self.assertEqual(C._owner_main("{}", _session=session), 3)
+            session.assert_not_called()
+            spawn.assert_not_called()
+
+
+@unittest.skipUnless(C._shared_clock(), "macOS containment requires Python 3.10+")
 class Contain(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -176,6 +249,66 @@ class Contain(unittest.TestCase):
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL, timeout=BOUND)
         self.assertEqual(p.returncode, 2)
+
+    def owner(self, mode, deadline):
+        """Start OWNER_WRAP as a plain child (its setsid makes a fresh session)."""
+        plan = self.plan()
+        fds = sorted({self.pr} | {getattr(plan, f) for f in C._FIELDS})
+        cfg = json.dumps({"plan": __import__("dataclasses").asdict(plan),
+                          "parent_fd": self.pr, "deadline": deadline, "fds": fds,
+                          "guardian": [sys.executable, "-I", "-B", self.fake, "stall"]})
+        wrap = os.path.join(self.tmp, "owner.py")
+        with open(wrap, "w") as f:
+            f.write(OWNER_WRAP)
+        p = subprocess.Popen([sys.executable, "-I", "-B", wrap, HERE, mode, cfg],
+                             pass_fds=fds, cwd="/", env={}, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self._drop(self.w)
+        return p
+
+    def test_owner_death_cuts_group_before_deadline(self):
+        # Deadline beyond BOUND: EOF within BOUND comes from the watcher.
+        p = self.start("stall", deadline=time.monotonic() + HELPER_LIFE - 5)
+        self.contained(p, before_eof=lambda: p.kill())  # original Popen handle only
+
+    def test_stalled_owner_hits_watcher_deadline(self):
+        p = self.owner("stall", time.monotonic() + 1.5)
+        self.contained(p)
+
+    def test_unavailable_watcher_means_no_guardian(self):
+        p = self.owner("nowatch", time.monotonic() + BOUND)
+        self.assertEqual(_read_all(self.r, time.monotonic() + BOUND), b"")
+        p.wait(timeout=BOUND)
+        self.assertEqual(os.getpgid(0), self.pgid)
+
+    def test_watcher_loss_after_arming_cuts_group(self):
+        p = self.owner("armexit", time.monotonic() + HELPER_LIFE - 5)
+        self.assertIsNotNone(_read_all(self.r, time.monotonic() + BOUND))
+        p.wait(timeout=BOUND)
+        self.assertEqual(os.getpgid(0), self.pgid)
+
+    def _watch_refuses(self, mode):
+        wrap = os.path.join(self.tmp, "watch.py")
+        with open(wrap, "w") as f:
+            f.write(WATCH_WRAP)
+        p = subprocess.Popen([sys.executable, "-I", "-B", wrap, HERE, mode, str(self.w)],
+                             pass_fds=(self.w,), start_new_session=True, cwd="/", env={},
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+        self._drop(self.w)
+        until = time.monotonic() + BOUND
+        self.assertTrue(_read_until(self.r, False, until))
+        p.wait(timeout=BOUND)
+        # Sibling in the isolated group must survive: no watcher signal.
+        self.assertFalse(select.select([self.r], [], [], 1.0)[0])
+        self.assertTrue(_read_until(self.r, True, until))
+        self.assertEqual(p.returncode, 0)  # informational: refused, never armed
+
+    def test_watcher_refuses_mismatched_leader(self):
+        self._watch_refuses("wrong")
+
+    def test_watcher_refuses_inherited_group(self):
+        self._watch_refuses("inherited")
 
     def test_real_guardian_path_is_contained(self):
         p = self.start(None, guardian=False)
