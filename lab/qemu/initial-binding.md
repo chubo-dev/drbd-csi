@@ -668,3 +668,44 @@ Do not run this mode live until the dedicated guest supervisor, independent revi
 and external watchdog are in place. The watchdog must dispose of only the
 original isolated VMs on loss of control, even if a guest process blocks.
 A terminal success cannot authorize another trial.
+
+#### External watchdog (`initial_watchdog.py`, inert peers only)
+
+The supervising parent owns both original peer handles and the parent end of
+one private, preconnected, unnamed AF_UNIX socket pair per peer for their
+whole lifetimes. An immutable `Manifest` binds the run, two ordered distinct
+VM identities, the handles and the channels. Each peer must first announce
+exactly `ID <vm>`; a mismatch is treated as a possible substitute and left
+untouched.
+
+`Watchdog` fixes one absolute monotonic deadline, strictly less than 55 s
+away, before the controller starts, and never extends it. One exclusive
+one-shot controller is attached by its owning handle; it gets neither
+monitor socket nor the watchdog side of its pipe (`close_fds=True`). Its
+`watchdog()` callback is `Heartbeat`: an 8-byte request that must increase by
+exactly one, answered by an exact echo within a bound; surplus, EOF,
+mismatch or a late answer make it return False for good. The parent never
+calls into the controller.
+
+Controller exit or EOF (including apparent terminal success), deadline,
+any monitor event, identity mismatch or a heartbeat violation quarantines
+both peers before any further echo. Quarantine is sticky. The parent then
+revokes the controller pipe, sends at most one fixed `DISPOSE` per channel
+still trusted, waits a fixed bound for exact `DISPOSED`, EOF and exit 0, and
+reaps the controller, killing only its owning handle after a bound. A
+missing channel, substitute or unacknowledged disposal is reported in
+`Report.unresolved` even when the sibling exits. No retry, reopen or
+PID/path-only action.
+
+Tests (`test_initial_watchdog.py`) run the real
+`observe_terminal_channels` path in a controller subprocess with inert
+peers and stall it inside launch, observe, the stopped readback, before the
+second stop and in final cleanup. They also kill it through its handle and
+cover heartbeat EOF, replay, busy heartbeats until expiry, a closed peer
+endpoint, a substituted identity and a withheld acknowledgement.
+
+This is not proof of VM identity or QEMU custody. No QEMU adapter exists.
+Before real guests: review the pinned QEMU launch and monitor adapter, prove
+disposal with fresh disposable guests, and independently review paired
+Ready and guarded stop. Also require verified disk, process, network and key
+pins and sole immutable command authority before provisioning.
