@@ -74,7 +74,7 @@ struct Ledger {
 }
 
 /// Per-live-ID single-writer state (fake, within one runtime only).
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 struct ClaimState {
     /// Generation of the most recent claim; starts at 1, kept across release.
     generation: u64,

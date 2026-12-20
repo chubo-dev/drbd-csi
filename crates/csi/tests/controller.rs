@@ -1084,6 +1084,42 @@ fn journal_rejects_empty_torn_and_invalid_files() {
     }
 }
 
+#[test]
+fn journal_requires_one_legal_transition_per_record() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("journal");
+    let reopen = |records: &str| {
+        std::fs::write(&path, format!("{JOURNAL_HEADER}{records}")).expect("write");
+        FakeRuntime::reopen_journal(open_rw(&path))
+    };
+    let created = "snap 0 0\nsnap 1 1 a 1 0 none\n";
+    let active = format!("{created}snap 1 1 a 1 1 lab-a\n");
+    let released = format!("{active}snap 1 1 a 1 1 none\n");
+    let other = format!("{released}snap 2 2 a 1 1 none b 2 0 none\n");
+    let deleted = format!("{other}snap 2 1 b 2 0 none\n");
+    reopen(&format!("{deleted}snap 3 2 a 3 0 none b 2 0 none\n")).expect("recreate");
+    for bad in [
+        "snap 1 1 a 1 0 none\n".to_owned(),
+        format!("{created}snap 1 1 a 1 0 none\n"),
+        format!("{created}snap 1 1 b 1 0 none\n"),
+        format!("{created}snap 2 1 a 2 0 none\n"),
+        format!("{created}snap 3 2 a 1 0 none b 3 0 none\n"),
+        format!("{created}snap 2 2 a 1 0 none b 2 1 lab-b\n"),
+        format!("{active}snap 1 0\n"),
+        format!("{active}snap 1 1 a 1 0 none\n"),
+        format!("{active}snap 1 1 a 1 1 lab-b\n"),
+        format!("{active}snap 1 1 a 1 2 none\n"),
+        format!("{released}snap 1 1 a 1 1 lab-a\n"),
+        format!("{released}snap 1 1 a 1 3 lab-a\n"),
+        format!("{other}snap 2 2 a 1 2 lab-a b 2 1 lab-b\n"),
+        format!("{other}snap 1 1 a 1 1 none\n"),
+        format!("{deleted}snap 2 2 a 1 0 none b 2 0 none\n"),
+        format!("{active}snap 0 0\n{active}"),
+    ] {
+        assert!(reopen(&bad).is_err(), "accepted {bad:?}");
+    }
+}
+
 /// A commit failure (read-only descriptor) yields no success and poisons
 /// the runtime permanently, including reads.
 #[tokio::test(flavor = "current_thread")]

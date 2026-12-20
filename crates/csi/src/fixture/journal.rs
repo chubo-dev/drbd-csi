@@ -16,7 +16,8 @@
 //! One complete snapshot line per committed transition, tuples sorted by
 //! name, numbers in canonical decimal. Generation `0` with `none` means the
 //! volume was never published. Reopen requires the header, at least one
-//! snapshot and every line complete and canonical; the last line wins.
+//! snapshot, an empty initial ledger and one legal change per later line.
+//! This detects impossible histories, not rollback to a valid prefix.
 
 use std::fs::{File, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -114,6 +115,50 @@ fn parse(line: &str) -> Option<Ledger> {
     (snapshot(&ledger)?.strip_suffix('\n')? == line).then_some(ledger)
 }
 
+/// Parsed ledgers already have unique names and IDs and fixed geometry.
+/// Accept exactly one create, unclaimed delete, publish or release. A
+/// compatible retry never appends a record.
+fn follows(old: &Ledger, new: &Ledger) -> bool {
+    let mut changes = 0;
+    for (id, name) in &old.by_id {
+        let before = old.claims.get(id);
+        match new.by_id.get(id) {
+            None if before.is_none_or(|c| c.node.is_none()) => {
+                changes += 1;
+                continue;
+            }
+            Some(next) if next == name => {}
+            _ => return false,
+        }
+        let after = new.claims.get(id);
+        if before == after {
+            continue;
+        }
+        let Some(next) = after else { return false };
+        let generation = before.map_or(0, |c| c.generation);
+        if before.is_some_and(|c| c.node.is_some()) {
+            if next.node.is_some() || next.generation != generation {
+                return false;
+            }
+        } else if next.node.is_none() || generation.checked_add(1) != Some(next.generation) {
+            return false;
+        }
+        changes += 1;
+    }
+    let mut last_id = old.last_id;
+    for id in new.by_id.keys().filter(|id| !old.by_id.contains_key(*id)) {
+        let Some(seq) = last_id.checked_add(1) else {
+            return false;
+        };
+        if seq_of(id) != Some(seq) || new.claims.contains_key(id) {
+            return false;
+        }
+        last_id = seq;
+        changes += 1;
+    }
+    changes == 1 && new.last_id == last_id
+}
+
 /// Locks a fresh empty file and records the initial snapshot of `empty`.
 pub(super) fn initialize(file: File, empty: &Ledger) -> io::Result<Journal> {
     lock(&file)?;
@@ -150,11 +195,18 @@ pub(super) fn reopen(mut file: File) -> io::Result<(Journal, Ledger)> {
         .strip_suffix('\n')
         .filter(|b| !b.is_empty())
         .ok_or_else(|| invalid("empty or torn fixture journal"))?;
-    let mut last = None;
-    for line in body.split('\n') {
-        last = Some(parse(line).ok_or_else(|| invalid("malformed fixture journal record"))?);
+    let mut lines = body.split('\n');
+    if lines.next() != Some("snap 0 0") {
+        return Err(invalid("missing initial empty snapshot"));
     }
-    let ledger = last.ok_or_else(|| invalid("empty fixture journal"))?;
+    let mut ledger = Ledger::default();
+    for line in lines {
+        let next = parse(line).ok_or_else(|| invalid("malformed fixture journal record"))?;
+        if !follows(&ledger, &next) {
+            return Err(invalid("invalid fixture journal transition"));
+        }
+        ledger = next;
+    }
     Ok((
         Journal {
             file,
