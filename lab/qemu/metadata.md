@@ -227,7 +227,13 @@ unexpected success, the closure returns the fixed error
 is no fallback or second call. The test requires exactly one call, the
 exact nonzero-exit result from `run_tool` (not a timeout, spawn failure or
 success) and the fixed error with `; attempt spent, discard guest`
-appended. It then requires the attempt marker equal to the plan, an
+appended. `run_tool` returns that exact
+`/usr/bin/strace failed; outcome unknown, do not retry` only for a numeric
+nonzero exit reaped before the 60-second deadline. A late exit (even
+success) returns `... timed out; outcome unknown, do not retry`, a signal at
+any time returns `... killed by signal; outcome unknown, do not retry`, and
+a pending child is killed and reaped with the timed-out error; none of these,
+nor a spawn failure, can pass. It then requires the attempt marker equal to the plan, an
 unchanged binding and witness, and `check_drbd_idle`. Same-boot refusal is
 checked only with the refusal-only closure, with zero calls.
 
