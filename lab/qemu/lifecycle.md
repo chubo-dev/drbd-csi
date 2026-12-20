@@ -128,7 +128,7 @@ existing `metadata-plan`, which can only follow a binding.
 Every fresh gate also requires `/root/lifecycle/create-observed` absent.
 
 `apply-create` and `apply-create-pair` also run the read-only kernel
-thin-pool veto used by `monitor-next` (`monitor::kernel::check_next`) five
+thin-pool veto through one `monitor::kernel::CreateGuard` five
 times: after the exclusion immediately before admission, before persisting
 the intent and before `final_check`, then after the post-dispatch guards
 before verification and again immediately before the witness (which still
@@ -144,10 +144,17 @@ no effect. With a healthy kernel the existing `admit` and `check_create`
 pressure messages are unchanged. A wrong pool UUID refuses at the first
 veto, before any record or LVM effect.
 
+The first three reads pin one name, device number and sector count.
+The fourth pins the mapping after creation for the final read. All five
+must agree on both data and metadata totals. The reservation owner's
+current `lvs` sample must match those totals after admission, at the end
+of the final check before dispatch and after verification. A missing
+sample or even a larger total stops the sequence. A transient change
+reversed between observations can escape detection.
+
 In `apply-create` the first call (before the reservation owner exists) is
-the plain `check_next`, so first-admission `lvs` pressure errors are
-preserved. The four later calls use `monitor::kernel::check_charge`: the
-same single status read, identity bracketing and checks, plus a veto unless
+a health check so the first `lvs` admission retains its pressure errors.
+The four later calls repeat the identity and status checks and refuse unless
 kernel-reported remaining data covers `LV_BYTES + data_reserve` (192 MiB)
 and remaining metadata (whose used count already includes the kernel
 metadata reserve) covers `META_CHARGE + meta_reserve` (4 MiB), in exact
@@ -560,7 +567,7 @@ in memory only and dies with the process. Production persistence of
 charges, admission during resync and real ENOSPC handling remain open.
 
 Both `recover-binding` and `recover-binding-pair` also run the read-only
-kernel pool veto (`monitor::kernel::check_charge`: `check_next`, described
+kernel pool veto (`monitor::kernel::check_charge`, the identity check described
 under "Kernel pool veto on the next-volume paths", plus the outstanding
 create charge coverage described under `apply-create`, at every call) so
 a substituted, unhealthy or nearly full pool
@@ -1195,7 +1202,7 @@ takes no poll; a failure after it prints no sample line and, for
 it never relaxes `lvs`, grants admission or authorizes a create.
 
 These paths model two charges (the outstanding create and the next
-volume), so the veto (`monitor::kernel::check_two`) also requires the
+volume), so the veto (`monitor::kernel::NextGuard`) also requires the
 kernel-reported free space of a healthy, not-full pool to cover both:
 at least `2 * LV_BYTES + data_reserve` (320 MiB) data and
 `2 * META_CHARGE + meta_reserve` (5 MiB) metadata, reserves counted once,

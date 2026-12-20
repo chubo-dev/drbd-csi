@@ -20,10 +20,10 @@
 //! inventory, users, `check_record`, bound `Present` and mapping evidence,
 //! repeats the guards and exclusively writes `create-observed`
 //! (`observed-v1 UUID ` + the exact intent line). It never writes the
-//! binding. The read-only kernel thin-pool veto (`monitor::kernel::check_next`,
+//! binding. The read-only kernel thin-pool veto (`monitor::kernel::CreateGuard`,
 //! exact `-tpool` UUID, status by device number) runs after each exclusion
 //! immediately before admission, persistence, `final_check`, verification
-//! and the witness; each call pins identity on its own. A veto before
+//! and the witness; the target is pinned on each side of creation. A veto before
 //! persistence leaves no intent, before dispatch keeps it spent, after
 //! dispatch is uncertain. Any failure after dispatch is uncertain. Nothing is retried,
 //! removed or released; the process exits and the one-shot in-memory
@@ -198,16 +198,16 @@ pub(crate) trait Gates {
     fn detached(&mut self) -> Result<bool, String>;
     /// No block device has the `csilab-trial` DM name.
     fn dm_name_free(&mut self) -> Result<(), String>;
-    /// Read-only kernel thin-pool veto: `monitor::kernel::check_next` for
-    /// the pinned VG and pool UUIDs. Each call independently resolves the
-    /// exact `-tpool` DM UUID (so the inactive `csilab-pool` name and the
-    /// active `csilab-pool-tpool` name across `lvcreate` both pass), reads
-    /// status by device number and refuses absent, foreign, ambiguous or
-    /// drifting mappings and any pressure veto. Once the reservation owner
-    /// exists (every gate after `admit`), `monitor::kernel::check_charge`
-    /// instead: the same read and checks plus kernel-reported remaining
-    /// space covering the full outstanding charge and reserves. Never
-    /// retried.
+    /// Read-only kernel thin-pool veto through one invocation-local
+    /// `monitor::kernel::CreateGuard` for the pinned VG and pool UUIDs, at
+    /// exactly five gates. Each call resolves the exact `-tpool` DM UUID,
+    /// reads status by device number and refuses absent, foreign,
+    /// ambiguous or drifting mappings. Gate 1 is health only; gates 2-5
+    /// also require kernel remaining space covering the full outstanding
+    /// charge and reserves. Gates 2-3 require the gate-1 identity; gate 4
+    /// may pin a fresh identity of the same UUID (after `lvcreate`) and
+    /// gate 5 must match it. All five must decode identical totals. Never
+    /// retried; a sixth call refuses.
     fn kernel(&mut self) -> Result<(), String>;
     /// First pool-only inventory and admission by the one reservation owner.
     fn admit(&mut self) -> Result<(), String>;
@@ -293,7 +293,7 @@ pub(crate) fn sequence(
     let boot = g.guest()?;
     let line = canonical(&boot)?;
     exclusion(g, &boot, None)?;
-    // Kernel thin-pool veto at five fixed positions; each is independent.
+    // Kernel thin-pool veto at five fixed positions.
     g.kernel()?;
     g.admit()?;
     exclusion(g, &boot, None)?;
@@ -483,6 +483,7 @@ pub fn apply_create(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<(), St
         reservations: None,
         boot: None,
         sample: None,
+        kguard: Default::default(),
     };
     sequence(&mut real, |b| {
         crate::intent::canonical(host, vg_uuid, pool_uuid, b)
@@ -500,6 +501,8 @@ struct Real<'a> {
     boot: Option<String>,
     /// Sample time of the last successful post-create verification.
     sample: Option<u64>,
+    /// The one invocation-local kernel guard for all five gates.
+    kguard: crate::monitor::kernel::CreateGuard,
 }
 
 impl Real<'_> {
@@ -521,6 +524,13 @@ impl Real<'_> {
         }
         let r = self.reservations.as_mut().ok_or("no reservation owner")?;
         check(r, &rows, &self.size)
+    }
+
+    /// The reservation owner's current `lvs` sample must carry exactly the
+    /// totals pinned by the kernel guard. A missing sample refuses.
+    fn match_lvs(&self) -> Result<(), String> {
+        let r = self.reservations.as_ref().ok_or("no reservation owner")?;
+        self.kguard.match_lvs(r.observation())
     }
 }
 
@@ -550,14 +560,13 @@ impl Gates for Real<'_> {
         sysfs_dm_name_free()
     }
     fn kernel(&mut self) -> Result<(), String> {
-        // Before the reservation owner exists, `lvs` admission reports its
-        // own pressure errors first; once the charge is outstanding, the
-        // kernel must independently cover it plus reserves at every gate.
-        if self.reservations.is_some() {
-            crate::monitor::kernel::check_charge(self.id.vg_uuid, self.id.lv_uuid)
-        } else {
-            crate::monitor::kernel::check_next(self.id.vg_uuid, self.id.lv_uuid)
-        }
+        // Gate 1 (before the reservation owner exists) is health only, so
+        // `lvs` admission reports its own pressure errors first; gates 2-5
+        // must independently cover the outstanding charge plus reserves.
+        // The one guard pins the target and totals for the invocation.
+        self.kguard
+            .gate(self.id.vg_uuid, self.id.lv_uuid)
+            .map(|_| ())
     }
     fn admit(&mut self) -> Result<(), String> {
         if self.reservations.is_some() {
@@ -568,7 +577,8 @@ impl Gates for Real<'_> {
         self.with_rows(|r, _, size| {
             r.admit(&fixed_intent(vg, pool), size, META_CHARGE)
                 .map_err(|e| format!("admit: {e:?}"))
-        })
+        })?;
+        self.match_lvs()
     }
     fn persist(&mut self) -> Result<(), String> {
         let boot = self.boot.clone().ok_or("boot not pinned")?;
@@ -602,7 +612,9 @@ impl Gates for Real<'_> {
             }
             r.check_create(&intent, &intent, &obs, size, META_CHARGE)
                 .map_err(|e| format!("check_create: {e:?}"))
-        })
+        })?;
+        // Includes any sample newly polled by the tick above.
+        self.match_lvs()
     }
     fn lvcreate(&mut self) -> Result<(), String> {
         lvcreate()
@@ -615,6 +627,9 @@ impl Gates for Real<'_> {
         let (uuid, at) =
             crate::intent::observe_bound(r, id, start, intent, &self.size, true, true)?;
         self.sample = at;
+        // Before any witness: the post-create sample must still carry the
+        // original kernel totals.
+        self.match_lvs()?;
         Ok(uuid)
     }
     fn witness(&mut self, body: &str) -> Result<(), String> {
@@ -701,8 +716,8 @@ mod tests {
         log: Vec<&'static str>,
         /// When set, `kernel` runs the real veto over this scripted kernel.
         kfake: Option<crate::monitor::kernel::fake::Fake>,
-        /// Set by a successful `admit`: the reservation owner exists.
-        admitted: bool,
+        /// The real create guard, used when `kfake` is set.
+        kguard: crate::monitor::kernel::CreateGuard,
     }
 
     impl Fake {
@@ -755,14 +770,13 @@ mod tests {
             Ok(())
         }
         fn kernel(&mut self) -> Result<(), String> {
-            use crate::monitor::kernel::{check_charge_with, check_next_with, fake};
+            use crate::monitor::kernel::fake;
             if self.hit("kernel") {
                 return Err("kernel veto: foreign or exhausted pool".into());
             }
-            // Mirrors Real: the charge check once the owner exists.
+            // Mirrors Real: the one invocation-local create guard.
             match &mut self.kfake {
-                Some(k) if self.admitted => check_charge_with(k, fake::VU, fake::LU),
-                Some(k) => check_next_with(k, fake::VU, fake::LU),
+                Some(k) => self.kguard.gate_with(k, fake::VU, fake::LU).map(|_| ()),
                 None => Ok(()),
             }
         }
@@ -770,7 +784,6 @@ mod tests {
             if self.hit("admit") {
                 return Err("admit: Capacity(InsufficientData)".into());
             }
-            self.admitted = true;
             Ok(())
         }
         fn persist(&mut self) -> Result<(), String> {

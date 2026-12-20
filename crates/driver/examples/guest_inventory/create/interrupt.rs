@@ -721,6 +721,7 @@ mod tests {
                 reservations: None,
                 boot: None,
                 sample: None,
+                kguard: Default::default(),
             },
             pre: || {
                 preflight(
