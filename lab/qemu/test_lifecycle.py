@@ -23,6 +23,8 @@ EFFECTS = ("lvextend", "lvcreate", "lvremove", "vgcreate", "mkfs", "mount",
            "rm ", "mv ", "sync")
 UTILS = ("cmp", "printf")
 VALID_ROW = "  /dev/vdb:csilab   "
+CHECK_BLANK = ('require_output "blank-v1 $host 2147483648" '
+               './guest_inventory check-blank "$host"')
 
 
 def find_shell():
@@ -83,7 +85,9 @@ class GuardBlock(unittest.TestCase):
         steps = [s.strip() for s in prov.splitlines()]
         for mode, (data, meta, action) in expected.items():
             i = steps.index(mode + ")")
-            self.assertEqual(steps[i + 1:i + 7], [
+            self.assertEqual(steps[i + 1:i + 9], [
+                "blank_device",
+                CHECK_BLANK,
                 "blank_device",
                 "vgcreate csilab /dev/vdb",
                 "guest_identity",
@@ -93,6 +97,8 @@ class GuardBlock(unittest.TestCase):
                 ";;",
             ])
         self.assertEqual(sum("vgcreate" in s for s in steps), 2)
+        self.assertEqual(sum("check-blank" in s for s in steps), 2)
+        self.assertNotIn("check-blank", rest)
         self.assertNotIn("vgcreate", rest)
         self.assertNotIn("--type thin-pool", rest)
         self.assertNotIn("-f", " ".join(s for s in steps if "create " in s))
@@ -319,6 +325,46 @@ class GuardBehaviour(unittest.TestCase):
         self.blank()
         (self.work / "guest_inventory").unlink()
         self.assert_stops("blank_device")
+
+    # The caller sequence before vgcreate in both branches, with a mocked
+    # guest_inventory in the work directory (no real device is touched).
+    def gate(self, body):
+        self.blank()
+        self.pvs = [("", 0), ("", 0)]
+        inv = self.work / "guest_inventory"
+        inv.write_text('#!/bin/sh\n[ "$*" = "check-blank csi1" ] || exit 94\n'
+                       ': >> calls\n' + body)
+        inv.chmod(stat.S_IRWXU)
+        return f"blank_device\n{CHECK_BLANK}\nblank_device"
+
+    def test_check_blank_gate_passes(self):
+        steps = self.gate("printf 'blank-v1 csi1 2147483648\\n'\n")
+        self.assert_passes(steps)
+        self.assertEqual((self.work / "calls").read_text(), "")
+
+    def test_check_blank_gate_refusals(self):
+        for body in ("printf 'blank-v1 csi1 2147483648\\n'\nexit 1\n",
+                     "exit 1\n",
+                     "printf 'blank-v1 csi1 2147483647\\n'\n",
+                     "printf 'blank-v1 csi2 2147483648\\n'\n",
+                     "printf 'blank-v1 csi1 2147483648\\nx\\n'\n",
+                     "printf 'blank-v1 csi1 2147483648\\n\\n'\n",
+                     ""):
+            with self.subTest(body=body):
+                self.assert_stops(self.gate(body))
+                (self.work / "calls").unlink(missing_ok=True)
+
+    def test_check_blank_not_run_after_failed_preflight(self):
+        steps = self.gate("printf 'blank-v1 csi1 2147483648\\n'\n")
+        self.cmds["ls"]["-A /sys/block/vdb/holders"] = ("dm-0\n", 0)
+        self.assert_stops(steps)
+        self.assertFalse((self.work / "calls").exists())
+
+    def test_second_blank_device_after_check(self):
+        steps = self.gate("printf 'blank-v1 csi1 2147483648\\n'\n")
+        self.pvs = [("", 0), ("  /dev/vdb\n", 0)]
+        self.assert_stops(steps)
+        self.assertTrue((self.work / "calls").exists())
 
     def test_changed_pv_row_after_vgcreate(self):
         for row in (("/dev/vdb:other", 0), (VALID_ROW, 7),

@@ -1021,6 +1021,19 @@ unchanged and refuses inside a paired process.
    `/root/lifecycle` exists, even as a dangling link; and the step 3 LVM
    configuration and `guest_inventory` are present. Every probe must exit
    0 and print exactly the expected line, or nothing for empty reports.
+   Signature-free is not blank, so it then runs the read-only
+   `guest_inventory check-blank HOST` (exactly one host argument), which
+   rechecks the QEMU vendor, hostname, serial, sysfs `253:16` and size and
+   empty holders, requires `/dev/vdb` to be a real block node with that
+   device number, opens it read-only with `O_NOFOLLOW|O_EXCL` (Linux
+   x86_64 only; other architectures refuse), checks the descriptor and
+   path are the same inode before and after reading all 2,147,483,648
+   bytes, requires every byte to be zero and rechecks the identity. Only
+   the exact line `blank-v1 HOST 2147483648` with exit 0 is accepted; any
+   refusal, extra output or failed exit stops before any change, with no
+   retry. The full preflight then runs once more. This trusts the
+   exclusive disposable guest; it does not prove the disk's history or
+   authorize its use, and nothing else may open `/dev/vdb` meanwhile.
    Only then does it run `vgcreate csilab /dev/vdb` (without force),
    recheck the identity including the single `/dev/vdb:csilab` PV row,
    create the pool with the fixed geometry below and continue as `create`.
