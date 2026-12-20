@@ -129,8 +129,45 @@ class FrameUnit(unittest.TestCase):
             st.StreamPair("x", lambda: True, 1.0)
 
 
+    def test_pipe_kind_and_direction(self):
+        for case in ("regular", "swapped", "bool"):
+            r0, w0 = os.pipe()
+            r1, w1 = os.pipe()
+            reg = os.open(__file__, os.O_RDONLY)
+            pipes = {"regular": ((w0, r0), (w1, reg)), "swapped": ((r0, w0), (w1, r1)),
+                     "bool": ((w0, r0), (w1, True))}[case]
+            with self.subTest(case=case), self.assertRaises(ip.ProbeError):
+                st.StreamPair(pipes, lambda: True, time.monotonic() + 5)
+            owned = {f for p in pipes for f in p if type(f) is int}
+            for f in owned:  # supplied plain fds were closed on refusal
+                with self.assertRaises(OSError):
+                    os.fstat(f)
+            for f in {r0, w0, r1, w1, reg} - owned:
+                os.close(f)
+
+    def test_claim_is_single_use_and_pinned(self):
+        clock = time.monotonic
+        for clk, dl_shift, twice in ((clock, 0, True), (lambda: clock(), 0, False),
+                                     (clock, 1, False)):
+            a, b = os.pipe()
+            c, d = os.pipe()
+            dl = clock() + 5
+            sp = st.StreamPair(((b, a), (d, c)), lambda: True, dl, clock)
+            with self.subTest(twice=twice, shift=dl_shift):
+                if twice:
+                    self.assertTrue(sp.claim(clock, dl))
+                with self.assertRaises(ip.ProbeError):
+                    sp.claim(clk, dl + dl_shift)
+                self.assertTrue(sp.poisoned and sp.closed)
+                self.assertEqual(sp._fds, [])
+
+
 class StreamTrial(unittest.TestCase):
-    setUp = tip.Coordinator.setUp
+    def setUp(self):
+        tip.Coordinator.setUp(self)
+        # One real advancing controller clock for pipes, stream and probe.
+        self.skew = 0.0
+        self.ctl = lambda: time.monotonic() + self.skew
 
     def tearDown(self):
         self.reap()
@@ -145,7 +182,23 @@ class StreamTrial(unittest.TestCase):
             p.wait(5)
         self.children = []
 
+    def held(self):
+        return self.owner and all(p.poll() is None for p in self.children)
+
     def spawn(self, nodes=(0, 1), pins=None, faults=("", ""), window=30.0, custody=None):
+        pipes = self.fresh(nodes, pins, faults)
+        dl = self.ctl() + window
+        self.sp = st.StreamPair(pipes, custody or self.held, dl, self.ctl)
+        real = self.sp.exchange
+
+        def exchange(i, frame, guard):
+            self.attempts.append((i, ip.parse_frame(frame)["seq"]))
+            self.at_launch.append(list(self.launches()))
+            return real(i, frame, guard)
+        self.sp.exchange = exchange
+        return ip.Probe(*self.pins, None, dl, clock=self.ctl, stream=self.sp)
+
+    def fresh(self, nodes=(0, 1), pins=None, faults=("", "")):
         self.children, self.attempts, self.at_launch = [], [], []
         self.owner = True
         pipes = []
@@ -160,18 +213,7 @@ class StreamTrial(unittest.TestCase):
             p.stdout.close()
             p.stdin = p.stdout = None
             self.children.append(p)
-
-        def held():
-            return self.owner and all(p.poll() is None for p in self.children)
-        self.sp = st.StreamPair(tuple(pipes), custody or held, time.monotonic() + window)
-        real = self.sp.exchange
-
-        def exchange(i, frame, guard):
-            self.attempts.append((i, ip.parse_frame(frame)["seq"]))
-            self.at_launch.append(list(self.launches()))
-            return real(i, frame, guard)
-        self.sp.exchange = exchange
-        return ip.Probe(*self.pins, None, 150.0, clock=self.clock, stream=self.sp)
+        return tuple(pipes)
 
     def run_all(self, p):
         self.t.preflight_lvs(self.plan, self.ib, p)
@@ -306,7 +348,7 @@ class StreamTrial(unittest.TestCase):
             with self.subTest(fault=fault):
                 def custody():
                     if fault == "late":
-                        self.clock.t = 151
+                        self.skew = 1000.0  # the one controller clock passes the deadline
                     else:
                         with self.assertRaises(ip.ProbeError):
                             (p.check_window if fault == "probe" else self.sp.check)()
@@ -337,17 +379,119 @@ class StreamTrial(unittest.TestCase):
         self.assertTrue(p.poisoned and self.sp.poisoned)
         self.assertCleaned()
 
-    def test_probe_stream_constructor_and_window(self):
-        p = self.spawn()
-        with self.assertRaises(ip.ProbeError):
-            ip.Probe(*self.pins, lambda i, r: None, 150.0, clock=self.clock, stream=self.sp)
-        with self.assertRaises(ip.ProbeError):
-            ip.Probe(*self.pins, None, float("inf"), clock=self.clock, stream=self.sp)
-        wide = ip.Probe(*self.pins, None, 200.0, clock=self.clock, stream=self.sp)
+    def test_probe_stream_constructor_refusals_close_pair(self):
+        bad_pins = (self.pins[0], self.pins[1], self.pins[2], self.pins[3], (0, 1), self.pins[5])
+        cases = {
+            "opener": lambda dl: ip.Probe(*self.pins, lambda i, r: None, dl, clock=self.ctl, stream=self.sp),
+            "inf": lambda dl: ip.Probe(*self.pins, None, float("inf"), clock=self.ctl, stream=self.sp),
+            "deadline": lambda dl: ip.Probe(*self.pins, None, dl + 1, clock=self.ctl, stream=self.sp),
+            "clock": lambda dl: ip.Probe(*self.pins, None, dl, clock=time.monotonic, stream=self.sp),
+            "pins": lambda dl: ip.Probe(*bad_pins, None, dl, clock=self.ctl, stream=self.sp),
+            "repeat": lambda dl: ip.Probe(*self.pins, None, dl, clock=self.ctl, stream=self.sp),
+        }
+        for name, make in cases.items():
+            with self.subTest(case=name):
+                if name == "repeat":
+                    self.spawn()
+                else:
+                    self.sp = st.StreamPair(self.fresh(), self.held, self.ctl() + 30, self.ctl)
+                with self.assertRaises(ip.ProbeError):
+                    make(self.sp._deadline)
+                self.assertTrue(self.sp.poisoned)
+                self.assertEqual(self.sp.exchanges, 0)
+                self.assertCleaned()
+        with self.assertRaises(ip.ProbeError):  # not a real StreamPair
+            ip.Probe(*self.pins, None, self.ctl() + 30, clock=self.ctl, stream=object())
+
+    def test_wide_window_refused_before_dispatch(self):
+        p = self.spawn(window=200.0)
         with self.assertRaises(RelayError):
-            self.t.preflight_lvs(self.plan, self.ib, wide)
-        self.assertEqual(self.sp.exchanges, 0)
-        self.assertFalse(p.poisoned)
+            self.t.preflight_lvs(self.plan, self.ib, p)
+        self.assertEqual(self.attempts, [])
+        self.assertCleaned()
+
+    # ------------------------------------------------ observe_pair wrapper
+
+    def observe_pair(self, pipes=None, plan=..., rdevs=None, window=30.0, custody=None):
+        from unittest.mock import patch
+        rdevs = tip.ti.RDEVS if rdevs is None else rdevs
+        pipes = pipes if pipes is not None else self.fresh()
+        orig = st.StreamPair.__init__
+        box = self
+
+        def init(sp, *a, **k):
+            box.sp = sp
+            orig(sp, *a, **k)
+
+        def ib(i, phase=None):
+            return self.ib(i) if phase is None else self.oib(i, phase)
+        real_write = st.write_frame
+
+        def write(fd, payload, deadline, clock):
+            if payload.startswith(b"{"):
+                self.attempts.append(ip.parse_frame(payload)["seq"])
+            return real_write(fd, payload, deadline, clock)
+        with patch.object(st.StreamPair, "__init__", init), patch.object(st, "write_frame", write):
+            return st.observe_pair(self.t, self.plan if plan is ... else plan, rdevs, tip.DIGEST,
+                                   pipes, custody or self.held, ib, self.olaunch, self.oobserve,
+                                   self.ctl() + window, self.ctl)
+
+    def test_wrapper_success_fourteen_then_closed(self):
+        self.assertIsNone(self.observe_pair())
+        self.assertEqual(self.attempts, list(range(len(ip.SCHEDULE))))
+        self.assertEqual(self.sp.exchanges, 14)
+        self.assertEqual(self.launches(), [0, 1])
+        self.assertTrue(self.sp.closed and not self.sp.poisoned)
+        self.assertEqual(self.sp._fds, [])
+        self.assertEqual([x.wait(5) for x in self.children], [0, 0])  # EOF after closure
+        self.assertCleaned()
+
+    def wrapper_refused(self, n_attempts, launches, **kw):
+        with self.assertRaises(ip.ProbeError) as cm:
+            self.observe_pair(**kw)
+        self.assertEqual(str(cm.exception), "observation refused")
+        self.assertTrue(self.t._poisoned)
+        self.assertEqual(len(self.attempts), n_attempts, "no additional dispatch")
+        self.assertEqual(self.launches(), launches)
+        self.assertTrue(self.sp.poisoned and self.sp.closed)
+        self.assertCleaned()
+
+    def test_wrapper_stale_plan_and_bad_pins(self):
+        for kw in ({"plan": self.plan + "x"}, {"rdevs": (0, 1)}, {"rdevs": (True, 2)}):
+            with self.subTest(kw=list(kw)):
+                self.wrapper_refused(0, [], **kw)
+                self.tearDown()
+                self.setUp()
+
+    def test_wrapper_invalid_fd_and_expired_window(self):
+        r, w = os.pipe()
+        self.children, self.attempts = [], []
+        with self.assertRaises(ip.ProbeError):
+            self.observe_pair(pipes=((w, r), (w, r)))
+        for f in (r, w):
+            with self.assertRaises(OSError):
+                os.fstat(f)
+        for window in (120.0, -1.0):
+            with self.subTest(window=window):
+                self.wrapper_refused(0, [], window=window)
+                self.tearDown()
+                self.setUp()
+
+    def test_wrapper_custody_lost_during_ready(self):
+        def custody():
+            # Holds through all fourteen replies, then lapses at the final Ready.
+            return self.held() and self.sp.exchanges < 14
+        self.wrapper_refused(14, [0, 1], custody=custody)
+
+    def test_wrapper_custody_required_before_inspection(self):
+        calls = []
+        self.ib = lambda i: calls.append(i)
+        self.wrapper_refused(0, [], custody=lambda: False)
+        self.assertEqual(calls, [])
+
+    def test_wrapper_child_exit_mid_run(self):
+        pipes = self.fresh(faults=("", "exit:2"))
+        self.wrapper_refused(6, [], pipes=pipes)  # second detached round precedes launch
 
 
 for _n in ("inspect_disk", "scan", "setup", "inspect", "create", "go", "assertPoisoned", "snapshot",

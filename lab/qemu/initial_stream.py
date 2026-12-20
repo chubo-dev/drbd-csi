@@ -27,9 +27,11 @@ refusal. A quiet check proves only that nothing was pending at that instant;
 it does not claim detection of future bytes.
 """
 
+import fcntl
 import math
 import os
 import selectors
+import stat
 import threading
 import time
 
@@ -114,12 +116,33 @@ def _fds_ok(pipes):
             and len({f for p in pipes for f in p}) == 4)
 
 
+def _pipe_end(fd, mode):
+    """Refuse unless fd is a FIFO opened with exactly access `mode`. No setup yet."""
+    try:
+        if (not stat.S_ISFIFO(os.fstat(fd).st_mode)
+                or fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE != mode):
+            _fail("stream refused")
+    except (OSError, ValueError, OverflowError):
+        raise ProbeError("stream refused") from None
+
+
+def _deadline_ok(deadline):
+    return type(deadline) in (int, float) and math.isfinite(deadline)
+
+
 class StreamPair:
-    """Two single-use pipe pairs: pipes[i] = (write fd to guest i, read fd from guest i)."""
+    """Two single-use pipe pairs: pipes[i] = (write fd to guest i, read fd from guest i).
+
+    Every fd must be a distinct plain nonnegative int naming a FIFO with the
+    matching access direction. Ownership of all four transfers here even on
+    refusal. Exactly one `initial_probe.Probe` may `claim` the pair, and only
+    with this identical clock and the equal absolute deadline.
+    """
 
     def __init__(self, pipes, custody, deadline, clock=time.monotonic):
         self._lock = threading.Lock()
         self._busy = False
+        self._claimed = False
         self.poisoned = False
         self.closed = False
         self.exchanges = 0
@@ -129,9 +152,12 @@ class StreamPair:
         except TypeError:
             self._fds = []
         try:
-            if (not ok or not callable(custody) or type(deadline) not in (int, float)
-                    or not math.isfinite(deadline) or not callable(clock)):
+            if (not ok or not callable(custody) or not _deadline_ok(deadline)
+                    or not callable(clock)):
                 _fail("stream refused")
+            for w, r in pipes:  # all checked before any nonblocking setup
+                _pipe_end(w, os.O_WRONLY)
+                _pipe_end(r, os.O_RDONLY)
             for f in self._fds:
                 os.set_blocking(f, False)
         except BaseException:
@@ -140,6 +166,18 @@ class StreamPair:
             raise ProbeError("stream refused") from None
         self._pipes = pipes
         self._custody, self._deadline, self._clock = custody, deadline, clock
+
+    def claim(self, clock, deadline):
+        """One-use binding to a single Probe; any refusal aborts the pair."""
+        with self._lock:
+            ok = (not self._claimed and not self.poisoned and not self.closed
+                  and not self._busy and clock is self._clock
+                  and type(deadline) is type(self._deadline) and deadline == self._deadline)
+            self._claimed = True
+        if not ok:
+            self.abort()
+            _fail("stream refused")
+        return True
 
     def abort(self):
         """A higher-level refusal (including a bad challenge) ends both pipes."""
@@ -167,7 +205,7 @@ class StreamPair:
             _fail("custody lost")
         _window(self._deadline, self._clock)
         with self._lock:
-            if self.poisoned or self.closed:
+            if self.poisoned or self.closed or not self._claimed:
                 _fail("stream refused")
 
     def _quiet_all(self):
@@ -245,13 +283,23 @@ def serve_stream(rfd, wfd, node, pins, deadline, clock=time.monotonic, **handler
     """Guest: exactly the seven prescribed steps for `node`, then EOF only.
 
     `pins` is the guest's own trusted copy fixed at construction; it is never
-    read from the stream. Any refusal raises with no reply; the controller
-    then sees EOF or silence and poisons both sessions.
+    read from the stream. `deadline` is a separate guest-local finite absolute
+    value of `clock` with under WINDOW seconds remaining (never a bool).
+    `rfd`/`wfd` are borrowed: this function never closes them; the caller
+    closes them and the guest process must exit immediately on any return
+    or error. Any refusal raises with no reply; the controller then sees EOF
+    or silence and poisons both sessions.
     """
     try:
         ip._check_trusted(*pins)
-        if type(node) is not int or node not in (0, 1) or not math.isfinite(deadline):
+        if (type(node) is not int or node not in (0, 1) or not _deadline_ok(deadline)
+                or not callable(clock)):
             _fail("guest refused")
+        _window(deadline, clock)
+        if (type(rfd) is not int or type(wfd) is not int or rfd < 0 or wfd < 0 or rfd == wfd):
+            _fail("guest refused")
+        _pipe_end(rfd, os.O_RDONLY)
+        _pipe_end(wfd, os.O_WRONLY)
         seen = set()  # retained until exit
         for f in (rfd, wfd):
             os.set_blocking(f, False)
@@ -271,3 +319,56 @@ def serve_stream(rfd, wfd, node, pins, deadline, clock=time.monotonic, **handler
             return True
     except Exception:
         raise ProbeError("guest probe refused") from None
+
+
+# ----------------------------------------------------------- controller side
+
+def observe_pair(trial, plan, rdevs, digest, pipes, custody, inspect_bound, launch, observe,
+                 deadline, clock):
+    """Controller: own two fresh pipe pairs through preflight_lvs then start_checked.
+
+    One StreamPair and one Probe share `clock` and the single absolute
+    `deadline`. Pins come from the prepared `trial` (run, hosts, binding) plus
+    the explicit independent `rdevs` and `digest`; `plan` must equal the
+    trial's prepared plan. `inspect_bound(i, phase)` receives phase None
+    during preflight and "detached"/"ready" in start_checked. Prerequisites
+    stay with the caller: the guest supervisors are already authenticated,
+    `custody` proves both original processes and exclusive ownership, and
+    the external watchdog owns process kill, reaping and quarantine. Starts
+    no process and authorizes no release, connect or sync. Both channels are
+    closed unconditionally. Any failure poisons the pair and raises only
+    ProbeError("observation refused"); there is no retry. Returns None.
+    """
+    import initial
+    sp = None
+    try:
+        sp = StreamPair(pipes, custody, deadline, clock)
+        if type(trial) is not initial.BlankTrial or type(trial._bound) is not tuple:
+            _fail("observation refused")
+        bound, bplan = trial._bound
+        if type(plan) is not str or type(bplan) is not str or plan != bplan:
+            _fail("observation refused")
+        if type(bound) not in (tuple, list) or type(trial.hosts) not in (tuple, list):
+            _fail("observation refused")
+        if not (callable(inspect_bound) and callable(launch) and callable(observe)):
+            _fail("observation refused")
+        pins = (trial.run, tuple(trial.hosts), plan, tuple(bound), rdevs, digest)
+        probe = ip.Probe(*pins, None, deadline, clock=clock, stream=sp)
+        probe.check_window()  # refuse stale custody before the first inspection
+        trial.preflight_lvs(plan, lambda i: inspect_bound(i, None), probe)
+        trial.start_checked(plan, rdevs, inspect_bound, probe, launch, observe)
+        if not probe.done or sp.exchanges != len(SCHEDULE):
+            _fail("observation refused")
+        if probe.check_window() is not True:
+            _fail("observation refused")
+        trial._check()  # the final custody callback may have invalidated the trial
+    except BaseException:
+        if sp is not None:
+            sp.abort()
+        if type(trial) is initial.BlankTrial:
+            with trial._lock:
+                trial._poisoned = True
+        raise ProbeError("observation refused") from None
+    finally:
+        if sp is not None:
+            sp.close()

@@ -390,6 +390,32 @@ It retains its history and waits for EOF after the last reply.
 `Probe.check_window()` checks both streams before peer launch and Ready.
 Keep the final streams alive until explicit closure by the controller.
 
+Binding rules. `StreamPair` takes four distinct plain nonnegative integer
+descriptors; each must be a FIFO (`fstat`) with the matching access mode
+(`F_GETFL & O_ACCMODE`: write end `O_WRONLY`, read end `O_RDONLY`), checked
+before any nonblocking setup. Stream-mode `Probe` accepts only an actual
+`StreamPair`, with the identical clock callable and the equal finite
+absolute deadline, and takes the pair's one-use, lock-protected claim. Any
+constructor refusal (bad pins, mixed opener, mismatched clock or deadline,
+repeat binding) aborts and closes a real pair. `serve_stream` takes its own
+guest-local finite deadline with under 60 seconds remaining (never a bool).
+It borrows its descriptors and never closes them: the caller closes them,
+and the guest process exits immediately on any return or error.
+
+`initial_stream.observe_pair(trial, plan, rdevs, digest, pipes, custody,
+inspect_bound, launch, observe, deadline, clock)` is the single controller
+path. It builds one `StreamPair` and one `Probe` under one clock and one
+deadline. Pins come from the prepared trial plus the explicit independent
+`rdevs` and `digest`, never from a second plan. It then runs
+`trial.preflight_lvs` and `start_checked` with that same probe, and requires
+`done`, fourteen exchanges and a final `check_window()`. Both channels are
+closed whether it succeeds or fails. `inspect_bound(i, phase)` sees phase
+`None` during preflight. Custody must hold before the first inspection. Any failure poisons the
+trial and the channel pair. The only
+error is `ProbeError("observation refused")`; there is no retry. It starts
+no process, adds no authority and authorizes no sync. Authentication,
+custody, the watchdog and quarantine remain caller prerequisites.
+
 The lab controller and watchdog still own VM creation, provisioning records,
 management authentication, killing and reaping descendants, bounding blocking
 calls, keeping the executable immutable and quarantining guests after any

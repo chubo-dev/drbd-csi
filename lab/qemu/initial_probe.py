@@ -175,8 +175,10 @@ class Probe:
 
     `opener(i, remaining)` must return a fresh connected socket on the
     authenticated per-VM channel of guest i, under exclusive control, with no
-    retry or redelivery. For persistent pipes pass None and supply a
-    StreamPair with the same controller deadline and clock. `deadline` is an absolute value of `clock`
+    retry or redelivery. For persistent pipes pass None and supply an actual
+    unclaimed initial_stream.StreamPair built with the identical clock and
+    equal deadline; any constructor refusal aborts and closes that pair.
+    `deadline` is an absolute value of `clock`
     (monotonic). Pins are copied from the independent plan and records. On
     any refusal the probe is poisoned; the caller must stop the trial and the
     external watchdog owns guest disposal. Returns literal True only.
@@ -184,19 +186,29 @@ class Probe:
 
     def __init__(self, run, hosts, plan, bound, rdevs, digest, opener, deadline,
                  clock=time.monotonic, rand=os.urandom, stream=None):
-        _check_trusted(run, hosts, plan, bound, rdevs, digest)
-        if type(deadline) not in (int, float):
-            _fail("invalid trusted pins")
-        if stream is None:
-            if not callable(opener):
+        real = False
+        try:
+            if stream is not None:
+                import initial_stream  # lazy: initial_stream imports this module
+                real = type(stream) is initial_stream.StreamPair
+            _check_trusted(run, hosts, plan, bound, rdevs, digest)
+            if type(deadline) not in (int, float):
                 _fail("invalid trusted pins")
-        elif (opener is not None or not math.isfinite(deadline)
-              or not callable(getattr(stream, "exchange", None))
-              or not callable(getattr(stream, "abort", None))
-              or not callable(getattr(stream, "check", None))):
-            # Stream mode (initial_stream.StreamPair): one bounded framed
-            # exchange per call; never mixed with the fresh-socket opener.
-            _fail("invalid trusted pins")
+            if stream is None:
+                if not callable(opener):
+                    _fail("invalid trusted pins")
+            else:
+                # Stream mode: only an actual StreamPair, never mixed with the
+                # fresh-socket opener, with the identical clock and equal finite
+                # deadline; its one-use claim is taken last.
+                if (not real or opener is not None or not math.isfinite(deadline)
+                        or not callable(clock)):
+                    _fail("invalid trusted pins")
+                stream.claim(clock, deadline)
+        except BaseException:
+            if real:
+                stream.abort()  # a refused real pair is closed, never reused
+            raise ProbeError("invalid trusted pins") from None
         self._stream = stream
         self._pins = (run, hosts, plan, bound, rdevs, digest)
         self._opener, self._deadline, self._clock, self._rand = opener, deadline, clock, rand
