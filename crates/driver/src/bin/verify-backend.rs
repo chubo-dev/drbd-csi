@@ -1,8 +1,10 @@
 //! Read-only `--backend=wonton` verification against a loopback OpenWonton.
 //!
-//! Usage: `verify-backend --backend=wonton --port=N [--checkpoint]`, `N`
-//! canonical decimal in 1024..=65535. `--checkpoint` selects the explicit
-//! checkpoint comparison. Protocol and limits are documented in
+//! Usage: `verify-backend --backend=wonton --port=N
+//! [--checkpoint|--retire-checkpoint]`, `N` canonical decimal in
+//! 1024..=65535. `--checkpoint` selects the explicit checkpoint comparison;
+//! `--retire-checkpoint` (Unix only) additionally retires the locked local
+//! `wonton.checkpoint` once and prints `retired` instead of `matched`. Protocol and limits are documented in
 //! `docs/design/store.md`. Prints `matched` and exits 0 only on success;
 //! every other outcome is an opaque nonzero exit.
 
@@ -16,6 +18,23 @@ use drbd_csi::wonton::bootstrap::{BACKEND_SELECTION, Refused, verify_backend, ve
 mod http;
 #[path = "verify_backend/input.rs"]
 mod input;
+#[cfg(unix)]
+#[path = "verify_backend/retire.rs"]
+mod retire;
+
+/// Optional exact final argument selecting one-shot local checkpoint
+/// retirement against `wonton.checkpoint` in the current directory.
+#[cfg(unix)]
+const RETIRE_FLAG: &str = "--retire-checkpoint";
+
+/// Validates the retirement form, returning selection and port.
+#[cfg(unix)]
+fn parse_retire(args: &[String]) -> Option<Result<(&str, u16), Refused>> {
+    match args {
+        [head @ .., last] if head.len() == 2 && last == RETIRE_FLAG => Some(parse_args(head)),
+        _ => None,
+    }
+}
 
 fn parse_port(arg: &str) -> Result<u16, Refused> {
     let digits = arg.strip_prefix("--port=").ok_or(Refused)?;
@@ -104,6 +123,28 @@ fn main() -> ExitCode {
     else {
         return ExitCode::FAILURE;
     };
+    #[cfg(unix)]
+    if let Some(parsed) = parse_retire(&args) {
+        let outcome = parsed.and_then(|(selection, port)| {
+            let transport = http::HttpTransport::new(http::Loopback { port }, port);
+            let mut stdout = io::stdout();
+            retire::run_retire(
+                selection,
+                &transport,
+                std::path::Path::new("."),
+                &mut io::stdin().lock(),
+                &mut stdout,
+            )?;
+            stdout
+                .write_all(b"retired\n")
+                .and_then(|()| stdout.flush())
+                .map_err(|_| Refused)
+        });
+        return match outcome {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(Refused) => ExitCode::FAILURE,
+        };
+    }
     let outcome = parse_mode(&args).and_then(|(selection, port, checkpoint)| {
         let transport = http::HttpTransport::new(http::Loopback { port }, port);
         let stdin = io::stdin();
