@@ -350,6 +350,71 @@ real `drbdmeta` and never attach. This is a process exit, not a power
 failure or SIGKILL, and it shows nothing about a completed utility call. Do
 not log raw device bytes.
 
+## Exit after drbdmeta
+
+This ignored Linux test (#11) checks that abrupt loss of the real guest
+initialization process, after the real `drbdmeta` returned success but
+before any readback, attach or acknowledgement to the caller, cannot cause
+a second dispatch after a reboot. Use one new dedicated disposable single
+v2 guest, prepared exactly as for the interruption test above. Never reuse
+a guest, and never use one that has run any `init-*` mode or another test
+in this file. Record the same independent preconditions as for "Exit before
+drbdmeta", and retain the create boot ID externally.
+
+Run only the exact test in a fresh process of the verified executable so
+you observe its exit status directly:
+
+```sh
+if DRBD_CSI_POST_EXIT_METADATA=YES VG_UUID=... POOL_UUID=... HOSTNAME=csiN \
+  DRBD_CSI_CREATE_BOOT=... LV_UUID=... \
+  /root/guest-tests --ignored --exact initialize::stop::exit_after_drbdmeta --test-threads=1
+then
+  exit 1
+else
+  status=$?
+fi
+test "$status" = 87 || exit 1
+```
+
+Only the exact `DRBD_CSI_POST_EXIT_METADATA=YES` enables this test, and it
+enables no other; none of the other opt-ins enable it. Inputs and
+preconditions are refused before dispatch through the same shared setup and
+exact plan check as `exit_before_drbdmeta`. It then runs `init-attach`'s
+path (attach, no pair, mandatory caller history) with every real guard and
+the full outer charge. At the final tool closure only, it calls
+`run_tool` for the real `drbdmeta` exactly once. A utility failure
+propagates unchanged and the test fails without exiting. Only on success
+does it call `std::process::exit(87)`. Init never sees the success, so
+nothing is read back, attached, retried or resumed. Any return from the
+guarded path fails the test; a normal test result is never proof.
+
+The trial is valid only if all of these hold, checked independently:
+
+1. The test process exit status is exactly 87. Any other status, an earlier
+   refusal, a utility failure or an ordinary pass invalidates the trial.
+2. With read-only commands, the attempt marker equals the original plan
+   line, and the plan marker, binding and create witness are unchanged. The
+   utility state matches the idle post-success shape from
+   `lost_drbdmeta_success`: exactly one root-owned regular single-link
+   `/var/lib/drbd/drbd-minor-100.lkbd`, the minor absent and DRBD idle.
+   Check independently for a fresh v09 metadata structure (blank metadata
+   invalidates the trial), that the exposed data area outside the metadata
+   still reads as zeros, and record digests of the geometry and bitmap.
+3. Reboot the guest and record a boot ID distinct from both the create boot
+   and the init boot that ran this test.
+4. Repeat the checks in step 2; the geometry and bitmap digests must match.
+5. Run `reboot_spent_attempt` with `DRBD_CSI_INIT_BOOT` set to the init
+   boot from your own records. It must pass with the exact
+   `... already exists` refusal and zero closure calls.
+6. Repeat the checks once more, keep the markers, then discard the guest.
+
+Absent or wrong opt-in, another opt-in alone, swapped caller history, a
+missing proof or stale plan, a utility failure, a wrong exit status,
+unchanged blank metadata, a marker mismatch or a reused boot ID invalidates
+the trial. Do not retry on any ambiguity, never delete the attempt and never
+run the utility a second time. This is a process exit, not a power failure
+or SIGKILL. Do not log raw device bytes.
+
 ## Spent attempt after another reboot
 
 This ignored Linux test (#11) checks that the real single-guest

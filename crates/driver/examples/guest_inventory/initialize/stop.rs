@@ -520,6 +520,153 @@ fn exit_before_drbdmeta() {
     panic!("init returned instead of exiting; trial invalid, discard guest");
 }
 
+// Abrupt process exit after a successful real `drbdmeta` (#11), before any
+// readback, attach or acknowledgement to init. The final closure runs the
+// real utility exactly once; a failure propagates unchanged, and only a
+// success exits the process with `POST_EXIT_STATUS`. This is a process exit,
+// not a power failure. Evidence comes only from the supervisor's direct
+// exit status, independent checks and `reboot_spent_attempt` afterwards.
+
+const POST_EXIT_OPT_IN: &str = "DRBD_CSI_POST_EXIT_METADATA";
+const POST_EXIT_STATUS: i32 = 87;
+/// Returned only if an injected exit callback returns; never `Ok`.
+const EXIT_RETURNED: &str = "exit-after-drbdmeta: exit returned; trial invalid";
+
+/// Runs `run` (the real utility in the guest) exactly once. A failure
+/// propagates unchanged without calling `exit`; only on success is
+/// `exit(POST_EXIT_STATUS)` called, once. Never returns `Ok`.
+fn exit_on_success<'a>(
+    calls: &'a Cell<u32>,
+    run: impl FnOnce() -> Result<(), String> + 'a,
+    exit: impl FnOnce(i32) + 'a,
+) -> impl FnOnce() -> Result<(), String> + 'a {
+    move || {
+        calls.set(calls.get() + 1);
+        run()?;
+        exit(POST_EXIT_STATUS);
+        Err(EXIT_RETURNED.to_owned())
+    }
+}
+
+#[test]
+fn post_exit_opt_in_is_exact_and_isolated() {
+    let post = with_opt_in(POST_EXIT_OPT_IN);
+    assert!(inputs_for(POST_EXIT_OPT_IN, env_of(&post)).is_ok());
+    for other in [
+        OPT_IN,
+        LOST_OPT_IN,
+        PARTIAL_OPT_IN,
+        EXIT_OPT_IN,
+        REBOOT_OPT_IN,
+    ] {
+        assert!(inputs_for(POST_EXIT_OPT_IN, env_of(&with_opt_in(other))).is_err());
+        assert!(inputs_for(other, env_of(&post)).is_err());
+    }
+    assert!(inputs_for(POST_EXIT_OPT_IN, env_of(&reboot_good())).is_err());
+    let mut with_init = post.clone();
+    with_init.push((INIT_BOOT, BOOT2));
+    assert!(reboot_inputs(env_of(&with_init)).is_err());
+    for bad in ["yes", "YES\n", "1", "", "NO"] {
+        let e: Vec<_> = post
+            .iter()
+            .map(|&(a, v)| (a, if a == POST_EXIT_OPT_IN { bad } else { v }))
+            .collect();
+        assert!(inputs_for(POST_EXIT_OPT_IN, env_of(&e)).is_err(), "{bad:?}");
+    }
+    for (k, bad) in [
+        ("VG_UUID", "x"),
+        ("POOL_UUID", ""),
+        ("HOSTNAME", "node1"),
+        ("DRBD_CSI_CREATE_BOOT", "garbage"),
+        ("LV_UUID", "Lv0123456789abcdefghijklmnopqrst"),
+    ] {
+        let e: Vec<_> = post
+            .iter()
+            .map(|&(a, v)| (a, if a == k { bad } else { v }))
+            .collect();
+        let err = inputs_for(POST_EXIT_OPT_IN, env_of(&e)).unwrap_err();
+        assert!(bad.is_empty() || !err.contains(bad), "{err}");
+    }
+}
+
+#[test]
+fn post_exit_closure_exits_only_after_utility_success() {
+    // Success: utility once, exit once with the exact status, never Ok.
+    let (calls, ran, exits) = (Cell::new(0), Cell::new(0), std::cell::RefCell::new(vec![]));
+    let r = exit_on_success(
+        &calls,
+        || {
+            ran.set(ran.get() + 1);
+            Ok(())
+        },
+        |s| exits.borrow_mut().push(s),
+    )();
+    assert_eq!(r, Err(EXIT_RETURNED.to_owned()));
+    assert_eq!((calls.get(), ran.get()), (1, 1));
+    assert_eq!(*exits.borrow(), [87]);
+
+    // Utility failure, timeout or spawn failure: propagated unchanged, no exit.
+    for w in [
+        format!("{DRBDMETA} failed; outcome unknown, do not retry"),
+        format!("{DRBDMETA} timed out; outcome unknown, do not retry"),
+        format!("{DRBDMETA} spawn failed"),
+    ] {
+        let (calls, exits) = (Cell::new(0), Cell::new(0));
+        let r = exit_on_success(&calls, || Err(w.clone()), |_| exits.set(exits.get() + 1))();
+        assert_eq!(r, Err(w));
+        assert_eq!((calls.get(), exits.get()), (1, 0));
+    }
+    // No verdict accepts the returned error or its spent form as proof.
+    for r in [
+        Err(EXIT_RETURNED.to_owned()),
+        Err(format!("{EXIT_RETURNED}; attempt spent, discard guest")),
+    ] {
+        assert!(interrupted(&r, 1).is_err());
+        assert!(lost(&r, 1, 1).is_err());
+        assert!(refused_spent(&r, 0).is_err());
+        assert!(partial(&r, 1, &Some(Err(nonzero_exit()))).is_err());
+    }
+}
+
+/// Real guest trial: the real `drbdmeta` runs exactly once at the final tool
+/// closure; on success only, the test process exits with `POST_EXIT_STATUS`
+/// before init sees the result. Same preparation as `exit_before_drbdmeta`,
+/// in a different new disposable guest, run as a single exact filtered test
+/// process. Any return fails. Follow with a reboot and
+/// `reboot_spent_attempt`. See `lab/qemu/metadata.md` ("Exit after
+/// drbdmeta").
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "disposable guest only; spends the metadata attempt, writes metadata and exits the process"]
+fn exit_after_drbdmeta() {
+    let i = inputs_for(POST_EXIT_OPT_IN, |k| std::env::var(k).ok()).unwrap();
+    let (vg, pool, host) = (i.vg.as_str(), i.pool.as_str(), i.host.as_str());
+    let expected = i.expected();
+    let (_boot, _proof, _line) = prepare_spend(&i);
+
+    // The one spend and the one real utility call: attach=true, pair=None,
+    // as in `exit_before_drbdmeta`.
+    let calls = Cell::new(0);
+    let r = init_with_expected(
+        vg,
+        pool,
+        host,
+        true,
+        None,
+        Some(&expected),
+        exit_on_success(
+            &calls,
+            || crate::create::run_tool(DRBDMETA, &DRBDMETA_ARGS),
+            |s| std::process::exit(s),
+        ),
+    );
+    panic!(
+        "init returned instead of exiting (calls {}, ok {}); trial invalid, discard guest",
+        calls.get(),
+        r.is_ok()
+    );
+}
+
 // A successful create-md on the pinned version leaves the last-known
 // backing device file. This is post-effect evidence only. Neither this
 // file nor its contents authorize initialization, attachment or a retry.
