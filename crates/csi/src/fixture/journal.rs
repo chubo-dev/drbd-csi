@@ -313,24 +313,7 @@ fn dummy_name(taken: &Ledger) -> Option<String> {
 /// no mutation of `ledger`. Stops at the first nonfit; overflow or an
 /// unrepresentable snapshot counts as a nonfit (fail closed).
 pub(super) fn creates_that_fit(ledger: &Ledger, limit: usize, remaining: u64) -> usize {
-    let mut p = Ledger {
-        by_name: ledger.by_name.clone(),
-        by_id: ledger.by_id.clone(),
-        last_id: ledger.last_id,
-        claims: ledger
-            .claims
-            .iter()
-            .map(|(id, c)| {
-                let c = ClaimState {
-                    generation: c.generation,
-                    node: c.node,
-                };
-                (id.clone(), c)
-            })
-            .collect(),
-        boots: ledger.boots,
-        ..Default::default()
-    };
+    let mut p = projection(ledger);
     let mut total: u64 = 0;
     for n in 0..limit {
         let Some(seq) = p.last_id.checked_add(1) else {
@@ -352,6 +335,67 @@ pub(super) fn creates_that_fit(ledger: &Ledger, limit: usize, remaining: u64) ->
         }
     }
     limit
+}
+
+/// Whether a new claim of `volume_id` by `owner` at `generation`, followed
+/// by the immediate exact release of that same generation, fits in
+/// `remaining` journal bytes (equality fits). Projects the two canonical
+/// snapshot lines over a private snapshot-only copy, preserving all other
+/// volumes, claims, boots and IDs; no file IO and no mutation of `ledger`.
+/// Overflow or an unrepresentable snapshot is a nonfit (fail closed). This
+/// is admission only: no promise survives an intervening mutation and
+/// nothing is reserved.
+pub(super) fn claim_cycle_fits(
+    ledger: &Ledger,
+    volume_id: &str,
+    generation: u64,
+    owner: (usize, u64),
+    remaining: u64,
+) -> bool {
+    let mut p = projection(ledger);
+    p.claims.insert(
+        volume_id.to_owned(),
+        ClaimState {
+            generation,
+            node: Some(owner),
+        },
+    );
+    let Some(publish) = snapshot(&p) else {
+        return false;
+    };
+    if let Some(c) = p.claims.get_mut(volume_id) {
+        c.node = None;
+    }
+    let Some(release) = snapshot(&p) else {
+        return false;
+    };
+    u64::try_from(publish.len())
+        .ok()
+        .zip(u64::try_from(release.len()).ok())
+        .and_then(|(a, b)| a.checked_add(b))
+        .is_some_and(|t| t <= remaining)
+}
+
+/// Private copy of the snapshot fields only (no hooks, no journal).
+fn projection(ledger: &Ledger) -> Ledger {
+    Ledger {
+        by_name: ledger.by_name.clone(),
+        by_id: ledger.by_id.clone(),
+        last_id: ledger.last_id,
+        claims: ledger
+            .claims
+            .iter()
+            .map(|(id, c)| {
+                let c = ClaimState {
+                    generation: c.generation,
+                    node: c.node,
+                };
+                (id.clone(), c)
+            })
+            .collect(),
+        boots: ledger.boots,
+        ..Default::default()
+    }
 }
 
 impl Drop for Journal {
@@ -478,5 +522,105 @@ mod tests {
         let need = snapshot(&p).expect("snap").len() as u64;
         assert_eq!(creates_that_fit(&l, 1, need), 1);
         assert_eq!(creates_that_fit(&l, 1, need - 1), 0);
+    }
+
+    fn with_volumes(names: &[&str]) -> Ledger {
+        let mut l = Ledger::default();
+        for name in names {
+            l.last_id += 1;
+            let v = fake_volume(l.last_id);
+            l.by_id.insert(v.volume_id.clone(), (*name).to_owned());
+            l.by_name.insert((*name).to_owned(), v);
+        }
+        l
+    }
+
+    const V1: &str = "fake-0000000000000001";
+    const V2: &str = "fake-0000000000000002";
+
+    /// Exact bytes of the publish line plus the release line.
+    fn cycle_bytes(l: &Ledger, id: &str, generation: u64, owner: (usize, u64)) -> (u64, u64) {
+        let mut p = projection(l);
+        p.claims.insert(
+            id.to_owned(),
+            ClaimState {
+                generation,
+                node: Some(owner),
+            },
+        );
+        let publish = snapshot(&p).expect("snap").len() as u64;
+        p.claims.get_mut(id).expect("claim").node = None;
+        (publish, snapshot(&p).expect("snap").len() as u64)
+    }
+
+    #[test]
+    fn claim_cycle_exact_fit_and_either_side() {
+        let l = with_volumes(&["v"]);
+        let owner = (0, NODES[0].1);
+        let (publish, release) = cycle_bytes(&l, V1, 1, owner);
+        // "snap 1 1 v 1 1 lab-a\n" then "snap 1 1 v 1 1 none\n".
+        assert_eq!((publish, release), (21, 20));
+        let need = publish + release;
+        assert!(claim_cycle_fits(&l, V1, 1, owner, need + 1));
+        assert!(claim_cycle_fits(&l, V1, 1, owner, need));
+        // The publish alone fits, but its immediate release would not.
+        assert!(publish < need);
+        assert!(!claim_cycle_fits(&l, V1, 1, owner, need - 1));
+        assert!(!claim_cycle_fits(&l, V1, 1, owner, 0));
+        assert!(l.claims.is_empty(), "no mutation");
+    }
+
+    #[test]
+    fn claim_cycle_generation_width_and_boot_token() {
+        let mut l = with_volumes(&["v"]);
+        let owner = (0, NODES[0].1);
+        l.claims.insert(
+            V1.to_owned(),
+            ClaimState {
+                generation: 9,
+                node: None,
+            },
+        );
+        let (p9, r9) = cycle_bytes(&l, V1, 9, owner);
+        let (p10, r10) = cycle_bytes(&l, V1, 10, owner);
+        assert_eq!((p10, r10), (p9 + 1, r9 + 1), "one more decimal digit each");
+        assert!(claim_cycle_fits(&l, V1, 10, owner, p10 + r10));
+        assert!(!claim_cycle_fits(&l, V1, 10, owner, p10 + r10 - 1));
+        // A later boot spells the owner with its decimal boot.
+        l.boots[1] = 1;
+        let later = (1, NODES[1].1 + 1);
+        let (p, r) = cycle_bytes(&l, V1, 10, later);
+        assert!(p > p10 && claim_cycle_fits(&l, V1, 10, later, p + r));
+        assert!(!claim_cycle_fits(&l, V1, 10, later, p + r - 1));
+        assert_eq!(l.claims[V1].generation, 9, "no mutation");
+    }
+
+    #[test]
+    fn claim_cycle_preserves_second_occupied_slot() {
+        let mut l = with_volumes(&["a", "b"]);
+        l.claims.insert(
+            V1.to_owned(),
+            ClaimState {
+                generation: 3,
+                node: Some((1, NODES[1].1)),
+            },
+        );
+        let owner = (0, NODES[0].1);
+        let (publish, release) = cycle_bytes(&l, V2, 1, owner);
+        // Both lines keep the other volume and its active claim.
+        let mut p = projection(&l);
+        p.claims.insert(
+            V2.to_owned(),
+            ClaimState {
+                generation: 1,
+                node: None,
+            },
+        );
+        let line = snapshot(&p).expect("snap");
+        assert_eq!(line, "snap 2 2 a 1 3 lab-b b 2 1 none\n");
+        assert_eq!(release, line.len() as u64);
+        assert!(claim_cycle_fits(&l, V2, 1, owner, publish + release));
+        assert!(!claim_cycle_fits(&l, V2, 1, owner, publish + release - 1));
+        assert!(!l.claims.contains_key(V2), "no mutation");
     }
 }

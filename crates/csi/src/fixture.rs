@@ -781,17 +781,10 @@ impl Controller for FakeController {
             }
             let boot = ledger.current_boot(node);
             let owner = (node, boot);
-            let generation = match ledger.claims.get_mut(&req.volume_id) {
-                None => {
-                    ledger.claims.insert(
-                        req.volume_id.clone(),
-                        ClaimState {
-                            generation: 1,
-                            node: Some(owner),
-                        },
-                    );
-                    1
-                }
+            // Derive the exact next claim first; nothing changes until it is
+            // admitted.
+            let generation = match ledger.claims.get(&req.volume_id) {
+                None => 1,
                 Some(state) => match state.node {
                     // Compatible retry: no new claim, never consumes a pause.
                     Some(current) if current == owner => return Ok(None),
@@ -805,17 +798,36 @@ impl Controller for FakeController {
                             "volume is claimed by another node",
                         ));
                     }
-                    None => {
-                        // Compute first so overflow leaves state untouched.
-                        let next = state.generation.checked_add(1).ok_or_else(|| {
-                            Status::resource_exhausted("claim generations exhausted")
-                        })?;
-                        state.generation = next;
-                        state.node = Some(owner);
-                        next
-                    }
+                    None => state
+                        .generation
+                        .checked_add(1)
+                        .ok_or_else(|| Status::resource_exhausted("claim generations exhausted"))?,
                 },
             };
+            // Journal runtime: admit only if this claim and its immediate
+            // exact release both fit, so a new writer cannot predictably
+            // strand itself at the limit. Refusal changes nothing, consumes
+            // no pause and never poisons. Not a reservation.
+            if let Some(j) = &ledger.journal
+                && !journal::claim_cycle_fits(
+                    ledger,
+                    &req.volume_id,
+                    generation,
+                    owner,
+                    j.remaining(),
+                )
+            {
+                return Err(Status::resource_exhausted(
+                    "fixture journal cannot record this claim and its release",
+                ));
+            }
+            ledger.claims.insert(
+                req.volume_id.clone(),
+                ClaimState {
+                    generation,
+                    node: Some(owner),
+                },
+            );
             // Capture the exact committed identity atomically with the claim.
             Ok(ledger.publish_hook.take().map(|hook| {
                 let claim = FakeClaim {
