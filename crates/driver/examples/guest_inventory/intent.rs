@@ -9,7 +9,7 @@
 //!
 //! `recover-binding VG_UUID POOL_UUID HOSTNAME` re-verifies the guest, requires
 //! a changed boot, the exact canonical intent naming this host, VG, pool and
-//! the original boot, a fresh unbound `Record` decision, and real mapping and
+//! the original boot, an exact create witness, a fresh unbound `Record` decision, and real mapping and
 //! user evidence for that UUID, then exclusively writes
 //! `/root/lifecycle/binding`. It never reads the shell's test oracle.
 
@@ -298,9 +298,11 @@ pub(crate) fn pin_exact_with(
     }
 }
 
-/// The pinned witness, if present, must byte-match the line for `uuid`.
-/// Absence grants nothing and blocks nothing beyond the existing checks,
-/// except in a paired process, where the witness is mandatory.
+/// The pinned witness must exist and byte-match the line for `uuid`.
+/// Absence always refuses: an unwitnessed LV may be an unrelated
+/// exact-name/tag replacement (for example after an ambiguous `lvcreate`),
+/// so it is quarantined, never bound, initialized, adopted or removed. A
+/// present witness alone grants nothing beyond the other checks.
 pub fn witness_binds(pinned: &Option<Witness>, uuid: &str, intent: &str) -> Result<(), String> {
     witness_binds_for(crate::placement::installed(), pinned, uuid, intent)
 }
@@ -314,7 +316,7 @@ pub fn witness_binds_for(
 ) -> Result<(), String> {
     match pinned {
         None if placement.is_some() => Err("pair create witness missing".into()),
-        None => Ok(()),
+        None => Err("single create witness missing; LV quarantined".into()),
         Some(w) if w.body == observed_line(uuid, intent)? => Ok(()),
         Some(_) => Err("create witness does not match candidate".into()),
     }
@@ -417,13 +419,20 @@ pub fn recover(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<String, Str
     };
     id.validate().map_err(|_| "invalid identity")?;
     let boot = crate::create::check_guest(vg_uuid, pool_uuid, host)?;
-    // Pinned at entry: the optional create witness. It grants no authority;
-    // it only constrains the candidate. Its absence is the existing
-    // ambiguous path, which cannot detect a same-tag replacement.
+    // Pinned at entry: the mandatory create witness. It grants no authority
+    // alone; it constrains the candidate. Its absence (ambiguous lvcreate,
+    // including after reboot) cannot exclude a same-tag replacement, so the
+    // LV is quarantined: refused before admission, observation or binding.
     let original = crate::create::saved_line("/root/lifecycle/boot")?;
     let intent_line = canonical(host, vg_uuid, pool_uuid, &original)?;
 
     let pinned = pin_witness()?;
+    if pinned.is_none() {
+        if crate::placement::installed().is_some() {
+            return Err("pair create witness missing".into());
+        }
+        return Err("single create witness missing; LV quarantined".into());
+    }
     // Persisted guards, rechecked on every pass and before the write. Any
     // lookup uncertainty on a marker counts as present and refuses.
     let guards = || -> Result<(), String> {
@@ -898,7 +907,8 @@ mod tests {
 
     #[test]
     fn absent_witness_is_the_ambiguous_path() {
-        assert_eq!(witness_binds(&None, U1, "x\n"), Ok(()));
+        // Absence is a true NotFound, and it refuses binding unconditionally.
+        assert!(witness_binds(&None, U1, "x\n").is_err());
         let d = tmp("absent");
         assert_eq!(pin(&d.join("create-observed")), Ok(None));
         std::fs::remove_dir_all(&d).unwrap();
@@ -1027,13 +1037,35 @@ mod tests {
         let good = observed_line(U1, &l).unwrap();
         assert_eq!(witness_binds_for(Some(&p), &wit(&good), U1, &l), Ok(()));
         assert!(witness_binds_for(Some(&p), &None, U1, &l).is_err());
-        assert_eq!(witness_binds_for(None, &None, U1, &l), Ok(()));
         assert!(witness_binds_for(Some(&p), &wit(&good), U2, &l).is_err());
         // A foreign (legacy or other side) witness never binds.
         let legacy = canonical_for(None, "csi42", VG, POOL, BOOT).unwrap();
         let foreign = observed_line(U1, &legacy).unwrap();
         assert!(witness_binds_for(Some(&p), &wit(&foreign), U1, &l).is_err());
         assert!(witness_binds_for(None, &wit(&good), U1, &legacy).is_err());
+    }
+
+    #[test]
+    fn single_witness_is_mandatory_and_exact() {
+        let l = canonical_for(None, "csi42", VG, POOL, BOOT).unwrap();
+        let good = observed_line(U1, &l).unwrap();
+        assert_eq!(witness_binds_for(None, &wit(&good), U1, &l), Ok(()));
+        // Absent witness (ambiguous lvcreate, lost, or after reboot) refuses
+        // with the single-specific error, distinct from the pair error.
+        let e = witness_binds_for(None, &None, U1, &l).unwrap_err();
+        assert!(e.contains("single create witness missing"), "{e}");
+        assert!(
+            witness_binds_for(Some(&pl("csi42")), &None, U1, &l)
+                .unwrap_err()
+                .contains("pair create witness missing")
+        );
+        // Same name and tag, foreign UUID: the replacement is not bound.
+        assert!(witness_binds_for(None, &wit(&good), U2, &l).is_err());
+        // A paired witness never binds a single intent.
+        let p = pl("csi42");
+        let pair = canonical_for(Some(&p), "csi42", VG, POOL, BOOT).unwrap();
+        let foreign = observed_line(U1, &pair).unwrap();
+        assert!(witness_binds_for(None, &wit(&foreign), U1, &l).is_err());
     }
 
     #[test]
