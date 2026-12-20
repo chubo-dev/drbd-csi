@@ -16,6 +16,13 @@
 //! models externally completed exclusive release. No real boot, fencing,
 //! attachment, durability or storage claim is made.
 //!
+//! Each claim is bound to the claimant's simulated boot at publish.
+//! [`FakeRuntime::simulate_reboot`] advances one fake node's boot by one; a
+//! claim bound to an earlier boot is then stranded: no RPC (retry, rival
+//! publish, delete, unpublish) and no `simulate_release` can clear, renew or
+//! replace it. This only models refusal; it does not detect real reboots,
+//! prove writer absence or provide freshness.
+//!
 //! By default the runtime is volatile. [`FakeRuntime::initialize_journal`]
 //! and [`FakeRuntime::reopen_journal`] opt in to recovery across a real
 //! process restart from one caller-provided private temporary file (see
@@ -69,6 +76,9 @@ struct Ledger {
     /// Single-writer claim bookkeeping for live volume IDs that were ever
     /// published. Removed only when the volume is actually deleted.
     claims: HashMap<String, ClaimState>,
+    /// Simulated reboot count per fake node, added to the fixed [`NODES`]
+    /// boot. Only [`FakeRuntime::simulate_reboot`] advances it, by one.
+    boots: [u64; 2],
     /// Opt-in recovery log; `None` keeps the runtime volatile.
     journal: Option<journal::Journal>,
     /// Set permanently after any journal commit failure.
@@ -80,8 +90,24 @@ struct Ledger {
 struct ClaimState {
     /// Generation of the most recent claim; starts at 1, kept across release.
     generation: u64,
-    /// Node index into [`NODES`] holding the active claim, if any.
-    node: Option<usize>,
+    /// Node index into [`NODES`] and absolute simulated boot of that node at
+    /// publish, holding the active claim, if any. A claim whose boot is no
+    /// longer the node's current boot is stranded: nothing in this fixture
+    /// can clear, renew or replace it.
+    node: Option<(usize, u64)>,
+}
+
+impl Ledger {
+    /// Current absolute simulated boot of node `n`. Offsets are bounded on
+    /// every path that sets them, so the sum is representable.
+    fn current_boot(&self, n: usize) -> u64 {
+        NODES[n].1.saturating_add(self.boots[n])
+    }
+
+    /// Whether `owner` is bound to its node's current boot.
+    fn is_current(&self, owner: (usize, u64)) -> bool {
+        owner.1 == self.current_boot(owner.0)
+    }
 }
 
 /// Fixed fake nodes and their distinct simulated boot identifiers. These are
@@ -208,14 +234,35 @@ impl FakeRuntime {
     pub fn claim(&self, volume_id: &str) -> Result<Option<FakeClaim>, Status> {
         self.with_ledger(|ledger| {
             let state = ledger.claims.get(volume_id)?;
-            let node = state.node?;
+            let (node, boot) = state.node?;
             Some(FakeClaim {
                 volume_id: volume_id.to_owned(),
                 node_id: NODES[node].0.to_owned(),
-                boot: NODES[node].1,
+                boot,
                 generation: state.generation,
             })
         })
+    }
+
+    /// Fake API only: simulates one reboot of fake node `node_id` whose
+    /// current absolute boot must equal `expected_boot`, advancing only that
+    /// node by exactly one and returning the new boot. Unknown node
+    /// (`NotFound`), stale expectation (`FailedPrecondition`) or overflow
+    /// (`ResourceExhausted`) change nothing. Claims bound to the previous
+    /// boot become stranded; they are never released or reauthorized. No
+    /// real host, boot ID or fencing is involved.
+    pub fn simulate_reboot(&self, node_id: &str, expected_boot: u64) -> Result<u64, Status> {
+        let n = node_index(node_id).ok_or_else(|| Status::not_found("unknown node"))?;
+        self.with_ledger(|ledger| {
+            if ledger.current_boot(n) != expected_boot {
+                return Err(Status::failed_precondition("stale expected boot"));
+            }
+            let exhausted = || Status::resource_exhausted("simulated boots exhausted");
+            let offset = ledger.boots[n].checked_add(1).ok_or_else(exhausted)?;
+            let boot = expected_boot.checked_add(1).ok_or_else(exhausted)?;
+            ledger.boots[n] = offset;
+            Ok(boot)
+        })?
     }
 
     /// Fake API only: simulates an externally completed exclusive release of
@@ -224,19 +271,28 @@ impl FakeRuntime {
     /// RPC. Volume, node, boot and generation must all match the active claim
     /// atomically under the ledger lock, otherwise `FailedPrecondition` and no
     /// change. The generation is kept so stale evidence cannot be replayed.
+    /// A claim bound to an earlier boot of its node is stranded and is never
+    /// released, even with its original evidence.
     pub fn simulate_release(&self, evidence: &FakeClaim) -> Result<(), Status> {
         self.with_ledger(|ledger| {
-            let state = ledger
+            let owner = ledger
                 .claims
-                .get_mut(&evidence.volume_id)
-                .filter(|s| {
-                    s.node.is_some_and(|n| {
-                        NODES[n].0 == evidence.node_id && NODES[n].1 == evidence.boot
-                    }) && s.generation == evidence.generation
-                })
+                .get(&evidence.volume_id)
+                .filter(|s| s.generation == evidence.generation)
+                .and_then(|s| s.node)
+                .filter(|&(n, b)| NODES[n].0 == evidence.node_id && b == evidence.boot)
                 .ok_or_else(|| {
                     Status::failed_precondition("release evidence does not match active claim")
                 })?;
+            if !ledger.is_current(owner) {
+                return Err(Status::failed_precondition(
+                    "claim is bound to an earlier boot and is stranded",
+                ));
+            }
+            let state = ledger
+                .claims
+                .get_mut(&evidence.volume_id)
+                .ok_or_else(|| Status::internal("claim vanished"))?;
             state.node = None;
             Ok(())
         })?
@@ -616,20 +672,27 @@ impl Controller for FakeController {
             if !ledger.by_id.contains_key(&req.volume_id) {
                 return Err(Status::not_found("volume does not exist"));
             }
+            let boot = ledger.current_boot(node);
+            let owner = (node, boot);
             let generation = match ledger.claims.get_mut(&req.volume_id) {
                 None => {
                     ledger.claims.insert(
                         req.volume_id.clone(),
                         ClaimState {
                             generation: 1,
-                            node: Some(node),
+                            node: Some(owner),
                         },
                     );
                     1
                 }
                 Some(state) => match state.node {
                     // Compatible retry: no new claim, never consumes a pause.
-                    Some(current) if current == node => return Ok(None),
+                    Some(current) if current == owner => return Ok(None),
+                    Some((n, _)) if n == node => {
+                        return Err(Status::failed_precondition(
+                            "claim is bound to an earlier boot and is stranded",
+                        ));
+                    }
                     Some(_) => {
                         return Err(Status::failed_precondition(
                             "volume is claimed by another node",
@@ -641,7 +704,7 @@ impl Controller for FakeController {
                             Status::resource_exhausted("claim generations exhausted")
                         })?;
                         state.generation = next;
-                        state.node = Some(node);
+                        state.node = Some(owner);
                         next
                     }
                 },
@@ -651,7 +714,7 @@ impl Controller for FakeController {
                 let claim = FakeClaim {
                     volume_id: req.volume_id.clone(),
                     node_id: NODES[node].0.to_owned(),
-                    boot: NODES[node].1,
+                    boot,
                     generation,
                 };
                 (hook, claim)
@@ -661,8 +724,17 @@ impl Controller for FakeController {
         if let Some((hook, claim)) = committed {
             hook.pass(&claim.volume_id).await?;
             // Last observation only, never authority: refuse to report a
-            // claim that has since changed or been released.
-            if self.runtime.claim(&claim.volume_id)?.as_ref() != Some(&claim) {
+            // claim that has since changed, been released or whose claimant
+            // node has rebooted since the commit.
+            let still = self.runtime.with_ledger(|ledger| {
+                let current = ledger
+                    .claims
+                    .get(&claim.volume_id)
+                    .filter(|s| s.generation == claim.generation)
+                    .and_then(|s| s.node);
+                current == Some((node, claim.boot)) && ledger.is_current((node, claim.boot))
+            })?;
+            if !still {
                 return Err(Status::failed_precondition(
                     "committed claim changed before the response",
                 ));
@@ -692,7 +764,7 @@ impl Controller for FakeController {
                 .claims
                 .get(&req.volume_id)
                 .and_then(|s| s.node)
-                .is_some_and(|n| req.node_id.is_empty() || NODES[n].0 == req.node_id)
+                .is_some_and(|(n, _)| req.node_id.is_empty() || NODES[n].0 == req.node_id)
         })?;
         if active {
             return Err(Status::failed_precondition(

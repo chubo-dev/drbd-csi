@@ -10,8 +10,16 @@
 //!
 //! ```text
 //! drbd-csi-fake-journal v1
-//! snap <last_id> <count>[ <name> <seq> <generation> <node|none>]*
+//! snap <last_id> <count>[ <name> <seq> <generation> <node|none>]*[ boots <A> <B>]
 //! ```
+//!
+//! `<node>` is `lab-a`/`lab-b` for a claim bound to that node's fixed
+//! original boot, or `lab-a@<boot>` for a later absolute boot. The trailing
+//! `boots A B` (absolute boots of `lab-a` and `lab-b`) appears only once any
+//! node has been rebooted by `simulate_reboot`; logs without reboots are
+//! byte-identical to earlier v1 logs. A later line may be exactly one reboot
+//! (one boot +1, nothing else) or exactly one volume transition with
+//! unchanged boots. Boots are simulated counters, not real boot IDs.
 //!
 //! One complete snapshot line per committed transition, tuples sorted by
 //! name, numbers in canonical decimal. Generation `0` with `none` means the
@@ -54,19 +62,52 @@ fn seq_of(volume_id: &str) -> Option<u64> {
     (format!("fake-{seq:016x}") == volume_id).then_some(seq)
 }
 
+/// Absolute boots of all nodes, or `None` if any is unrepresentable.
+fn abs_boots(ledger: &Ledger) -> Option<[u64; 2]> {
+    Some([
+        NODES[0].1.checked_add(ledger.boots[0])?,
+        NODES[1].1.checked_add(ledger.boots[1])?,
+    ])
+}
+
+/// Canonical node token: `lab-a` for the original boot, `lab-a@<boot>` for
+/// a later absolute boot.
+fn node_token((n, boot): (usize, u64)) -> String {
+    if boot == NODES[n].1 {
+        NODES[n].0.to_owned()
+    } else {
+        format!("{}@{boot}", NODES[n].0)
+    }
+}
+
 /// Canonical snapshot line (with trailing newline) of the durable state.
 pub(super) fn snapshot(ledger: &Ledger) -> Option<String> {
+    let boots = abs_boots(ledger)?;
     let mut s = format!("snap {} {}", ledger.last_id, ledger.by_name.len());
     for (name, volume) in &ledger.by_name {
         let seq = seq_of(&volume.volume_id)?;
         let (generation, node) = match ledger.claims.get(&volume.volume_id) {
-            None => (0, "none"),
-            Some(c) => (c.generation, c.node.map_or("none", |n| NODES[n].0)),
+            None => (0, "none".to_owned()),
+            Some(c) => (c.generation, c.node.map_or("none".to_owned(), node_token)),
         };
         s.push_str(&format!(" {name} {seq} {generation} {node}"));
     }
+    if ledger.boots != [0, 0] {
+        s.push_str(&format!(" boots {} {}", boots[0], boots[1]));
+    }
     s.push('\n');
     Some(s)
+}
+
+fn parse_node(token: &str) -> Option<(usize, u64)> {
+    let (name, boot) = match token.split_once('@') {
+        None => (token, None),
+        Some((name, boot)) => (name, Some(boot.parse::<u64>().ok()?)),
+    };
+    let n = node_index(name)?;
+    let boot = boot.unwrap_or(NODES[n].1);
+    // Never earlier than the fixed original boot.
+    (boot >= NODES[n].1).then_some((n, boot))
 }
 
 fn parse(line: &str) -> Option<Ledger> {
@@ -83,14 +124,16 @@ fn parse(line: &str) -> Option<Ledger> {
         last_id,
         ..Default::default()
     };
+    let mut owners = Vec::new();
     for _ in 0..count {
         let name = t.next()?;
         let seq: u64 = t.next()?.parse().ok()?;
         let generation: u64 = t.next()?.parse().ok()?;
         let node = match t.next()? {
             "none" => None,
-            n => Some(node_index(n)?),
+            n => Some(parse_node(n)?),
         };
+        owners.extend(node);
         if !valid_name(name) || !(1..=last_id).contains(&seq) {
             return None;
         }
@@ -108,7 +151,21 @@ fn parse(line: &str) -> Option<Ledger> {
             ledger.claims.insert(id, ClaimState { generation, node });
         }
     }
-    if t.next().is_some() {
+    match t.next() {
+        None => {}
+        Some("boots") => {
+            for (n, &(_, initial)) in NODES.iter().enumerate() {
+                let boot: u64 = t.next()?.parse().ok()?;
+                ledger.boots[n] = boot.checked_sub(initial)?;
+            }
+            if t.next().is_some() {
+                return None;
+            }
+        }
+        Some(_) => return None,
+    }
+    // A claim can never be bound to a boot later than its node's current one.
+    if owners.iter().any(|&(n, b)| b > ledger.current_boot(n)) {
         return None;
     }
     // Canonical only: exact re-serialization (also enforces sort order).
@@ -118,7 +175,28 @@ fn parse(line: &str) -> Option<Ledger> {
 /// Parsed ledgers already have unique names and IDs and fixed geometry.
 /// Accept exactly one create, unclaimed delete, publish or release. A
 /// compatible retry never appends a record.
+///
+/// Alternatively accept exactly one simulated reboot: one node's boot
+/// advanced by exactly one with volumes, claims and IDs unchanged. Every
+/// volume transition requires unchanged boots; a new active owner must be
+/// bound to its node's current boot and a release must come from an owner
+/// bound to the current boot. An active owner is never rebound.
 fn follows(old: &Ledger, new: &Ledger) -> bool {
+    if old.boots != new.boots {
+        let mut stepped = 0;
+        for n in 0..NODES.len() {
+            if old.boots[n] != new.boots[n] {
+                if old.boots[n].checked_add(1) != Some(new.boots[n]) {
+                    return false;
+                }
+                stepped += 1;
+            }
+        }
+        return stepped == 1
+            && old.last_id == new.last_id
+            && old.by_id == new.by_id
+            && old.claims == new.claims;
+    }
     let mut changes = 0;
     for (id, name) in &old.by_id {
         let before = old.claims.get(id);
@@ -136,11 +214,14 @@ fn follows(old: &Ledger, new: &Ledger) -> bool {
         }
         let Some(next) = after else { return false };
         let generation = before.map_or(0, |c| c.generation);
-        if before.is_some_and(|c| c.node.is_some()) {
-            if next.node.is_some() || next.generation != generation {
+        if let Some(owner) = before.and_then(|c| c.node) {
+            // Release only, from the current boot; never a rebinding.
+            if next.node.is_some() || next.generation != generation || !old.is_current(owner) {
                 return false;
             }
-        } else if next.node.is_none() || generation.checked_add(1) != Some(next.generation) {
+        } else if !next.node.is_some_and(|o| new.is_current(o))
+            || generation.checked_add(1) != Some(next.generation)
+        {
             return false;
         }
         changes += 1;

@@ -1284,6 +1284,197 @@ fn journal_requires_one_legal_transition_per_record() {
     }
 }
 
+fn booted(id: &str, node: &str, boot: u64, generation: u64) -> FakeClaim {
+    FakeClaim {
+        boot,
+        ..evidence(id, node, generation)
+    }
+}
+
+/// Simulated reboots strand an earlier writer's claim across journal reopen
+/// (controller restart); current-boot claims keep working. Fixture only.
+#[tokio::test(flavor = "current_thread")]
+async fn reboot_strands_earlier_claim_across_journal_reopen() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("journal");
+    let runtime = FakeRuntime::initialize_journal(fresh_journal(&path)).expect("initialize");
+    let mut s = Server::start(&dir, "reboot1.sock", runtime.clone()).await;
+    let (v1, v2) = tokio::time::timeout(BOUND, async {
+        let c = &mut s.client;
+        let v1 = create(c, req("pvc-a")).await.expect("create a").volume_id;
+        let v2 = create(c, req("pvc-b")).await.expect("create b").volume_id;
+        assert_eq!(publish(c, preq(&v1, "lab-a")).await, Ok(()));
+        let code = |r: Result<u64, tonic::Status>| r.expect_err("refused").code();
+        assert_eq!(
+            code(runtime.simulate_reboot("lab-a", 160)),
+            Code::FailedPrecondition
+        );
+        assert_eq!(
+            code(runtime.simulate_reboot("lab-a", 162)),
+            Code::FailedPrecondition
+        );
+        assert_eq!(code(runtime.simulate_reboot("lab-x", 161)), Code::NotFound);
+        assert_eq!(runtime.simulate_reboot("lab-a", 161).expect("reboot"), 162);
+        assert_eq!(
+            code(runtime.simulate_reboot("lab-a", 161)),
+            Code::FailedPrecondition
+        );
+        // New independent claim on the current boot.
+        assert_eq!(publish(c, preq(&v2, "lab-a")).await, Ok(()));
+        // Unrelated reboot leaves the current-boot claimant intact.
+        assert_eq!(runtime.simulate_reboot("lab-b", 177).expect("reboot"), 178);
+        (v1, v2)
+    })
+    .await
+    .expect("rpcs within bound");
+    s.shutdown().await;
+    drop(runtime);
+
+    let text = std::fs::read_to_string(&path).expect("read journal");
+    assert!(text.contains(" lab-a@162 boots 162 178\n"), "{text}");
+
+    let runtime = FakeRuntime::reopen_journal(open_rw(&path)).expect("reopen");
+    let mut s = Server::start(&dir, "reboot2.sock", runtime.clone()).await;
+    tokio::time::timeout(BOUND, async {
+        let c = &mut s.client;
+        let stranded = booted(&v1, "lab-a", 161, 1);
+        assert_eq!(runtime.claim(&v1).expect("claim"), Some(stranded.clone()));
+        for node in ["lab-a", "lab-b"] {
+            assert_eq!(
+                publish(c, preq(&v1, node)).await,
+                Err(Code::FailedPrecondition),
+                "{node}"
+            );
+        }
+        assert_eq!(delete(c, &v1).await, Err(Code::FailedPrecondition));
+        for node in ["lab-a", ""] {
+            assert_eq!(
+                unpublish(c, ureq(&v1, node)).await,
+                Err(Code::FailedPrecondition)
+            );
+        }
+        for ev in [stranded.clone(), booted(&v1, "lab-a", 162, 1)] {
+            assert_eq!(
+                runtime.simulate_release(&ev).expect_err("stranded").code(),
+                Code::FailedPrecondition
+            );
+        }
+        assert_eq!(runtime.claim(&v1).expect("claim"), Some(stranded));
+
+        let current = booted(&v2, "lab-a", 162, 1);
+        assert_eq!(runtime.claim(&v2).expect("claim"), Some(current.clone()));
+        assert_eq!(publish(c, preq(&v2, "lab-a")).await, Ok(()));
+        assert_eq!(
+            runtime
+                .simulate_release(&booted(&v2, "lab-a", 161, 1))
+                .expect_err("old boot evidence")
+                .code(),
+            Code::FailedPrecondition
+        );
+        runtime.simulate_release(&current).expect("release current");
+        assert_eq!(unpublish(c, ureq(&v2, "lab-a")).await, Ok(()));
+        assert_eq!(publish(c, preq(&v2, "lab-b")).await, Ok(()));
+    })
+    .await
+    .expect("rpcs within bound");
+    s.shutdown().await;
+    drop(runtime);
+
+    let runtime = FakeRuntime::reopen_journal(open_rw(&path)).expect("reopen again");
+    assert_eq!(
+        runtime.claim(&v1).expect("claim"),
+        Some(booted(&v1, "lab-a", 161, 1))
+    );
+    assert_eq!(
+        runtime.claim(&v2).expect("claim"),
+        Some(booted(&v2, "lab-b", 178, 2))
+    );
+}
+
+/// A claimant reboot while a publish response is paused fails the response
+/// and strands the committed claim.
+#[tokio::test(flavor = "current_thread")]
+async fn reboot_during_paused_publish_refuses_response() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let runtime = FakeRuntime::default();
+    let mut s = Server::start(&dir, "reboot3.sock", runtime.clone()).await;
+    tokio::time::timeout(BOUND, async {
+        let c = &mut s.client;
+        let v = create(c, req("pvc-a")).await.expect("create").volume_id;
+        let pause = runtime.arm_publish().expect("arm");
+        let mut c2 = c.clone();
+        let id = v.clone();
+        let call = tokio::spawn(async move { publish(&mut c2, preq(&id, "lab-a")).await });
+        assert_eq!(pause.reached.await.expect("reached"), v);
+        assert_eq!(runtime.simulate_reboot("lab-a", 161).expect("reboot"), 162);
+        pause.release.send(()).expect("release pause");
+        assert_eq!(call.await.expect("join"), Err(Code::FailedPrecondition));
+        let stranded = booted(&v, "lab-a", 161, 1);
+        assert_eq!(runtime.claim(&v).expect("claim"), Some(stranded.clone()));
+        assert_eq!(
+            runtime
+                .simulate_release(&stranded)
+                .expect_err("stranded")
+                .code(),
+            Code::FailedPrecondition
+        );
+        assert_eq!(
+            publish(c, preq(&v, "lab-a")).await,
+            Err(Code::FailedPrecondition)
+        );
+        assert_eq!(runtime.claim(&v).expect("claim"), Some(stranded));
+    })
+    .await
+    .expect("rpcs within bound");
+    s.shutdown().await;
+}
+
+#[test]
+fn journal_rejects_forged_reboot_transitions() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("journal");
+    let reopen = |records: &str| {
+        std::fs::write(&path, format!("{JOURNAL_HEADER}{records}")).expect("write");
+        FakeRuntime::reopen_journal(open_rw(&path))
+    };
+    let created = "snap 0 0\nsnap 1 1 a 1 0 none\n";
+    let active = format!("{created}snap 1 1 a 1 1 lab-a\n");
+    let rebooted = format!("{active}snap 1 1 a 1 1 lab-a boots 162 177\n");
+    let idle = format!("{created}snap 1 1 a 1 0 none boots 162 177\n");
+    let current = format!(
+        "{rebooted}snap 2 2 a 1 1 lab-a b 2 0 none boots 162 177\n\
+         snap 2 2 a 1 1 lab-a b 2 1 lab-a@162 boots 162 177\n\
+         snap 2 2 a 1 1 lab-a b 2 1 none boots 162 177\n"
+    );
+    reopen(&rebooted).expect("reboot record");
+    reopen(&current).expect("current-boot claim and release");
+    reopen(&format!("{idle}snap 1 1 a 1 1 lab-a@162 boots 162 177\n")).expect("claim");
+    for bad in [
+        format!("{rebooted}snap 1 1 a 1 1 none boots 162 177\n"),
+        format!("{rebooted}snap 1 1 a 1 1 lab-a@162 boots 162 177\n"),
+        format!("{rebooted}snap 1 1 a 1 1 lab-a\n"),
+        format!("{rebooted}snap 1 0 boots 162 177\n"),
+        format!("{active}snap 1 1 a 1 1 none boots 162 177\n"),
+        format!("{active}snap 1 1 a 1 1 lab-a boots 163 177\n"),
+        format!("{active}snap 1 1 a 1 1 lab-a boots 162 178\n"),
+        format!("{created}snap 1 1 a 1 1 lab-a@162 boots 162 177\n"),
+        format!("{created}snap 2 2 a 1 0 none b 2 0 none boots 162 177\n"),
+        format!("{idle}snap 1 1 a 1 1 lab-a boots 162 177\n"),
+        format!("{idle}snap 1 1 a 1 1 lab-a@163 boots 162 177\n"),
+        format!("{idle}snap 1 1 a 1 1 lab-a@163 boots 163 177\n"),
+        format!("{created}snap 1 1 a 1 0 none boots 161 177\n"),
+        format!("{created}snap 1 1 a 1 0 none boots 160 177\n"),
+        format!("{created}snap 1 1 a 1 0 none boots 0162 177\n"),
+        format!("{created}snap 1 1 a 1 0 none boots 162\n"),
+        format!("{created}snap 1 1 a 1 0 none boots 162 177 x\n"),
+        format!("{created}snap 1 1 a 1 1 lab-a@161\n"),
+        format!("{created}snap 1 1 a 1 1 lab-a@\n"),
+        format!("{created}snap 1 1 a 1 1 lab-a@160\n"),
+    ] {
+        assert!(reopen(&bad).is_err(), "accepted {bad:?}");
+    }
+}
+
 /// A commit failure (read-only descriptor) yields no success and poisons
 /// the runtime permanently, including reads.
 #[tokio::test(flavor = "current_thread")]
