@@ -1,0 +1,374 @@
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::io::{self, Cursor, Read, Write};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use drbd_csi::wonton::MAX_REPLY_BYTES;
+
+use super::http::{self, Connect, HttpTransport, MAX_HEADER_BYTES, Stream};
+use super::*;
+
+const NS: &str = "boot-ns";
+const PORT: u16 = 4646;
+const EPOCH: [u8; 16] = [7; 16];
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|c| format!("{c:02x}")).collect()
+}
+
+#[derive(Default)]
+struct Log {
+    replies: VecDeque<Vec<u8>>,
+    connects: usize,
+    written: Vec<Vec<u8>>,
+}
+
+#[derive(Clone, Default)]
+struct Mock(Rc<RefCell<Log>>);
+
+struct MockStream {
+    log: Rc<RefCell<Log>>,
+    reply: Cursor<Vec<u8>>,
+}
+
+impl Read for MockStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.reply.read(buf)
+    }
+}
+
+impl Write for MockStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(last) = self.log.borrow_mut().written.last_mut() {
+            last.extend_from_slice(buf);
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Stream for MockStream {
+    fn set_timeouts(&self, t: Duration) -> io::Result<()> {
+        assert!(t <= http::EXCHANGE_TIMEOUT && !t.is_zero());
+        Ok(())
+    }
+}
+
+impl Connect for Mock {
+    type Stream = MockStream;
+    fn connect(&self, _: Duration) -> io::Result<MockStream> {
+        let mut log = self.0.borrow_mut();
+        log.connects += 1;
+        log.written.push(Vec::new());
+        let reply = log
+            .replies
+            .pop_front()
+            .ok_or(io::ErrorKind::ConnectionRefused)?;
+        Ok(MockStream {
+            log: self.0.clone(),
+            reply: Cursor::new(reply),
+        })
+    }
+}
+
+fn var_body(key: &str, create: u64, modify: u64, record: &[u8]) -> String {
+    format!(
+        r#"{{"Namespace":"{NS}","Path":"drbd-csi/{key}","CreateIndex":{create},"ModifyIndex":{modify},"Items":{{"record":"{}"}}}}"#,
+        hex(record)
+    )
+}
+
+/// OpenWonton epoch reply: Content-Length and repeated Vary.
+fn epoch_reply() -> Vec<u8> {
+    let body = var_body("meta/epoch", 5, 5, &EPOCH);
+    format!(
+        "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nVary: Accept-Encoding\r\nVary: Origin\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes()
+}
+
+/// Large record reply framed only by EOF.
+fn eof_reply(key: &str, create: u64, modify: u64, record: &[u8]) -> Vec<u8> {
+    format!(
+        "HTTP/1.0 200 OK\r\nVary: Accept-Encoding\r\nVary: Origin\r\n\r\n{}",
+        var_body(key, create, modify, record)
+    )
+    .into_bytes()
+}
+
+fn big() -> Vec<u8> {
+    (0..8192).map(|i| (i % 251) as u8).collect()
+}
+
+fn gen_line(ns: &str, epoch: &[u8]) -> String {
+    format!("{{\"namespace\":\"{ns}\",\"epoch\":\"{}\"}}\n", hex(epoch))
+}
+
+fn manifest_line(slots: &[(&str, u64, u64, &[u8])]) -> String {
+    let slots: Vec<String> = slots
+        .iter()
+        .map(|(k, c, m, r)| {
+            format!(
+                r#"{{"key":"{k}","created":{c},"modified":{m},"record":"{}"}}"#,
+                hex(r)
+            )
+        })
+        .collect();
+    format!(
+        "{{\"generation\":{},\"epoch_index\":5,\"slots\":[{}]}}\n",
+        gen_line(NS, &EPOCH).trim_end(),
+        slots.join(",")
+    )
+}
+
+fn go(mock: &Mock, stdin: &str) -> (Result<(), Refused>, String, usize) {
+    let transport = HttpTransport::new(mock.clone(), PORT);
+    let mut input = Cursor::new(stdin.as_bytes().to_vec());
+    let mut out = Vec::new();
+    let r = run(BACKEND_SELECTION, &transport, &mut input, &mut out);
+    let left = stdin.len() - input.position() as usize;
+    (r, String::from_utf8(out).unwrap_or_default(), left)
+}
+
+fn mock(replies: Vec<Vec<u8>>) -> Mock {
+    let m = Mock::default();
+    m.0.borrow_mut().replies = replies.into();
+    m
+}
+
+fn wire(key: &str) -> Vec<u8> {
+    format!(
+        "GET /v1/var/drbd-csi/{key}?namespace={NS} HTTP/1.0\r\nHost: 127.0.0.1:{PORT}\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+    )
+    .into_bytes()
+}
+
+#[test]
+fn matches_with_exact_wire_and_on_demand_generations() {
+    let rec = big();
+    let m = mock(vec![
+        epoch_reply(),
+        eof_reply("a/b", 7, 9, &rec),
+        epoch_reply(),
+    ]);
+    let g = gen_line(NS, &EPOCH);
+    let stdin = format!("{}{g}{g}", manifest_line(&[("a/b", 7, 9, &rec)]));
+    let (r, out, left) = go(&m, &stdin);
+    assert_eq!(r, Ok(()));
+    assert_eq!(out, "current\ncurrent\n");
+    assert_eq!(left, 0);
+    let log = m.0.borrow();
+    assert_eq!(log.connects, 3);
+    assert_eq!(
+        log.written,
+        vec![wire("meta/epoch"), wire("a/b"), wire("meta/epoch")]
+    );
+}
+
+#[test]
+fn stale_first_generation_sends_nothing() {
+    let m = mock(vec![]);
+    let stdin = format!(
+        "{}{}",
+        manifest_line(&[("a", 1, 2, b"x")]),
+        gen_line("other", &EPOCH)
+    );
+    let (r, out, _) = go(&m, &stdin);
+    assert_eq!(r, Err(Refused));
+    assert_eq!(out, "current\n");
+    assert_eq!(m.0.borrow().connects, 0);
+}
+
+#[test]
+fn stale_last_generation_refuses() {
+    let m = mock(vec![
+        epoch_reply(),
+        eof_reply("a", 1, 2, b"x"),
+        epoch_reply(),
+    ]);
+    let stdin = format!(
+        "{}{}{}",
+        manifest_line(&[("a", 1, 2, b"x")]),
+        gen_line(NS, &EPOCH),
+        gen_line(NS, &[8; 16])
+    );
+    let (r, out, _) = go(&m, &stdin);
+    assert_eq!(r, Err(Refused));
+    assert_eq!(out, "current\ncurrent\n");
+    assert_eq!(m.0.borrow().connects, 3);
+}
+
+#[test]
+fn malformed_late_slot_stops_without_further_io() {
+    let mut bad = eof_reply("b", 3, 4, b"y");
+    bad.pop();
+    let m = mock(vec![
+        epoch_reply(),
+        eof_reply("a", 1, 2, b"x"),
+        bad,
+        epoch_reply(),
+    ]);
+    let g = gen_line(NS, &EPOCH);
+    let stdin = format!(
+        "{}{g}{g}",
+        manifest_line(&[("a", 1, 2, b"x"), ("b", 3, 4, b"y")])
+    );
+    let (r, out, left) = go(&m, &stdin);
+    assert_eq!(r, Err(Refused));
+    assert_eq!(out, "current\n");
+    assert_eq!(left, g.len());
+    assert_eq!(m.0.borrow().connects, 3);
+}
+
+#[test]
+fn missing_reply_refuses() {
+    let m = mock(vec![epoch_reply()]);
+    let g = gen_line(NS, &EPOCH);
+    let stdin = format!("{}{g}{g}", manifest_line(&[("a", 1, 2, b"x")]));
+    assert_eq!(go(&m, &stdin).0, Err(Refused));
+}
+
+#[test]
+fn rejects_malformed_replies() {
+    let body = var_body("a", 1, 2, b"x");
+    let len = body.len();
+    let cases = [
+        format!("HTTP/1.0 404 Not Found\r\n\r\n{body}"),
+        format!("HTTP/1.0 301 Moved\r\nLocation: /x\r\n\r\n{body}"),
+        format!("HTTP/1.0 200 OK\nTransfer-Encoding: chunked\r\n\r\n{body}"),
+        format!("HTTP/1.0 200 OK\rContent-Length: 0\r\n\r\n{body}"),
+        format!("HTTP/1.1 200 OK\r\n\r\n{body}"),
+        format!("HTTP/1.0 2000 OK\r\n\r\n{body}"),
+        format!("HTTP/2 200 OK\r\n\r\n{body}"),
+        format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n{body}"),
+        format!("HTTP/1.0 200 OK\r\nContent-Encoding: gzip\r\n\r\n{body}"),
+        format!("HTTP/1.0 200 OK\r\nX-Nomad-NextToken: n\r\n\r\n{body}"),
+        format!("HTTP/1.0 200 OK\r\nContent-Length: {len}\r\nContent-Length: {len}\r\n\r\n{body}"),
+        format!("HTTP/1.0 200 OK\r\nContent-Length: +{len}\r\n\r\n{body}"),
+        format!(
+            "HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            len + 1
+        ),
+        format!(
+            "HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n{body}",
+            len - 1
+        ),
+        format!("HTTP/1.0 200 OK\r\n folded\r\n\r\n{body}"),
+        format!("HTTP/1.0 200 OK\nVary: x\n\n{body}"),
+        format!("HTTP/1.0 200 OK\r\nBad\rHeader: x\r\n\r\n{body}"),
+        format!(
+            "HTTP/1.0 200 OK\r\nX: {}\r\n\r\n{body}",
+            "a".repeat(MAX_HEADER_BYTES)
+        ),
+        format!("HTTP/1.0 200 OK\r\n\r\n{}", " ".repeat(MAX_REPLY_BYTES + 1)),
+        "HTTP/1.0 200 OK\r\nVary: x\r\n".to_owned(),
+        format!("HTTP/1.0 200 OK\r\ntRaNsFeR-eNcOdInG: chunked\r\n\r\n{body}"),
+        format!(
+            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: {len}\r\n\r\n{body}"
+        ),
+        format!("HTTP/1.0 200 OK\r\nlOcAtIoN: /x\r\n\r\n{body}"),
+    ];
+    for case in cases {
+        assert!(http::parse(case.as_bytes()).is_err(), "{case:.60}");
+    }
+    let ok =
+        format!("HTTP/1.1 200 OK\r\nVary: a\r\nVary: b\r\nContent-Length: {len}\r\n\r\n{body}");
+    assert!(http::parse(ok.as_bytes()).is_ok());
+}
+
+#[test]
+fn oversized_stream_and_expired_deadline_fail() {
+    let log = Rc::new(RefCell::new(Log::default()));
+    log.borrow_mut().written.push(Vec::new());
+    let mut s = MockStream {
+        log: log.clone(),
+        reply: Cursor::new(vec![b' '; MAX_HEADER_BYTES + MAX_REPLY_BYTES + 1]),
+    };
+    let deadline = Instant::now() + Duration::from_secs(5);
+    assert!(http::exchange(&mut s, b"x", deadline).is_err());
+    let mut s = MockStream {
+        log: log.clone(),
+        reply: Cursor::new(epoch_reply()),
+    };
+    assert!(http::exchange(&mut s, b"y", Instant::now()).is_err());
+    assert_eq!(log.borrow().written, vec![b"x".to_vec()]);
+}
+
+#[test]
+fn rejects_non_strict_input() {
+    let g = gen_line(NS, &EPOCH);
+    let good = manifest_line(&[("a", 1, 2, b"x")]);
+    let bad = [
+        "[]\n".to_owned(),
+        good.replace(g.trim_end(), &format!("[\"{NS}\",\"{}\"]", hex(&EPOCH))),
+        good.replace(
+            r#"{"key":"a","created":1,"modified":2,"record":"78"}"#,
+            r#"["a",1,2,"78"]"#,
+        ),
+        good.replace("\"epoch_index\":5", "\"epoch_index\":5,\"epoch_index\":5"),
+        good.replace("\"epoch_index\":5", "\"epoch_index\":5,\"extra\":1"),
+        good.replace("\"78\"", "\"7A\""),
+        good.replace("\"78\"", "\"7\""),
+        good.trim_end().to_owned(),
+    ];
+    for case in bad {
+        let m = mock(vec![]);
+        let (r, out, _) = go(&m, &format!("{case}{g}{g}"));
+        assert_eq!(r, Err(Refused), "{case:.80}");
+        assert!(out.is_empty());
+        assert_eq!(m.0.borrow().connects, 0);
+    }
+    let long = format!(
+        "{{\"namespace\":\"{NS}\",\"epoch\":\"{}\"{}}}\n",
+        hex(&EPOCH),
+        " ".repeat(256)
+    );
+    for generation in [
+        long,
+        format!("[\"{NS}\",\"{}\"]\n", hex(&EPOCH)),
+        g.trim_end().to_owned(),
+    ] {
+        let m = mock(vec![]);
+        let (r, _, _) = go(&m, &format!("{good}{generation}"));
+        assert_eq!(r, Err(Refused));
+        assert_eq!(m.0.borrow().connects, 0);
+    }
+}
+
+#[test]
+fn arguments_are_exact() {
+    let ok = |a: &[&str]| {
+        parse_args(&a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())
+            .ok()
+            .map(|(s, p)| (s.to_owned(), p))
+    };
+    assert_eq!(
+        ok(&["--backend=wonton", "--port=4646"]),
+        Some(("--backend=wonton".to_owned(), 4646))
+    );
+    assert_eq!(
+        ok(&["--backend=wonton", "--port=1024"]).map(|v| v.1),
+        Some(1024)
+    );
+    assert_eq!(
+        ok(&["--backend=wonton", "--port=65535"]).map(|v| v.1),
+        Some(65535)
+    );
+    for bad in [
+        &["--backend=wonton"][..],
+        &["--port=4646", "--backend=wonton"],
+        &["--backend=wonton", "--port=1023"],
+        &["--backend=wonton", "--port=65536"],
+        &["--backend=wonton", "--port=04646"],
+        &["--backend=wonton", "--port=+4646"],
+        &["--backend=wonton", "--port="],
+        &["--backend=consul", "--port=4646"],
+        &["--backend=wonton", "--port=4646", "--x"],
+    ] {
+        assert_eq!(ok(bad), None);
+    }
+}
