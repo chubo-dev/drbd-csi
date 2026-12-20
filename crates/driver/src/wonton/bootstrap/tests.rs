@@ -330,3 +330,115 @@ fn refusal_carries_no_data() {
 fn refuses_modified_seed() {
     refused_with(vec![ok("slots/a", 10, 11, b"")]);
 }
+
+const ID: [u8; 16] = [1; 16];
+const HOLD: [u8; 16] = [2; 16];
+
+fn cp(id: [u8; 16], hold: [u8; 16], manifest: Manifest) -> Checkpoint {
+    Checkpoint { id, hold, manifest }
+}
+
+fn run_cp(
+    manifest: &Manifest,
+    script: &Script,
+    cps: Vec<Checkpoint>,
+) -> (Result<(), Refused>, usize) {
+    let cps = RefCell::new(VecDeque::from(cps));
+    let calls = Cell::new(0);
+    let result = verify_checkpoint(BACKEND_SELECTION, script, manifest, || {
+        calls.set(calls.get() + 1);
+        cps.borrow_mut().pop_front().ok_or(Refused)
+    });
+    (result, calls.get())
+}
+
+#[test]
+fn checkpoint_accepts_exact_pinned_twice() {
+    let script = Script::new(full(good_slots()));
+    let (result, calls) = run_cp(
+        &manifest(),
+        &script,
+        vec![cp(ID, HOLD, manifest()), cp(ID, HOLD, manifest())],
+    );
+    assert_eq!(result, Ok(()));
+    assert_eq!(calls, 2);
+    assert_eq!(script.seen.borrow().len(), 5);
+}
+
+/// Same generation, stale comparison input and matching stale service, but
+/// the fresh provider reports newer bytes: refused before any GET.
+#[test]
+fn checkpoint_stale_input_same_generation_stops_before_get() {
+    let mut fresh = manifest();
+    fresh.slots[1] = pin("slots/b", 11, 22, b"newer");
+    let script = Script::new(Vec::new());
+    let (result, calls) = run_cp(&manifest(), &script, vec![cp(ID, HOLD, fresh)]);
+    assert_eq!(result, Err(Refused));
+    assert_eq!(calls, 1);
+    assert!(script.seen.borrow().is_empty());
+}
+
+#[test]
+fn checkpoint_first_answer_refusals_send_nothing() {
+    let mut reordered = manifest();
+    reordered.slots.swap(0, 1);
+    let mut seedless = manifest();
+    seedless.slots.remove(0);
+    for first in [
+        cp([0; 16], HOLD, manifest()),
+        cp(ID, [0; 16], manifest()),
+        cp(ID, HOLD, reordered),
+        cp(ID, HOLD, seedless),
+    ] {
+        let script = Script::new(Vec::new());
+        let (result, calls) = run_cp(&manifest(), &script, vec![first]);
+        assert_eq!(result, Err(Refused));
+        assert_eq!(calls, 1);
+        assert!(script.seen.borrow().is_empty());
+    }
+    let script = Script::new(Vec::new());
+    assert_eq!(run_cp(&manifest(), &script, Vec::new()).0, Err(Refused));
+    assert!(script.seen.borrow().is_empty());
+}
+
+#[test]
+fn checkpoint_final_drift_refuses() {
+    let mut changed = manifest();
+    changed.slots[1].record = b"valuf".to_vec();
+    let mut seedless = manifest();
+    seedless.slots.remove(0);
+    for last in [
+        cp(ID, HOLD, changed),
+        cp(ID, HOLD, seedless),
+        cp(ID, [0; 16], manifest()),
+        cp(ID, [3; 16], manifest()),
+        cp([4; 16], HOLD, manifest()),
+    ] {
+        let script = Script::new(full(good_slots()));
+        let (result, calls) = run_cp(&manifest(), &script, vec![cp(ID, HOLD, manifest()), last]);
+        assert_eq!(result, Err(Refused));
+        assert_eq!(calls, 2);
+        assert_eq!(script.seen.borrow().len(), 5);
+    }
+    // Hold lost: the provider refuses at the last callback.
+    let script = Script::new(full(good_slots()));
+    let (result, calls) = run_cp(&manifest(), &script, vec![cp(ID, HOLD, manifest())]);
+    assert_eq!(result, Err(Refused));
+    assert_eq!(calls, 2);
+}
+
+#[test]
+fn checkpoint_rejects_selection_before_callback() {
+    let script = Script::new(Vec::new());
+    let (result, calls) = {
+        let calls = Cell::new(0);
+        let r = verify_checkpoint("--backend=fixture", &script, &manifest(), || {
+            calls.set(calls.get() + 1);
+            Ok(cp(ID, HOLD, manifest()))
+        });
+        (r, calls.get())
+    };
+    assert_eq!(result, Err(Refused));
+    assert_eq!(calls, 0);
+    assert!(script.seen.borrow().is_empty());
+}

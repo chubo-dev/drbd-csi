@@ -134,6 +134,62 @@ pub fn verify_backend(
     check_current(&mut current)
 }
 
+/// One latest clean checkpoint, as reported by the trusted provider.
+///
+/// `id` and `hold` are opaque, nonzero and from distinct domains: `id`
+/// names the independently durable checkpoint, `hold` the active exclusive
+/// hold under which every writer is fenced and drained. Deliberately not
+/// `Debug`, so record bytes cannot reach logs through it.
+pub struct Checkpoint {
+    /// Opaque checkpoint identity.
+    pub id: [u8; 16],
+    /// Opaque exclusive hold identity.
+    pub hold: [u8; 16],
+    /// The complete inventory recorded by this checkpoint.
+    pub manifest: Manifest,
+}
+
+/// [`verify_backend`] with an explicit checkpoint comparison at both
+/// `current` callbacks.
+///
+/// `current` must return only the latest independently durable clean
+/// checkpoint, under an active exclusive hold with all writers fenced and
+/// drained, or [`Refused`]. Each answer must equal `manifest` exactly,
+/// including slot order, and carry nonzero `id` and `hold`. The first answer
+/// pins both identities; the last must repeat them. Only then is the
+/// generation handed to [`verify_backend`]. Nothing is written, reopened,
+/// locked, retried or inferred. Success grants no authority.
+///
+/// This defeats a stale manifest plus a matching rollback of the service
+/// within a still-current epoch only if the provider is itself trustworthy
+/// and current; that remains an external assumption.
+pub fn verify_checkpoint(
+    selection: &str,
+    transport: &impl Transport,
+    manifest: &Manifest,
+    mut current: impl FnMut() -> Result<Checkpoint, Refused>,
+) -> Result<(), Refused> {
+    let mut pinned: Option<([u8; 16], [u8; 16])> = None;
+    verify_backend(selection, transport, manifest, || {
+        let checkpoint = current()?;
+        if checkpoint.id == [0; 16]
+            || checkpoint.hold == [0; 16]
+            || checkpoint.manifest != *manifest
+        {
+            return Err(Refused);
+        }
+        let ids = (checkpoint.id, checkpoint.hold);
+        match pinned {
+            None => pinned = Some(ids),
+            Some(first) if first == ids => {}
+            Some(_) => return Err(Refused),
+        }
+        // Exactly equal to `manifest`, so moving out the generation is the
+        // generation of the original; the inventory itself is dropped.
+        Ok(checkpoint.manifest.generation)
+    })
+}
+
 fn validate(manifest: &Manifest) -> Result<NonZeroU64, Refused> {
     let generation = &manifest.generation;
     if !valid_namespace(&generation.namespace) || generation.epoch == [0; 16] {
