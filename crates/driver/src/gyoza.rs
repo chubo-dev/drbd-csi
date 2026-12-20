@@ -20,6 +20,9 @@ use base64::engine::general_purpose::STANDARD;
 use drbd_csi_store::Unavailable;
 use serde::de::{self, Deserialize, Deserializer, MapAccess, Visitor};
 
+mod probes;
+pub use probes::probe_scratch;
+
 /// Largest request or response body.
 pub const MAX_BODY: usize = 64 * 1024;
 /// Largest payload in bytes.
