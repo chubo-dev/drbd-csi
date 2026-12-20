@@ -50,10 +50,10 @@ const DRBD_DEV: (u32, u32) = (147, 100);
 
 /// Read-only evidence while DRBD minor 100 holds the LV by design: the full
 /// `attached_gate`, then exactly one bounded `dmsetup info` open count
-/// selected only by the held rdev, which must be exactly 1, then the full
-/// gate again. The count of one (the single DRBD holder, internal metadata)
-/// is a conservative lab precondition that needs guest validation; there is
-/// no learning or fallback. Point in time: it rejects an extra opener
+/// selected only by the held rdev, then the full gate again. DRBD 9.3.4
+/// open_backing_devices retains separate data and internal metadata files
+/// on this same LV with a single holder link. Require exactly two opens.
+/// There is no learning or fallback. This rejects an extra opener
 /// present at the count read, not openers that race the reads, and is not
 /// continuous exclusion. Not a clear-users observation and never fed to
 /// `lv::decide`.
@@ -61,7 +61,7 @@ pub fn attached(rdev: u64, dm_uuid: &[u8], size: &[u8]) -> Result<(), String> {
     attached_steps(rdev, dm_uuid, size, attached_gate, dmsetup)
 }
 
-/// Empty-tuple refusal, gate, one open count by the held rdev (exactly 1),
+/// Empty-tuple refusal, gate, one open count by the held rdev (exactly 2),
 /// gate. Any error stops all later observation. Injected for tests.
 fn attached_steps(
     rdev: u64,
@@ -78,7 +78,7 @@ fn attached_steps(
     let (maj, min) = (maj.to_string(), min.to_string());
     let buf = info(&open_args(&maj, &min))?;
     match parse_open(&buf) {
-        Some(1) => {}
+        Some(2) => {}
         Some(_) => return Err("unexpected open count".into()),
         None => return Err("malformed dmsetup output".into()),
     }
@@ -814,9 +814,9 @@ mod tests {
     }
 
     #[test]
-    fn attached_requires_one_opener_between_gates() {
+    fn attached_requires_two_opens_between_gates() {
         assert_eq!(split(ARDEV), (253, 300));
-        let (r, trace, reqs) = att(&[AGOOD, AGOOD], Ok(b"    1\n"));
+        let (r, trace, reqs) = att(&[AGOOD, AGOOD], Ok(b"    2\n"));
         assert_eq!(r, Ok(()));
         assert_eq!(trace, ["gate", "info", "gate"]);
         assert_eq!(reqs, att_exact());
@@ -826,12 +826,13 @@ mod tests {
     fn attached_rejects_other_counts_without_postcheck() {
         for bad in [
             &b"0\n"[..],
-            b"2\n",
+            b"1\n",
+            b"3\n",
             b"4294967295\n",
             b"",
-            b"1",
-            b"1\n1\n",
-            b"01\n",
+            b"2",
+            b"2\n2\n",
+            b"02\n",
             b"x\n",
         ] {
             let (r, trace, reqs) = att(&[AGOOD, AGOOD], Ok(bad));
@@ -851,7 +852,7 @@ mod tests {
             (ARDEV, &b"LVM-xyz\n"[..], AGOOD.2),
             (ARDEV, AGOOD.1, &b"262145\n"[..]),
         ] {
-            let (r, trace, reqs) = att(&[pre, AGOOD], Ok(b"1\n"));
+            let (r, trace, reqs) = att(&[pre, AGOOD], Ok(b"2\n"));
             assert!(r.is_err());
             assert_eq!(trace, ["gate"]);
             assert!(reqs.is_empty());
@@ -865,7 +866,7 @@ mod tests {
             (ARDEV, &b"LVM-xyz\n"[..], AGOOD.2),
             (ARDEV, AGOOD.1, &b"0\n"[..]),
         ] {
-            let (r, trace, reqs) = att(&[AGOOD, post], Ok(b"1\n"));
+            let (r, trace, reqs) = att(&[AGOOD, post], Ok(b"2\n"));
             assert_eq!(r, Err("device changed during observation".into()));
             assert_eq!(trace, ["gate", "info", "gate"]);
             assert_eq!(reqs, att_exact());

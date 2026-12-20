@@ -192,11 +192,15 @@ that `drbd100` is the sole holder and its sole slave is the LV, that
 `/sys/block/drbd100/holders` is empty (read errors refuse), that
 `/sys/block/drbd100/dev` is exactly `147:100` LF and that the bounded
 mountinfo names neither the LV nor the DRBD device. The count must be
-exactly 1. Any error, drift or other count refuses with no later
+exactly 2. Any error, drift or other count refuses with no later
 observation, retry, device open or write.
 
-The count of one for the single DRBD holder with internal metadata is a
-conservative lab precondition that still needs fresh guest validation.
+The pinned [DRBD 9.3.4 attach path](https://github.com/LINBIT/drbd/blob/e59b287b199f7224468af85b68a10e83c68213f5/drbd/drbd_nl.c#L3122-L3173)
+opens the data and metadata files separately. With flexible internal
+metadata both files refer to the same LV. DRBD links the holder once.
+A fresh single-guest trial showed two opens with only that holder and
+no userspace device descriptors. A count of one is incomplete evidence,
+and three could indicate a direct opener alongside DRBD. Reject both.
 There is no learning or fallback. These are point-in-time reads. They
 reject an extra opener present at the count read but do not detect
 openers that race the reads, and they are not continuous exclusion.
