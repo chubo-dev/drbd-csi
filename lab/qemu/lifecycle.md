@@ -1059,6 +1059,42 @@ metadata exhaustion is not demonstrated: only injected status text is
 tested. The identity reads before and after the status read cannot detect
 ABA changes between them.
 
+### Kernel pressure inspection
+
+`guest_inventory inspect-pressure VG_UUID POOL_UUID HOSTNAME` is a
+read-only, single-shot report for the inactive fixed pool fixture only
+(64 KiB chunks, no thin active). It validates the identity and runs
+`check_guest`, performs exactly one strict `monitor-pool` kernel read (the
+same identity, `dmsetup status --noflush`, identity, decode path as the
+`monitor-pool` guard, unpinned), then validates and runs `check_guest`
+again with the same boot ID. Everything from before the first guest check
+through the second must fit within the 5000 ms poll timeout (inclusive,
+monotonic). It never runs `lvs`, never admits or holds a charge, never
+retries and writes nothing.
+
+On success it prints exactly one line:
+
+```
+pressure-v1 data_used=B data_total=B meta_used=B meta_total=B STATE
+```
+
+with decoded kernel bytes and `STATE` the first of `DataFull`,
+`MetaFull`, `DataShort`, `MetaShort` or `Covered`, using the same full
+veto and single-charge cover (128 MiB data, 1 MiB metadata, policy
+reserves, metadata reserve counted once) as `monitor-pool`'s guard.
+`Covered` is hypothetical kernel-only headroom and grants nothing. The
+four pressure states exit nonzero after printing; `Covered` exits 0.
+Malformed or unhealthy status (`ro`, `needs_check`, unknown state),
+overflow, identity failure or drift, boot change, timeout, clock
+rollback or any command failure prints no line and exits nonzero.
+
+So `MetaFull` with data below its total distinguishes physical kernel
+metadata exhaustion from an ordinary `MetaShort` charge shortfall, even
+where `monitor-pool` stops before `lvs`. Resumption after an extension is
+shown only by a fresh invocation reporting `Covered` on healthy status.
+The counters say nothing about `ENOSPC` outcomes, repair or production
+geometry, and the identity bracket cannot detect ABA changes.
+
 ### Active-layout probe
 
 `guest_inventory monitor-active VG_UUID POOL_UUID HOSTNAME SAMPLES` is

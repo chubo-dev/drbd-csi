@@ -244,20 +244,9 @@ impl InactiveGuard {
         pool_uuid: &str,
     ) -> Result<PoolStatus, String> {
         let uuid = expected_uuid(vg_uuid, pool_uuid);
-        let before = identity(io, &uuid)?;
-        if self
-            .pinned
-            .as_ref()
-            .is_some_and(|p| p.uuid != uuid || p.id != before)
-        {
-            return Err(ACTIVE_DRIFT.into());
-        }
-        let (major, minor) = before.0.split_once(':').ok_or("missing device number")?;
-        let raw = io.dmsetup(&["status", "--noflush", "-j", major, "-m", minor])?;
-        if identity(io, &uuid).map_err(|_| String::from("pool mapping changed"))? != before {
-            return Err("pool mapping changed during observation".into());
-        }
-        let s = veto(&raw, before.1)?;
+        let pin = self.pinned.as_ref().map(|p| (p.uuid.as_str(), &p.id));
+        let (s, before) = inactive_read(io, &uuid, pin)?;
+        full(&s)?;
         if let Some(p) = &self.pinned
             && (p.meta_total != s.meta_total || p.data_total != s.data_total)
         {
@@ -283,18 +272,111 @@ impl InactiveGuard {
     }
 }
 
+/// The one strict `monitor-pool` read shared by [`InactiveGuard`] and
+/// [`inspect_with`]: identity, optional pin check (before any status is
+/// issued), one status read by device number, identity again, then
+/// [`parse_line`]. Errors keep that order. No veto, no retry.
+fn inactive_read(
+    io: &mut impl Io,
+    uuid: &str,
+    pin: Option<(&str, &(String, u64))>,
+) -> Result<(PoolStatus, (String, u64)), String> {
+    let before = identity(io, uuid)?;
+    if pin.is_some_and(|(u, id)| u != uuid || *id != before) {
+        return Err(ACTIVE_DRIFT.into());
+    }
+    let (major, minor) = before.0.split_once(':').ok_or("missing device number")?;
+    let raw = io.dmsetup(&["status", "--noflush", "-j", major, "-m", minor])?;
+    if identity(io, uuid).map_err(|_| String::from("pool mapping changed"))? != before {
+        return Err("pool mapping changed during observation".into());
+    }
+    let s = parse_line(&raw, before.1)?;
+    Ok((s, before))
+}
+
+/// Kernel pressure classification of one healthy decoded status, in the
+/// guard's own veto order. `Covered` is hypothetical kernel-only headroom
+/// for the single monitor charge; it never grants admission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pressure {
+    DataFull,
+    MetaFull,
+    DataShort,
+    MetaShort,
+    Covered,
+}
+
+impl Pressure {
+    pub fn label(self) -> &'static str {
+        match self {
+            Pressure::DataFull => "DataFull",
+            Pressure::MetaFull => "MetaFull",
+            Pressure::DataShort => "DataShort",
+            Pressure::MetaShort => "MetaShort",
+            Pressure::Covered => "Covered",
+        }
+    }
+}
+
+/// `inspect-pressure` read: a fresh unpinned [`inactive_read`], then the
+/// exact [`full`] and single-charge [`covers`] decisions of
+/// [`InactiveGuard`], mapped to a [`Pressure`] state instead of refusing.
+/// Any other error (malformed, unhealthy, identity, command, overflow,
+/// invalid accounting) returns `Err` and no state. No retry, no `lvs`.
+pub fn inspect_with(
+    io: &mut impl Io,
+    vg_uuid: &str,
+    pool_uuid: &str,
+) -> Result<(PoolStatus, Pressure), String> {
+    let uuid = expected_uuid(vg_uuid, pool_uuid);
+    let (s, _) = inactive_read(io, &uuid, None)?;
+    let state = match full(&s) {
+        Err(e) if e == DATA_FULL => Pressure::DataFull,
+        Err(e) if e == META_FULL => Pressure::MetaFull,
+        Err(e) => return Err(e),
+        Ok(()) => {
+            use crate::create::{LV_BYTES, META_CHARGE, POLICY};
+            match covers(
+                &s,
+                LV_BYTES,
+                POLICY.data_reserve,
+                META_CHARGE,
+                POLICY.meta_reserve,
+            ) {
+                Ok(()) => Pressure::Covered,
+                Err(e) if e == DATA_SHORT => Pressure::DataShort,
+                Err(e) if e == META_SHORT => Pressure::MetaShort,
+                Err(e) => return Err(e),
+            }
+        }
+    };
+    Ok((s, state))
+}
+
+pub fn inspect(vg_uuid: &str, pool_uuid: &str) -> Result<(PoolStatus, Pressure), String> {
+    inspect_with(&mut Real, vg_uuid, pool_uuid)
+}
+
 pub const DATA_SHORT: &str = "kernel pool data cannot cover outstanding charge";
 pub const META_SHORT: &str = "kernel pool metadata cannot cover outstanding charge";
+pub const DATA_FULL: &str = "kernel pool data full";
+pub const META_FULL: &str = "kernel pool metadata full";
+
+/// Refuse full data, then full metadata.
+fn full(s: &PoolStatus) -> Result<(), String> {
+    if s.data_used >= s.data_total {
+        return Err(DATA_FULL.into());
+    }
+    if s.meta_used >= s.meta_total {
+        return Err(META_FULL.into());
+    }
+    Ok(())
+}
 
 /// Decode one status line and refuse full data or metadata.
 fn veto(raw: &[u8], sectors: u64) -> Result<PoolStatus, String> {
     let s = parse_line(raw, sectors)?;
-    if s.data_used >= s.data_total {
-        return Err("kernel pool data full".into());
-    }
-    if s.meta_used >= s.meta_total {
-        return Err("kernel pool metadata full".into());
-    }
+    full(&s)?;
     Ok(s)
 }
 
@@ -1879,6 +1961,129 @@ mod tests {
             ] {
                 assert_eq!(g.match_lvs(Some(o)), Err(LVS_DRIFT.into()));
             }
+        }
+    }
+
+    mod inspect {
+        use super::super::fake::*;
+        use super::super::*;
+
+        fn state(s: Result<Vec<u8>, String>) -> (Result<Pressure, String>, String) {
+            let mut f = with_mapper(vec![s.clone()]);
+            let got = inspect_with(&mut f, VU, LU).map(|(_, p)| p);
+            assert_eq!(f.status_calls, 1, "never retried");
+            let guard = check_with(&mut with_mapper(vec![s]), VU, LU)
+                .err()
+                .unwrap_or_default();
+            (got, guard)
+        }
+
+        #[test]
+        fn states_match_guard_veto_at_thresholds() {
+            let (d, m) = (data_edge(), meta_edge());
+            for (s, want, guard) in [
+                (healthy(), Pressure::Covered, ""),
+                (data_line(d), Pressure::Covered, ""),
+                (data_line(d + 1), Pressure::DataShort, DATA_SHORT),
+                (data_line(4095), Pressure::DataShort, DATA_SHORT),
+                (data_line(4096), Pressure::DataFull, DATA_FULL),
+                (meta_line(m), Pressure::Covered, ""),
+                (meta_line(m + 1), Pressure::MetaShort, META_SHORT),
+                (meta_line(2047), Pressure::MetaShort, META_SHORT),
+                // 100% metadata with free data is physical metadata full.
+                (meta_line(2048), Pressure::MetaFull, META_FULL),
+                // Priority: data full over metadata full; data short over
+                // metadata short.
+                (
+                    line("7 2048/2048 4096/4096 - rw discard_passdown queue_if_no_space - 1024 "),
+                    Pressure::DataFull,
+                    DATA_FULL,
+                ),
+                (
+                    line("7 2048/2048 4000/4096 - rw discard_passdown queue_if_no_space - 1024 "),
+                    Pressure::MetaFull,
+                    META_FULL,
+                ),
+                (
+                    line(&format!(
+                        "7 {}/2048 {}/4096 - rw discard_passdown queue_if_no_space - 1024 ",
+                        m + 1,
+                        d + 1
+                    )),
+                    Pressure::DataShort,
+                    DATA_SHORT,
+                ),
+            ] {
+                assert_eq!(state(s), (Ok(want), guard.to_string()));
+            }
+        }
+
+        #[test]
+        fn counters_are_the_decoded_ones() {
+            let mut f = with_mapper(vec![meta_line(2048)]);
+            let (s, p) = inspect_with(&mut f, VU, LU).unwrap();
+            let r = parse_line(&meta_line(2048).unwrap(), SECTORS).unwrap();
+            assert_eq!(p, Pressure::MetaFull);
+            assert_eq!(
+                (s.data_used, s.data_total, s.meta_used, s.meta_total),
+                (r.data_used, r.data_total, r.meta_used, r.meta_total)
+            );
+            assert_eq!(s.meta_used, s.meta_total);
+            assert!(s.data_used < s.data_total);
+        }
+
+        #[test]
+        fn unhealthy_malformed_and_command_failures_give_no_state() {
+            for s in [
+                line("7 100/2048 400/4096 - ro discard_passdown queue_if_no_space - 1024 "),
+                line(
+                    "7 100/2048 400/4096 - rw discard_passdown queue_if_no_space needs_check 1024 ",
+                ),
+                line(
+                    "7 100/2048 400/4096 - out_of_data_space discard_passdown queue_if_no_space - 1024 ",
+                ),
+                line("Fail"),
+                line(
+                    "7 100/2048 400/18446744073709551616 - rw discard_passdown queue_if_no_space - 1024 ",
+                ),
+                Ok(Vec::new()),
+                Err("dmsetup failed".into()),
+            ] {
+                let mut f = with_mapper(vec![s.clone()]);
+                assert!(inspect_with(&mut f, VU, LU).is_err(), "{s:?}");
+                assert_eq!(f.status_calls, 1);
+            }
+        }
+
+        #[test]
+        fn identity_failures_before_and_after_read() {
+            let mut f = with_mapper(vec![meta_line(2048)]);
+            f.files
+                .insert("/sys/dev/block/253:4/dm/name".into(), b"x\n".to_vec());
+            assert!(inspect_with(&mut f, VU, LU).is_err());
+            assert_eq!(f.status_calls, 0);
+            // Drift after the read outranks a full report.
+            let mut f = with_mapper(vec![meta_line(2048)]);
+            let q = f
+                .drift
+                .entry("/sys/dev/block/253:4/size".into())
+                .or_default();
+            q.push_back(format!("{SECTORS}\n").into_bytes());
+            q.push_back(b"1048576\n".to_vec());
+            let e = inspect_with(&mut f, VU, LU).unwrap_err();
+            assert!(e.contains("changed"), "{e}");
+            assert_eq!(f.status_calls, 1);
+        }
+
+        #[test]
+        fn guard_pin_still_refuses_before_status() {
+            let mut g = InactiveGuard::default();
+            let mut f = with_mapper(vec![healthy(), healthy()]);
+            assert!(g.status_with(&mut f, VU, LU).is_ok());
+            f.files
+                .insert("/sys/dev/block/253:4/size".into(), b"1048576\n".to_vec());
+            assert_eq!(g.status_with(&mut f, VU, LU), Err(ACTIVE_DRIFT.into()));
+            assert_eq!(f.status_calls, 1);
         }
     }
 }

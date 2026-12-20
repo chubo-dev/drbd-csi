@@ -376,6 +376,24 @@ fn main() -> std::process::ExitCode {
             }
         };
     }
+    if std::env::args().nth(1).as_deref() == Some("inspect-pressure") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        let [vg, pool, host] = args.as_slice() else {
+            eprintln!("guest_inventory: usage: inspect-pressure VG_UUID POOL_UUID HOSTNAME");
+            return std::process::ExitCode::FAILURE;
+        };
+        return match monitor::inspect_pressure(vg, pool, host) {
+            Ok(false) => std::process::ExitCode::SUCCESS,
+            Ok(true) => {
+                eprintln!("guest_inventory: inspect-pressure observed kernel pool pressure");
+                std::process::ExitCode::FAILURE
+            }
+            Err(e) => {
+                eprintln!("guest_inventory: inspect-pressure: {e}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
     if std::env::args().nth(1).as_deref() == Some("monitor-pool") {
         let args: Vec<String> = std::env::args().skip(2).collect();
         let [vg, pool, host, samples] = args.as_slice() else {
