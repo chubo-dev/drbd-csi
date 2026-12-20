@@ -428,6 +428,210 @@ async fn retries_topology_capacity_and_restart_share_one_ledger() {
     s.shutdown().await;
 }
 
+fn topo(pairs: &[(&str, &str)]) -> Topology {
+    Topology {
+        segments: pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect(),
+    }
+}
+
+fn reqs(requisite: Vec<Topology>, preferred: Vec<Topology>) -> Option<TopologyRequirement> {
+    Some(TopologyRequirement {
+        requisite,
+        preferred,
+    })
+}
+
+async fn capacity_code(c: &mut ControllerClient<Channel>, t: Topology) -> Result<i64, Code> {
+    c.get_capacity(GetCapacityRequest {
+        accessible_topology: Some(t),
+        ..Default::default()
+    })
+    .await
+    .map(|r| r.into_inner().available_capacity)
+    .map_err(|s| {
+        assert!(!s.message().contains(SECRET), "field echoed");
+        s.code()
+    })
+}
+
+/// Malformed segments; every one must be rejected everywhere.
+fn malformed() -> Vec<Topology> {
+    let k = "drbd.csi.chubo.dev/zone";
+    let n63 = "a".repeat(63);
+    let n64_owned = "a".repeat(64);
+    let n64 = n64_owned.as_str();
+    let p64_key_owned = format!("{}.dev/zone", "a".repeat(60));
+    let p64_key = p64_key_owned.as_str();
+    let n64_key_owned = format!("drbd.csi.chubo.dev/{n64}");
+    let n64_key = n64_key_owned.as_str();
+    let secret_owned = format!("{SECRET}{n63}");
+    let secret_value = secret_owned.as_str();
+    let mut v = vec![
+        Topology::default(),
+        topo(&[("", "lab")]),
+        topo(&[(k, "")]),
+        // Prefix: uppercase, empty label, bad edges, bad chars, empty, length.
+        topo(&[("DRBD.csi.chubo.dev/zone", "lab")]),
+        topo(&[("drbd..chubo.dev/zone", "lab")]),
+        topo(&[(".drbd.csi.chubo.dev/zone", "lab")]),
+        topo(&[("drbd.csi.chubo.dev./zone", "lab")]),
+        topo(&[("-drbd.csi.chubo.dev/zone", "lab")]),
+        topo(&[("drbd-.csi.chubo.dev/zone", "lab")]),
+        topo(&[("drbd_csi.chubo.dev/zone", "lab")]),
+        topo(&[("/zone", "lab")]),
+        topo(&[(p64_key, "lab")]),
+        // Delimiter: extra slash, trailing slash.
+        topo(&[("drbd.csi.chubo.dev/zone/x", "lab")]),
+        topo(&[("drbd.csi.chubo.dev/", "lab")]),
+        // Name edges, characters, Unicode, length.
+        topo(&[("drbd.csi.chubo.dev/-zone", "lab")]),
+        topo(&[("drbd.csi.chubo.dev/zone.", "lab")]),
+        topo(&[("drbd.csi.chubo.dev/zo ne", "lab")]),
+        topo(&[("drbd.csi.chubo.dev/zöne", "lab")]),
+        topo(&[(n64_key, "lab")]),
+        // Value edges, characters, Unicode, length.
+        topo(&[(k, "-lab")]),
+        topo(&[(k, "lab_")]),
+        topo(&[(k, "la/b")]),
+        topo(&[(k, "läb")]),
+        topo(&[(k, n64)]),
+        // Distinct-case duplicate keys.
+        topo(&[(k, "lab"), ("drbd.csi.chubo.dev/Zone", "lab")]),
+        topo(&[("zone", "lab"), ("ZONE", "lab")]),
+    ];
+    // Unicode prefix.
+    v.push(topo(&[("dübd.csi.chubo.dev/zone", "lab")]));
+    // Values over the limit carrying a sentinel must not be echoed.
+    v.push(topo(&[(k, secret_value)]));
+    v
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn topology_keys_are_validated_and_compared_canonically() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let runtime = FakeRuntime::default();
+    let mut s = Server::start(&dir, "a.sock", runtime.clone()).await;
+    let k = "drbd.csi.chubo.dev/zone";
+    let upper = || topo(&[("drbd.csi.chubo.dev/ZONE", "lab")]);
+    let mixed = || topo(&[("drbd.csi.chubo.dev/Zone", "lab")]);
+    let full = 2 * VOLUME_BYTES;
+
+    let first = tokio::time::timeout(BOUND, async {
+        let c = &mut s.client;
+
+        // Well formed edge cases: 63-byte name/value/prefix, bare key.
+        let n63_owned = "a".repeat(63);
+        let n63 = n63_owned.as_str();
+        let n63_key_owned = format!("drbd.csi.chubo.dev/{n63}");
+        let n63_key = n63_key_owned.as_str();
+        let p63_key_owned = format!("{}.dev/zone", "a".repeat(59));
+        let p63_key = p63_key_owned.as_str();
+        for t in [
+            topo(&[(n63_key, "x")]),
+            topo(&[(k, n63)]),
+            topo(&[(p63_key, "lab")]),
+            topo(&[("zone", "lab")]),
+            topo(&[(k, "LAB")]),
+        ] {
+            assert_eq!(capacity_code(c, t).await, Ok(0));
+        }
+
+        // Malformed anywhere: InvalidArgument, nothing consumed.
+        for bad in malformed() {
+            for r in [
+                reqs(vec![bad.clone()], vec![]),
+                reqs(vec![], vec![bad.clone()]),
+                reqs(vec![lab(), bad.clone()], vec![]),
+                reqs(vec![lab()], vec![lab(), bad.clone()]),
+                reqs(vec![], vec![lab(), bad.clone()]),
+            ] {
+                let mut q = req("fresh");
+                q.accessibility_requirements = r;
+                assert_eq!(create(c, q).await, Err(Code::InvalidArgument));
+            }
+            assert_eq!(capacity_code(c, bad).await, Err(Code::InvalidArgument));
+        }
+        assert_eq!(free(c).await, full);
+
+        // Case-varied lab key creates; returned topology stays canonical.
+        let mut q = req("pvc-a");
+        q.accessibility_requirements = reqs(vec![upper()], vec![mixed()]);
+        let a = create(c, q).await.expect("case-varied create");
+        assert_eq!(a.accessible_topology, vec![lab()]);
+        assert_eq!(free(c).await, VOLUME_BYTES);
+        assert_eq!(capacity_code(c, upper()).await, Ok(VOLUME_BYTES));
+        assert_eq!(capacity_code(c, mixed()).await, Ok(VOLUME_BYTES));
+
+        // Preferred matches requisite case-insensitively on keys only.
+        for r in [
+            reqs(vec![lab()], vec![upper()]),
+            reqs(vec![mixed(), other()], vec![lab()]),
+            reqs(vec![], vec![upper()]),
+            reqs(vec![], vec![other()]),
+        ] {
+            let mut q = req("pvc-a");
+            q.accessibility_requirements = r;
+            assert_eq!(create(c, q).await.expect("compatible retry"), a);
+        }
+        let mut q = req("pvc-a");
+        q.accessibility_requirements = reqs(vec![lab()], vec![topo(&[(k, "LAB")])]);
+        assert_eq!(create(c, q).await, Err(Code::InvalidArgument));
+
+        // Malformed on retry of an existing name.
+        for bad in malformed() {
+            let mut q = req("pvc-a");
+            q.accessibility_requirements = reqs(vec![lab()], vec![bad]);
+            assert_eq!(create(c, q).await, Err(Code::InvalidArgument));
+        }
+
+        // Value case must not authorize placement.
+        let mut q = req("pvc-b");
+        q.accessibility_requirements = reqs(vec![topo(&[(k, "LAB")])], vec![]);
+        assert_eq!(create(c, q).await, Err(Code::ResourceExhausted));
+        let mut q = req("pvc-a");
+        q.accessibility_requirements =
+            reqs(vec![topo(&[("drbd.csi.chubo.dev/ZONE", "Lab")])], vec![]);
+        assert_eq!(create(c, q).await, Err(Code::AlreadyExists));
+        // Valid non-lab key unavailable; preferred-only stays a hint.
+        let mut q = req("pvc-b");
+        q.accessibility_requirements = reqs(vec![topo(&[("zone", "lab")])], vec![]);
+        assert_eq!(create(c, q).await, Err(Code::ResourceExhausted));
+        assert_eq!(free(c).await, VOLUME_BYTES);
+        a
+    })
+    .await
+    .expect("rpcs within bound");
+    s.shutdown().await;
+
+    // Restart over the same runtime: case-varied retries replay.
+    let mut s = Server::start(&dir, "b.sock", runtime).await;
+    tokio::time::timeout(BOUND, async {
+        let c = &mut s.client;
+        assert_eq!(free(c).await, VOLUME_BYTES);
+        let mut q = req("pvc-a");
+        q.accessibility_requirements = reqs(vec![mixed()], vec![upper()]);
+        assert_eq!(create(c, q).await.expect("replay"), first);
+        for bad in malformed() {
+            let mut q = req("pvc-a");
+            q.accessibility_requirements = reqs(vec![upper()], vec![upper(), bad]);
+            assert_eq!(create(c, q).await, Err(Code::InvalidArgument));
+        }
+        // A new create still gets the next ID: no slot or ID was consumed.
+        let mut q = req("pvc-b");
+        q.accessibility_requirements = reqs(vec![upper()], vec![]);
+        let b = create(c, q).await.expect("create b");
+        assert_eq!(b.volume_id, "fake-0000000000000002");
+        assert_eq!(b.accessible_topology, vec![lab()]);
+        assert_eq!(free(c).await, 0);
+    })
+    .await
+    .expect("rpcs within bound");
+    s.shutdown().await;
+}
+
 fn del(id: &str) -> DeleteVolumeRequest {
     DeleteVolumeRequest {
         volume_id: id.to_owned(),
