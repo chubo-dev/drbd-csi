@@ -5,13 +5,15 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use drbd_csi_rpc::fixture::{FakeRuntime, PostcommitPause, VOLUME_BYTES, serve_fake_controller};
+use drbd_csi_rpc::fixture::{
+    FakeClaim, FakeRuntime, NODES, PostcommitPause, VOLUME_BYTES, serve_fake_controller,
+};
 use drbd_csi_rpc::v1::{
-    CapacityRange, ControllerGetCapabilitiesRequest, ControllerPublishVolumeRequest,
-    CreateVolumeRequest, DeleteVolumeRequest, GetCapacityRequest, GetPluginCapabilitiesRequest,
-    GetPluginInfoRequest, ProbeRequest, Topology, TopologyRequirement,
-    ValidateVolumeCapabilitiesRequest, ValidateVolumeCapabilitiesResponse, Volume,
-    VolumeCapability,
+    CapacityRange, ControllerGetCapabilitiesRequest, ControllerGetVolumeRequest,
+    ControllerPublishVolumeRequest, ControllerUnpublishVolumeRequest, CreateVolumeRequest,
+    DeleteVolumeRequest, GetCapacityRequest, GetPluginCapabilitiesRequest, GetPluginInfoRequest,
+    ProbeRequest, Topology, TopologyRequirement, ValidateVolumeCapabilitiesRequest,
+    ValidateVolumeCapabilitiesResponse, Volume, VolumeCapability,
     controller_client::ControllerClient,
     controller_service_capability::{Type as CapType, rpc::Type as RpcType},
     identity_client::IdentityClient,
@@ -134,7 +136,7 @@ async fn free(c: &mut ControllerClient<Channel>) -> i64 {
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn capabilities_advertise_only_create_delete_and_capacity() {
+async fn capabilities_advertise_create_delete_publish_and_capacity() {
     let dir = tempfile::tempdir().expect("tempdir");
     let mut s = Server::start(&dir, "csi.sock", FakeRuntime::default()).await;
     tokio::time::timeout(BOUND, async {
@@ -157,14 +159,15 @@ async fn capabilities_advertise_only_create_delete_and_capacity() {
             types,
             vec![
                 RpcType::CreateDeleteVolume as i32,
+                RpcType::PublishUnpublishVolume as i32,
                 RpcType::GetCapacity as i32
             ]
         );
         let err = s
             .client
-            .controller_publish_volume(ControllerPublishVolumeRequest::default())
+            .controller_get_volume(ControllerGetVolumeRequest::default())
             .await
-            .expect_err("publish unsupported");
+            .expect_err("get volume unsupported");
         assert_eq!(err.code(), Code::Unimplemented);
     })
     .await
@@ -568,12 +571,6 @@ async fn cancelled_committed_calls_retry_on_rebound_controller() {
         assert_eq!(free(c).await, 0);
         let v = create(c, req("pvc-v")).await.expect("committed v");
         assert_ne!(v.volume_id, w_id);
-
-        let err = c
-            .controller_publish_volume(ControllerPublishVolumeRequest::default())
-            .await
-            .expect_err("publish unsupported");
-        assert_eq!(err.code(), Code::Unimplemented);
     })
     .await
     .expect("adverse phase within bound");
@@ -768,4 +765,296 @@ async fn identity_and_validation_share_one_endpoint() {
     .await
     .expect("rpcs within bound");
     s.shutdown().await;
+}
+
+fn preq(id: &str, node: &str) -> ControllerPublishVolumeRequest {
+    ControllerPublishVolumeRequest {
+        volume_id: id.to_owned(),
+        node_id: node.to_owned(),
+        volume_capability: Some(block_rwo()),
+        ..Default::default()
+    }
+}
+
+async fn publish(
+    c: &mut ControllerClient<Channel>,
+    r: ControllerPublishVolumeRequest,
+) -> Result<(), Code> {
+    c.controller_publish_volume(r)
+        .await
+        .map(|resp| assert!(resp.into_inner().publish_context.is_empty()))
+        .map_err(|s| {
+            assert!(!s.message().contains(SECRET), "secret echoed");
+            s.code()
+        })
+}
+
+fn ureq(id: &str, node: &str) -> ControllerUnpublishVolumeRequest {
+    ControllerUnpublishVolumeRequest {
+        volume_id: id.to_owned(),
+        node_id: node.to_owned(),
+        ..Default::default()
+    }
+}
+
+async fn unpublish(
+    c: &mut ControllerClient<Channel>,
+    r: ControllerUnpublishVolumeRequest,
+) -> Result<(), Code> {
+    c.controller_unpublish_volume(r)
+        .await
+        .map(|_| ())
+        .map_err(|s| {
+            assert!(!s.message().contains(SECRET), "secret echoed");
+            s.code()
+        })
+}
+
+fn evidence(id: &str, node: &str, generation: u64) -> FakeClaim {
+    let boot = NODES
+        .iter()
+        .find(|(n, _)| *n == node)
+        .expect("fixture node")
+        .1;
+    FakeClaim {
+        volume_id: id.to_owned(),
+        node_id: node.to_owned(),
+        boot,
+        generation,
+    }
+}
+
+/// Fake single-writer claims within one in-memory runtime only: no real
+/// attachment, boot identity, fencing, I/O or durable restart is exercised.
+#[tokio::test(flavor = "current_thread")]
+async fn single_writer_claims_are_generation_bound() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let runtime = FakeRuntime::default();
+    let mut a = Server::start(&dir, "a.sock", runtime.clone()).await;
+    let mut b = Server::start(&dir, "b.sock", runtime.clone()).await;
+    let full = 2 * VOLUME_BYTES;
+    let (na, nb) = (NODES[0].0, NODES[1].0);
+    assert_ne!(NODES[0].1, NODES[1].1);
+
+    let vol = tokio::time::timeout(BOUND, async {
+        let c = &mut a.client;
+        let vol = create(c, req("pvc-p")).await.expect("create");
+        let id = vol.volume_id.clone();
+
+        // Malformed or unsupported requests change nothing.
+        let mut cases = vec![preq("", na), preq(&id, "")];
+        let mut r = preq(&id, na);
+        r.volume_capability = None;
+        cases.push(r);
+        let mut r = preq(&id, na);
+        r.volume_capability = Some(VolumeCapability {
+            access_type: Some(AccessType::Mount(MountVolume::default())),
+            ..block_rwo()
+        });
+        cases.push(r);
+        let mut r = preq(&id, na);
+        r.volume_capability = Some(VolumeCapability {
+            access_mode: Some(AccessMode {
+                mode: Mode::MultiNodeMultiWriter as i32,
+            }),
+            ..block_rwo()
+        });
+        cases.push(r);
+        let mut r = preq(&id, na);
+        r.volume_capability = Some(VolumeCapability {
+            access_mode: None,
+            ..block_rwo()
+        });
+        cases.push(r);
+        let mut r = preq(&id, na);
+        r.readonly = true;
+        cases.push(r);
+        let mut r = preq(&id, na);
+        r.secrets.insert("token".to_owned(), SECRET.to_owned());
+        cases.push(r);
+        let mut r = preq(&id, na);
+        r.volume_context.insert("k".to_owned(), SECRET.to_owned());
+        cases.push(r);
+        for r in cases {
+            assert_eq!(publish(c, r).await, Err(Code::InvalidArgument));
+        }
+        assert_eq!(publish(c, preq(&id, "lab-c")).await, Err(Code::NotFound));
+        assert_eq!(publish(c, preq(&id, SECRET)).await, Err(Code::NotFound));
+        assert_eq!(
+            publish(c, preq("fake-unknown", na)).await,
+            Err(Code::NotFound)
+        );
+        assert_eq!(runtime.claim(&id).expect("claim"), None);
+
+        // Unpublish validation and absence confirmation.
+        assert_eq!(unpublish(c, ureq("", na)).await, Err(Code::InvalidArgument));
+        let mut u = ureq(&id, na);
+        u.secrets.insert("token".to_owned(), SECRET.to_owned());
+        assert_eq!(unpublish(c, u).await, Err(Code::InvalidArgument));
+        assert_eq!(unpublish(c, ureq(&id, na)).await, Ok(()));
+        assert_eq!(unpublish(c, ureq(&id, "")).await, Ok(()));
+        assert_eq!(unpublish(c, ureq("fake-unknown", "")).await, Ok(()));
+
+        // Two listeners race for one volume: exactly one winner.
+        let mut cb = b.client.clone();
+        let (ra, rb) = tokio::join!(publish(c, preq(&id, na)), publish(&mut cb, preq(&id, nb)));
+        let (w, l) = match (ra, rb) {
+            (Ok(()), Err(Code::FailedPrecondition)) => (na, nb),
+            (Err(Code::FailedPrecondition), Ok(())) => (nb, na),
+            other => panic!("expected one winner, got {other:?}"),
+        };
+        let g1 = evidence(&id, w, 1);
+        assert_eq!(runtime.claim(&id).expect("claim"), Some(g1.clone()));
+
+        // Same-node retries succeed without advancing; other node refused.
+        assert_eq!(publish(c, preq(&id, w)).await, Ok(()));
+        assert_eq!(publish(&mut cb, preq(&id, w)).await, Ok(()));
+        assert_eq!(
+            publish(c, preq(&id, l)).await,
+            Err(Code::FailedPrecondition)
+        );
+        assert_eq!(runtime.claim(&id).expect("claim"), Some(g1.clone()));
+
+        // Unpublish cannot clear an active claim; other node absent is ok.
+        assert_eq!(
+            unpublish(c, ureq(&id, w)).await,
+            Err(Code::FailedPrecondition)
+        );
+        assert_eq!(
+            unpublish(c, ureq(&id, "")).await,
+            Err(Code::FailedPrecondition)
+        );
+        assert_eq!(unpublish(c, ureq(&id, l)).await, Ok(()));
+        assert_eq!(runtime.claim(&id).expect("claim"), Some(g1.clone()));
+
+        // Delete refused while active, before consuming an armed pause.
+        let mut pause = runtime.arm_delete().expect("arm delete");
+        assert_eq!(delete(c, &id).await, Err(Code::FailedPrecondition));
+        assert!(pause.reached.try_recv().is_err(), "pause untouched");
+        assert_eq!(free(c).await, VOLUME_BYTES);
+
+        // Wrong evidence refuses without change.
+        let other = runtime.claim(&id).expect("claim").expect("active");
+        for bad in [
+            FakeClaim {
+                volume_id: "fake-unknown".to_owned(),
+                ..other.clone()
+            },
+            evidence(&id, l, 1),
+            FakeClaim {
+                boot: other.boot ^ 1,
+                ..other.clone()
+            },
+            FakeClaim {
+                generation: 2,
+                ..other.clone()
+            },
+            FakeClaim {
+                generation: 0,
+                ..other.clone()
+            },
+        ] {
+            assert_eq!(
+                runtime.simulate_release(&bad).expect_err("bad").code(),
+                Code::FailedPrecondition
+            );
+        }
+        assert_eq!(runtime.claim(&id).expect("claim"), Some(g1.clone()));
+
+        // Positive simulated release; replay refused.
+        runtime.simulate_release(&g1).expect("release g1");
+        assert_eq!(runtime.claim(&id).expect("claim"), None);
+        assert_eq!(
+            runtime.simulate_release(&g1).expect_err("replay").code(),
+            Code::FailedPrecondition
+        );
+        assert_eq!(unpublish(c, ureq(&id, w)).await, Ok(()));
+
+        // W -> L -> W: generation advances and is kept through release.
+        assert_eq!(publish(&mut cb, preq(&id, l)).await, Ok(()));
+        let g2 = evidence(&id, l, 2);
+        assert_eq!(runtime.claim(&id).expect("claim"), Some(g2.clone()));
+        assert_eq!(
+            runtime.simulate_release(&g1).expect_err("old").code(),
+            Code::FailedPrecondition
+        );
+        assert_eq!(
+            publish(c, preq(&id, w)).await,
+            Err(Code::FailedPrecondition)
+        );
+        runtime.simulate_release(&g2).expect("release g2");
+        assert_eq!(publish(c, preq(&id, w)).await, Ok(()));
+        let g3 = evidence(&id, w, 3);
+        assert_eq!(runtime.claim(&id).expect("claim"), Some(g3.clone()));
+
+        // Stale same-node unpublish and release cannot free the newer writer.
+        assert_eq!(
+            unpublish(c, ureq(&id, w)).await,
+            Err(Code::FailedPrecondition)
+        );
+        for stale in [&g1, &g2] {
+            assert_eq!(
+                runtime.simulate_release(stale).expect_err("stale").code(),
+                Code::FailedPrecondition
+            );
+        }
+        assert_eq!(delete(c, &id).await, Err(Code::FailedPrecondition));
+        assert_eq!(runtime.claim(&id).expect("claim"), Some(g3.clone()));
+        assert_eq!(free(c).await, VOLUME_BYTES);
+
+        // Release, then actual delete consumes the pause.
+        runtime.simulate_release(&g3).expect("release g3");
+        let mut d = c.clone();
+        let target = id.clone();
+        let call = tokio::spawn(async move { delete(&mut d, &target).await });
+        assert_eq!(pause.reached.await.expect("reached"), id);
+        let _ = pause.release.send(());
+        assert_eq!(call.await.expect("join"), Ok(()));
+        assert_eq!(free(c).await, full);
+        assert_eq!(runtime.claim(&id).expect("claim"), None);
+        vol
+    })
+    .await
+    .expect("claim phase within bound");
+    a.shutdown().await;
+
+    // Rebound listener over the same runtime: stale ID after recreation.
+    let mut s = Server::start(&dir, "c.sock", runtime.clone()).await;
+    tokio::time::timeout(BOUND, async {
+        let c = &mut s.client;
+        let old = vol.volume_id;
+        assert_eq!(publish(c, preq(&old, na)).await, Err(Code::NotFound));
+        let next = create(c, req("pvc-p")).await.expect("recreate");
+        assert_ne!(next.volume_id, old);
+        assert_eq!(publish(c, preq(&old, na)).await, Err(Code::NotFound));
+        assert_eq!(unpublish(c, ureq(&old, "")).await, Ok(()));
+        for g in 1..=3 {
+            assert_eq!(
+                runtime
+                    .simulate_release(&evidence(&old, na, g))
+                    .expect_err("stale id")
+                    .code(),
+                Code::FailedPrecondition
+            );
+        }
+        assert_eq!(publish(c, preq(&next.volume_id, nb)).await, Ok(()));
+        let g = evidence(&next.volume_id, nb, 1);
+        assert_eq!(
+            runtime.claim(&next.volume_id).expect("claim"),
+            Some(g.clone())
+        );
+        let o = &mut b.client;
+        assert_eq!(
+            publish(o, preq(&next.volume_id, na)).await,
+            Err(Code::FailedPrecondition)
+        );
+        assert_eq!(free(o).await, VOLUME_BYTES);
+        runtime.simulate_release(&g).expect("release");
+        assert_eq!(delete(o, &next.volume_id).await, Ok(()));
+        assert_eq!(free(o).await, full);
+    })
+    .await
+    .expect("rebound phase within bound");
+    s.shutdown().await;
+    b.shutdown().await;
 }

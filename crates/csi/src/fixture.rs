@@ -8,6 +8,13 @@
 //! unready. ValidateVolumeCapabilities confirms only the single block
 //! SINGLE_NODE_WRITER profile for live ledger volumes and implies no
 //! attachment. IDs are unique only within this runtime.
+//!
+//! ControllerPublishVolume records a fake single-writer claim (node and
+//! generation) for one of two fixed fake nodes, inside this one runtime
+//! only. ControllerUnpublishVolume merely confirms absence; an active claim
+//! is cleared only by the test-only [`FakeRuntime::simulate_release`], which
+//! models externally completed exclusive release. No real boot, fencing,
+//! attachment, durability or storage claim is made.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -46,6 +53,40 @@ struct Ledger {
     create_hook: Option<Hook>,
     /// Armed one-shot pause for the next actual removal.
     delete_hook: Option<Hook>,
+    /// Single-writer claim bookkeeping for live volume IDs that were ever
+    /// published. Removed only when the volume is actually deleted.
+    claims: HashMap<String, ClaimState>,
+}
+
+/// Per-live-ID single-writer state (fake, within one runtime only).
+#[derive(Debug)]
+struct ClaimState {
+    /// Generation of the most recent claim; starts at 1, kept across release.
+    generation: u64,
+    /// Node index into [`NODES`] holding the active claim, if any.
+    node: Option<usize>,
+}
+
+/// Fixed fake nodes and their distinct simulated boot identifiers. These are
+/// not real hosts or boot IDs.
+pub const NODES: [(&str, u64); 2] = [("lab-a", 0xa1), ("lab-b", 0xb1)];
+
+/// Read-only observation of an active fake single-writer claim. Also the
+/// exact evidence required by [`FakeRuntime::simulate_release`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FakeClaim {
+    /// Claimed volume ID.
+    pub volume_id: String,
+    /// Claimant node ID.
+    pub node_id: String,
+    /// Simulated boot of the claimant node.
+    pub boot: u64,
+    /// Claim generation.
+    pub generation: u64,
+}
+
+fn node_index(node_id: &str) -> Option<usize> {
+    NODES.iter().position(|(n, _)| *n == node_id)
 }
 
 /// Server side of an armed postcommit pause. Taken out of the ledger with
@@ -108,6 +149,44 @@ impl FakeRuntime {
     /// Fails `FailedPrecondition` while any pause is armed and not yet hit.
     pub fn arm_delete(&self) -> Result<PostcommitPause, Status> {
         self.arm(PauseKind::Delete)
+    }
+
+    /// Fake API only: the active single-writer claim on `volume_id`, if any.
+    pub fn claim(&self, volume_id: &str) -> Result<Option<FakeClaim>, Status> {
+        self.with_ledger(|ledger| {
+            let state = ledger.claims.get(volume_id)?;
+            let node = state.node?;
+            Some(FakeClaim {
+                volume_id: volume_id.to_owned(),
+                node_id: NODES[node].0.to_owned(),
+                boot: NODES[node].1,
+                generation: state.generation,
+            })
+        })
+    }
+
+    /// Fake API only: simulates an externally completed exclusive release of
+    /// exactly the claim described by `evidence`. This stands in for out of
+    /// band proof that the writer is gone; it is never derived from any CSI
+    /// RPC. Volume, node, boot and generation must all match the active claim
+    /// atomically under the ledger lock, otherwise `FailedPrecondition` and no
+    /// change. The generation is kept so stale evidence cannot be replayed.
+    pub fn simulate_release(&self, evidence: &FakeClaim) -> Result<(), Status> {
+        self.with_ledger(|ledger| {
+            let state = ledger
+                .claims
+                .get_mut(&evidence.volume_id)
+                .filter(|s| {
+                    s.node.is_some_and(|n| {
+                        NODES[n].0 == evidence.node_id && NODES[n].1 == evidence.boot
+                    }) && s.generation == evidence.generation
+                })
+                .ok_or_else(|| {
+                    Status::failed_precondition("release evidence does not match active claim")
+                })?;
+            state.node = None;
+            Ok(())
+        })?
     }
 
     fn arm(&self, kind: PauseKind) -> Result<PostcommitPause, Status> {
@@ -344,10 +423,21 @@ impl Controller for FakeController {
             return Err(Status::invalid_argument("volume_id is required"));
         }
         let hook = self.runtime.with_ledger(|ledger| {
-            let name = ledger.by_id.remove(&id)?;
-            ledger.by_name.remove(&name);
-            ledger.delete_hook.take()
-        })?;
+            if !ledger.by_id.contains_key(&id) {
+                return Ok(None);
+            }
+            // Refuse before touching the hook while a writer may exist.
+            if ledger.claims.get(&id).is_some_and(|s| s.node.is_some()) {
+                return Err(Status::failed_precondition(
+                    "volume has an unreleased writer claim",
+                ));
+            }
+            if let Some(name) = ledger.by_id.remove(&id) {
+                ledger.by_name.remove(&name);
+            }
+            ledger.claims.remove(&id);
+            Ok(ledger.delete_hook.take())
+        })??;
         // Lock released: the removal is committed before any pause.
         if let Some(hook) = hook {
             hook.pass(&id).await?;
@@ -399,22 +489,110 @@ impl Controller for FakeController {
             r#type: Some(csc::Type::Rpc(csc::Rpc { r#type: t as i32 })),
         };
         Ok(Response::new(v1::ControllerGetCapabilitiesResponse {
-            capabilities: vec![rpc(RpcType::CreateDeleteVolume), rpc(RpcType::GetCapacity)],
+            capabilities: vec![
+                rpc(RpcType::CreateDeleteVolume),
+                rpc(RpcType::PublishUnpublishVolume),
+                rpc(RpcType::GetCapacity),
+            ],
         }))
     }
 
+    /// Fake single-writer publish: records a generation-bound claim in the
+    /// shared ledger only. No device, attachment or boot is touched.
     async fn controller_publish_volume(
         &self,
-        _: Request<v1::ControllerPublishVolumeRequest>,
+        request: Request<v1::ControllerPublishVolumeRequest>,
     ) -> Result<Response<v1::ControllerPublishVolumeResponse>, Status> {
-        unimplemented()
+        let req = request.into_inner();
+        if req.volume_id.is_empty() {
+            return Err(Status::invalid_argument("volume_id is required"));
+        }
+        if req.node_id.is_empty() {
+            return Err(Status::invalid_argument("node_id is required"));
+        }
+        let Some(cap) = &req.volume_capability else {
+            return Err(Status::invalid_argument("volume capability is required"));
+        };
+        if !capability_supported(cap)? {
+            return Err(Status::invalid_argument(
+                "only block SINGLE_NODE_WRITER is supported",
+            ));
+        }
+        if req.readonly {
+            return Err(Status::invalid_argument("readonly is not supported"));
+        }
+        if !req.secrets.is_empty() {
+            return Err(Status::invalid_argument("secrets are not supported"));
+        }
+        if !req.volume_context.is_empty() {
+            return Err(Status::invalid_argument("volume context is not supported"));
+        }
+        let node = node_index(&req.node_id).ok_or_else(|| Status::not_found("unknown node"))?;
+        self.runtime.with_ledger(|ledger| {
+            if !ledger.by_id.contains_key(&req.volume_id) {
+                return Err(Status::not_found("volume does not exist"));
+            }
+            match ledger.claims.get_mut(&req.volume_id) {
+                None => {
+                    ledger.claims.insert(
+                        req.volume_id.clone(),
+                        ClaimState {
+                            generation: 1,
+                            node: Some(node),
+                        },
+                    );
+                }
+                Some(state) => match state.node {
+                    Some(current) if current == node => {}
+                    Some(_) => {
+                        return Err(Status::failed_precondition(
+                            "volume is claimed by another node",
+                        ));
+                    }
+                    None => {
+                        // Compute first so overflow leaves state untouched.
+                        let next = state.generation.checked_add(1).ok_or_else(|| {
+                            Status::resource_exhausted("claim generations exhausted")
+                        })?;
+                        state.generation = next;
+                        state.node = Some(node);
+                    }
+                },
+            }
+            Ok(())
+        })??;
+        Ok(Response::new(v1::ControllerPublishVolumeResponse {
+            publish_context: HashMap::new(),
+        }))
     }
 
+    /// Fake unpublish only confirms absence. CSI carries no generation here,
+    /// so it can never clear or arm release of an active claim; only
+    /// [`FakeRuntime::simulate_release`] can.
     async fn controller_unpublish_volume(
         &self,
-        _: Request<v1::ControllerUnpublishVolumeRequest>,
+        request: Request<v1::ControllerUnpublishVolumeRequest>,
     ) -> Result<Response<v1::ControllerUnpublishVolumeResponse>, Status> {
-        unimplemented()
+        let req = request.into_inner();
+        if req.volume_id.is_empty() {
+            return Err(Status::invalid_argument("volume_id is required"));
+        }
+        if !req.secrets.is_empty() {
+            return Err(Status::invalid_argument("secrets are not supported"));
+        }
+        let active = self.runtime.with_ledger(|ledger| {
+            ledger
+                .claims
+                .get(&req.volume_id)
+                .and_then(|s| s.node)
+                .is_some_and(|n| req.node_id.is_empty() || NODES[n].0 == req.node_id)
+        })?;
+        if active {
+            return Err(Status::failed_precondition(
+                "writer claim has not been released",
+            ));
+        }
+        Ok(Response::new(v1::ControllerUnpublishVolumeResponse {}))
     }
 
     async fn validate_volume_capabilities(
