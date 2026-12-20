@@ -99,6 +99,41 @@ sys.exit(subprocess.run([sys.executable, "-I", "-B", sys.argv[0], sys.argv[1], "
 '''
 
 
+# Guardian seam for the observed chain: the real _guardian_main with
+# run_guarded replaced by a fixed result (argv: HERE, mode, cfg). It also
+# leaves one inert helper in the group to prove the cutoff still happens.
+FAKE_GUARD = r'''
+import json, os, signal, subprocess, sys, time
+sys.path.insert(0, sys.argv[1])
+import initial_containment as c
+import initial_guardian as g
+mode, cfg_json = sys.argv[2], sys.argv[3]
+cfg = json.loads(cfg_json)
+w, rep = cfg["plan"]["vm_fd"], cfg["report_fd"]
+h = "import time; time.sleep(HELPER_LIFE)"
+subprocess.Popen([sys.executable, "-I", "-c", h], pass_fds=(w,),
+                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                 stderr=subprocess.DEVNULL)
+os.write(w, b"R")
+ok = g.Guarded(False, "stopped", 0, 0, True, True, True, 1, None)
+bad = g.Guarded(False, "stopped", 0, 0, True, True, False, 1, (None, None))
+if mode == "garbage":
+    os.write(rep, c.GUARD_FRAME + b"x"); sys.exit(0)
+if mode == "die":
+    os.kill(os.getpid(), signal.SIGKILL)
+if mode == "retain":
+    subprocess.Popen([sys.executable, "-I", "-c", h], pass_fds=(rep,),
+                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                     stderr=subprocess.DEVNULL)
+    os.write(rep, c.GUARD_FRAME); sys.exit(0)
+g.run_guarded = lambda *a, **k: bad if mode == "uncertain" else ok
+code = c._guardian_main(cfg_json)
+if mode == "stall":
+    time.sleep(HELPER_LIFE)
+sys.exit(7 if mode == "nonzero" else code)
+'''.replace("HELPER_LIFE", str(HELPER_LIFE))
+
+
 def _read_all(r, until):
     """Read r to EOF; return the bytes, or None on timeout."""
     out = b""
@@ -141,8 +176,7 @@ class Clock(unittest.TestCase):
             spawn.assert_not_called()
 
 
-@unittest.skipUnless(C._shared_clock(), "macOS containment requires Python 3.10+")
-class Contain(unittest.TestCase):
+class _Fixture(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, True)
@@ -192,6 +226,9 @@ class Contain(unittest.TestCase):
         p.wait(timeout=BOUND)
         self.assertEqual(os.getpgid(0), self.pgid)  # caller unaffected
 
+
+@unittest.skipUnless(C._shared_clock(), "macOS containment requires Python 3.10+")
+class Contain(_Fixture):
     def test_abrupt_exit_before_report_cuts_group(self):
         self.contained(self.start("abrupt"))
 
@@ -313,6 +350,95 @@ class Contain(unittest.TestCase):
     def test_real_guardian_path_is_contained(self):
         p = self.start(None, guardian=False)
         self.contained(p, ready=False)
+
+
+@unittest.skipUnless(C._shared_clock(), "macOS containment requires Python 3.10+")
+class Observed(_Fixture):
+    def observe(self, mode, deadline=None):
+        guard = os.path.join(self.tmp, "guard.py")
+        with open(guard, "w") as f:
+            f.write(FAKE_GUARD)
+        d = time.monotonic() + BOUND if deadline is None else deadline
+        rec = C._launch_observed(self.plan(), self.pr, d,
+                                 _guardian=[sys.executable, "-I", "-B", guard, HERE, mode])
+        return rec
+
+    def outcome(self, mode, deadline=None, before=None):
+        rec = self.observe(mode, deadline)
+        if before:
+            before()
+        start = time.monotonic()
+        got = rec.consume()
+        self._drop(self.w)  # retain every plan descriptor through consume
+        self.assertLess(time.monotonic() - start, BOUND + 1)
+        self.assertTrue(_read_until(self.r, True, time.monotonic() + BOUND),
+                        "helper outlived cutoff")
+        rec.proc.wait(timeout=BOUND)
+        self.assertEqual(os.getpgid(0), self.pgid)
+        self.assertEqual(rec.consume(), C.Disposal(False, "consumed"))
+        return got
+
+    def test_disposed_guardian_yields_one_positive_receipt(self):
+        self.assertEqual(self.outcome("ok"), C.Disposal(True, "disposed"))
+
+    def test_substitute_receipt_cannot_hide_uncertainty(self):
+        rec = self.observe("uncertain")
+        r, w = os.pipe()
+        try:
+            os.dup2(r, rec._reader)
+            self.open.add(rec._reader)
+            os.write(w, C.OWNER_FRAME)
+        finally:
+            os.close(r)
+            os.close(w)
+        self.assertEqual(rec.consume(), C.Disposal(False, "reader"))
+        self._drop(self.w)
+        rec.proc.wait(timeout=BOUND)
+        self.assertTrue(_read_until(self.r, True, time.monotonic() + BOUND))
+
+    def test_cutoff_failure_refused_even_with_frame(self):
+        rec = self.observe("ok")
+        rec.proc.wait(timeout=BOUND)
+        with mock.patch.object(rec.proc, "wait", return_value=4):
+            self.assertEqual(rec.consume(), C.Disposal(False, "owner-status"))
+
+    def test_uncertain_guardian_is_negative(self):
+        self.assertFalse(self.outcome("uncertain").disposed)
+
+    def test_guardian_death_is_negative(self):
+        self.assertFalse(self.outcome("die").disposed)
+
+    def test_frame_then_garbage_is_negative(self):
+        self.assertFalse(self.outcome("garbage").disposed)
+
+    def test_frame_then_nonzero_is_negative(self):
+        self.assertFalse(self.outcome("nonzero").disposed)
+
+    def test_retained_writer_is_negative(self):
+        self.assertFalse(self.outcome("retain", time.monotonic() + 2.0).disposed)
+
+    def test_stalled_guardian_is_negative(self):
+        self.assertFalse(self.outcome("stall", time.monotonic() + 2.0).disposed)
+
+    def test_plan_fd_substitution_is_negative(self):
+        other = os.open(self.fake, os.O_RDONLY)
+        self.addCleanup(os.close, other)
+        got = self.outcome("ok", before=lambda: os.dup2(other, self.null))
+        self.assertEqual(got, C.Disposal(False, "plan-fd"))
+
+    def test_parent_loss_is_negative(self):
+        self.assertFalse(self.outcome("ok", before=lambda: self._drop(self.pw)).disposed)
+
+    def test_non_default_sigchld_refused_before_launch(self):
+        with mock.patch.object(C.signal, "getsignal", return_value=C.signal.SIG_IGN), \
+                mock.patch.object(subprocess, "Popen") as spawn:
+            with self.assertRaisesRegex(L.LaunchError, "SIGCHLD"):
+                C.run_observed(self.plan(), self.pr, time.monotonic() + BOUND)
+            spawn.assert_not_called()
+
+    def test_public_observed_path_has_no_seam(self):
+        with self.assertRaises(TypeError):
+            C.run_observed(self.plan(), self.pr, time.monotonic() + BOUND, _guardian=[])
 
 
 if __name__ == "__main__":

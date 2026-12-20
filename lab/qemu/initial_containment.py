@@ -47,8 +47,30 @@ Limits (unproven, documented, not handled):
 - The caller only gets the original owner Popen for bounded independent
   observation.
 - The owner's exit status, including -SIGKILL, is not proof that any helper
-  was disposed. No positive result, disposed, ready, Ready, Stop, sync or
-  storage authority is exported. No live caller is enabled.
+  was disposed. No ready, Ready, Stop, sync or storage authority is
+  exported. No live caller is enabled.
+
+Observed launch (run_observed): custody of cleanup only. Two hops: the
+guardian writes GUARD_FRAME on a fresh private pipe only when run_guarded
+returned Guarded with disposed, reaped and reclaimed True and procs None;
+the owner alone reads it, requires exact bytes + EOF and its own reap of the
+guardian with exit 0, rechecks leadership, default SIGCHLD, the original
+watcher Popen, the armed pipe, the controller and the shared deadline, then
+writes OWNER_FRAME on a fresh caller pipe it alone holds (non-inheritable,
+never in pass_fds), and still cuts off its group. The caller consumes the
+receipt once, bounded by the same deadline: exact frame + EOF, original
+owner reaped with SIGKILL, live parent, plan descriptors unchanged
+by fstat identity. Anything else is negative; the caller keeps `proc`.
+Residual trust/stall assumptions: run_guarded's Guarded is trusted as
+reported (inner guards unchanged); a guardian descendant that inherited the
+report writer (only possible if run_guarded passes it) stalls the report
+until the deadline (negative, never positive); a fork child of the owner or
+guardian holds the writers until exec; a stalled owner past its frame write
+is only ended by its timer or watcher; the disposal is historical at the
+moment of consume and grants no ongoing identity. The dedicated caller
+must retain exclusive control of its descriptor table and child waits.
+The identity checks detect persistent substitutions, not concurrent
+close/reopen races or reuse of the same inode.
 """
 
 import dataclasses
@@ -58,6 +80,7 @@ import math
 import os
 import select
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -92,6 +115,155 @@ def run_contained(plan, parent_fd, deadline, *, _guardian=None):
     non-read-only parent fd, invalid/expired deadline or lost parent.
     `_guardian` (argv prefix; the JSON config is appended) is a private test
     seam replacing the guardian program with a bounded fake."""
+    fds, cfg = _prepare(plan, parent_fd, deadline, _guardian)
+    return subprocess.Popen([sys.executable, "-I", "-B", "-c", _OWNER, HERE, json.dumps(cfg)],
+                            pass_fds=fds, close_fds=True, cwd="/", env={},
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL)
+
+
+# Observed launch (custody of cleanup only; never Ready/Stop/sync authority).
+GUARD_FRAME = b"DRBD12-GUARDIAN-DISPOSED-v1\n"
+OWNER_FRAME = b"DRBD12-OWNER-CUSTODY-DISPOSED-v1\n"
+
+
+@dataclasses.dataclass(frozen=True)
+class Disposal:
+    """disposed True only for one exact owner frame + EOF, the original owner
+    reaped with SIGKILL, live parent, unchanged plan descriptors and
+    time before the shared deadline. It is not Ready/Stop/sync authority."""
+    disposed: bool
+    cause: str
+
+
+def _ident(fd):
+    st = os.fstat(fd)
+    return (st.st_dev, st.st_ino, stat.S_IFMT(st.st_mode))
+
+
+def _read_frame(fd, frame, deadline, abort=(), alive=lambda: True):
+    """True only if fd yields exactly `frame` then EOF before the absolute
+    monotonic deadline, no abort fd turns readable and alive() holds."""
+    buf = b""
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0 or not alive():
+            return False
+        try:
+            ready = select.select([fd] + list(abort), [], [], min(TICK, left))[0]
+        except (OSError, ValueError):
+            return False
+        if any(a in ready for a in abort):
+            return False
+        if fd not in ready:
+            continue
+        try:
+            chunk = os.read(fd, len(frame) + 1)
+        except OSError:
+            return False
+        if chunk == b"":
+            return buf == frame
+        buf += chunk
+        if len(buf) > len(frame) or not frame.startswith(buf):
+            return False
+
+
+class ObservedLaunch:
+    """Single-use receipt. `proc` is the original owner Popen and stays
+    available to the caller on every outcome; the caller is its only waiter."""
+
+    def __init__(self, proc, reader, reader_id, plan, parent_fd, deadline, idents):
+        self.proc = proc
+        self._reader = reader
+        self._reader_id = reader_id
+        self._plan = plan
+        self._parent = parent_fd
+        self._deadline = deadline
+        self._idents = idents
+        self._used = False
+
+    def _fds(self):
+        return [self._parent] + [getattr(self._plan, f) for f in _FIELDS]
+
+    def _owns_reader(self, fd):
+        try:
+            return (_ident(fd) == self._reader_id
+                    and fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY)
+        except OSError:
+            return False
+
+    def consume(self):
+        if self._used:
+            return Disposal(False, "consumed")
+        self._used = True
+        r, self._reader = self._reader, None
+        try:
+            if not self._owns_reader(r):
+                return Disposal(False, "reader")
+            if not _read_frame(r, OWNER_FRAME, self._deadline, (self._parent,)):
+                return Disposal(False, "frame")
+            if not self._owns_reader(r):
+                return Disposal(False, "reader")
+        finally:
+            if self._owns_reader(r):
+                os.close(r)
+        left = self._deadline - time.monotonic()
+        if left <= 0:
+            return Disposal(False, "deadline")
+        try:
+            code = self.proc.wait(timeout=left)
+        except subprocess.TimeoutExpired:
+            return Disposal(False, "owner-unreaped")
+        # _cutoff can exit 4 when killpg failed. Never accept that path.
+        if code != -signal.SIGKILL:
+            return Disposal(False, "owner-status")
+        if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+            return Disposal(False, "sigchld")
+        if _lost(self._parent):
+            return Disposal(False, "parent-lost")
+        try:
+            if [_ident(fd) for fd in self._fds()] != self._idents:
+                return Disposal(False, "plan-fd")
+        except OSError:
+            return Disposal(False, "plan-fd")
+        if time.monotonic() >= self._deadline:
+            return Disposal(False, "deadline")
+        return Disposal(True, "disposed")
+
+
+def run_observed(plan, parent_fd, deadline):
+    """Like run_contained with the real guardian only, but returns a
+    single-use ObservedLaunch receipt. No test seam on this path."""
+    return _launch_observed(plan, parent_fd, deadline)
+
+
+def _launch_observed(plan, parent_fd, deadline, _guardian=None):
+    import initial_launch as L
+    if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+        raise L.LaunchError("default SIGCHLD required")
+    fds, cfg = _prepare(plan, parent_fd, deadline, _guardian)
+    try:
+        idents = [_ident(fd) for fd in [parent_fd] + [getattr(plan, f) for f in _FIELDS]]
+    except OSError:
+        raise L.LaunchError("plan fd unavailable") from None
+    r, w = os.pipe()  # fresh, non-inheritable; only the owner gets w
+    try:
+        reader_id = _ident(r)
+        cfg["receipt_fd"] = w
+        proc = subprocess.Popen([sys.executable, "-I", "-B", "-c", _OWNER, HERE,
+                                 json.dumps(cfg)],
+                                pass_fds=sorted(set(fds) | {w}), close_fds=True, cwd="/",
+                                env={}, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except BaseException:
+        os.close(r)
+        raise
+    finally:
+        os.close(w)
+    return ObservedLaunch(proc, r, reader_id, plan, parent_fd, deadline, idents)
+
+
+def _prepare(plan, parent_fd, deadline, _guardian):
     import initial_launch as L
     if not _shared_clock():
         raise L.LaunchError("shared monotonic clock required")
@@ -111,17 +283,14 @@ def run_contained(plan, parent_fd, deadline, *, _guardian=None):
                                   or not all(type(a) is str for a in _guardian)):
         raise L.LaunchError("bad guardian seam")
     fds = sorted({parent_fd} | {getattr(plan, f) for f in _FIELDS})
-    cfg = json.dumps({"plan": dataclasses.asdict(plan), "parent_fd": parent_fd,
-                      "deadline": deadline, "fds": fds,
-                      "guardian": list(_guardian) if _guardian is not None else None})
+    cfg = {"plan": dataclasses.asdict(plan), "parent_fd": parent_fd,
+           "deadline": deadline, "fds": fds,
+           "guardian": list(_guardian) if _guardian is not None else None}
     if time.monotonic() >= deadline:
         raise L.LaunchError("deadline expired before launch")
     if _lost(parent_fd):
         raise L.LaunchError("parent lost before launch")
-    return subprocess.Popen([sys.executable, "-I", "-B", "-c", _OWNER, HERE, cfg],
-                            pass_fds=fds, close_fds=True, cwd="/", env={},
-                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL)
+    return fds, cfg
 
 
 def _leads():
@@ -159,6 +328,13 @@ def _owner_main(cfg_json, *, _session=_fresh_session):
     try:
         cfg = json.loads(cfg_json)
         parent, deadline = cfg["parent_fd"], cfg["deadline"]
+        receipt = cfg.get("receipt_fd")
+        if receipt is not None:
+            # Owner alone holds the receipt writer: never inherited onward.
+            os.set_inheritable(receipt, False)
+            if not (stat.S_ISFIFO(os.fstat(receipt).st_mode)
+                    and fcntl.fcntl(receipt, fcntl.F_GETFL) & os.O_ACCMODE == os.O_WRONLY):
+                return 5
         if time.monotonic() >= deadline or _lost(parent):
             return 5
         watcher, arm_r, live_w = _arm_watcher(parent, deadline)
@@ -179,12 +355,25 @@ def _owner_main(cfg_json, *, _session=_fresh_session):
                 or watcher.poll() is not None or not _leads()):
             return 5
         head = cfg["guardian"] or [sys.executable, "-I", "-B", "-c", _GUARD, HERE]
-        # live_w and arm_r are non-inheritable and not in pass_fds.
-        guard = subprocess.Popen(list(head) + [cfg_json], pass_fds=cfg["fds"],
-                                 close_fds=True, cwd="/", env={},
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL)
+        gcfg, gfds, g_r = cfg_json, cfg["fds"], None
+        if receipt is not None:
+            # Fresh private guardian stream; only the guardian gets g_w.
+            g_r, g_w = os.pipe()
+            gcfg = json.dumps({**{k: v for k, v in cfg.items() if k != "receipt_fd"},
+                               "report_fd": g_w})
+            gfds = sorted(set(cfg["fds"]) | {g_w})
+        # live_w, arm_r, receipt and g_r are non-inheritable and not in pass_fds.
+        try:
+            guard = subprocess.Popen(list(head) + [gcfg], pass_fds=gfds,
+                                     close_fds=True, cwd="/", env={},
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                     stderr=subprocess.DEVNULL)
+        finally:
+            if g_r is not None:
+                os.close(g_w)
         _owner_wait(guard, watcher, parent, arm_r, deadline)
+        if receipt is not None:
+            _owner_report(guard, watcher, parent, arm_r, g_r, receipt, deadline)
         return 5
     finally:
         _cutoff()
@@ -224,6 +413,31 @@ def _owner_wait(guard, watcher, parent, arm_r, deadline):
             return
         if select.select([parent, arm_r], [], [], min(TICK, left))[0]:
             return
+
+
+def _owner_report(guard, watcher, parent, arm_r, g_r, receipt, deadline):
+    """Forward OWNER_FRAME only after: exact GUARD_FRAME + EOF on the private
+    stream, the guardian reaped by this owner with exit 0, and at this point
+    leadership, default SIGCHLD, the original watcher handle, the armed
+    channel, the controller and the shared deadline all rechecked. Otherwise
+    write nothing. The caller still sees the unconditional cutoff after."""
+    def alive():
+        return watcher.poll() is None and _leads()
+    if not _read_frame(g_r, GUARD_FRAME, deadline, (parent, arm_r), alive):
+        return
+    left = deadline - time.monotonic()
+    if left <= 0:
+        return
+    try:
+        if guard.wait(timeout=left) != 0:
+            return
+    except subprocess.TimeoutExpired:
+        return
+    if not (_leads() and signal.getsignal(signal.SIGCHLD) == signal.SIG_DFL
+            and watcher.poll() is None and not _lost(arm_r) and not _lost(parent)
+            and time.monotonic() < deadline):
+        return
+    os.write(receipt, OWNER_FRAME)  # < PIPE_BUF: atomic on a pipe
 
 
 def _watcher_main(cfg_json):
@@ -267,12 +481,33 @@ def _watcher_main(cfg_json):
 
 def _guardian_main(cfg_json):
     """Fresh guardian child: rebuild the plan and call run_guarded. Exit code
-    is informational only (2 = refused before spawn)."""
+    is informational only (2 = refused before spawn). With a report_fd
+    (observed launch) it returns nonzero on any uncertainty and writes the
+    single GUARD_FRAME only for a fully disposed Guarded with no procs."""
     import initial_guardian as g
     import initial_launch as L
     cfg = json.loads(cfg_json)
+    rep = cfg.get("report_fd")
+    if rep is None:
+        try:
+            g.run_guarded(L.Plan(**cfg["plan"]), cfg["parent_fd"], cfg["deadline"])
+        except L.LaunchError:
+            return 2
+        return 0
     try:
-        g.run_guarded(L.Plan(**cfg["plan"]), cfg["parent_fd"], cfg["deadline"])
+        os.set_inheritable(rep, False)  # never reaches run_guarded's helpers
+        res = g.run_guarded(L.Plan(**cfg["plan"]), cfg["parent_fd"], cfg["deadline"])
     except L.LaunchError:
         return 2
+    except Exception:
+        return 1
+    if not (type(res) is g.Guarded and res.disposed is True and res.reaped is True
+            and res.reclaimed is True and res.procs is None):
+        return 1
+    try:
+        if os.write(rep, GUARD_FRAME) != len(GUARD_FRAME):
+            return 1
+        os.close(rep)
+    except OSError:
+        return 1
     return 0
