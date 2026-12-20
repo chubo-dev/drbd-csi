@@ -267,6 +267,45 @@ impl PeerActivity {
 /// refused.
 const MDF_AL_CLEAN: u32 = 1 << 7;
 
+/// Raw peer-device metadata flags (PEER_DEVICE_STATS field 9, u32). Kept
+/// separate from device flags and UUID flags. Source-derived hypothesis for
+/// a blank, never-synced, all-secondary joined pair (LINBIT/drbd
+/// e59b287b199f7224468af85b68a10e83c68213f5; drbd-headers
+/// 778d527bdb01eb2d4fe86aea143b73c3294f119b drbd.h:365), not yet confirmed
+/// by an isolated guest observation:
+/// - bit 0 MDF_PEER_CONNECTED, bit 1 MDF_PEER_OUTDATED (also set for an
+///   Inconsistent peer) and bit 4 MDF_PEER_DEVICE_SEEN: drbd_state.c
+///   update_peer_md_flags;
+/// - bit 31 MDF_HAVE_BITMAP: drbd_nl.c allocate_bitmap_index.
+///
+/// Missing bits and all other bits veto this profile, including FENCING,
+/// FULL_SYNC, DIVERGENCE_BITMAP, BITMAP_AUTHORITATIVE and NODE_EXISTS.
+const MDF_PEER_CONNECTED: u32 = 1 << 0;
+const MDF_PEER_OUTDATED: u32 = 1 << 1;
+const MDF_PEER_DEVICE_SEEN: u32 = 1 << 4;
+const MDF_HAVE_BITMAP: u32 = 1 << 31;
+const PEER_FLAGS_FIRST_USE: u32 =
+    MDF_HAVE_BITMAP | MDF_PEER_DEVICE_SEEN | MDF_PEER_OUTDATED | MDF_PEER_CONNECTED;
+
+/// Raw UUID flags (PEER_DEVICE_STATS field 24, u64), drbd_protocol.h:491.
+/// Expected exactly bit 2 UUID_FLAG_INCONSISTENT and bit 5 UUID_FLAG_STABLE
+/// (drbd_main.c drbd_collect_local_uuid_flags, all secondary). Refused, among
+/// all others: bit 0 DISCARD_MY_DATA, 1 CRASHED_PRIMARY, 3 SKIP_INITIAL_SYNC,
+/// 4 NEW_DATAGEN, 6 GOT_STABLE, 7 RESYNC, 8 RECONNECT, 9 DISKLESS_PRIMARY,
+/// 10 PRIMARY_LOST_QUORUM, 11 SYNC_TARGET, 12 HAS_UNALLOC (drbd_main.c
+/// :1518-1530, a zero day0 UUID is not advertised) and bit 13
+/// BITMAP_AUTHORITATIVE. In drbd_actlog.c:979-1015 a fresh slot with
+/// no authority bit, other assigned slots or recorded placeholder source
+/// does not decide a reconcile. Reject any high UUID index as well.
+const UUID_FLAG_INCONSISTENT: u64 = 1 << 2;
+const UUID_FLAG_STABLE: u64 = 1 << 5;
+const UUID_FLAGS_FIRST_USE: u64 = UUID_FLAG_STABLE | UUID_FLAG_INCONSISTENT;
+
+/// Exact peer-flag profile for the narrow read-only first-use trial.
+fn peer_flags_first_use(p: &PeerRaw) -> bool {
+    p.flags == PEER_FLAGS_FIRST_USE && p.uuid_flags == UUID_FLAGS_FIRST_USE
+}
+
 /// One complete sample. Deliberately not Debug.
 #[derive(Clone)]
 struct Sample {
@@ -523,7 +562,8 @@ fn summary(a: &Sample, b: &Sample) -> io::Result<Lineage934> {
 /// nonzero effective size equal to `sectors` and to the peer out-of-sync
 /// count, no failed resync, current UUID exactly UUID_JUST_CREATED and
 /// exposed, history and bitmap UUID all zero, device flags exactly 0 or
-/// MDF_AL_CLEAN, and every device/peer I/O counter zero on both samples.
+/// MDF_AL_CLEAN, peer flags and UUID flags exactly the first-use profile
+/// on both samples, and every device/peer I/O counter zero on both samples.
 /// Zero counters never prove continuous inactivity (a reconnect resets
 /// them), nor exclude prior-role history. Authorizes nothing.
 fn check_initial(a: &Sample, b: &Sample, expected: &Drbd934State, sectors: u64) -> io::Result<()> {
@@ -534,6 +574,7 @@ fn check_initial(a: &Sample, b: &Sample, expected: &Drbd934State, sectors: u64) 
     });
     if active
         || [a, b].iter().any(|s| s.device.flags & !MDF_AL_CLEAN != 0)
+        || [a, b].iter().any(|s| !peer_flags_first_use(&s.peer))
         || a.state != *expected
         || sectors == 0
         || d.dev_size != sectors
@@ -633,6 +674,8 @@ mod tests {
                 let v = match k {
                     5 => oos.to_ne_bytes().to_vec(),
                     7 => bitmap.to_ne_bytes().to_vec(),
+                    9 => PEER_FLAGS_FIRST_USE.to_ne_bytes().to_vec(),
+                    24 => UUID_FLAGS_FIRST_USE.to_ne_bytes().to_vec(),
                     _ => vec![0; w],
                 };
                 (k, v)
@@ -1186,6 +1229,96 @@ mod tests {
         }
         let s = flags(u32::MAX);
         assert!(check_initial(&s, &s, &exp, N).is_err());
+    }
+
+    #[test]
+    fn peer_flag_constants_match_sources() {
+        assert_eq!(PEER_FLAGS_FIRST_USE, 0x8000_0013);
+        assert_eq!(UUID_FLAGS_FIRST_USE, 0x24);
+    }
+
+    fn peer_flagged(n: u64, flags: u32, uuid_flags: u64) -> Sample {
+        let mut s = initial_with(n, None, Some((9, flags.to_ne_bytes().to_vec())));
+        let u = initial_with(n, None, Some((24, uuid_flags.to_ne_bytes().to_vec())));
+        s.peer.uuid_flags = u.peer.uuid_flags;
+        s
+    }
+
+    fn assert_vetoed(good: &Sample, bad: &Sample, exp: &Drbd934State, n: u64, what: &str) {
+        // Diagnostic summary is unaffected by a stable flag word.
+        assert!(summary(bad, &bad.clone()).is_ok(), "summary {what}");
+        for (x, y, side) in [
+            (bad, good, "first"),
+            (good, bad, "second"),
+            (bad, bad, "both"),
+        ] {
+            let e = check_initial(x, y, exp, n).unwrap_err();
+            if side == "both" {
+                assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{side} {what}");
+            }
+        }
+    }
+
+    #[test]
+    fn initial_peer_flags_exact() {
+        const N: u64 = 260_000;
+        let good = peer_flagged(N, PEER_FLAGS_FIRST_USE, UUID_FLAGS_FIRST_USE);
+        let exp = good.state.clone();
+        check_initial(&good, &good.clone(), &exp, N).unwrap();
+        // Every single-bit deviation of the peer u32 (missing or extra).
+        for bit in 0..32 {
+            let bad = peer_flagged(N, PEER_FLAGS_FIRST_USE ^ 1 << bit, UUID_FLAGS_FIRST_USE);
+            assert_vetoed(&good, &bad, &exp, N, &format!("peer bit {bit}"));
+        }
+        // Every single-bit deviation of the UUID u64, including bit 31 and
+        // the high UUID-index bits.
+        for bit in 0..64 {
+            let bad = peer_flagged(N, PEER_FLAGS_FIRST_USE, UUID_FLAGS_FIRST_USE ^ 1 << bit);
+            assert_vetoed(&good, &bad, &exp, N, &format!("uuid bit {bit}"));
+        }
+        // Incompatible combinations and zero/full words.
+        let combos: [(u32, u64); 12] = [
+            (0, 0),
+            (0, UUID_FLAGS_FIRST_USE),
+            (PEER_FLAGS_FIRST_USE, 0),
+            (u32::MAX, UUID_FLAGS_FIRST_USE),
+            (PEER_FLAGS_FIRST_USE, u64::MAX),
+            (
+                PEER_FLAGS_FIRST_USE & !MDF_HAVE_BITMAP,
+                UUID_FLAGS_FIRST_USE,
+            ),
+            (
+                PEER_FLAGS_FIRST_USE & !MDF_PEER_CONNECTED,
+                UUID_FLAGS_FIRST_USE,
+            ),
+            // Crashed primary, sync target, discard, skip initial sync, reconnect.
+            (PEER_FLAGS_FIRST_USE, UUID_FLAGS_FIRST_USE | 1 << 1),
+            (PEER_FLAGS_FIRST_USE, UUID_FLAGS_FIRST_USE | 1 << 11),
+            (PEER_FLAGS_FIRST_USE, UUID_FLAGS_FIRST_USE | 1 | 1 << 3),
+            (PEER_FLAGS_FIRST_USE, UUID_FLAGS_FIRST_USE | 1 << 8),
+            (PEER_FLAGS_FIRST_USE ^ 0x3, UUID_FLAGS_FIRST_USE ^ 0x24),
+        ];
+        for (i, (f, u)) in combos.iter().enumerate() {
+            let bad = peer_flagged(N, *f, *u);
+            assert_vetoed(&good, &bad, &exp, N, &format!("combo {i}"));
+        }
+        // Device flags stay separate: the peer profile in the device word is refused.
+        let dev = initial_with(
+            N,
+            Some((13, PEER_FLAGS_FIRST_USE.to_ne_bytes().to_vec())),
+            None,
+        );
+        assert!(check_initial(&dev, &dev, &exp, N).is_err());
+    }
+
+    #[test]
+    fn peer_flags_never_printed() {
+        let s = peer_flagged(8, PEER_FLAGS_FIRST_USE, UUID_FLAGS_FIRST_USE);
+        let l = summary(&s, &s.clone()).unwrap();
+        let text = format!("{l} {l:?}");
+        for needle in ["2147483667", "80000013", "0x24", "flags"] {
+            assert!(!text.contains(needle), "{needle}");
+        }
     }
 
     #[test]

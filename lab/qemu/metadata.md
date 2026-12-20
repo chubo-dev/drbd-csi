@@ -573,6 +573,21 @@ inode through teardown.
   nothing about history. Lost event coverage, prior-role history, exclusive
   ownership, open users and in-flight connection statistics still need
   separate proof.
+- The same virgin-lineage samples also require the raw peer flags (u32)
+  to be exactly `0x80000013` (`MDF_PEER_CONNECTED`, `MDF_PEER_OUTDATED`,
+  which is also set for an Inconsistent peer, `MDF_PEER_DEVICE_SEEN` and
+  `MDF_HAVE_BITMAP`) and the UUID flags (u64) to be exactly `0x24`
+  (`UUID_FLAG_INCONSISTENT`, `UUID_FLAG_STABLE`) in both samples. These are
+  separate from the device flags. Any missing or extra bit is refused with
+  `InvalidData`, including discard, crashed primary, skip initial sync,
+  reconnect, sync target, has-unalloc, node-exists, divergence,
+  authoritative, UUID-flags bit 31 and any high UUID index. A word that
+  changes between samples is refused earlier as a lineage change. The
+  values come from LINBIT/drbd `e59b287b` (`update_peer_md_flags`,
+  `allocate_bitmap_index`, `drbd_collect_local_uuid_flags`) and drbd-headers
+  `778d527b` (`drbd.h:365`, `drbd_protocol.h:491`). They are a hypothesis
+  derived from source, not a guest observation, and need an isolated paired
+  run to confirm. Neither value is printed. A match authorizes nothing.
 
 This is sequential evidence on an exclusive disposable fixture, not an
 atomic or remote-liveness proof. It issues only additional reads,
