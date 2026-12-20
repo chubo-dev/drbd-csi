@@ -101,12 +101,16 @@ marker_matches() {
 case "$1" in
 provision)
     blank_device
+    require_output "blank-v1 $host 2147483648" ./guest_inventory check-blank "$host"
+    blank_device
     vgcreate csilab /dev/vdb
     guest_identity
     lvcreate --type thin-pool -L 768M --poolmetadatasize 8M --chunksize 64K -n pool csilab
     set -- create "$host"
     ;;
 provision-pressure)
+    blank_device
+    require_output "blank-v1 $host 2147483648" ./guest_inventory check-blank "$host"
     blank_device
     vgcreate csilab /dev/vdb
     guest_identity
