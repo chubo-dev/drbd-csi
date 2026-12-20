@@ -1,6 +1,6 @@
 //! Strictly fake CSI Identity plus Controller conformance fixture.
 //!
-//! Nothing here touches devices, DRBD, LVM or persistent storage. The ledger
+//! Nothing here touches devices, DRBD or LVM. By default the ledger
 //! lives only in a shared in-memory [`FakeRuntime`]; cloning the runtime and
 //! serving it again models a controller restart over the same backend. These
 //! services are not registered by any production entry point. The fake
@@ -15,9 +15,20 @@
 //! is cleared only by the test-only [`FakeRuntime::simulate_release`], which
 //! models externally completed exclusive release. No real boot, fencing,
 //! attachment, durability or storage claim is made.
+//!
+//! By default the runtime is volatile. [`FakeRuntime::initialize_journal`]
+//! and [`FakeRuntime::reopen_journal`] opt in to recovery across a real
+//! process restart from one caller-provided private temporary file (see
+//! `journal`). This is a single-writer fixture only: the caller guarantees a
+//! fresh exclusive file with no outside access, truncation or rollback; no
+//! power-loss, hostile-storage or real ownership claim is made. Any commit
+//! failure poisons the runtime permanently (`Unavailable`, including reads).
 
 use std::collections::{BTreeMap, HashMap};
+use std::fs::File;
 use std::sync::{Arc, Mutex};
+
+mod journal;
 
 use tokio::sync::oneshot;
 use tonic::{Request, Response, Status};
@@ -56,10 +67,14 @@ struct Ledger {
     /// Single-writer claim bookkeeping for live volume IDs that were ever
     /// published. Removed only when the volume is actually deleted.
     claims: HashMap<String, ClaimState>,
+    /// Opt-in recovery log; `None` keeps the runtime volatile.
+    journal: Option<journal::Journal>,
+    /// Set permanently after any journal commit failure.
+    poisoned: bool,
 }
 
 /// Per-live-ID single-writer state (fake, within one runtime only).
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 struct ClaimState {
     /// Generation of the most recent claim; starts at 1, kept across release.
     generation: u64,
@@ -137,6 +152,30 @@ pub struct FakeRuntime {
 }
 
 impl FakeRuntime {
+    /// Fake API only: a recoverable runtime over a fresh, empty, private
+    /// temporary regular file, exclusively locked for the runtime lifetime.
+    /// Rejects a nonempty or already locked file.
+    pub fn initialize_journal(file: File) -> std::io::Result<Self> {
+        let mut ledger = Ledger::default();
+        let journal = journal::initialize(file, &ledger)?;
+        ledger.journal = Some(journal);
+        Ok(Self {
+            ledger: Arc::new(Mutex::new(ledger)),
+        })
+    }
+
+    /// Fake API only: reopens a log written by [`Self::initialize_journal`]
+    /// in a new independent open description of the same file. Rejects a
+    /// locked, missing-header, empty, torn, malformed or invalid log; never
+    /// falls back to an older prefix.
+    pub fn reopen_journal(file: File) -> std::io::Result<Self> {
+        let (journal, mut ledger) = journal::reopen(file)?;
+        ledger.journal = Some(journal);
+        Ok(Self {
+            ledger: Arc::new(Mutex::new(ledger)),
+        })
+    }
+
     /// Fake API only: pauses the next CreateVolume that actually inserts a
     /// volume, after commit. Errors and compatible replays are not paused.
     /// Fails `FailedPrecondition` while any pause is armed and not yet hit.
@@ -217,7 +256,40 @@ impl FakeRuntime {
             .ledger
             .lock()
             .map_err(|_| Status::internal("fixture state unavailable"))?;
-        Ok(f(&mut guard))
+        if guard.poisoned {
+            return Err(Status::unavailable("fixture journal failed"));
+        }
+        if guard.journal.is_none() {
+            return Ok(f(&mut guard));
+        }
+        // Journal runtime: persist actual changes before releasing the lock,
+        // any hook or success. Failure poisons permanently, no retry.
+        let before = journal::snapshot(&guard);
+        let out = f(&mut guard);
+        let after = journal::snapshot(&guard);
+        if before == after && after.is_some() {
+            return Ok(out);
+        }
+        let ledger = &mut *guard;
+        let committed = match (after, ledger.journal.as_mut()) {
+            (Some(rec), Some(j)) => j.append(&rec).is_ok(),
+            _ => false,
+        };
+        if !committed {
+            ledger.poisoned = true;
+            return Err(Status::unavailable("fixture journal failed"));
+        }
+        Ok(out)
+    }
+}
+
+fn fake_volume(seq: u64) -> v1::Volume {
+    v1::Volume {
+        capacity_bytes: VOLUME_BYTES,
+        volume_id: format!("fake-{seq:016x}"),
+        volume_context: HashMap::new(),
+        content_source: None,
+        accessible_topology: vec![lab_topology()],
     }
 }
 
@@ -390,13 +462,7 @@ impl Controller for FakeController {
                 .checked_add(1)
                 .ok_or_else(|| Status::resource_exhausted("volume ids exhausted"))?;
             ledger.last_id = seq;
-            let volume = v1::Volume {
-                capacity_bytes: VOLUME_BYTES,
-                volume_id: format!("fake-{seq:016x}"),
-                volume_context: HashMap::new(),
-                content_source: None,
-                accessible_topology: vec![lab_topology()],
-            };
+            let volume = fake_volume(seq);
             ledger.by_id.insert(volume.volume_id.clone(), name.clone());
             ledger.by_name.insert(name, volume.clone());
             Ok((volume, ledger.create_hook.take()))

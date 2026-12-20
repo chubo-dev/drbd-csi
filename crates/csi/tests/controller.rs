@@ -2,7 +2,7 @@
 #![cfg(unix)]
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use drbd_csi_rpc::fixture::{
@@ -36,8 +36,8 @@ struct Server {
 }
 
 impl Server {
-    async fn start(dir: &tempfile::TempDir, sock: &str, runtime: FakeRuntime) -> Self {
-        let path: PathBuf = dir.path().join(sock);
+    async fn start(dir: impl AsRef<Path>, sock: &str, runtime: FakeRuntime) -> Self {
+        let path: PathBuf = dir.as_ref().join(sock);
         let listener = UnixListener::bind(&path).expect("bind");
         let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::spawn(serve_fake_controller(listener, runtime, async {
@@ -822,6 +822,342 @@ fn evidence(id: &str, node: &str, generation: u64) -> FakeClaim {
         boot,
         generation,
     }
+}
+
+const CHILD_MODE_ENV: &str = "DRBD_CSI_FIXTURE_JOURNAL_CHILD";
+const CHILD_DIR_ENV: &str = "DRBD_CSI_FIXTURE_JOURNAL_DIR";
+const CHILD_ID_ENV: &str = "DRBD_CSI_FIXTURE_JOURNAL_ID";
+const CRASH_EXIT: i32 = 42;
+const DONE_EXIT: i32 = 43;
+const JOURNAL_HEADER: &str = "drbd-csi-fake-journal v1\n";
+
+fn open_rw(path: &Path) -> std::fs::File {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .expect("open journal")
+}
+
+fn fresh_journal(path: &Path) -> std::fs::File {
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .expect("fresh journal")
+}
+
+/// Runs `journal_restart_child` in a separate process with a bounded wait.
+async fn run_child(dir: &Path, mode: &str, id: &str) -> i32 {
+    let mut child = std::process::Command::new(std::env::current_exe().expect("test exe"))
+        .args([
+            "--exact",
+            "journal_restart_child",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(CHILD_MODE_ENV, mode)
+        .env(CHILD_DIR_ENV, dir)
+        .env(CHILD_ID_ENV, id)
+        .stdin(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn child");
+    let deadline = std::time::Instant::now() + BOUND;
+    loop {
+        if let Some(status) = child.try_wait().expect("wait child") {
+            return status.code().expect("child exit code");
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("child exceeded bound");
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Helper child process. Inert unless the parent sets the fixture env.
+#[tokio::test(flavor = "current_thread")]
+async fn journal_restart_child() {
+    let Ok(mode) = std::env::var(CHILD_MODE_ENV) else {
+        return;
+    };
+    let dir = PathBuf::from(std::env::var_os(CHILD_DIR_ENV).expect("child dir"));
+    let path = dir.join("journal");
+    match mode.as_str() {
+        "init" => {
+            let runtime =
+                FakeRuntime::initialize_journal(fresh_journal(&path)).expect("initialize");
+            let server = Server::start(&dir, "child-init.sock", runtime.clone()).await;
+            let PostcommitPause { reached, release } = runtime.arm_create().expect("arm create");
+            let mut c = server.client.clone();
+            let call = tokio::spawn(async move { create(&mut c, req("pvc-a")).await });
+            let id = tokio::time::timeout(BOUND, reached)
+                .await
+                .expect("commit within bound")
+                .expect("reached");
+            assert_eq!(id, "fake-0000000000000001");
+            assert!(!call.is_finished(), "reply sent before exit");
+            // Committed and persisted; the reply is still held. Exit now.
+            let _hold = (release, server);
+            std::process::exit(CRASH_EXIT);
+        }
+        "claims" => {
+            let id = std::env::var(CHILD_ID_ENV).expect("child id");
+            let runtime = FakeRuntime::reopen_journal(open_rw(&path)).expect("reopen");
+            let server = Server::start(&dir, "child-claims.sock", runtime.clone()).await;
+            let mut c = server.client.clone();
+            tokio::time::timeout(BOUND, async {
+                assert_eq!(
+                    runtime.claim(&id).expect("claim"),
+                    Some(evidence(&id, "lab-a", 1))
+                );
+                assert_eq!(
+                    publish(&mut c, preq(&id, "lab-b")).await,
+                    Err(Code::FailedPrecondition)
+                );
+                assert_eq!(publish(&mut c, preq(&id, "lab-a")).await, Ok(()));
+                runtime
+                    .simulate_release(&evidence(&id, "lab-a", 1))
+                    .expect("release gen 1");
+                assert_eq!(publish(&mut c, preq(&id, "lab-b")).await, Ok(()));
+                assert_eq!(
+                    runtime.claim(&id).expect("claim"),
+                    Some(evidence(&id, "lab-b", 2))
+                );
+            })
+            .await
+            .expect("claims within bound");
+            std::process::exit(DONE_EXIT);
+        }
+        other => panic!("unknown child mode {other}"),
+    }
+}
+
+/// Real process exit after a persisted commit and before the reply, then
+/// recovery in other processes. Single-writer fixture only: no real
+/// ownership, attachment, power-loss or durability claim.
+#[tokio::test(flavor = "current_thread")]
+async fn journal_survives_process_exit_after_commit_before_reply() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("journal");
+    assert_eq!(run_child(dir.path(), "init", "").await, CRASH_EXIT);
+
+    // Restart 1 (this process): retry, single charge, publish.
+    let runtime = FakeRuntime::reopen_journal(open_rw(&path)).expect("reopen");
+    assert!(
+        FakeRuntime::reopen_journal(open_rw(&path)).is_err(),
+        "second open"
+    );
+    let mut s = Server::start(&dir, "p1.sock", runtime.clone()).await;
+    let id = tokio::time::timeout(BOUND, async {
+        let c = &mut s.client;
+        let v = create(c, req("pvc-a")).await.expect("compatible retry");
+        assert_eq!(v.volume_id, "fake-0000000000000001");
+        assert_eq!(free(c).await, VOLUME_BYTES);
+        assert_eq!(publish(c, preq(&v.volume_id, "lab-a")).await, Ok(()));
+        v.volume_id
+    })
+    .await
+    .expect("restart 1 within bound");
+    s.shutdown().await;
+    drop(runtime);
+
+    // Restart 2 (child process): competing refusal, release, reclaim gen 2.
+    assert_eq!(run_child(dir.path(), "claims", &id).await, DONE_EXIT);
+
+    // Restart 3: claim handoff kept, stale release refused, delete.
+    let runtime = FakeRuntime::reopen_journal(open_rw(&path)).expect("reopen");
+    let mut s = Server::start(&dir, "p3.sock", runtime.clone()).await;
+    tokio::time::timeout(BOUND, async {
+        let c = &mut s.client;
+        assert_eq!(
+            runtime.claim(&id).expect("claim"),
+            Some(evidence(&id, "lab-b", 2))
+        );
+        assert_eq!(
+            publish(c, preq(&id, "lab-a")).await,
+            Err(Code::FailedPrecondition)
+        );
+        assert_eq!(
+            runtime
+                .simulate_release(&evidence(&id, "lab-a", 1))
+                .expect_err("stale")
+                .code(),
+            Code::FailedPrecondition
+        );
+        assert_eq!(delete(c, &id).await, Err(Code::FailedPrecondition));
+        runtime
+            .simulate_release(&evidence(&id, "lab-b", 2))
+            .expect("release gen 2");
+        assert_eq!(
+            runtime
+                .simulate_release(&evidence(&id, "lab-b", 2))
+                .expect_err("replayed")
+                .code(),
+            Code::FailedPrecondition
+        );
+        assert_eq!(delete(c, &id).await, Ok(()));
+        assert_eq!(free(c).await, 2 * VOLUME_BYTES);
+    })
+    .await
+    .expect("restart 3 within bound");
+    s.shutdown().await;
+    drop(runtime);
+
+    // Restart 4: deleted ID is not reused.
+    let runtime = FakeRuntime::reopen_journal(open_rw(&path)).expect("reopen");
+    let mut s = Server::start(&dir, "p4.sock", runtime.clone()).await;
+    tokio::time::timeout(BOUND, async {
+        let c = &mut s.client;
+        assert_eq!(runtime.claim(&id).expect("claim"), None);
+        let v = create(c, req("pvc-a")).await.expect("recreate");
+        assert_eq!(v.volume_id, "fake-0000000000000002");
+    })
+    .await
+    .expect("restart 4 within bound");
+    s.shutdown().await;
+}
+
+#[test]
+fn journal_initialize_requires_fresh_exclusive_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let full = dir.path().join("full");
+    std::fs::write(&full, "x").expect("write");
+    assert!(FakeRuntime::initialize_journal(open_rw(&full)).is_err());
+
+    let path = dir.path().join("journal");
+    // A caller can seek past EOF without changing the length of an
+    // empty file. Never acknowledge a snapshot behind a sparse prefix.
+    use std::io::{Seek, SeekFrom};
+    let mut fresh = fresh_journal(&path);
+    fresh.seek(SeekFrom::Start(123)).expect("seek before init");
+    let runtime = FakeRuntime::initialize_journal(fresh).expect("initialize");
+    assert!(FakeRuntime::initialize_journal(open_rw(&path)).is_err());
+    assert!(FakeRuntime::reopen_journal(open_rw(&path)).is_err());
+    drop(runtime);
+    assert!(
+        FakeRuntime::initialize_journal(open_rw(&path)).is_err(),
+        "nonempty"
+    );
+    FakeRuntime::reopen_journal(open_rw(&path)).expect("reopen after release");
+}
+
+#[test]
+fn journal_rejects_empty_torn_and_invalid_files() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let write = |name: &str, body: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, body).expect("write");
+        open_rw(&path)
+    };
+    let h = JOURNAL_HEADER;
+    let ok = format!("{h}snap 0 0\nsnap 1 1 pvc-a 1 0 none\n");
+    FakeRuntime::reopen_journal(write("ok", &ok)).expect("valid log");
+    let bad = [
+        String::new(),
+        h.to_owned(),
+        format!("{h}snap 0 0"),
+        format!("{ok}snap 2 2 pvc-a 1 0 none pvc-b 2 0 no"),
+        format!("{ok}\n"),
+        format!("{ok}garbage\n"),
+        format!("{h}snap 1 1 a 1 0 none extra\n"),
+        format!("{h}snap 01 1 a 1 0 none\n"),
+        format!("{h}snap 1 1  a 1 0 none\n"),
+        format!("{h}snap 3 3 a 1 0 none b 2 0 none c 3 0 none\n"),
+        format!("{h}snap 2 2 a 1 0 none a 2 0 none\n"),
+        format!("{h}snap 2 2 a 1 0 none b 1 0 none\n"),
+        format!("{h}snap 2 2 b 1 0 none a 2 0 none\n"),
+        format!("{h}snap 1 1 a 2 0 none\n"),
+        format!("{h}snap 1 1 a 0 0 none\n"),
+        format!("{h}snap 1 1 a 1 1 lab-z\n"),
+        format!("{h}snap 1 1 a 1 0 lab-a\n"),
+        format!("{h}snap 1 1 bad/name 1 0 none\n"),
+        "drbd-csi-fake-journal v2\nsnap 0 0\n".to_owned(),
+    ];
+    for (i, body) in bad.iter().enumerate() {
+        assert!(
+            FakeRuntime::reopen_journal(write(&format!("bad{i}"), body)).is_err(),
+            "case {i} accepted"
+        );
+    }
+}
+
+#[test]
+fn journal_requires_one_legal_transition_per_record() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("journal");
+    let reopen = |records: &str| {
+        std::fs::write(&path, format!("{JOURNAL_HEADER}{records}")).expect("write");
+        FakeRuntime::reopen_journal(open_rw(&path))
+    };
+    let created = "snap 0 0\nsnap 1 1 a 1 0 none\n";
+    let active = format!("{created}snap 1 1 a 1 1 lab-a\n");
+    let released = format!("{active}snap 1 1 a 1 1 none\n");
+    let other = format!("{released}snap 2 2 a 1 1 none b 2 0 none\n");
+    let deleted = format!("{other}snap 2 1 b 2 0 none\n");
+    reopen(&format!("{deleted}snap 3 2 a 3 0 none b 2 0 none\n")).expect("recreate");
+    for bad in [
+        "snap 1 1 a 1 0 none\n".to_owned(),
+        format!("{created}snap 1 1 a 1 0 none\n"),
+        format!("{created}snap 1 1 b 1 0 none\n"),
+        format!("{created}snap 2 1 a 2 0 none\n"),
+        format!("{created}snap 3 2 a 1 0 none b 3 0 none\n"),
+        format!("{created}snap 2 2 a 1 0 none b 2 1 lab-b\n"),
+        format!("{active}snap 1 0\n"),
+        format!("{active}snap 1 1 a 1 0 none\n"),
+        format!("{active}snap 1 1 a 1 1 lab-b\n"),
+        format!("{active}snap 1 1 a 1 2 none\n"),
+        format!("{released}snap 1 1 a 1 1 lab-a\n"),
+        format!("{released}snap 1 1 a 1 3 lab-a\n"),
+        format!("{other}snap 2 2 a 1 2 lab-a b 2 1 lab-b\n"),
+        format!("{other}snap 1 1 a 1 1 none\n"),
+        format!("{deleted}snap 2 2 a 1 0 none b 2 0 none\n"),
+        format!("{active}snap 0 0\n{active}"),
+    ] {
+        assert!(reopen(&bad).is_err(), "accepted {bad:?}");
+    }
+}
+
+/// A commit failure (read-only descriptor) yields no success and poisons
+/// the runtime permanently, including reads.
+#[tokio::test(flavor = "current_thread")]
+async fn journal_commit_failure_poisons_runtime() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("journal");
+    drop(FakeRuntime::initialize_journal(fresh_journal(&path)).expect("initialize"));
+
+    let read_only = std::fs::File::open(&path).expect("read-only");
+    let runtime = FakeRuntime::reopen_journal(read_only).expect("reopen read-only");
+    let mut s = Server::start(&dir, "ro.sock", runtime.clone()).await;
+    tokio::time::timeout(BOUND, async {
+        let c = &mut s.client;
+        assert_eq!(free(c).await, 2 * VOLUME_BYTES);
+        assert_eq!(create(c, req("pvc-a")).await, Err(Code::Unavailable));
+        assert_eq!(create(c, req("pvc-a")).await, Err(Code::Unavailable));
+        let read = c.get_capacity(GetCapacityRequest::default()).await;
+        assert_eq!(read.expect_err("poisoned read").code(), Code::Unavailable);
+        assert_eq!(
+            runtime
+                .claim("fake-0000000000000001")
+                .expect_err("poisoned")
+                .code(),
+            Code::Unavailable
+        );
+    })
+    .await
+    .expect("poison within bound");
+    s.shutdown().await;
+    drop(runtime);
+
+    let runtime = FakeRuntime::reopen_journal(open_rw(&path)).expect("reopen");
+    let mut s = Server::start(&dir, "rw.sock", runtime.clone()).await;
+    let left = tokio::time::timeout(BOUND, free(&mut s.client))
+        .await
+        .expect("bounded");
+    assert_eq!(left, 2 * VOLUME_BYTES);
+    s.shutdown().await;
 }
 
 /// Fake single-writer claims within one in-memory runtime only: no real
