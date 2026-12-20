@@ -5,6 +5,7 @@ members = [
     "crates/store",
     "crates/sim",
     "crates/driver",
+    "crates/csi",
 ]
 
 [workspace.package]
