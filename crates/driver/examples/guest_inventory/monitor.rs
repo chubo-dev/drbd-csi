@@ -339,6 +339,12 @@ impl Usage {
 /// then growth above the original baseline is bounded by one charge. Never
 /// reset: not on idle ticks, decreased usage or teardown. Recovery is by a
 /// fresh invocation only. Point checks; this does not prove resync fits.
+///
+/// `lvs` is the exact `(data_total, meta_total)` byte pair of the very
+/// observation the caller's capacity gate just used. It must equal the
+/// totals of this check's one kernel read; missing or either total
+/// different is terminal [`kernel::LVS_DRIFT`] before `usage` is touched.
+/// Used counters are never compared. No additional read is made.
 #[derive(Debug, Default)]
 pub struct Lifetime {
     pub(crate) active: kernel::ActiveGuard,
@@ -351,13 +357,17 @@ impl Lifetime {
         io: &mut impl kernel::Io,
         vg_uuid: &str,
         pool_uuid: &str,
+        lvs: Totals,
     ) -> Result<(), String> {
         let s = self.active.status_with(io, vg_uuid, pool_uuid)?;
+        if lvs != Some((s.data_total, s.meta_total)) {
+            return Err(kernel::LVS_DRIFT.into());
+        }
         self.usage.observe(&s)
     }
 
-    pub fn check(&mut self, vg_uuid: &str, pool_uuid: &str) -> Result<(), String> {
-        self.check_with(&mut kernel::Real, vg_uuid, pool_uuid)
+    pub fn check(&mut self, vg_uuid: &str, pool_uuid: &str, lvs: Totals) -> Result<(), String> {
+        self.check_with(&mut kernel::Real, vg_uuid, pool_uuid, lvs)
     }
 }
 
