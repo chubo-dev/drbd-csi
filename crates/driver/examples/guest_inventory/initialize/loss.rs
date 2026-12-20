@@ -204,7 +204,12 @@ fn single_guest_trial(
 
     // The one spend.
     let arm = arm().unwrap();
-    let r = init_attach(vg, pool, host);
+    // Test-only: the guest's own pin stands in for caller history.
+    let expected = Expected {
+        create_boot: proof.original(),
+        lv: &i.lv,
+    };
+    let r = init_attach(vg, pool, host, &expected);
     let rec = arm.finish();
     verdict(&r, &rec).unwrap();
 
