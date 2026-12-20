@@ -774,7 +774,64 @@ absence can be confounded by reuse and only covers recorded processes, and
 parent loss is not exercised. Real QEMU custody still needs its own owned
 monitor and process handles.
 
-This is not proof of VM identity or QEMU custody. No QEMU adapter exists.
+#### Owned QMP stdio observation (`initial_qmp.py`, disabled)
+
+`run_owned(spawn, parent_fd, name, uuid, pins, deadline)` is private. It is
+meant to run inside one dedicated owner process per child, separate from the
+fallible controller. No live caller is enabled. Arguments are checked before
+anything is spawned. `name` and lowercase `uuid` must match fixed patterns,
+`parent_fd` must be an open pipe and `deadline` a finite float strictly
+inside `(now, now + LIMIT)`. A parent pipe that is already readable returns
+`parent-lost` without a spawn.
+
+Integration contract: `spawn` is a trusted one-shot launcher with no
+command built from input. It returns the original non-daemonized
+`subprocess.Popen(stdin=PIPE, stdout=PIPE, stderr=DEVNULL, bufsize=0,
+close_fds=True)`. Neither the parent writer nor the QMP fds may go anywhere
+else. `parent_fd` is the read end of an anonymous liveness pipe whose only
+writer belongs to the original supervisor. Any readability (data or EOF)
+counts as loss. `pins(proc)` is a trusted, bounded, local callback. Only a
+literal `True` keeps custody, and an exception counts as False.
+
+Exchange on the original stdio only: the QEMU 9.1.0 greeting, then
+`qmp_capabilities`, `query-uuid`, `query-name` and `query-status` with ids
+1 to 4. Each reply must be exactly `{"return", "id"}` with an integer id
+and a type-exact value (`{"running": true, "status": "running"}` for
+status). Frames are CRLF JSON of at most `MAX_FRAME` (16 KiB) bytes.
+Duplicate keys, nonfinite numbers, bare LF, surplus bytes and events are
+rejected. A nonblocking `select` covers parent loss, partial frames, writes
+and the idle watch. Parent, deadline, pins and child state are rechecked on
+each wait and on both sides of the pins callback after each frame. After verification the owner watches until
+parent loss, deadline, any stdout byte (event or unsolicited) or child exit.
+Every stop is a permanent quarantine.
+
+Disposal always runs. It calls `Popen.terminate` only if the original
+handle is still live, then `wait(REAP)`. It never uses a numeric PID,
+reconnects, retries or sends other QMP commands. `Report` keeps `identity`
+(observed exactly, or `None`), `cause`, `exit` (the actual returncode, or
+`None`) and `disposed` (True only when `wait` returned) separate. `pid` is
+informational only. No cause means success, and EOF alone never sets
+`disposed`. The deadline bounds I/O waits. Allow additional time for the trusted
+launcher, local callbacks, scheduling and `REAP`. A child that ignores SIGTERM is
+left unreaped and reported `disposed=False`, with no escalation.
+
+Tests (`test_initial_qmp.py`) use short-lived Python fake QMP peers in a
+real owner subprocess. The only parent writer is a separate writer process
+that actually exits. They cover the exact successful exchange, parent loss
+mid-frame and after verification, event, child exit before and after
+verification, hang and late reply until the deadline, wrong version,
+duplicate keys, NaN, oversize and LF frames, stale ids, surplus replies,
+mid-handshake events, name and status mismatch, pins that change or return
+a non-literal truthy value, argument refusals and spawn failure. Each owner
+test requires a reaped child and bounded absence of the peer PID (probe
+only).
+
+Missing: real disk, guest, network and listener pins, a positive listener
+teardown proof, the paired owner and watchdog wiring, and SIGTERM-ignoring
+children. Not exercised against real QEMU. This does not authorize
+synchronization, Ready or production use.
+
+A live QEMU launcher and independent VM custody checks remain required.
 Before real guests: review the pinned QEMU launch and monitor adapter, prove
 disposal with fresh disposable guests, and independently review paired
 Ready and guarded stop. Also require verified disk, process, network and key
