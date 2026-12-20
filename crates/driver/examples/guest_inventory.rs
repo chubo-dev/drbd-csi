@@ -19,7 +19,10 @@
 //! mutations. `recover-binding VG_UUID POOL_UUID HOSTNAME` writes only
 //! the private binding record after a reboot. The read-only
 //! `monitor-pool VG_UUID POOL_UUID HOSTNAME SAMPLES` mode probes capacity
-//! periodically (`guest_inventory/monitor.rs`). The read-only
+//! periodically (`guest_inventory/monitor.rs`); the read-only
+//! `monitor-active VG_UUID POOL_UUID HOSTNAME SAMPLES` mode does the same
+//! with a thin LV active, reading the hidden `csilab-pool-tpool` target.
+//! The read-only
 //! `check-next VG_UUID POOL_UUID HOSTNAME` mode checks after a reboot that
 //! the outstanding create plus one more volume fit (`guest_inventory/next.rs`);
 //! `monitor-next VG_UUID POOL_UUID HOSTNAME SAMPLES` repeats it periodically.
@@ -323,6 +326,24 @@ fn main() -> std::process::ExitCode {
             }
             Err(e) => {
                 eprintln!("guest_inventory: {mode} refused: {e}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
+    if std::env::args().nth(1).as_deref() == Some("monitor-active") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        let [vg, pool, host, samples] = args.as_slice() else {
+            eprintln!("guest_inventory: usage: monitor-active VG_UUID POOL_UUID HOSTNAME SAMPLES");
+            return std::process::ExitCode::FAILURE;
+        };
+        return match monitor::monitor_active(vg, pool, host, samples) {
+            Ok(false) => std::process::ExitCode::SUCCESS,
+            Ok(true) => {
+                eprintln!("guest_inventory: monitor-active observed capacity pressure");
+                std::process::ExitCode::FAILURE
+            }
+            Err(e) => {
+                eprintln!("guest_inventory: monitor-active failed: {e}");
                 std::process::ExitCode::FAILURE
             }
         };
