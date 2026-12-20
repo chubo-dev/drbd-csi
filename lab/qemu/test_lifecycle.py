@@ -19,8 +19,8 @@ from pathlib import Path
 SCRIPT = Path(__file__).resolve().parent / "lifecycle.sh"
 BEGIN = "# BEGIN read-only guards\n"
 END = "# END read-only guards\n"
-EFFECTS = ("lvextend", "lvcreate", "lvremove", "mkfs", "mount", "wipefs",
-           "guest_inventory", "rm ", "mv ", "sync")
+EFFECTS = ("lvextend", "lvcreate", "lvremove", "vgcreate", "mkfs", "mount",
+           "rm ", "mv ", "sync")
 UTILS = ("cmp", "printf")
 VALID_ROW = "  /dev/vdb:csilab   "
 
@@ -48,6 +48,13 @@ class GuardBlock(unittest.TestCase):
         block = guards()
         for effect in EFFECTS:
             self.assertNotIn(effect, block)
+        # guest_inventory is only tested for presence; wipefs only probes.
+        for line in block.splitlines():
+            if "guest_inventory" in line and not line.startswith("#"):
+                self.assertEqual(line.strip(), "[ -x ./guest_inventory ]")
+            if "wipefs" in line and not line.startswith("#"):
+                self.assertEqual(line.strip(),
+                                 "require_empty wipefs -n --noheadings --output TYPE /dev/vdb")
         # Only assignments, comments and function bodies at top level.
         depth = 0
         for line in block.splitlines():
@@ -67,7 +74,28 @@ class GuardBlock(unittest.TestCase):
                 self.assertEqual(lines[i - 1].strip(), "check_trial")
                 self.assertEqual(lines[i - 2].strip(), "guest_identity")
         body = SCRIPT.read_text().split(END, 1)[1]
-        self.assertTrue(body.lstrip().startswith("guest_identity\n"))
+        prov, rest = body.split("\nesac\n\n", 1)
+        self.assertTrue(rest.startswith("guest_identity\n"))
+        expected = {
+            "provision": ("768M", "8M", "create"),
+            "provision-pressure": ("160M", "4M", "create-pressure"),
+        }
+        steps = [s.strip() for s in prov.splitlines()]
+        for mode, (data, meta, action) in expected.items():
+            i = steps.index(mode + ")")
+            self.assertEqual(steps[i + 1:i + 7], [
+                "blank_device",
+                "vgcreate csilab /dev/vdb",
+                "guest_identity",
+                f"lvcreate --type thin-pool -L {data} --poolmetadatasize "
+                f"{meta} --chunksize 64K -n pool csilab",
+                f'set -- {action} "$host"',
+                ";;",
+            ])
+        self.assertEqual(sum("vgcreate" in s for s in steps), 2)
+        self.assertNotIn("vgcreate", rest)
+        self.assertNotIn("--type thin-pool", rest)
+        self.assertNotIn("-f", " ".join(s for s in steps if "create " in s))
         self.assertNotIn("[ \"$(", SCRIPT.read_text())
 
 
@@ -92,6 +120,15 @@ class GuardBehaviour(unittest.TestCase):
             "/sys/block/vdb/size": ("4194304", 0),
         }
         self.pvs = [(VALID_ROW, 0)]
+        # Read-only probes keyed by "$*"; any other arguments fail.
+        self.cmds = {
+            "lsblk": {"-dnro MAJ:MIN /dev/vdb": ("253:16\n", 0),
+                      "-nro NAME /dev/vdb": ("vdb\n", 0),
+                      "-nro MOUNTPOINTS /dev/vdb": ("\n", 0)},
+            "ls": {"-A /sys/block/vdb/holders": ("", 0)},
+            "wipefs": {"-n --noheadings --output TYPE /dev/vdb": ("", 0)},
+            "vgs": {"--noheadings -o vg_name": ("", 0)},
+        }
 
     def tearDown(self):
         shutil.rmtree(self.tmp)
@@ -120,10 +157,15 @@ class GuardBehaviour(unittest.TestCase):
             body += f"{i}) printf '%s' '{out}'; exit {rc} ;;\n"
         body += "esac\nexit 98\n"
         self.mock("pvs", body)
+        for name, table in self.cmds.items():
+            cases = "".join(f"'{a}') printf '%s' '{o}'; exit {r} ;;\n"
+                            for a, (o, r) in table.items())
+            self.mock(name, f'case "$*" in\n{cases}esac\nexit 96\n')
 
     def run_shell(self, steps, uuid="u-1"):
         self.write_mocks()
         program = ("set -eu\nset -o pipefail\nhost=csi1\n"
+                   "LVM_SYSTEM_DIR=$PWD/lvm\n"
                    f"uuid='{uuid}'\n" + guards() +
                    "vdb_node() { :; }\n" + steps +
                    "\n: > sentinel\n")
@@ -192,6 +234,101 @@ class GuardBehaviour(unittest.TestCase):
     def test_second_preflight_passes(self):
         self.pvs = [(VALID_ROW, 0), ("/dev/vdb:csilab", 0)]
         self.assert_passes("guest_identity\nguest_identity")
+
+    def test_single_line_rejects_extra_rows(self):
+        for value in (("253:16\n\n", 0), ("253:16\nx", 0)):
+            with self.subTest(value=value):
+                self.cmds["lsblk"]["-dnro MAJ:MIN /dev/vdb"] = value
+                self.blank()
+                self.assert_stops("blank_device")
+
+    # Blank preflight before vgcreate. The mocked pvs answers the blank
+    # pv_name report first, then the post-vgcreate pv_row.
+    def blank(self):
+        lifecycle = self.work / "lifecycle"
+        if lifecycle.is_dir() and not lifecycle.is_symlink():
+            lifecycle.rmdir()
+        (self.work / "lvm").mkdir(exist_ok=True)
+        (self.work / "lvm" / "lvm.conf").write_text("devices {}\n")
+        inv = self.work / "guest_inventory"
+        inv.write_text("#!/bin/sh\nexit 95\n")
+        inv.chmod(stat.S_IRWXU)
+        self.pvs = [("", 0), (VALID_ROW, 0)]
+
+    def test_blank_passes(self):
+        for empty in ("", "\n"):
+            with self.subTest(empty=empty):
+                self.blank()
+                self.pvs = [(empty, 0), (VALID_ROW, 0)]
+                self.cmds["vgs"]["--noheadings -o vg_name"] = (empty, 0)
+                self.assert_passes("blank_device\nguest_identity")
+
+    def test_blank_probe_failures(self):
+        bad = {
+            ("lsblk", "-dnro MAJ:MIN /dev/vdb"): ["253:0\n", "", "\n"],
+            ("lsblk", "-nro NAME /dev/vdb"): ["vdb\nvdb1\n", "vdb1\n", "",
+                                              "vdb\n\n"],
+            ("ls", "-A /sys/block/vdb/holders"): ["dm-0\n", "\n\n"],
+            ("lsblk", "-nro MOUNTPOINTS /dev/vdb"): ["/mnt\n", "\n\n",
+                                                     "\n/mnt\n"],
+            ("wipefs", "-n --noheadings --output TYPE /dev/vdb"):
+                ["LVM2_member\n", "dos\n", "\n\n"],
+            ("vgs", "--noheadings -o vg_name"): ["  csilab\n", "\n\n"],
+        }
+        for (cmd, args), outputs in bad.items():
+            good = self.cmds[cmd][args]
+            # Wrong output, and matching output followed by failure.
+            for value in [(o, 0) for o in outputs] + [(good[0], 4)]:
+                with self.subTest(cmd=cmd, args=args, value=value):
+                    self.cmds[cmd][args] = value
+                    self.blank()
+                    self.assert_stops("blank_device")
+            self.cmds[cmd][args] = good
+
+    def test_blank_identity_failures(self):
+        for key, wrong in (("/sys/block/vdb/serial", "csi2"),
+                           ("/sys/block/vdb/dev", "253:0"),
+                           ("hostname", "csi10")):
+            good = self.values[key]
+            for value in ((wrong, 0), (good[0], 3)):
+                with self.subTest(key=key, value=value):
+                    self.values[key] = value
+                    self.blank()
+                    self.assert_stops("blank_device")
+            self.values[key] = good
+
+    def test_blank_existing_pv(self):
+        for value in (("  /dev/vdb\n", 0), ("", 6), ("\n\n", 0)):
+            with self.subTest(value=value):
+                self.blank()
+                self.pvs = [value]
+                self.assert_stops("blank_device")
+
+    def test_blank_lifecycle_state(self):
+        self.blank()
+        (self.work / "lifecycle").mkdir()
+        self.assert_stops("blank_device")
+        (self.work / "lifecycle").rmdir()
+        os.symlink("/nonexistent", self.work / "lifecycle")
+        self.assert_stops("blank_device")
+
+    def test_blank_missing_setup(self):
+        self.blank()
+        (self.work / "lvm" / "lvm.conf").write_text("")
+        self.assert_stops("blank_device")
+        self.blank()
+        (self.work / "guest_inventory").unlink()
+        self.assert_stops("blank_device")
+
+    def test_changed_pv_row_after_vgcreate(self):
+        for row in (("/dev/vdb:other", 0), (VALID_ROW, 7),
+                    ("/dev/vdb:csilab\n/dev/vdc:csilab", 0)):
+            with self.subTest(row=row):
+                self.blank()
+                self.pvs = [("", 0), row]
+                self.assert_stops("blank_device\n: > blank\nguest_identity")
+                self.assertTrue((self.work / "blank").exists())
+                (self.work / "blank").unlink()
 
     def write_marker(self, intent, marker):
         (self.work / "lifecycle" / "intent").write_bytes(intent)

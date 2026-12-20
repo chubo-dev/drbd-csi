@@ -1003,37 +1003,43 @@ unchanged and refuses inside a paired process.
    CONF
    ```
 
-4. On the first boot only, set `serial` to the expected unique disk
-   serial. Provision the blank fixture and simulate an unrecorded create.
+4. On the first boot only of a freshly created guest, in the same shell
+   as step 3, set `serial` to the expected unique disk serial. Provision
+   the blank fixture and simulate an unrecorded create.
 
    ```sh
-   test "$(id -u)" = 0
-   test "$(cat /sys/class/dmi/id/sys_vendor)" = QEMU
-   test "$(hostname)" = "$serial"
-   test "$(cat /sys/block/vdb/serial)" = "$serial"
-   test -b /dev/vdb
-   test ! -L /dev/vdb
-   test "$(cat /sys/block/vdb/size)" = 4194304
-   test "$(lsblk -nro NAME /dev/vdb)" = vdb
-   holders=$(ls -A /sys/block/vdb/holders)
-   mounts=$(lsblk -dnro MOUNTPOINTS /dev/vdb)
-   signatures=$(wipefs -n --noheadings --output TYPE /dev/vdb)
-   existing=$(vgs --noheadings -o vg_name)
-   test -z "$holders$mounts$signatures$existing"
-   vgcreate csilab /dev/vdb
-   lvcreate --type thin-pool -L 768M --poolmetadatasize 8M --chunksize 64K -n pool csilab
-   ash /root/lifecycle.sh create "$serial"
+   ash /root/lifecycle.sh provision "$serial"
    reboot
    ```
 
-   For the admission pressure variant use a separate blank guest and
-   replace the last three lines with the following.
+   `provision` first runs a read-only preflight and stops before any
+   change unless every check passes: root in a QEMU guest whose hostname
+   and `/dev/vdb` serial equal `csi` plus digits; `/dev/vdb` is a real
+   block node, not a link, at 253:16 in both sysfs and `lsblk`, with
+   4,194,304 sectors; `lsblk` lists only `vdb` (no partitions); there are
+   no holders, mounts or signatures; `pvs` and `vgs` report nothing; no
+   `/root/lifecycle` exists, even as a dangling link; and the step 3 LVM
+   configuration and `guest_inventory` are present. Every probe must exit
+   0 and print exactly the expected line, or nothing for empty reports.
+   Only then does it run `vgcreate csilab /dev/vdb` (without force),
+   recheck the identity including the single `/dev/vdb:csilab` PV row,
+   create the pool with the fixed geometry below and continue as `create`.
+
+   For the admission pressure variant use a separate fresh guest and run
+   `provision-pressure` instead, which creates a 160 MiB data and 4 MiB
+   metadata pool and continues as `create-pressure`.
 
    ```sh
-   lvcreate --type thin-pool -L 160M --poolmetadatasize 4M --chunksize 64K -n pool csilab
-   ash /root/lifecycle.sh create-pressure "$serial"
+   ash /root/lifecycle.sh provision-pressure "$serial"
    reboot
    ```
+
+   The normal pool is 768 MiB data and 8 MiB metadata, both with 64 KiB
+   chunks. Never retry or resume provisioning. Any failure, including a
+   refusal after `vgcreate`, means the guest and its disks are discarded
+   and the run starts again from step 2. Exclusive use of the guest and a
+   freshly written trusted LVM filter from step 3 remain the operator's
+   responsibility; the script cannot prove them. Never attach a host disk.
 
 5. Repeat the runtime setup from step 3 and set `serial` again. Use the
    same guest and disks. The saved UUID serves as a test oracle only.
