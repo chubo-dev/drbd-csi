@@ -65,14 +65,39 @@ pub(super) fn measure<G: Effects>(
 /// agreement. Valid only at quiescent points with no other thins, sharing,
 /// snapshots or parallel activity; it proves no identity or continuous
 /// exclusion.
+///
+/// The whole kernel/thin/kernel bracket is also one bounded observation: the
+/// monotonic `now` is sampled immediately before the first gate and after
+/// each successful gate and read. Every sample must be nondecreasing from the
+/// previous one and at most [`crate::monitor::POLL_TIMEOUT`] (inclusive)
+/// after the first, else the bracket fails at once with no further IO. This
+/// bounds only the observation, not the time to print or later validity.
 fn agree_bracket<S>(
     s: &mut S,
+    mut now: impl FnMut(&mut S) -> std::time::Duration,
     mut gate: impl FnMut(&mut S) -> Result<u64, String>,
     read: impl FnOnce(&mut S) -> Result<u64, String>,
 ) -> Result<u64, String> {
+    let limit = std::time::Duration::from_millis(crate::monitor::POLL_TIMEOUT);
+    let start = now(s);
+    let mut prev = start;
+    let mut tick = |s: &mut S| -> Result<(), String> {
+        let t = now(s);
+        if t < prev {
+            return Err("thin allocation bracket clock went backwards".into());
+        }
+        prev = t;
+        match t.checked_sub(start) {
+            Some(d) if d <= limit => Ok(()),
+            _ => Err("thin allocation bracket exceeded poll timeout".into()),
+        }
+    };
     let before = gate(s)?;
+    tick(s)?;
     let sectors = read(s)?;
+    tick(s)?;
     let after = gate(s)?;
+    tick(s)?;
     let bytes = sectors
         .checked_mul(SECTOR)
         .ok_or("thin allocation overflow")?;
@@ -262,6 +287,7 @@ impl super::Live<'_, '_> {
         let read_held = held.clone();
         agree_bracket(
             self,
+            Effects::now,
             |l| {
                 let reads = l.guard.usage.reads;
                 l.capacity()?;
@@ -392,16 +418,144 @@ mod audit_tests {
     use super::{agree_bracket, pool_data_after};
     use crate::create::LV_BYTES;
     use crate::monitor::kernel::CHUNK_BYTES;
+    use std::time::Duration;
 
-    /// Gate results in order, one read; logs every step.
+    const LIMIT: Duration = Duration::from_millis(crate::monitor::POLL_TIMEOUT);
+    const NS: Duration = Duration::from_nanos(1);
+    const FULL_LOG: [&str; 7] = ["now", "gate", "now", "read", "now", "gate", "now"];
+
+    fn ok_timed(times: [Duration; 4]) -> (Result<u64, String>, Vec<&'static str>) {
+        timed(times, [Ok(LV_BYTES), Ok(LV_BYTES)], Ok(LV_BYTES / 512))
+    }
+
+    #[test]
+    fn bracket_accepts_whole_observation_within_inclusive_timeout() {
+        let z = Duration::ZERO;
+        let big = Duration::MAX - LIMIT;
+        for times in [
+            [z, z, z, z],
+            [z, z, z, LIMIT],
+            [z, LIMIT, LIMIT, LIMIT],
+            [z, LIMIT / 3, LIMIT / 3 * 2, LIMIT],
+            // Extreme start: no overflow from deadline addition.
+            [big, big, big, Duration::MAX],
+        ] {
+            let (r, log) = ok_timed(times);
+            assert_eq!(r, Ok(LV_BYTES / 512), "{times:?}");
+            assert_eq!(log, FULL_LOG);
+        }
+    }
+
+    #[test]
+    fn bracket_expiry_stops_before_further_io() {
+        let z = Duration::ZERO;
+        let step = LIMIT / 2;
+        for (times, steps) in [
+            // One nanosecond over at each boundary.
+            ([z, LIMIT + NS, z, z], 3),
+            ([z, z, LIMIT + NS, z], 5),
+            ([z, z, z, LIMIT + NS], 7),
+            // Individually short delays summing past the timeout.
+            ([z, step, step * 2, step * 2 + NS], 7),
+            ([z, step + NS, step * 2 + NS, step * 2 + NS], 5),
+            // Late second gate after matching data.
+            ([z, NS, NS, Duration::MAX], 7),
+            ([z, Duration::MAX, Duration::MAX, Duration::MAX], 3),
+        ] {
+            let (r, log) = ok_timed(times);
+            assert_eq!(
+                r,
+                Err("thin allocation bracket exceeded poll timeout".into()),
+                "{times:?}"
+            );
+            assert_eq!(log, FULL_LOG[..steps], "{times:?}");
+        }
+    }
+
+    #[test]
+    fn bracket_rollback_stops_before_further_io() {
+        let s = Duration::from_secs(1);
+        for (times, steps) in [
+            ([s, s - NS, s, s], 3),
+            ([s, s * 2, s * 2 - NS, s * 2], 5),
+            ([s, s, s * 2, s * 2 - NS], 7),
+            // Back to a point that alone would be valid against the start.
+            ([s, s * 3, s * 2, s * 3], 5),
+            (
+                [Duration::MAX, Duration::ZERO, Duration::MAX, Duration::MAX],
+                3,
+            ),
+        ] {
+            let (r, log) = ok_timed(times);
+            assert_eq!(
+                r,
+                Err("thin allocation bracket clock went backwards".into()),
+                "{times:?}"
+            );
+            assert_eq!(log, FULL_LOG[..steps], "{times:?}");
+        }
+    }
+
+    #[test]
+    fn bracket_clock_failures_suppress_both_sequences_output() {
+        let z = Duration::ZERO;
+        for (times, emitted) in [
+            ([z, z, z, LIMIT], 1),
+            ([z, z, z, LIMIT + NS], 0),
+            ([z, z, NS, z], 0),
+        ] {
+            // Joined and post-detach both print only after `Ok`.
+            for _sequence in ["joined", "after_detach"] {
+                let mut lines = Vec::new();
+                if let Ok(s) = ok_timed(times).0 {
+                    lines.push(format!("mapped_bytes={}", s * 512));
+                }
+                assert_eq!(lines.len(), emitted, "{times:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn bracket_errors_stop_before_clock_sample() {
+        let z = Duration::ZERO;
+        let (r, log) = timed([z; 4], [Err("stale".into()), Ok(0)], Ok(0));
+        assert!(r.is_err());
+        assert_eq!(log, ["now", "gate"]);
+        let (r, log) = timed([z; 4], [Ok(0), Ok(0)], Err("io".into()));
+        assert!(r.is_err());
+        assert_eq!(log, ["now", "gate", "now", "read"]);
+        // Timely bracket whose bytes disagree is still refused.
+        let (r, log) = timed([z; 4], [Ok(0), Ok(0)], Ok(1));
+        assert!(r.is_err());
+        assert_eq!(log, FULL_LOG);
+    }
+
+    /// Gate results in order, one read; logs every step, with a clock that
+    /// stays at zero.
     fn bracket(
+        gates: [Result<u64, String>; 2],
+        read: Result<u64, String>,
+    ) -> (Result<u64, String>, Vec<&'static str>) {
+        let (r, mut log) = timed([Duration::ZERO; 4], gates, read);
+        log.retain(|s| *s != "now");
+        (r, log)
+    }
+
+    /// As `bracket`, with the four clock samples in order; logs each sample.
+    fn timed(
+        times: [Duration; 4],
         gates: [Result<u64, String>; 2],
         read: Result<u64, String>,
     ) -> (Result<u64, String>, Vec<&'static str>) {
         let mut log: Vec<&'static str> = Vec::new();
         let mut g = gates.into_iter();
+        let mut t = times.into_iter();
         let r = agree_bracket(
             &mut log,
+            |l| {
+                l.push("now");
+                t.next().expect("at most four samples")
+            },
             |l| {
                 l.push("gate");
                 g.next().expect("at most two gates")
