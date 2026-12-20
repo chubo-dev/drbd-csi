@@ -830,6 +830,19 @@ later writes. Any absent identity, nonempty dump, drift on either side,
 malformed status, overflow, excess or output error stops with the attempt
 spent, no success line and no further storage effect.
 
+On the single native attach and the `init-pair-connect` trial only (excluding
+agreement, hold, audit, diagnose and path modes), a successful `AfterDetach` is followed by one more
+flushed line from the samples the lifetime guard already kept from its
+first read through the final detached gates:
+`NativeUsage reads=R data_first=.. data_peak=.. data_last=..
+data_peak_growth=.. meta_first=.. meta_peak=.. meta_last=..
+meta_peak_growth=..` (one line, raw pool bytes). No extra reads or reset.
+It requires at least 4 reads, both tracks, peak at least first and last,
+and peak growth within `LV_BYTES` / `META_CHARGE` (equality passes). The
+peak is the maximum of discrete guard samples, not a continuous peak; the
+growth is pool-wide and not attributed to this LV or to resync. Any
+refusal or output error stops with no success line.
+
 ### Joined allocation point (`init-pair-connect`)
 
 On each side of the disposable connect trial, `await_join` brackets one

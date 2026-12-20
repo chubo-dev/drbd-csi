@@ -56,6 +56,47 @@ pub(super) fn measure(
     ))
 }
 
+/// The `NativeUsage` line from the lifetime guard's accumulated samples,
+/// exactly as kept (original baseline, sampled peak, last, read count). The
+/// peak is the maximum of the discrete guard reads, not a continuous peak,
+/// and growth is not attributed to resync. Pure: no reads, no reset.
+pub(super) fn native_usage_line(u: &crate::monitor::Usage) -> Result<String, String> {
+    let (Some(d), Some(m)) = (u.data, u.meta) else {
+        return Err("native usage observations missing".into());
+    };
+    if u.reads < 4 {
+        return Err("native usage observations missing".into());
+    }
+    let growth = |t: crate::monitor::Track, budget: u64, what: &str| {
+        if t.peak < t.first || t.peak < t.last {
+            return Err(format!("native usage {what} inverted"));
+        }
+        let g = t
+            .peak
+            .checked_sub(t.first)
+            .ok_or_else(|| format!("native usage {what} inverted"))?;
+        if g > budget {
+            return Err(format!("native usage {what} over budget"));
+        }
+        Ok(g)
+    };
+    let dg = growth(d, crate::create::LV_BYTES, "data")?;
+    let mg = growth(m, crate::create::META_CHARGE, "meta")?;
+    Ok(format!(
+        "NativeUsage reads={} data_first={} data_peak={} data_last={} data_peak_growth={dg} meta_first={} meta_peak={} meta_last={} meta_peak_growth={mg}\n",
+        u.reads, d.first, d.peak, d.last, m.first, m.peak, m.last
+    ))
+}
+
+/// Check, then emit exactly one flushed line through `ready`.
+pub(super) fn report_usage<G: Effects>(
+    g: &mut G,
+    usage: impl FnOnce(&G) -> &crate::monitor::Usage,
+) -> Result<(), String> {
+    let line = native_usage_line(usage(g))?;
+    g.ready(&line)
+}
+
 /// Read-only audit sequencing: no identity may be held on entry, the full
 /// gate must establish one, and only then does `finish` run.
 fn audit_steps<S>(
@@ -167,6 +208,12 @@ impl super::Live<'_, '_> {
         measure(self, host, budget, move || {
             crate::users::held_thin_mapped_sectors(rdev, &dm_uuid, &size)
         })
+    }
+
+    /// After a successful `finish_allocation` on single and connected
+    /// trials only: one `NativeUsage` line from the guard's kept samples.
+    pub fn finish_usage(&mut self) -> Result<(), String> {
+        report_usage(self, |live| &live.guard.usage)
     }
 }
 

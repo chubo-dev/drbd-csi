@@ -3807,6 +3807,112 @@ mod tests {
             "fixture",
         ];
 
+        use super::super::allocation::{native_usage_line, report_usage};
+        use crate::create::{LV_BYTES, META_CHARGE};
+        use crate::monitor::{Track, Usage};
+
+        fn track(first: u64, peak: u64, last: u64) -> Option<Track> {
+            Some(Track { first, peak, last })
+        }
+
+        fn usage(reads: u32, d: Option<Track>, m: Option<Track>) -> Usage {
+            Usage {
+                reads,
+                data: d,
+                meta: m,
+            }
+        }
+
+        #[test]
+        fn native_usage_reports_raw_counters_and_growth() {
+            // Growth then fall keeps the sampled peak; equality passes.
+            let u = usage(
+                4,
+                track(10, 10 + LV_BYTES, 12),
+                track(5, 5 + META_CHARGE, 5),
+            );
+            assert_eq!(
+                native_usage_line(&u).unwrap(),
+                format!(
+                    "NativeUsage reads=4 data_first=10 data_peak={} data_last=12 data_peak_growth={LV_BYTES} meta_first=5 meta_peak={} meta_last=5 meta_peak_growth={META_CHARGE}\n",
+                    10 + LV_BYTES,
+                    5 + META_CHARGE
+                )
+            );
+        }
+
+        #[test]
+        fn native_usage_refusals_never_emit() {
+            let ok = track(1, 2, 2);
+            for u in [
+                Usage::default(),
+                usage(3, ok, ok),
+                usage(4, None, ok),
+                usage(4, ok, None),
+                usage(4, track(3, 2, 2), ok),
+                usage(4, ok, track(1, 2, 3)),
+                usage(4, track(0, LV_BYTES + 1, 0), ok),
+                usage(4, ok, track(0, META_CHARGE + 1, 0)),
+            ] {
+                assert!(native_usage_line(&u).is_err(), "{u:?}");
+                let mut f = Fake::default();
+                f.guard.usage = u;
+                assert!(report_usage(&mut f, |f| &f.guard.usage).is_err());
+                assert!(f.calls.is_empty() && f.readies.is_empty());
+            }
+        }
+
+        #[test]
+        fn native_usage_write_error_propagates() {
+            let ok = track(1, 2, 2);
+            let mut f = Fake {
+                fail_at: Some(0),
+                ..Fake::default()
+            };
+            f.guard.usage = usage(4, ok, ok);
+            assert!(report_usage(&mut f, |f| &f.guard.usage).is_err());
+            assert_eq!(f.calls, ["ready"]);
+            assert_eq!(f.readies.len(), 1);
+        }
+
+        /// Full single and connected sequences, the real bracketed
+        /// measurement, then the summary from the guard's kept samples.
+        #[test]
+        fn native_usage_after_full_sequences_and_detached_gates() {
+            use super::{connect_fake, guarded, run_connect_fake, run_with, status_calls};
+            use crate::monitor::kernel::fake::{big_healthy, big_layout};
+            let single = || {
+                let mut f = guarded(vec![big_healthy(); 64], None);
+                run_with(&mut f, HOST).map(|_| f)
+            };
+            let connected = |host: &'static str| {
+                let mut f = connect_fake(host);
+                f.lifetime = true;
+                f.kernel = Some(big_layout(vec![big_healthy(); 128]));
+                run_connect_fake(&mut f, host).map(|_| f)
+            };
+            let mut runs = vec![(HOST, single().unwrap())];
+            for host in [HOST, "csi43"] {
+                runs.push((host, connected(host).unwrap()));
+            }
+            for (host, mut f) in runs {
+                let before = f.readies.len();
+                measure(&mut f, host, 4096, || Ok(1)).unwrap();
+                let u = &f.guard.usage;
+                assert_eq!(u.reads as usize, status_calls(&f), "{host}");
+                let line = native_usage_line(u).unwrap();
+                report_usage(&mut f, |f| &f.guard.usage).unwrap();
+                assert_eq!(f.readies.len(), before + 2, "{host}");
+                assert!(f.readies[before].starts_with("AfterDetach "), "{host}");
+                assert_eq!(f.readies[before + 1], line, "{host}");
+                assert_eq!(count_ready(&f), f.readies.len(), "{host}");
+            }
+        }
+
+        fn count_ready(f: &Fake) -> usize {
+            f.calls.iter().filter(|c| **c == "ready").count()
+        }
+
         #[test]
         fn success_brackets_measurement_and_emits_one_line() {
             let mut f = Fake::default();
