@@ -12,6 +12,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
+use tokio::sync::oneshot;
 use tonic::{Request, Response, Status};
 
 use crate::MAX_MESSAGE_BYTES;
@@ -41,6 +42,51 @@ struct Ledger {
     by_id: HashMap<String, String>,
     /// Last issued ID sequence number; never reused.
     last_id: u64,
+    /// Armed one-shot pause for the next actual insert.
+    create_hook: Option<Hook>,
+    /// Armed one-shot pause for the next actual removal.
+    delete_hook: Option<Hook>,
+}
+
+/// Server side of an armed postcommit pause. Taken out of the ledger with
+/// the mutation it belongs to and only used after the lock is released.
+#[derive(Debug)]
+struct Hook {
+    reached: oneshot::Sender<String>,
+    release: oneshot::Receiver<()>,
+}
+
+impl Hook {
+    /// Signals the committed ID, then waits for release. Never rolls back:
+    /// an abandoned pause fails the RPC with the mutation still committed.
+    async fn pass(self, id: &str) -> Result<(), Status> {
+        self.reached
+            .send(id.to_owned())
+            .map_err(|_| Status::unavailable("fixture pause abandoned"))?;
+        self.release
+            .await
+            .map_err(|_| Status::unavailable("fixture pause abandoned"))
+    }
+}
+
+/// Test-only handle of a one-shot postcommit pause (fake API only).
+///
+/// `reached` yields the committed volume ID after the ledger mutation is
+/// applied and the lock is released; the RPC then waits for `release`.
+/// Dropping either end makes the paused RPC fail `Unavailable` without
+/// rolling back the mutation.
+#[derive(Debug)]
+pub struct PostcommitPause {
+    /// Receives the committed volume ID.
+    pub reached: oneshot::Receiver<String>,
+    /// Send to let the paused RPC return success.
+    pub release: oneshot::Sender<()>,
+}
+
+#[derive(Clone, Copy)]
+enum PauseKind {
+    Create,
+    Delete,
 }
 
 /// Cloneable in-memory fake runtime. Clones share one ledger.
@@ -50,6 +96,42 @@ pub struct FakeRuntime {
 }
 
 impl FakeRuntime {
+    /// Fake API only: pauses the next CreateVolume that actually inserts a
+    /// volume, after commit. Errors and compatible replays are not paused.
+    /// Fails `FailedPrecondition` while any pause is armed and not yet hit.
+    pub fn arm_create(&self) -> Result<PostcommitPause, Status> {
+        self.arm(PauseKind::Create)
+    }
+
+    /// Fake API only: pauses the next DeleteVolume that actually removes a
+    /// volume, after commit. Errors and missing deletes are not paused.
+    /// Fails `FailedPrecondition` while any pause is armed and not yet hit.
+    pub fn arm_delete(&self) -> Result<PostcommitPause, Status> {
+        self.arm(PauseKind::Delete)
+    }
+
+    fn arm(&self, kind: PauseKind) -> Result<PostcommitPause, Status> {
+        let (reached_tx, reached) = oneshot::channel();
+        let (release, release_rx) = oneshot::channel();
+        self.with_ledger(|ledger| {
+            if ledger.create_hook.is_some() || ledger.delete_hook.is_some() {
+                return Err(Status::failed_precondition(
+                    "a fixture pause is already armed",
+                ));
+            }
+            let slot = match kind {
+                PauseKind::Create => &mut ledger.create_hook,
+                PauseKind::Delete => &mut ledger.delete_hook,
+            };
+            *slot = Some(Hook {
+                reached: reached_tx,
+                release: release_rx,
+            });
+            Ok(())
+        })??;
+        Ok(PostcommitPause { reached, release })
+    }
+
     fn with_ledger<T>(&self, f: impl FnOnce(&mut Ledger) -> T) -> Result<T, Status> {
         // Fail closed on poisoning; never held across an await.
         let mut guard = self
@@ -198,10 +280,10 @@ impl Controller for FakeController {
         let req = request.into_inner();
         let checked = check_create(&req)?;
         let name = req.name;
-        let volume = self.runtime.with_ledger(|ledger| {
+        let (volume, hook) = self.runtime.with_ledger(|ledger| {
             if let Some(existing) = ledger.by_name.get(&name) {
                 return if checked.supported && checked.fits_size && checked.placeable {
-                    Ok(existing.clone())
+                    Ok((existing.clone(), None))
                 } else {
                     Err(Status::already_exists(
                         "volume name exists with incompatible request",
@@ -238,8 +320,12 @@ impl Controller for FakeController {
             };
             ledger.by_id.insert(volume.volume_id.clone(), name.clone());
             ledger.by_name.insert(name, volume.clone());
-            Ok(volume)
+            Ok((volume, ledger.create_hook.take()))
         })??;
+        // Lock released: the insert is committed before any pause.
+        if let Some(hook) = hook {
+            hook.pass(&volume.volume_id).await?;
+        }
         Ok(Response::new(v1::CreateVolumeResponse {
             volume: Some(volume),
         }))
@@ -257,11 +343,15 @@ impl Controller for FakeController {
         if id.is_empty() {
             return Err(Status::invalid_argument("volume_id is required"));
         }
-        self.runtime.with_ledger(|ledger| {
-            if let Some(name) = ledger.by_id.remove(&id) {
-                ledger.by_name.remove(&name);
-            }
+        let hook = self.runtime.with_ledger(|ledger| {
+            let name = ledger.by_id.remove(&id)?;
+            ledger.by_name.remove(&name);
+            ledger.delete_hook.take()
         })?;
+        // Lock released: the removal is committed before any pause.
+        if let Some(hook) = hook {
+            hook.pass(&id).await?;
+        }
         Ok(Response::new(v1::DeleteVolumeResponse {}))
     }
 

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use drbd_csi_rpc::fixture::{FakeRuntime, VOLUME_BYTES, serve_fake_controller};
+use drbd_csi_rpc::fixture::{FakeRuntime, PostcommitPause, VOLUME_BYTES, serve_fake_controller};
 use drbd_csi_rpc::v1::{
     CapacityRange, ControllerGetCapabilitiesRequest, ControllerPublishVolumeRequest,
     CreateVolumeRequest, DeleteVolumeRequest, GetCapacityRequest, GetPluginCapabilitiesRequest,
@@ -423,6 +423,162 @@ async fn retries_topology_capacity_and_restart_share_one_ledger() {
     .await
     .expect("rpcs within bound");
     s.shutdown().await;
+}
+
+fn del(id: &str) -> DeleteVolumeRequest {
+    DeleteVolumeRequest {
+        volume_id: id.to_owned(),
+        ..Default::default()
+    }
+}
+
+async fn delete(c: &mut ControllerClient<Channel>, id: &str) -> Result<(), Code> {
+    c.delete_volume(del(id))
+        .await
+        .map(|_| ())
+        .map_err(|s| s.code())
+}
+
+/// Cancelling a client task after commit is not a transport disconnect,
+/// process restart or durability claim; it proves only that the cancelled
+/// caller sees no success while the shared in-memory ledger keeps the commit.
+#[tokio::test(flavor = "current_thread")]
+async fn cancelled_committed_calls_retry_on_rebound_controller() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let runtime = FakeRuntime::default();
+    let mut observer = Server::start(&dir, "observer.sock", runtime.clone()).await;
+    let full = 2 * VOLUME_BYTES;
+
+    // Create: commit, observe while paused, cancel, then release.
+    let a = Server::start(&dir, "a.sock", runtime.clone()).await;
+    let id = tokio::time::timeout(BOUND, async {
+        let o = &mut observer.client;
+        let pause = runtime.arm_create().expect("arm create");
+        assert_eq!(
+            runtime.arm_create().expect_err("overlap").code(),
+            Code::FailedPrecondition
+        );
+        assert_eq!(
+            runtime.arm_delete().expect_err("overlap").code(),
+            Code::FailedPrecondition
+        );
+        // Errors, reads and missing deletes do not consume the pause.
+        assert_eq!(create(o, req("")).await, Err(Code::InvalidArgument));
+        assert_eq!(free(o).await, full);
+        assert_eq!(delete(o, "fake-unknown").await, Ok(()));
+
+        let mut c = a.client.clone();
+        let call = tokio::spawn(async move { create(&mut c, req("pvc-x")).await });
+        let id = pause.reached.await.expect("reached after commit");
+        // Lock is free and the commit is visible from another listener.
+        assert_eq!(free(o).await, VOLUME_BYTES);
+        let mut bad = req("pvc-x");
+        bad.capacity_range = range(VOLUME_BYTES + 1, 0);
+        assert_eq!(create(o, bad).await, Err(Code::AlreadyExists));
+        assert_eq!(create(o, req("pvc-x")).await.expect("replay").volume_id, id);
+
+        call.abort();
+        let cancelled = call.await.expect_err("client got no success");
+        assert!(cancelled.is_cancelled());
+        // The server handler may already be gone; either way release is safe.
+        let _ = pause.release.send(());
+        assert_eq!(free(o).await, VOLUME_BYTES);
+        id
+    })
+    .await
+    .expect("create phase within bound");
+    a.shutdown().await;
+
+    // Retry on a newly bound listener: original ID, one charge.
+    let mut b = Server::start(&dir, "b.sock", runtime.clone()).await;
+    tokio::time::timeout(BOUND, async {
+        let c = &mut b.client;
+        let again = create(c, req("pvc-x")).await.expect("retry");
+        assert_eq!(again.volume_id, id);
+        assert_eq!(free(c).await, VOLUME_BYTES);
+
+        // Delete: commit, observe while paused, cancel, then release.
+        let pause = runtime.arm_delete().expect("arm delete");
+        let mut d = c.clone();
+        let target = id.clone();
+        let call = tokio::spawn(async move { delete(&mut d, &target).await });
+        assert_eq!(pause.reached.await.expect("reached after removal"), id);
+        let o = &mut observer.client;
+        assert_eq!(free(o).await, full);
+        call.abort();
+        assert!(call.await.expect_err("no success").is_cancelled());
+        let _ = pause.release.send(());
+        assert_eq!(free(o).await, full);
+    })
+    .await
+    .expect("delete phase within bound");
+    b.shutdown().await;
+
+    let mut s = Server::start(&dir, "c.sock", runtime.clone()).await;
+    tokio::time::timeout(BOUND, async {
+        let c = &mut s.client;
+        // Lost delete released exactly one charge; retry is a no-op.
+        assert_eq!(delete(c, &id).await, Ok(()));
+        assert_eq!(free(c).await, full);
+
+        // Missing delete does not fire an armed pause.
+        let pause = runtime.arm_delete().expect("arm delete");
+        assert_eq!(delete(c, &id).await, Ok(()));
+        // Same-name replacement gets a distinct ID; stale delete cannot remove it.
+        let next = create(c, req("pvc-x")).await.expect("replacement");
+        assert_ne!(next.volume_id, id);
+        assert_eq!(delete(c, &id).await, Ok(()));
+        assert_eq!(free(c).await, VOLUME_BYTES);
+        assert_eq!(create(c, req("pvc-x")).await.expect("kept"), next);
+
+        // Missing release must not hang: Unavailable, no rollback.
+        let PostcommitPause { reached, release } = pause;
+        let mut d = c.clone();
+        let target = next.volume_id.clone();
+        let call = tokio::spawn(async move { delete(&mut d, &target).await });
+        assert_eq!(reached.await.expect("reached"), next.volume_id);
+        drop(release);
+        assert_eq!(call.await.expect("join"), Err(Code::Unavailable));
+        assert_eq!(free(c).await, full);
+
+        // Compatible replay and errors do not fire; dropped release fails.
+        let z = create(c, req("pvc-z")).await.expect("z");
+        let PostcommitPause { reached, release } = runtime.arm_create().expect("arm");
+        assert_eq!(create(c, req("pvc-z")).await.expect("replay"), z);
+        let mut mount = req("pvc-w");
+        mount.volume_capabilities[0].access_type = Some(AccessType::Mount(MountVolume::default()));
+        assert_eq!(create(c, mount).await, Err(Code::InvalidArgument));
+        let mut w = c.clone();
+        let call = tokio::spawn(async move { create(&mut w, req("pvc-w")).await });
+        let w_id = reached.await.expect("reached");
+        drop(release);
+        assert_eq!(call.await.expect("join"), Err(Code::Unavailable));
+        assert_eq!(free(c).await, 0);
+        assert_eq!(
+            create(c, req("pvc-w")).await.expect("committed").volume_id,
+            w_id
+        );
+
+        // Vanished reached receiver: Unavailable immediately, no rollback.
+        assert_eq!(delete(c, &w_id).await, Ok(()));
+        let PostcommitPause { reached, release } = runtime.arm_create().expect("arm");
+        drop(reached);
+        assert_eq!(create(c, req("pvc-v")).await, Err(Code::Unavailable));
+        drop(release);
+        assert_eq!(free(c).await, 0);
+        let v = create(c, req("pvc-v")).await.expect("committed v");
+        assert_ne!(v.volume_id, w_id);
+
+        let err = c
+            .controller_publish_volume(ControllerPublishVolumeRequest::default())
+            .await
+            .expect_err("publish unsupported");
+        assert_eq!(err.code(), Code::Unimplemented);
+    })
+    .await
+    .expect("adverse phase within bound");
+    s.shutdown().await;
+    observer.shutdown().await;
 }
 
 fn vreq(id: &str, caps: Vec<VolumeCapability>) -> ValidateVolumeCapabilitiesRequest {
