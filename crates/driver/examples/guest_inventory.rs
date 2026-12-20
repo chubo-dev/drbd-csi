@@ -305,15 +305,20 @@ fn main() -> std::process::ExitCode {
     }
     if let Some(mode @ ("init-metadata" | "init-attach")) = std::env::args().nth(1).as_deref() {
         let args: Vec<String> = std::env::args().skip(2).collect();
-        let [vg, pool, host] = args.as_slice() else {
-            eprintln!("guest_inventory: usage: {mode} VG_UUID POOL_UUID HOSTNAME");
+        // CREATE_BOOT and LV_UUID come from the supervising caller's own
+        // record kept outside the guest, never from the restored guest.
+        let [vg, pool, host, create_boot, lv] = args.as_slice() else {
+            eprintln!(
+                "guest_inventory: usage: {mode} VG_UUID POOL_UUID HOSTNAME CREATE_BOOT LV_UUID"
+            );
             return std::process::ExitCode::FAILURE;
         };
+        let expected = initialize::Expected { create_boot, lv };
         let trial = mode == "init-attach";
         let result = if trial {
-            initialize::init_attach(vg, pool, host)
+            initialize::init_attach(vg, pool, host, &expected)
         } else {
-            initialize::init_metadata(vg, pool, host)
+            initialize::init_metadata(vg, pool, host, &expected)
         };
         return match result {
             Ok(_) => {

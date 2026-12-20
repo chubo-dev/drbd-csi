@@ -691,13 +691,19 @@ The caller checks the records again on both sides of the metadata
 attempt, after blocking observations, before dispatch, around readback
 and throughout native attachment and teardown. A changed witness inode,
 metadata or content, or disappearance stops the run. Consistent
-replacement of the original boot and intent before entry can go undetected.
+replacement of the original boot and intent before entry can go undetected
+by the guest's own markers. The single `init-metadata` and `init-attach`
+modes therefore also require the caller's CREATE_BOOT and LV_UUID, held on
+the host since before the reboot, and refuse a coherent substitute before
+any attempt. Only an identical full rollback remains undetected.
 
 To test refusal in a fresh disposable guest after binding, prepare the
 [metadata fixture](metadata.md). Keep the original witness. In a private
 mount namespace as above, substitute a different valid binding UUID in
-the copy and run `guest_inventory init-metadata VG_UUID POOL_UUID HOSTNAME`.
-Expect `create witness does not bind` before any attempt. Confirm that
+the copy and run
+`guest_inventory init-metadata VG_UUID POOL_UUID HOSTNAME CREATE_BOOT LV_UUID`
+with the host-held values. Expect `create witness does not bind` before
+any attempt. Confirm that
 there is no metadata attempt inside or outside the namespace and that
 the original record hashes and file metadata match. Stop and discard
 the guest on any unexpected result. Once an attempt exists, never retry

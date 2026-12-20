@@ -21,6 +21,26 @@ pub(crate) struct Observed {
     pub witness: Option<Witness>,
 }
 
+/// Single-mode create history held by the supervising caller outside the
+/// guest: the original create boot and the bound LV UUID. Never read from
+/// the guest. A full identical rollback (boot and LV included) still passes.
+#[derive(Debug, Clone, Copy)]
+pub struct Expected<'a> {
+    pub create_boot: &'a str,
+    pub lv: &'a str,
+}
+
+impl Expected<'_> {
+    /// Shape only, before any IO. Fixed errors without values.
+    pub fn validate(&self) -> Result<(), String> {
+        if !intent::valid_boot(self.create_boot) {
+            return Err("invalid expected create boot".into());
+        }
+        super::binding_uuid(self.lv).map_err(|_| "invalid expected binding")?;
+        Ok(())
+    }
+}
+
 /// The pinned create proof. Fields are private; only `pin` constructs it.
 #[derive(Debug)]
 pub struct CreateProof {
@@ -101,6 +121,23 @@ impl CreateProof {
     pub(super) fn check_init_boot(&self, boot: &str) -> Result<(), String> {
         if !intent::valid_boot(boot) || self.original == boot {
             return Err("invalid initialization boot".into());
+        }
+        Ok(())
+    }
+
+    /// Single-mode caller check, immediately after `pin` and before any
+    /// attempt: the pinned create boot and binding must equal the history
+    /// the supervising caller retained outside the guest, and the current
+    /// boot must be a valid boot distinct from it. Pure; never repins.
+    /// Errors are fixed and carry no values.
+    pub(super) fn check_expected(&self, e: &Expected<'_>, boot: &str) -> Result<(), String> {
+        e.validate()?;
+        if self.original != e.create_boot {
+            return Err("create boot differs from caller".into());
+        }
+        self.check_init_boot(boot)?;
+        if super::binding_uuid(&self.binding).is_err() || self.binding != e.lv {
+            return Err("binding differs from caller".into());
         }
         Ok(())
     }
@@ -189,6 +226,59 @@ mod tests {
         assert!(p.check_init_boot(BOOT).is_err());
         assert!(p.check_init_boot("").is_err());
         p.check_init_boot(BOOT2).unwrap();
+    }
+
+    const BOOT3: &str = "2123abcd-0123-4567-89ab-0123456789ab";
+
+    fn exp<'a>(create_boot: &'a str, lv: &'a str) -> Expected<'a> {
+        Expected { create_boot, lv }
+    }
+
+    #[test]
+    fn caller_history_accepts_only_the_matching_pair() {
+        let p = pinned(Some(7));
+        p.check_expected(&exp(BOOT, LV), BOOT2).unwrap();
+        // Same boot as create, malformed or empty current boot.
+        for cur in [BOOT, "", "nope"] {
+            assert!(p.check_expected(&exp(BOOT, LV), cur).is_err(), "{cur}");
+        }
+        // Malformed, swapped and foreign caller values.
+        for e in [
+            exp("", LV),
+            exp("garbage", LV),
+            exp(BOOT, ""),
+            exp(BOOT, "Lv0123"),
+            exp(LV, BOOT),
+            exp(BOOT2, LV),
+            exp(BOOT, LV2),
+            exp(BOOT3, LV2),
+        ] {
+            assert!(p.check_expected(&e, BOOT3).is_err(), "{e:?}");
+        }
+    }
+
+    /// Internally consistent replacement histories: every saved marker
+    /// (boot, intent, binding, witness) agrees, yet the caller's retained
+    /// pair refuses them.
+    #[test]
+    fn caller_history_refuses_coherent_substitutions() {
+        for w in [Some(7), Some(10)] {
+            let subs = [
+                obs(BOOT2, LV, w),  // foreign boot/intent/witness
+                obs(BOOT, LV2, w),  // foreign binding/witness
+                obs(BOOT2, LV2, w), // both
+            ];
+            for o in subs {
+                let p = CreateProof::from_observed(HOST, VG, POOL, o).unwrap();
+                let e = p.check_expected(&exp(BOOT, LV), BOOT3).unwrap_err();
+                for s in [BOOT, BOOT2, BOOT3, LV, LV2, VG, POOL] {
+                    assert!(!e.contains(s), "{e}");
+                }
+            }
+            // Identical full rollback stays indistinguishable (documented).
+            let same = CreateProof::from_observed(HOST, VG, POOL, obs(BOOT, LV, w)).unwrap();
+            same.check_expected(&exp(BOOT, LV), BOOT3).unwrap();
+        }
     }
 
     #[test]
