@@ -146,6 +146,9 @@ trait Effects {
     fn closed(&mut self, before_attach: bool) -> Result<(), String>;
     /// The LV is held only by `drbd100` with the held identity.
     fn attached(&mut self) -> Result<(), String>;
+    /// Once, after the first attached check: the actual read-only deletion
+    /// preflight must refuse with the exact metadata-plan veto. No effect.
+    fn delete_refusal(&mut self) -> Result<(), String>;
     /// 127.0.0.1:7788 and 127.0.0.2:7788 bind together, then are dropped.
     fn ports_free(&mut self) -> Result<(), String>;
     /// Wait `SAMPLE_GAP` before the next post-send sample.
@@ -307,6 +310,13 @@ fn run_with(g: &mut impl Effects, host: &str) -> Result<(), String> {
             2 => g.closed(true)?,
             3..=9 => g.attached()?,
             _ => {}
+        }
+        if i == 3 {
+            // Between Attach and NewPeer: the real deletion preflight must
+            // refuse, then everything is re-observed before any dispatch.
+            g.delete_refusal()?;
+            observe(g, i, host)?;
+            g.attached()?;
         }
         // Held full pool reservation, revalidated before every dispatch.
         g.capacity()?;
@@ -820,6 +830,18 @@ impl Effects for Live<'_, '_> {
             return Err("attached exclusion checks disagreed".into());
         }
         Ok(())
+    }
+
+    fn delete_refusal(&mut self) -> Result<(), String> {
+        crate::delete::check_attached_refusal(
+            self.vg,
+            self.pool,
+            self.host,
+            crate::initialize::Expected {
+                create_boot: self.proof.original(),
+                lv: self.uuid,
+            },
+        )
     }
 
     fn ports_free(&mut self) -> Result<(), String> {
@@ -1364,6 +1386,9 @@ mod tests {
         }
         fn attached(&mut self) -> Result<(), String> {
             self.hit("attached")
+        }
+        fn delete_refusal(&mut self) -> Result<(), String> {
+            self.hit("delete_refusal")
         }
         fn send(
             &mut self,
@@ -3073,11 +3098,38 @@ mod tests {
         assert_eq!(f.sent, SEQUENCE);
         assert_eq!(f.done, 12);
         assert_eq!(count(&f, "absent"), 1);
-        assert_eq!(count(&f, "fixture"), 24);
-        assert_eq!(count(&f, "state"), 24);
+        assert_eq!(count(&f, "fixture"), 25);
+        assert_eq!(count(&f, "state"), 25);
         assert_eq!(count(&f, "closed"), 3);
         assert_eq!(count(&f, "closed+readback"), 1);
-        assert_eq!(count(&f, "attached"), 7);
+        assert_eq!(count(&f, "attached"), 8);
+        // Exactly one deletion-refusal probe, after Attach and before
+        // NewPeer, between two attached checks with a full re-observation.
+        assert_eq!(count(&f, "delete_refusal"), 1);
+        let probe = f.calls.iter().position(|c| *c == "delete_refusal").unwrap();
+        let before_newpeer = f
+            .calls
+            .iter()
+            .enumerate()
+            .filter(|c| *c.1 == "send")
+            .nth(3)
+            .unwrap()
+            .0;
+        let after_attach = f
+            .calls
+            .iter()
+            .enumerate()
+            .filter(|c| *c.1 == "send")
+            .nth(2)
+            .unwrap()
+            .0;
+        assert!(after_attach < probe && probe < before_newpeer);
+        assert_eq!(f.calls[probe - 1], "attached");
+        let rest = &f.calls[probe + 1..before_newpeer];
+        assert_eq!(rest.first().copied(), Some("fixture"));
+        assert!(rest.contains(&"state"));
+        assert_eq!(rest[rest.len() - 2], "attached");
+        assert_eq!(rest[rest.len() - 1], "capacity");
         assert_eq!(count(&f, "ports"), 1);
         assert_eq!(count(&f, "pause"), 0);
         // The path lives strictly between NewPeer and DelPeer, and the one
@@ -3389,8 +3441,8 @@ mod tests {
                 r.unwrap();
                 assert_eq!(f.sent, SEQUENCE, "stage {stage} n {n}");
                 assert_eq!(count(&f, "pause"), n);
-                assert_eq!(count(&f, "fixture"), 24 + n);
-                assert_eq!(count(&f, "state"), 24 + n);
+                assert_eq!(count(&f, "fixture"), 25 + n);
+                assert_eq!(count(&f, "state"), 25 + n);
                 for (i, _) in f.calls.iter().enumerate().filter(|c| *c.1 == "pause") {
                     assert_eq!(
                         f.calls[i + 1..i + 5],

@@ -64,6 +64,8 @@ struct Ledger {
     create_hook: Option<Hook>,
     /// Armed one-shot pause for the next actual removal.
     delete_hook: Option<Hook>,
+    /// Armed one-shot pause for the next actual new claim. Volatile only.
+    publish_hook: Option<Hook>,
     /// Single-writer claim bookkeeping for live volume IDs that were ever
     /// published. Removed only when the volume is actually deleted.
     claims: HashMap<String, ClaimState>,
@@ -143,6 +145,7 @@ pub struct PostcommitPause {
 enum PauseKind {
     Create,
     Delete,
+    Publish,
 }
 
 /// Cloneable in-memory fake runtime. Clones share one ledger.
@@ -190,6 +193,17 @@ impl FakeRuntime {
         self.arm(PauseKind::Delete)
     }
 
+    /// Fake API only: pauses the next ControllerPublishVolume that actually
+    /// records a new claim (initial or after simulated release), after
+    /// commit. Errors and compatible same-node retries are not paused. Before
+    /// returning success the paused RPC compares the current claim with the
+    /// exact committed identity and fails `FailedPrecondition` if it changed
+    /// or was released; that is a last observation only, never authority.
+    /// Fails `FailedPrecondition` while any pause is armed and not yet hit.
+    pub fn arm_publish(&self) -> Result<PostcommitPause, Status> {
+        self.arm(PauseKind::Publish)
+    }
+
     /// Fake API only: the active single-writer claim on `volume_id`, if any.
     pub fn claim(&self, volume_id: &str) -> Result<Option<FakeClaim>, Status> {
         self.with_ledger(|ledger| {
@@ -232,7 +246,10 @@ impl FakeRuntime {
         let (reached_tx, reached) = oneshot::channel();
         let (release, release_rx) = oneshot::channel();
         self.with_ledger(|ledger| {
-            if ledger.create_hook.is_some() || ledger.delete_hook.is_some() {
+            if ledger.create_hook.is_some()
+                || ledger.delete_hook.is_some()
+                || ledger.publish_hook.is_some()
+            {
                 return Err(Status::failed_precondition(
                     "a fixture pause is already armed",
                 ));
@@ -240,6 +257,7 @@ impl FakeRuntime {
             let slot = match kind {
                 PauseKind::Create => &mut ledger.create_hook,
                 PauseKind::Delete => &mut ledger.delete_hook,
+                PauseKind::Publish => &mut ledger.publish_hook,
             };
             *slot = Some(Hook {
                 reached: reached_tx,
@@ -594,11 +612,11 @@ impl Controller for FakeController {
             return Err(Status::invalid_argument("volume context is not supported"));
         }
         let node = node_index(&req.node_id).ok_or_else(|| Status::not_found("unknown node"))?;
-        self.runtime.with_ledger(|ledger| {
+        let committed = self.runtime.with_ledger(|ledger| {
             if !ledger.by_id.contains_key(&req.volume_id) {
                 return Err(Status::not_found("volume does not exist"));
             }
-            match ledger.claims.get_mut(&req.volume_id) {
+            let generation = match ledger.claims.get_mut(&req.volume_id) {
                 None => {
                     ledger.claims.insert(
                         req.volume_id.clone(),
@@ -607,9 +625,11 @@ impl Controller for FakeController {
                             node: Some(node),
                         },
                     );
+                    1
                 }
                 Some(state) => match state.node {
-                    Some(current) if current == node => {}
+                    // Compatible retry: no new claim, never consumes a pause.
+                    Some(current) if current == node => return Ok(None),
                     Some(_) => {
                         return Err(Status::failed_precondition(
                             "volume is claimed by another node",
@@ -622,11 +642,32 @@ impl Controller for FakeController {
                         })?;
                         state.generation = next;
                         state.node = Some(node);
+                        next
                     }
                 },
-            }
-            Ok(())
+            };
+            // Capture the exact committed identity atomically with the claim.
+            Ok(ledger.publish_hook.take().map(|hook| {
+                let claim = FakeClaim {
+                    volume_id: req.volume_id.clone(),
+                    node_id: NODES[node].0.to_owned(),
+                    boot: NODES[node].1,
+                    generation,
+                };
+                (hook, claim)
+            }))
         })??;
+        // Lock released and the claim synced before any pause.
+        if let Some((hook, claim)) = committed {
+            hook.pass(&claim.volume_id).await?;
+            // Last observation only, never authority: refuse to report a
+            // claim that has since changed or been released.
+            if self.runtime.claim(&claim.volume_id)?.as_ref() != Some(&claim) {
+                return Err(Status::failed_precondition(
+                    "committed claim changed before the response",
+                ));
+            }
+        }
         Ok(Response::new(v1::ControllerPublishVolumeResponse {
             publish_context: HashMap::new(),
         }))
