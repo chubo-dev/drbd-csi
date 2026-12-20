@@ -973,6 +973,21 @@ veto after a good `lvs` poll prints no line for that tick and takes no
 further sample. A fresh invocation after the fixture is expanded may
 succeed.
 
+The first fully successful guard pins, for that one invocation only, the
+verified identity (name, `dev`, sector count) and the decoded data and
+metadata totals. Every later guard, on both sides of every poll, must
+match exactly: a different `dev` (even with the same UUID and name), a
+changed sector count or a changed data or metadata total (even a larger
+one with full headroom) stops with `pool target changed during
+invocation`. Identity drift stops before any status is read from the
+other device; no `Held` is printed for that tick, nothing is retried and
+no later sample is taken. Used counters may vary within the veto. Each
+guard still rescans the exact UUID, reads status once and applies the
+full veto; no admission is cached and no transaction ID is inferred.
+Recovery is by a fresh invocation only, which pins anew. A swap and
+restoration entirely between two observations remains undetectable, and
+the pin grants no write authority.
+
 Preconditions: the exclusive 64 KiB-chunk fixture in one disposable
 guest, a thin LV active, nothing else using `csilab`. A `Held` line is
 read-only evidence of headroom at that instant; it reserves nothing and
@@ -980,7 +995,9 @@ authorizes no create. Measurement procedure: confirm by hand with
 `dmsetup info -c -o name,uuid` that `csilab-pool-tpool` carries the
 `-tpool` UUID, run `monitor-active` and record the exit status and lines.
 Use independent kernel counters to distinguish physical exhaustion from
-a reserve shortfall. This monitor alone cannot measure sparse resync.
+a reserve shortfall; physical metadata exhaustion remains untested.
+This monitor alone cannot measure sparse resync, which still needs its
+own test.
 
 ## Next-volume admission after reboot
 
