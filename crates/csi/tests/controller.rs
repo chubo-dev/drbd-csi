@@ -931,6 +931,28 @@ async fn journal_restart_child() {
             .expect("claims within bound");
             std::process::exit(DONE_EXIT);
         }
+        "publish" => {
+            let runtime =
+                FakeRuntime::initialize_journal(fresh_journal(&path)).expect("initialize");
+            let server = Server::start(&dir, "child-publish.sock", runtime.clone()).await;
+            let mut c = server.client.clone();
+            let id = tokio::time::timeout(BOUND, create(&mut c, req("pvc-a")))
+                .await
+                .expect("create within bound")
+                .expect("create");
+            let id = id.volume_id;
+            let PostcommitPause { reached, release } = runtime.arm_publish().expect("arm publish");
+            let call = tokio::spawn(async move { publish(&mut c, preq(&id, "lab-a")).await });
+            let reached_id = tokio::time::timeout(BOUND, reached)
+                .await
+                .expect("commit within bound")
+                .expect("reached");
+            assert_eq!(reached_id, "fake-0000000000000001");
+            assert!(!call.is_finished(), "reply sent before exit");
+            // Claim committed and persisted; the reply is still held. Exit.
+            let _hold = (release, server);
+            std::process::exit(CRASH_EXIT);
+        }
         other => panic!("unknown child mode {other}"),
     }
 }
@@ -1017,6 +1039,148 @@ async fn journal_survives_process_exit_after_commit_before_reply() {
     })
     .await
     .expect("restart 4 within bound");
+    s.shutdown().await;
+}
+
+/// #17: real process exit after the publish claim commits and before the
+/// reply. The fresh runtime keeps the exact claim; retries never grant a
+/// rival or bump the generation. Fixture only: no real fencing.
+#[tokio::test(flavor = "current_thread")]
+async fn publish_claim_survives_process_exit_before_reply() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("journal");
+    assert_eq!(run_child(dir.path(), "publish", "").await, CRASH_EXIT);
+
+    let runtime = FakeRuntime::reopen_journal(open_rw(&path)).expect("reopen");
+    let mut s = Server::start(&dir, "pub.sock", runtime.clone()).await;
+    tokio::time::timeout(BOUND, async {
+        let c = &mut s.client;
+        let id = "fake-0000000000000001";
+        let gen1 = evidence(id, "lab-a", 1);
+        assert_eq!(runtime.claim(id).expect("claim"), Some(gen1.clone()));
+        // Same-node retry succeeds at the original generation.
+        assert_eq!(publish(c, preq(id, "lab-a")).await, Ok(()));
+        assert_eq!(runtime.claim(id).expect("claim"), Some(gen1.clone()));
+        // Rival, delete and unpublish are vetoed.
+        assert_eq!(
+            publish(c, preq(id, "lab-b")).await,
+            Err(Code::FailedPrecondition)
+        );
+        assert_eq!(delete(c, id).await, Err(Code::FailedPrecondition));
+        assert_eq!(
+            unpublish(c, ureq(id, "lab-a")).await,
+            Err(Code::FailedPrecondition)
+        );
+        assert_eq!(
+            unpublish(c, ureq(id, "")).await,
+            Err(Code::FailedPrecondition)
+        );
+        // Missing, stale, rival or generation-free evidence never releases.
+        for bad in [
+            evidence("fake-0000000000000009", "lab-a", 1),
+            evidence(id, "lab-a", 0),
+            evidence(id, "lab-a", 2),
+            evidence(id, "lab-b", 1),
+        ] {
+            assert_eq!(
+                runtime.simulate_release(&bad).expect_err("bad").code(),
+                Code::FailedPrecondition
+            );
+        }
+        assert_eq!(runtime.claim(id).expect("claim"), Some(gen1.clone()));
+        // Exact release, then the next generation.
+        runtime.simulate_release(&gen1).expect("release gen 1");
+        assert_eq!(publish(c, preq(id, "lab-b")).await, Ok(()));
+        assert_eq!(
+            runtime.claim(id).expect("claim"),
+            Some(evidence(id, "lab-b", 2))
+        );
+    })
+    .await
+    .expect("recovery within bound");
+    s.shutdown().await;
+}
+
+/// #17: publish pause exclusivity, non-consuming retries, abandoned pause
+/// and ABA (release then same-node reacquire) while a response is held.
+#[tokio::test(flavor = "current_thread")]
+async fn paused_publish_response_rechecks_exact_claim() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let runtime = FakeRuntime::default();
+    let mut s = Server::start(&dir, "aba.sock", runtime.clone()).await;
+    tokio::time::timeout(BOUND, async {
+        let c = &mut s.client;
+        let v1 = create(c, req("pvc-a")).await.expect("create a").volume_id;
+        let v2 = create(c, req("pvc-b")).await.expect("create b").volume_id;
+        assert_eq!(publish(c, preq(&v1, "lab-a")).await, Ok(()));
+
+        let mut pause = runtime.arm_publish().expect("arm publish");
+        for overlap in [
+            runtime.arm_publish(),
+            runtime.arm_create(),
+            runtime.arm_delete(),
+        ] {
+            assert_eq!(
+                overlap.expect_err("overlap").code(),
+                Code::FailedPrecondition
+            );
+        }
+        // Compatible and rejected publishes do not consume the pause.
+        assert_eq!(publish(c, preq(&v1, "lab-a")).await, Ok(()));
+        assert_eq!(
+            publish(c, preq(&v1, "lab-b")).await,
+            Err(Code::FailedPrecondition)
+        );
+        assert_eq!(
+            publish(c, preq("fake-0000000000000009", "lab-a")).await,
+            Err(Code::NotFound)
+        );
+        assert_eq!(publish(c, preq(&v2, "lab-x")).await, Err(Code::NotFound));
+        assert!(pause.reached.try_recv().is_err(), "pause consumed early");
+        assert_eq!(
+            runtime.arm_create().expect_err("still armed").code(),
+            Code::FailedPrecondition
+        );
+
+        // New claim on v2 pauses after commit.
+        let mut c2 = c.clone();
+        let id2 = v2.clone();
+        let call = tokio::spawn(async move { publish(&mut c2, preq(&id2, "lab-a")).await });
+        assert_eq!(pause.reached.await.expect("reached"), v2);
+        assert!(!call.is_finished(), "reply before release");
+        let gen1 = evidence(&v2, "lab-a", 1);
+        assert_eq!(runtime.claim(&v2).expect("claim"), Some(gen1.clone()));
+        // ABA: release and reacquire on the same node while paused.
+        runtime.simulate_release(&gen1).expect("release gen 1");
+        assert_eq!(publish(c, preq(&v2, "lab-a")).await, Ok(()));
+        let gen2 = evidence(&v2, "lab-a", 2);
+        assert_eq!(runtime.claim(&v2).expect("claim"), Some(gen2.clone()));
+        pause.release.send(()).expect("release pause");
+        assert_eq!(
+            call.await.expect("join"),
+            Err(Code::FailedPrecondition),
+            "stale response must fail"
+        );
+        assert_eq!(runtime.claim(&v2).expect("claim"), Some(gen2));
+
+        // Abandoned pause: Unavailable, claim stays committed.
+        runtime
+            .simulate_release(&evidence(&v1, "lab-a", 1))
+            .expect("release v1");
+        let pause = runtime.arm_publish().expect("rearm");
+        let mut c3 = c.clone();
+        let id1 = v1.clone();
+        let call = tokio::spawn(async move { publish(&mut c3, preq(&id1, "lab-b")).await });
+        assert_eq!(pause.reached.await.expect("reached"), v1);
+        drop(pause.release);
+        assert_eq!(call.await.expect("join"), Err(Code::Unavailable));
+        assert_eq!(
+            runtime.claim(&v1).expect("claim"),
+            Some(evidence(&v1, "lab-b", 2))
+        );
+    })
+    .await
+    .expect("rpcs within bound");
     s.shutdown().await;
 }
 
