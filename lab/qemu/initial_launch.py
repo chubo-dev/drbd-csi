@@ -206,21 +206,27 @@ def bind_free(port):
         s.close()
 
 
-def run_lsof(pid):
+def run_lsof(pid, _run=None):
     """Bounded listener query for one live, unreaped child. Returns stdout
-    bytes (b"" for no match) or None on any failure."""
+    bytes (b"" for no match) or None on any failure. `_run(argv, env,
+    timeout) -> (returncode, stdout, stderr)` is an optional custody runner
+    (the guardian session's); it reuses this fixed argv, env and limit."""
+    cmd = [LSOF, "-nP", "-a", "-p", str(pid), "-iTCP", "-sTCP:LISTEN", "-Fpn"]
     try:
-        r = subprocess.run([LSOF, "-nP", "-a", "-p", str(pid), "-iTCP", "-sTCP:LISTEN", "-Fpn"],
-                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, env=ENV, cwd="/",
-                           timeout=LSOF_TIMEOUT, close_fds=True)
+        if _run is not None:
+            code, out, err = _run(cmd, dict(ENV), LSOF_TIMEOUT)
+        else:
+            r = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, env=ENV, cwd="/",
+                               timeout=LSOF_TIMEOUT, close_fds=True)
+            code, out, err = r.returncode, r.stdout, r.stderr
     except Exception:
         return None
-    if r.stderr:
+    if err or type(out) is not bytes:
         return None
-    if r.returncode == 0:
-        return r.stdout
-    if r.returncode == 1 and not r.stdout:
+    if code == 0:
+        return out
+    if code == 1 and not out:
         return b""
     return None
 

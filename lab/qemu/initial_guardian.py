@@ -54,24 +54,34 @@ class Guarded:
     procs: object
 
 
+CLEAN = b"clean"
+
+
 def _status(buf):
-    """(identity_seen, stop_cause) for a valid prefix, else None."""
+    """(identity_seen, stop_cause) for a valid prefix, else None. The only
+    line allowed after stop is the single terminal CLEAN proof frame."""
     if len(buf) > STATUS_MAX:
         return None
     lines = buf.split(b"\n")
     tail = lines.pop()
-    ident, stop = False, None
+    ident, stop, clean = False, None, False
     for i, line in enumerate(lines):
         if line == b"identity" and i == 0:
             ident = True
-        elif (line.startswith(b"stop:") and i == len(lines) - 1
-              and line[5:].decode("ascii", "replace") in CAUSES):
+        elif (line.startswith(b"stop:") and stop is None
+              and i >= len(lines) - 2 and line[5:].decode("ascii", "replace") in CAUSES):
             stop = line[5:].decode("ascii")
+        elif line == CLEAN and stop is not None and not clean and i == len(lines) - 1:
+            clean = True
         else:
             return None
+    if stop is not None and not clean and lines and lines[-1] != b"stop:" + stop.encode():
+        return None
     if tail:
         if stop is not None:
-            return None
+            if clean or not CLEAN.startswith(tail):
+                return None
+            return ident, stop
         if not (not ident and b"identity".startswith(tail)) and not any(
                 (b"stop:" + name.encode("ascii")).startswith(tail) for name in CAUSES):
             return None
@@ -97,17 +107,95 @@ class _View:
         return None
 
 
-def _session_main(cfg):
-    """Entry of the session subprocess. cfg comes only from the guardian."""
+def _proven(buf):
+    """True only for an exact whole valid stream ending in the CLEAN frame."""
+    return _status(buf) is not None and buf.endswith(b"\n" + CLEAN + b"\n")
+
+
+def _end_helper(p, timeout):
+    """Best effort bounded cleanup of one direct helper via its original
+    Popen. Never restores proof."""
+    try:
+        if p.returncode is None:
+            p.kill()
+    except Exception:
+        pass
+    try:
+        p.wait(timeout)
+    except BaseException:
+        pass
+    for f in (p.stdin, p.stdout, p.stderr):
+        try:
+            if f is not None:
+                f.close()
+        except Exception:
+            pass
+
+
+class _Custody:
+    """Session-local custody of the external lsof helpers. The session is
+    single-threaded with default SIGCHLD and is the sole waiter of each
+    helper's original Popen. A helper is outstanding from BEFORE its spawn
+    until a positive wait; any spawn, timeout or wait ambiguity permanently
+    poisons the proof. Once sealed (or poisoned) no helper is spawned."""
+
+    def __init__(self, _popen=subprocess.Popen):
+        self._popen = _popen
+        self.outstanding = 0
+        self.poisoned = False
+        self.sealed = False
+
+    def run(self, argv, env, timeout):
+        if self.sealed or self.poisoned:
+            raise RuntimeError("custody closed")
+        self.outstanding += 1
+        try:
+            p = self._popen(list(argv), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, close_fds=True, cwd="/", env=env)
+        except BaseException:
+            self.poisoned = True
+            raise
+        if not isinstance(p, subprocess.Popen):
+            self.poisoned = True
+            raise RuntimeError("helper handle")
+        try:
+            out, err = p.communicate(timeout=timeout)
+            code = p.wait(timeout)
+        except BaseException:
+            self.poisoned = True
+            _end_helper(p, timeout)
+            raise
+        if type(code) is not int or p.returncode != code:
+            self.poisoned = True
+            _end_helper(p, timeout)
+            raise RuntimeError("helper wait")
+        self.outstanding -= 1
+        return code, out, err
+
+    def seal(self):
+        """Forbid further helpers; True only if every helper was positively
+        reaped and nothing poisoned the proof."""
+        self.sealed = True
+        return not self.poisoned and self.outstanding == 0
+
+
+def _session_main(cfg, _lsof=None, _files=None, _popen=subprocess.Popen):
+    """Entry of the session subprocess. cfg comes only from the guardian.
+    `_lsof`, `_files` (accepting `_run=`) and `_popen` are test seams."""
     c = json.loads(cfg)
     st = c["status"]
     cause = "internal"
+    custody = _Custody(_popen)
+    lsof = _lsof or L.run_lsof
+    files = _files or initial_disks.run_files
     try:
         plan = L.Plan(**c["plan"])
         base = tuple(c["base"])
         view = _View(c["pid"], c["inp"], c["out"])
         pins = L._make_pins(plan, base, c["parent"], c["deadline"], L._opened(plan), [view],
-                            L.run_lsof, initial_disks.run_files, dead=lambda p: False)
+                            lambda pid: lsof(pid, _run=custody.run),
+                            lambda pid, paths: files(pid, paths, _run=custody.run),
+                            dead=lambda p: False)
         s = initial_qmp._Session(view, c["parent"], pins, c["deadline"])
         s.handshake(plan.host, plan.uuid)
         os.write(st, b"identity\n")
@@ -117,7 +205,14 @@ def _session_main(cfg):
     except Exception:
         cause = "internal"
     try:
-        os.write(st, b"stop:%s\n" % cause.encode("ascii"))
+        try:
+            proven = custody.seal() is True
+        except BaseException:
+            proven = False
+        frame = b"stop:%s\n" % cause.encode("ascii")
+        if proven:
+            frame += CLEAN + b"\n"
+        os.write(st, frame)
     finally:
         os._exit(0)
 
@@ -174,20 +269,30 @@ def _wait_until(p, until):
         pass
 
 
-def _stop_both(procs):
+def _stop_both(procs, natural=(), drain=None):
     """Stop the direct children under one monotonic REAP budget: original
     Popen terminate, wait half, then Popen.kill only for a still unreaped
     child (this process is the sole waiter), wait the rest. Never signals a
-    numeric pid. Returns [(returncode, reaped)] in order; None entries are
-    reported as (None, True) (never started)."""
+    numeric pid. Children in `natural` (the observer) are not terminated
+    first: `drain(soft)` gives them a bounded chance to report and exit on
+    their own within the same budget; on stall they are killed. Returns
+    [(returncode, reaped)] in order; None entries are reported as
+    (None, True) (never started)."""
     reap = initial_qmp.REAP
     end = time.monotonic() + reap
     soft = end - reap / 2.0
     live = [p for p in procs if p is not None]
     for p in live:
+        if any(p is n for n in natural):
+            continue
         try:
             if p.poll() is None:
                 p.terminate()
+        except Exception:
+            pass
+    if drain is not None:
+        try:
+            drain(soft)
         except Exception:
             pass
     for p in live:
@@ -275,6 +380,8 @@ def _guard(plan, obs, base, opened, args, parent_fd, deadline, _popen, _bind, _s
         return Guarded(False, "spawn", None, None, False, False, False, None, (proc, None))
     sess, handshake, cause, pre_refused = None, False, None, False
     status_r = status_w = None
+    buf = b""
+    stream = {"eof": False, "bad": False}
     try:
         if proc.stdin is None or proc.stdout is None or proc.stderr is not None:
             cause = "spawn"
@@ -322,7 +429,6 @@ def _guard(plan, obs, base, opened, args, parent_fd, deadline, _popen, _bind, _s
                 f.close()
         if cause is None and _readable(parent_fd):
             cause = "parent-lost"
-        buf = b""
         while cause is None:
             left = deadline - time.monotonic()
             if left <= 0:
@@ -338,6 +444,7 @@ def _guard(plan, obs, base, opened, args, parent_fd, deadline, _popen, _bind, _s
             if status_r in rl:
                 chunk = os.read(status_r, STATUS_MAX + 1)
                 if not chunk:
+                    stream["eof"] = True
                     cause = "session-lost"
                     break
                 buf += chunk
@@ -359,7 +466,38 @@ def _guard(plan, obs, base, opened, args, parent_fd, deadline, _popen, _bind, _s
     except Exception:
         cause = cause or "internal"
     finally:
-        (code, reaped), (scode, sreaped) = _stop_both((proc, sess))
+        if _status(buf) is None:
+            stream["bad"] = True
+
+        def drain(until):
+            # Bounded, never blocks on EOF: select with the remaining budget.
+            nonlocal buf
+            while status_r is not None and not stream["eof"] and not stream["bad"]:
+                left = max(0.0, until - time.monotonic())
+                try:
+                    if not select.select([status_r], [], [], left)[0]:
+                        if left <= 0:
+                            return
+                        continue
+                    chunk = os.read(status_r, STATUS_MAX + 1)
+                except Exception:
+                    stream["bad"] = True
+                    return
+                if not chunk:
+                    stream["eof"] = True
+                    return
+                buf += chunk
+                if _status(buf) is None:
+                    stream["bad"] = True
+
+        natural = (sess,) if sess is not None and status_r is not None else ()
+        (code, reaped), (scode, sreaped) = _stop_both(
+            (proc, sess), natural=natural, drain=drain if natural else None)
+        if natural:
+            try:
+                drain(time.monotonic())  # one final non-blocking poll
+            except Exception:
+                stream["bad"] = True
         for fd in (status_r, status_w):
             if fd is not None:
                 try:
@@ -371,12 +509,17 @@ def _guard(plan, obs, base, opened, args, parent_fd, deadline, _popen, _bind, _s
     # A verify refusal before the session spawn likewise started nothing.
     if sess is None and cause not in ("parent-lost", "deadline") and not pre_refused:
         sreaped = False
+    # A started observer must positively prove that both of its direct lsof
+    # helpers were reaped: exact whole stream ending in the CLEAN frame, EOF,
+    # and exit 0 on our own reap. Otherwise quarantine without post-bind.
+    proof = sess is None or (sreaped and scode == 0 and stream["eof"] and not stream["bad"]
+                             and _proven(buf))
     reclaimed = False
-    if reaped and sreaped:
+    if reaped and sreaped and proof:
         try:
             reclaimed = _bind(plan.port) is True
         except Exception:
             reclaimed = False
-    disposed = reaped and sreaped and reclaimed
+    disposed = reaped and sreaped and proof and reclaimed
     return Guarded(handshake, cause, code, scode, reaped and sreaped, reclaimed, disposed,
                    proc.pid, None if disposed else (proc, sess))

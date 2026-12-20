@@ -185,19 +185,25 @@ def check_base_identity(fd, path, pinned):
             raise DiskError("base identity")
 
 
-def run_files(pid, paths):
+def run_files(pid, paths, _run=None):
     """Bounded lsof of the four files opened by one live child. Returns stdout
-    bytes or None on any failure, stderr or nonzero exit."""
+    bytes or None on any failure, stderr or nonzero exit. `_run(argv, env,
+    timeout) -> (returncode, stdout, stderr)` is an optional custody runner
+    reusing this fixed argv, env and limits."""
+    cmd = [LSOF, "-nP", "-a", "-p", str(pid), "-FpfatDi", "--"] + list(paths)
     try:
-        r = subprocess.run([LSOF, "-nP", "-a", "-p", str(pid), "-FpfatDi", "--"] + list(paths),
-                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, env=dict(ENV), cwd="/",
-                           timeout=LSOF_TIMEOUT, close_fds=True)
+        if _run is not None:
+            code, out, err = _run(cmd, dict(ENV), LSOF_TIMEOUT)
+        else:
+            r = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, env=dict(ENV), cwd="/",
+                               timeout=LSOF_TIMEOUT, close_fds=True)
+            code, out, err = r.returncode, r.stdout, r.stderr
     except Exception:
         return None
-    if r.stderr or r.returncode != 0 or len(r.stdout) > LSOF_MAX:
+    if err or code != 0 or type(out) is not bytes or len(out) > LSOF_MAX:
         return None
-    return r.stdout
+    return out
 
 
 _REC = re.compile(rb"f(0|[1-9][0-9]*)\na([ru])\ntREG\nD0x([0-9a-f]{1,16})\ni([1-9][0-9]{0,19})\n")
