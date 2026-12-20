@@ -223,9 +223,16 @@ fn approvals(g: &mut impl Effects, ap: &Approvals, m: &Marks) -> Result<(), Stri
     approvals_except(g, ap, m, None)
 }
 
-fn send(g: &mut impl Effects, pair: &Pair, i: usize) -> Result<(), String> {
+/// `window` is `Some((last, deadline))` from the hold clock exactly for the
+/// paired Connect and Disconnect, `None` outside the hold interval.
+fn send(
+    g: &mut impl Effects,
+    pair: &Pair,
+    i: usize,
+    window: Option<(Duration, Duration)>,
+) -> Result<(), String> {
     let step = SEQUENCE[i];
-    g.send(step, &pair.left, Some(pair.side))
+    g.send(step, &pair.left, Some(pair.side), window)
         .map_err(|e| format!("{step:?} uncertain ({e}); stopped without recovery"))
 }
 
@@ -790,12 +797,18 @@ pub(super) fn connected(
         pair_check(g, host, pair, i)?;
         match i {
             0 => g.closed(false)?,
-            2 => g.closed(true)?,
+            // closed(true) may tick again after pair_check: repeat the
+            // complete capacity gate so any new sample passes the kernel
+            // veto and freshness check too. Nothing ticks after this.
+            2 => {
+                g.closed(true)?;
+                g.capacity()?;
+            }
             3.. => g.attached()?,
             _ => {}
         }
         approvals(g, &ap, &m)?;
-        send(g, pair, i)?;
+        send(g, pair, i, None)?;
         pair_check(g, host, pair, i + 1)?;
     }
     hold_gate(g, host, pair)?;
@@ -832,7 +845,7 @@ pub(super) fn connected(
     approvals(g, &ap, &m)?;
     g.side_free(pair.side)?;
     clock.tick(g)?;
-    send(g, pair, CONNECT)?;
+    send(g, pair, CONNECT, Some((clock.last, clock.deadline)))?;
     let budget = await_join(g, host, pair, &ap, &m, &mut clock)?;
     g.ready(&format!("Joined {tag}"))?;
     clock.tick(g)?;
@@ -879,7 +892,7 @@ pub(super) fn connected(
     state_gate(g, host, 6, &preflight, true)?;
     approvals(g, &ap, &m)?;
     clock.tick(g)?;
-    send(g, pair, CONNECT + 1)?;
+    send(g, pair, CONNECT + 1, Some((clock.last, clock.deadline)))?;
     await_disconnected(g, host, pair, &ap, &m)?;
     g.ready(&format!("Disconnected {tag}"))?;
     clock.tick(g)?;
@@ -891,7 +904,7 @@ pub(super) fn connected(
     for i in [7, 8, 9, 10, 11] {
         state_gate(g, host, i, &reverse_state(pair, i), (7..=9).contains(&i))?;
         approvals(g, &ap, &m)?;
-        send(g, pair, i)?;
+        send(g, pair, i, None)?;
         if sample(g, i + 1, host)? != reverse_state(pair, i + 1) {
             return Err(format!("unexpected pair state at stage {}", i + 1));
         }

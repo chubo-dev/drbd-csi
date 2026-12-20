@@ -157,6 +157,20 @@ pub(crate) fn exchange_with_before_recv(
     check: impl FnOnce(&[u8], &[u8], u16) -> io::Result<()>,
     before_recv: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
+    exchange_with_guards(build, check, || Ok(()), before_recv)
+}
+
+/// `exchange_with_before_recv` with a second hook run inside the send step,
+/// after the family lookup, socket setup and request build and immediately
+/// before `sendto`. A `before_send` error is returned unchanged: no
+/// datagram is sent, `before_recv` is not run and nothing is received.
+#[allow(dead_code)]
+pub(crate) fn exchange_with_guards(
+    build: impl FnOnce(u16, u32) -> Vec<u8>,
+    check: impl FnOnce(&[u8], &[u8], u16) -> io::Result<()>,
+    before_send: impl FnOnce() -> io::Result<()>,
+    before_recv: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     use nix::sys::socket::{
         self, AddressFamily, MsgFlags, NetlinkAddr, SockFlag, SockProtocol, SockType, sockopt,
     };
@@ -180,7 +194,10 @@ pub(crate) fn exchange_with_before_recv(
         family,
         local.pid(),
         build,
-        |sent| Ok(socket::sendto(fd, sent, &kernel, MsgFlags::empty())?),
+        |sent| {
+            before_send()?;
+            Ok(socket::sendto(fd, sent, &kernel, MsgFlags::empty())?)
+        },
         |buf| {
             before_recv()?;
             Ok(socket::recvfrom::<NetlinkAddr>(fd, buf)?)

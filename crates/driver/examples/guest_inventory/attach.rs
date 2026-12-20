@@ -49,6 +49,9 @@ mod join;
 #[path = "attach/uncertain.rs"]
 mod uncertain;
 
+#[path = "attach/timing.rs"]
+mod timing;
+
 /// Test-only lost-ACK observer; see `attach/loss.rs`.
 #[cfg(test)]
 #[path = "attach/loss.rs"]
@@ -147,7 +150,15 @@ trait Effects {
     fn ports_free(&mut self) -> Result<(), String>;
     /// Wait `SAMPLE_GAP` before the next post-send sample.
     fn pause(&mut self);
-    fn send(&mut self, step: Step, host: &str, side: Option<plan::Side>) -> Result<(), String>;
+    /// `window`: the hold clock's `(last, deadline)`, required exactly for
+    /// the paired Connect and Disconnect (see `attach/timing.rs`).
+    fn send(
+        &mut self,
+        step: Step,
+        host: &str,
+        side: Option<plan::Side>,
+        window: Option<timing::Window>,
+    ) -> Result<(), String>;
     /// Hold mode only. `None` only when the release file is absent;
     /// otherwise its exact private contents and (dev, ino).
     fn release(&mut self) -> Result<Option<Release>, String>;
@@ -283,7 +294,7 @@ fn run_with(g: &mut impl Effects, host: &str) -> Result<(), String> {
         if i == CONNECT {
             g.ports_free()?;
         }
-        g.send(step, host, None)
+        g.send(step, host, None, None)
             .map_err(|e| format!("{step:?} uncertain ({e}); stopped without recovery"))?;
         settle(g, i + 1, host)?;
         if matches!(i + 1, 10 | 12) {
@@ -439,7 +450,7 @@ fn paired(g: &mut impl Effects, host: &str, pair: &Pair) -> Result<(), String> {
             _ => {}
         }
         g.capacity()?;
-        g.send(step, &pair.left, Some(pair.side))
+        g.send(step, &pair.left, Some(pair.side), None)
             .map_err(|e| format!("{step:?} uncertain ({e}); stopped without recovery"))?;
         check(g, i + 1)?;
         if matches!(i + 1, 10 | 12) {
@@ -526,7 +537,7 @@ fn held(g: &mut impl Effects, host: &str, pair: &Pair, line: &str) -> Result<(),
         }
         g.capacity()?;
         no_release(g)?;
-        g.send(step, &pair.left, Some(pair.side))
+        g.send(step, &pair.left, Some(pair.side), None)
             .map_err(|e| format!("{step:?} uncertain ({e}); stopped without recovery"))?;
         pair_check(g, host, pair, i + 1)?;
     }
@@ -584,7 +595,7 @@ fn held(g: &mut impl Effects, host: &str, pair: &Pair, line: &str) -> Result<(),
             Some((b, i)) if b == want && i == id => {}
             _ => return Err("release changed".into()),
         }
-        g.send(step, &pair.left, Some(pair.side))
+        g.send(step, &pair.left, Some(pair.side), None)
             .map_err(|e| format!("{step:?} uncertain ({e}); stopped without recovery"))?;
         pair_check(g, host, pair, i + 1)?;
         if matches!(i + 1, 10 | 12) {
@@ -809,7 +820,25 @@ impl Effects for Live<'_, '_> {
 
     // Without cfg(test) the observer lines vanish and `r` is returned as is.
     #[cfg_attr(not(test), allow(clippy::let_and_return))]
-    fn send(&mut self, step: Step, host: &str, side: Option<plan::Side>) -> Result<(), String> {
+    fn send(
+        &mut self,
+        step: Step,
+        host: &str,
+        side: Option<plan::Side>,
+        window: Option<timing::Window>,
+    ) -> Result<(), String> {
+        timing::require_window(step, side, window)?;
+        // The sample that passed the last full capacity gate; nothing
+        // ticks between that gate and here. Original origin, lower bound.
+        let sample = self.outer.observation().map(|o| o.observed_at);
+        let origin = self.start;
+        let floor = origin.elapsed();
+        // Pure, nonblocking; runs inside the send closure just before
+        // sendto. A refusal sends nothing and receives nothing.
+        let before_send = move || {
+            timing::send_guard(origin.elapsed(), floor, sample, window)
+                .map_err(std::io::Error::other)
+        };
         // Immediately before each dispatch; any drift refuses (spent).
         self.proof.check(self.host, self.vg, self.pool, self.boot)?;
         self.markers.check_both(self.line)?;
@@ -822,9 +851,10 @@ impl Effects for Live<'_, '_> {
                 #[cfg(test)]
                 loss::before(step)?;
                 let r = match step {
-                    Step::Admin(cmd) => live::exchange_with_before_recv(
+                    Step::Admin(cmd) => live::exchange_with_guards(
                         |family, port| plan::request_for(cmd, family, port, host, side),
                         |data, sent, family| plan::check_reply(cmd, data, sent, family),
+                        before_send,
                         // After one full send, immediately before recvfrom.
                         // Test-only unread mode may abandon the reply here.
                         || {
@@ -833,9 +863,11 @@ impl Effects for Live<'_, '_> {
                             Ok(())
                         },
                     ),
-                    Step::Disk(cmd) => live::exchange_with(
+                    Step::Disk(cmd) => live::exchange_with_guards(
                         |family, port| wire::request(cmd, family, port, host),
                         |data, sent, family| wire::check_reply(cmd, data, sent, family),
+                        before_send,
+                        || Ok(()),
                     ),
                 };
                 #[cfg(test)]
@@ -879,7 +911,12 @@ impl Effects for Live<'_, '_> {
             .revalidate_capacity(&unbound, &size, crate::create::META_CHARGE)
             .map_err(|e| format!("capacity: {e:?}"));
         let (vg, pool) = (self.vg, self.pool);
-        kernel_gate(lvm, || crate::monitor::kernel::check_charge(vg, pool))
+        // Captured after tick and revalidation, checked after the
+        // independent kernel veto: the sample must still be fresh.
+        let sample = self.outer.observation().map(|o| o.observed_at);
+        kernel_gate(lvm, || crate::monitor::kernel::check_charge(vg, pool))?;
+        let now = drbd_csi::poll::Clock::now(&mut crate::create::Mono(self.start));
+        crate::intent::require_fresh(sample, now)
     }
 
     fn ready(&mut self, line: &str) -> Result<(), String> {
@@ -1223,9 +1260,15 @@ mod tests {
             step: Step,
             resource: &str,
             side: Option<plan::Side>,
+            window: Option<timing::Window>,
         ) -> Result<(), String> {
             assert_eq!(side, self.side);
             assert_eq!(resource, HOST);
+            // Same pure send-boundary checks as Live::send, on the fake
+            // clock without advancing it; a refusal records no send.
+            timing::require_window(step, side, window)?;
+            let t = std::time::Duration::from_millis(self.clock_ms);
+            timing::send_guard(t, t, Some(self.clock_ms), window)?;
             self.sent.push(step);
             if let Err(e) = self.hit("send") {
                 if self.applies {
