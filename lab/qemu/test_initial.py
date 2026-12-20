@@ -753,5 +753,257 @@ class Construction(unittest.TestCase):
             self.assertEqual(len(errs), 7)
 
 
+DISK = [PRE[0][:3], PRE[1][:3]]
+
+
+def blank_line(i):
+    return "blank-v1 %s 2147483648\n" % HOSTS[i]
+
+
+class Blank(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = os.path.join(self.tmp.name, "run")
+        os.mkdir(self.d, 0o700)
+        os.chmod(self.d, 0o700)
+        self.t = initial.BlankTrial(self.d, HOSTS)
+        self.log = []
+        self.disk = list(DISK)
+
+    def tearDown(self):
+        os.close(self.t._dfd)
+        self.tmp.cleanup()
+
+    def inspect_disk(self, i):
+        self.log.append(("disk", i))
+        return self.disk[i]
+
+    def scan(self, i):
+        self.log.append(("scan", i))
+        return blank_line(i)
+
+    def setup(self, i):
+        self.log.append(("setup", i))
+
+    def inspect(self, i):
+        self.log.append(("inspect", i))
+        return PRE[i]
+
+    def create(self, i, run):
+        self.log.append(("create", i))
+        return MADE[i]
+
+    def go(self, **kw):
+        a = dict(inspect_disk=self.inspect_disk, scan=self.scan, setup=self.setup,
+                 inspect=self.inspect, create=self.create)
+        a.update(kw)
+        self.t.provision_blank(**a)
+
+    def calls(self, kind=None):
+        return [e for e in self.log if e[0] != "disk" and (kind is None or e[0] == kind)]
+
+    def assertPoisoned(self):
+        with self.assertRaises(RelayError):
+            self.t.prepare(inspect_bound)
+
+    def files(self):
+        return sorted(n.split("-")[0] for n in os.listdir(self.d))
+
+    def test_source_record(self):
+        with open(os.path.join(self.d, "source-" + self.t.run)) as f:
+            self.assertEqual(f.read(), "source-v1 %s 0 csi42 csi43\n" % self.t.run)
+
+    def test_full_order_through_prepare(self):
+        self.go()
+        self.assertEqual(self.calls(), [
+            ("scan", 0), ("scan", 1), ("setup", 0), ("inspect", 0), ("create", 0),
+            ("setup", 1), ("inspect", 1), ("create", 1),
+        ])
+        plan = self.t.prepare(inspect_bound)
+        self.assertEqual(plan, plan_for(self.t.run))
+        self.assertEqual(self.files(), ["bound", "disk", "disk", "made", "made", "pre", "pre", "run", "source"])
+        with self.assertRaises(RelayError):
+            self.t.provision_blank(self.inspect_disk, self.scan, self.setup, self.inspect, self.create)
+
+    def test_late_second_scan_failure_zero_setup(self):
+        def scan(i):
+            self.log.append(("scan", i))
+            if i == 1:
+                raise OSError("nonzero")
+            return blank_line(i)
+        with self.assertRaises(RelayError) as cm:
+            self.go(scan=scan)
+        self.assertNotIn("nonzero", str(cm.exception))
+        self.assertEqual(self.calls("setup"), [])
+        self.assertPoisoned()
+
+    def test_malformed_scan(self):
+        for bad in ("blank-v1 csi43 2147483648\n", "blank-v1 csi42 2147483648", b"x", None):
+            with self.subTest(bad=bad):
+                self.tearDown(); self.setUp()
+                with self.assertRaises(RelayError):
+                    self.go(scan=lambda i, bad=bad: bad)
+                self.assertEqual(self.calls("setup"), [])
+
+    def test_forged_boot_and_duplicates(self):
+        for d in ([(VMS[0], HOSTS[0], "0" * 8 + "-0000-0000-0000-" + "0" * 12), DISK[1]],
+                  [DISK[0], (VMS[0], HOSTS[1], B[2])],
+                  [DISK[0], (VMS[1], HOSTS[1], B[0])],
+                  [DISK[1], DISK[0]]):
+            with self.subTest(d=d):
+                self.tearDown(); self.setUp()
+                self.disk = d
+                with self.assertRaises(RelayError):
+                    self.go()
+                self.assertEqual(self.calls(), [])
+
+    def test_identity_swap_after_scan(self):
+        def scan(i):
+            if i == 1:
+                self.disk[0] = (VMS[0], HOSTS[0], B[1])
+            return blank_line(i)
+        with self.assertRaises(RelayError):
+            self.go(scan=scan)
+        self.assertEqual(self.calls("setup"), [])
+
+    def test_identity_drift_during_create(self):
+        def create(i, run):
+            self.disk[1] = (VMS[1], HOSTS[1], B[3])
+            return MADE[i]
+        with self.assertRaises(RelayError):
+            self.go(create=create)
+        self.assertEqual(self.calls("setup"), [("setup", 0)])
+        self.assertPoisoned()
+
+    def test_changed_source_pin(self):
+        def setup(i):
+            p = os.path.join(self.d, "source-" + self.t.run)
+            os.unlink(p)
+            with open(p, "w") as f:
+                f.write("source-v1 %s 0 csi42 csi43\n" % self.t.run)
+            os.chmod(p, 0o600)
+        with self.assertRaises(RelayError):
+            self.go(setup=setup)
+        self.assertEqual(self.calls("inspect"), [])
+
+    def test_changed_witness_pin(self):
+        def setup(i):
+            os.chmod(os.path.join(self.d, "disk-%s-1" % self.t.run), 0o644)
+        with self.assertRaises(RelayError):
+            self.go(setup=setup)
+        self.assertEqual(self.calls("inspect"), [])
+        self.assertPoisoned()
+
+    def test_failed_setup(self):
+        for bad in (True, OSError("secret")):
+            with self.subTest(bad=bad):
+                self.tearDown(); self.setUp()
+                def setup(i, bad=bad):
+                    if isinstance(bad, Exception):
+                        raise bad
+                    return bad
+                with self.assertRaises(RelayError) as cm:
+                    self.go(setup=setup)
+                self.assertNotIn("secret", str(cm.exception))
+                self.assertEqual(self.calls("inspect"), [])
+                self.assertPoisoned()
+
+    def test_failed_create(self):
+        def create(i, run):
+            if i == 1:
+                raise OSError("secret")
+            return MADE[i]
+        with self.assertRaises(RelayError):
+            self.go(create=create)
+        self.assertEqual(self.calls("setup"), [("setup", 0), ("setup", 1)])
+        self.assertPoisoned()
+
+    def test_create_wrong_disk(self):
+        with self.assertRaises(RelayError):
+            self.go(create=lambda i, run: MADE[1 - i])
+        self.assertPoisoned()
+
+    def test_reentry(self):
+        for name in ("provision_blank", "prepare", "provision", "relay"):
+            with self.subTest(name=name):
+                self.tearDown(); self.setUp()
+                def scan(i, name=name):
+                    self.log.append(("scan", i))
+                    with self.assertRaises(RelayError):
+                        if name == "provision_blank":
+                            self.go()
+                        elif name == "prepare":
+                            self.t.prepare(inspect_bound)
+                        elif name == "provision":
+                            self.t.provision(0, inspect, create)
+                        else:
+                            self.t.relay("x", IDS, None, None)
+                    return blank_line(i)
+                with self.assertRaises(RelayError):
+                    self.go(scan=scan)
+                self.assertEqual(self.calls("scan"), [("scan", 0)])
+                self.assertEqual(self.calls("setup"), [])
+
+    def test_old_api_refused(self):
+        sent = []
+        with self.assertRaises(RelayError):
+            self.t.provision(0, inspect, create)
+        with self.assertRaises(RelayError):
+            self.go()
+        self.assertEqual(self.calls(), [])
+        self.tearDown(); self.setUp()
+        self.go()
+        with self.assertRaises(RelayError):
+            self.t.relay(plan_for(self.t.run), IDS, lambda i: None, lambda i, b: sent.append(b))
+        self.assertEqual(sent, [])
+        self.assertPoisoned()
+
+    def test_base_methods_cannot_dispatch(self):
+        with self.assertRaises(RelayError):
+            Trial.provision(self.t, 0, self.inspect, self.create)
+        self.assertEqual(self.log, [])
+        self.tearDown()
+        self.setUp()
+        self.go()
+        plan = self.t.prepare(inspect_bound)
+        sent = []
+
+        def observe(i):
+            return VMS[i], IDS[i], INIT[i], plan, joined(i)
+
+        with self.assertRaises(RelayError):
+            Trial.relay(self.t, plan, IDS, observe, lambda i, b: sent.append(i) or True)
+        self.assertEqual(sent, [])
+
+    def test_callback_relay_errors_are_redacted(self):
+        def fail(i):
+            raise RelayError("canary")
+
+        with self.assertRaises(RelayError) as cm:
+            self.go(scan=fail)
+        self.assertNotIn("canary", str(cm.exception))
+        self.tearDown()
+        self.setUp()
+        self.go()
+        with self.assertRaises(RelayError) as cm:
+            self.t.prepare(fail)
+        self.assertNotIn("canary", str(cm.exception))
+        self.assertPoisoned()
+
+    def test_prepare_without_blank(self):
+        self.assertPoisoned()
+        with self.assertRaises(RelayError):
+            self.go()
+        self.assertEqual(self.calls(), [])
+
+    def test_ordinary_trial_has_no_blank_api(self):
+        t = Trial(self.d, HOSTS)
+        try:
+            self.assertFalse(hasattr(t, "provision_blank"))
+            self.assertFalse(any(n.startswith("source-" + t.run) for n in os.listdir(self.d)))
+        finally:
+            os.close(t._dfd)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -161,6 +161,8 @@ class Trial:
 
     def provision(self, i, inspect, create):
         """Pin node i before and after its single apply-create-pair callback."""
+        if isinstance(self, BlankTrial):
+            self._poison("blank trial refuses provision; trial poisoned")
         self._enter()
         ok = False
         try:
@@ -319,6 +321,8 @@ class Trial:
 
     def relay(self, plan, identities, observe, send):
         """Relay `initial-v1 PEER PLAN` once to each guest. Never retried."""
+        if isinstance(self, BlankTrial):
+            self._poison("blank trial refuses relay; trial poisoned")
         self._enter(relay=True)
         ok = False
         try:
@@ -378,3 +382,161 @@ class Trial:
                 _fail("delivery uncertain; trial spent, discard both guests")
         live()
         self._check(witness)
+
+
+BLANK_SIZE = 2147483648
+
+
+class BlankTrial(Trial):
+    """Opt-in #12 preparation: both scratch disks witnessed blank before any VG.
+
+    Preparation only. Construct once, then call `provision_blank(...)` exactly
+    once, reboot and bind both guests, then `prepare(inspect_bound)` once.
+    `provision` and `relay` always refuse and poison; this class never sends.
+    """
+
+    def __init__(self, directory, hosts):
+        super().__init__(directory, hosts)
+        self._src = None
+        self._dpins = []  # (name, body, stat) disk witnesses, node order
+        self._disk = [None, None]
+        self._blank_started = False
+        self._blanked = False
+        try:
+            name = "source-" + self.run
+            body = "source-v1 %s 0 %s %s\n" % (self.run, self.hosts[0], self.hosts[1])
+            try:
+                st = _write_excl(name, body, self._dfd)
+            except FileExistsError:
+                _fail("record collision")
+            _fsync(self._dfd)
+            self._src = (name, body, st)
+            self._check()
+        except BaseException:
+            self._poisoned = True
+            os.close(self._dfd)
+            raise
+
+    def _poison(self, msg):
+        with self._lock:
+            self._poisoned = True
+        _fail(msg)
+
+    def _check(self, spent=None):
+        super()._check(spent)
+        if self._src is None:
+            _fail("source record missing")
+        if self._src[1] != "source-v1 %s 0 %s %s\n" % (self.run, *self.hosts):
+            _fail("source record changed")
+        self._record(*self._src)
+        for i, p in enumerate(self._dpins):
+            w = self._disk[i]
+            if w is None or p[1] != "disk-v1 %s %d %s %d\n" % (self.run, i, " ".join(w), BLANK_SIZE):
+                _fail("disk record changed")
+            self._record(*p)
+
+    def provision_blank(self, inspect_disk, scan, setup, inspect, create):
+        """Witness both disks blank, then set up and create node 0 then node 1."""
+        self._enter()
+        ok = False
+        try:
+            self._provision_blank(inspect_disk, scan, setup, inspect, create)
+            ok = True
+        except Exception:
+            raise RelayError("blank provision stopped; trial poisoned, discard both guests") from None
+        finally:
+            self._leave(ok)
+
+    def _ident(self, inspect_disk, i):
+        self._check()
+        t = inspect_disk(i)
+        self._check()
+        if (
+            type(t) is not tuple
+            or len(t) != 3
+            or not all(type(x) is str for x in t)
+            or not _IDENT.match(t[0])
+            or t[1] != self.hosts[i]
+            or not _boot_ok(t[2])
+        ):
+            _fail("invalid disk inspection")
+        return t
+
+    def _provision_blank(self, inspect_disk, scan, setup, inspect, create):
+        if self._blank_started or any(self._made) or any(self._pre) or self._pins or self._dpins:
+            _fail("blank provision already attempted")
+        self._blank_started = True
+        ids = (self._ident(inspect_disk, 0), self._ident(inspect_disk, 1))
+        if ids[0][0] == ids[1][0] or ids[0][2] == ids[1][2]:
+            _fail("duplicate identity")
+
+        def both():
+            for j in range(2):
+                if self._ident(inspect_disk, j) != ids[j]:
+                    _fail("identity drift")
+
+        for i in range(2):
+            both()
+            s = scan(i)
+            both()
+            if type(s) is not str or s != "blank-v1 %s %d\n" % (self.hosts[i], BLANK_SIZE):
+                _fail("disk not witnessed blank")
+            name = "disk-%s-%d" % (self.run, i)
+            body = "disk-v1 %s %d %s %d\n" % (self.run, i, " ".join(ids[i]), BLANK_SIZE)
+            try:
+                st = _write_excl(name, body, self._dfd)
+            except FileExistsError:
+                _fail("record collision")
+            _fsync(self._dfd)
+            self._disk[i] = ids[i]
+            self._dpins.append((name, body, st))
+            self._check()
+        both()
+
+        def wrapped_inspect(j):
+            both()
+            t = inspect(j)
+            both()
+            if type(t) is not tuple or t[:3] != ids[j]:
+                _fail("inspection not witnessed")
+            return t
+
+        def wrapped_create(j, run):
+            both()
+            t = create(j, run)
+            both()
+            if type(t) is not tuple or t[:3] != ids[j]:
+                _fail("create not witnessed")
+            return t
+
+        for i in range(2):
+            both()
+            if setup(i) is not None:
+                _fail("setup not witnessed")
+            both()
+            self._provision(i, wrapped_inspect, wrapped_create)
+            both()
+        self._blanked = True
+
+    def prepare(self, inspect_bound):
+        if not self._blanked or len(self._dpins) != 2 or None in self._disk:
+            self._poison("blank witnesses missing; trial poisoned")
+        return super().prepare(inspect_bound)
+
+    def _prepare(self, inspect_bound):
+        self._check()
+        for i in range(2):
+            if self._made[i] is None or self._made[i][:3] != self._disk[i]:
+                _fail("binding not witnessed")
+        def checked_bound(i):
+            try:
+                return inspect_bound(i)
+            except Exception:
+                raise RelayError("binding inspection failed") from None
+
+        plan = super()._prepare(checked_bound)
+        for i in range(2):
+            if self._bound[0][i][:3] != self._disk[i]:
+                _fail("binding not witnessed")
+        self._check()
+        return plan

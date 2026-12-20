@@ -46,3 +46,37 @@ exact prepared plan value; a plan carries no trusted data on its own.
   or guest commands are performed here; callbacks own guest access.
 - Tamper detection is best effort against a same-user actor; the coordinator
   directory must be private (0700) and owned by the coordinator.
+
+## Blank-disk preparation (`BlankTrial`, #12, preparation only)
+
+Opt-in subclass; ordinary `Trial` is unchanged and gains nothing. The
+constructor exclusively writes and pins `source-RUN` containing
+`source-v1 RUN 0 LEFT RIGHT\n` (node 0 is the predesignated source) and every
+check verifies it. Call `provision_blank(inspect_disk, scan, setup, inspect,
+create)` exactly once, from the original process, holding the trial
+exclusively across both nodes. Callback order:
+
+1. `inspect_disk(0)`, `inspect_disk(1)` each return `(vm_id, host, boot)`,
+   validated like `Trial` tuples without VG/pool; both vm_ids and boots must
+   be distinct.
+2. For node 0 then node 1: both identities rechecked, `scan(i)` must return
+   exactly `"blank-v1 HOST 2147483648\n"` (output of `guest_inventory
+   check-blank HOST`, #10); a nonzero disk must raise. Both identities are
+   rechecked, then `disk-RUN-i` (`disk-v1 RUN i VM HOST BOOT 2147483648\n`)
+   is written exclusively and pinned.
+3. Only after both witnesses: for node 0 then node 1, `setup(i)` (trusted,
+   gated VG/pool setup; must return `None`), then the normal `_provision`
+   with `inspect`/`create` wrapped so each result's first three fields must
+   equal the disk witness. Both identities and all pins are rechecked around
+   every callback.
+
+After both guests reboot and bind, `prepare(inspect_bound)` runs the normal
+preparation and additionally requires both witnesses and that each binding
+matches its disk witness. `provision` and `relay` always refuse and poison;
+there is no path from this class to `send`. Any failure, malformed result,
+reentry or journal change poisons permanently with a fixed message.
+
+Missing proof (supplied by the trusted coordinator, not inferred here): that
+`inspect_disk` reports fresh guest state, that `scan` read the same disk that
+`setup` uses, that no write occurred between scan and setup, and any authority
+for initial sync, role or access. The source record grants none of these.
