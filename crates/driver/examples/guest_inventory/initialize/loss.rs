@@ -20,7 +20,19 @@ struct Inputs {
     vg: String,
     pool: String,
     host: String,
+    /// Externally retained original create boot (`DRBD_CSI_CREATE_BOOT`).
+    create_boot: String,
     lv: String,
+}
+
+impl Inputs {
+    /// The caller history, borrowed from the exact input strings.
+    fn expected(&self) -> Expected<'_> {
+        Expected {
+            create_boot: &self.create_boot,
+            lv: &self.lv,
+        }
+    }
 }
 
 /// Pure input check; only `DRBD_CSI_LOST_ACK=YES` opts in. Errors never
@@ -43,6 +55,7 @@ fn inputs_for(opt_in: &str, get: impl Fn(&str) -> Option<String>) -> Result<Inpu
         vg: need("VG_UUID")?,
         pool: need("POOL_UUID")?,
         host: need("HOSTNAME")?,
+        create_boot: need("DRBD_CSI_CREATE_BOOT")?,
         lv: need("LV_UUID")?,
     };
     PoolIdentity {
@@ -58,6 +71,7 @@ fn inputs_for(opt_in: &str, get: impl Fn(&str) -> Option<String>) -> Result<Inpu
         return Err("invalid hostname".into());
     }
     binding_uuid(&i.lv)?;
+    i.expected().validate()?;
     Ok(i)
 }
 
@@ -90,8 +104,92 @@ fn good() -> Vec<(&'static str, &'static str)> {
         ("VG_UUID", VG),
         ("POOL_UUID", POOL),
         ("HOSTNAME", "csi42"),
+        ("DRBD_CSI_CREATE_BOOT", BOOT),
         ("LV_UUID", LV),
     ]
+}
+
+const BOOT: &str = "0123abcd-0123-4567-89ab-0123456789ab";
+const BOOT2: &str = "1123abcd-0123-4567-89ab-0123456789ab";
+const BOOT3: &str = "2123abcd-0123-4567-89ab-0123456789ab";
+const LV2: &str = "Lv0123-4567-89ab-cdef-ghij-klmn-opqrsT";
+
+/// A coherent saved history (boot, intent, binding, witness all agree).
+fn saved(boot: &str, lv: &str) -> CreateProof {
+    let intent = intent::canonical("csi42", VG, POOL, boot).unwrap();
+    let w = intent::test_witness(&intent::observed_line(lv, &intent).unwrap(), 7);
+    let o = super::proof::Observed {
+        original: boot.into(),
+        intent,
+        binding: lv.into(),
+        witness: Some(w),
+    };
+    CreateProof::from_observed("csi42", VG, POOL, o).unwrap()
+}
+
+/// Both loss modes select caller history from their own inputs and apply
+/// the same `check_expected` that `single_guest_trial` runs after pinning.
+#[test]
+fn caller_history_selects_through_each_mode() {
+    for mode in [OPT_IN, UNREAD_OPT_IN] {
+        let env: Vec<_> = good()
+            .into_iter()
+            .map(|(k, v)| (if k == OPT_IN { mode } else { k }, v))
+            .collect();
+        let i = inputs_for(mode, env_of(&env)).unwrap();
+        assert_eq!((i.create_boot.as_str(), i.lv.as_str()), (BOOT, LV));
+        // Matching control.
+        saved(BOOT, LV)
+            .check_expected(&i.expected(), BOOT3)
+            .unwrap();
+        for cur in [BOOT, "", "x"] {
+            assert!(saved(BOOT, LV).check_expected(&i.expected(), cur).is_err());
+        }
+        // Coherent substitutions of boot, LV or both.
+        for (b, l) in [(BOOT2, LV), (BOOT, LV2), (BOOT2, LV2)] {
+            let e = saved(b, l)
+                .check_expected(&i.expected(), BOOT3)
+                .unwrap_err();
+            for s in [BOOT, BOOT2, BOOT3, LV, LV2] {
+                assert!(!e.contains(s), "{e}");
+            }
+        }
+        // Forged saved history coherent in itself, different caller boot.
+        let forged: Vec<_> = env
+            .iter()
+            .map(|&(k, v)| {
+                (
+                    k,
+                    if k == "DRBD_CSI_CREATE_BOOT" {
+                        BOOT2
+                    } else {
+                        v
+                    },
+                )
+            })
+            .collect();
+        let f = inputs_for(mode, env_of(&forged)).unwrap();
+        assert!(
+            saved(BOOT, LV)
+                .check_expected(&f.expected(), BOOT3)
+                .is_err()
+        );
+        // Absent, empty, malformed or swapped caller boot refuses up front.
+        let absent: Vec<_> = env
+            .iter()
+            .filter(|(k, _)| *k != "DRBD_CSI_CREATE_BOOT")
+            .copied()
+            .collect();
+        assert!(inputs_for(mode, env_of(&absent)).is_err());
+        for bad in ["", "garbage", LV, "0123ABCD-0123-4567-89ab-0123456789ab"] {
+            let e: Vec<_> = env
+                .iter()
+                .map(|&(k, v)| (k, if k == "DRBD_CSI_CREATE_BOOT" { bad } else { v }))
+                .collect();
+            let err = inputs_for(mode, env_of(&e)).unwrap_err();
+            assert!(bad.is_empty() || !err.contains(bad), "{err}");
+        }
+    }
 }
 
 #[test]
@@ -192,10 +290,13 @@ fn single_guest_trial(
     let (vg, pool, host) = (i.vg.as_str(), i.pool.as_str(), i.host.as_str());
     // Independent preconditions, all before any dispatch.
     assert!(crate::placement::installed().is_none(), "single mode only");
-    intent::absent(ATTEMPT).unwrap();
-    check_drbd_idle().unwrap();
+    let expected = i.expected();
     let boot = crate::create::check_guest(vg, pool, host).unwrap();
     let proof = CreateProof::pin(host, vg, pool, &boot).unwrap();
+    // Caller history first, before ATTEMPT is inspected or anything armed.
+    proof.check_expected(&expected, &boot).unwrap();
+    intent::absent(ATTEMPT).unwrap();
+    check_drbd_idle().unwrap();
     assert!(proof.witnessed(), "mandatory v2 create witness missing");
     assert_eq!(proof.binding(), i.lv, "binding differs from LV_UUID");
     assert_eq!(crate::create::saved_line(BINDING).unwrap(), i.lv);
@@ -204,11 +305,7 @@ fn single_guest_trial(
 
     // The one spend.
     let arm = arm().unwrap();
-    // Test-only: the guest's own pin stands in for caller history.
-    let expected = Expected {
-        create_boot: proof.original(),
-        lv: &i.lv,
-    };
+    // The caller's retained history, never the guest's own pin.
     let r = init_attach(vg, pool, host, &expected);
     let rec = arm.finish();
     verdict(&r, &rec).unwrap();
