@@ -5,8 +5,8 @@ Standard library only. Two halves:
 * `Probe` (trusted controller): the `probe(i, env)` callable shared by
   `BlankTrial.preflight_lvs` and `BlankTrial.start_checked`. It pins the
   expected tuple from trusted provisioning records, follows a fixed schedule
-  and sends exactly one framed request per call over a fresh connected socket
-  from an injected exclusive opener. Any refusal poisons it permanently.
+  and sends exactly one framed request per call over a fresh socket or the
+  original StreamPair. Any refusal poisons it permanently.
 * `serve_once` (disposable Linux guest only): consumes one connected socket,
   checks the request against its own trusted expectation, verifies boot,
   hostname and executable digest, runs exactly one allowed ignored test from
@@ -20,6 +20,7 @@ nothing, least of all a copy. Errors are fixed and carry no values.
 
 import hashlib
 import json
+import math
 import os
 import re
 import selectors
@@ -174,17 +175,29 @@ class Probe:
 
     `opener(i, remaining)` must return a fresh connected socket on the
     authenticated per-VM channel of guest i, under exclusive control, with no
-    retry or redelivery. `deadline` is an absolute value of `clock`
+    retry or redelivery. For persistent pipes pass None and supply a
+    StreamPair with the same controller deadline and clock. `deadline` is an absolute value of `clock`
     (monotonic). Pins are copied from the independent plan and records. On
     any refusal the probe is poisoned; the caller must stop the trial and the
     external watchdog owns guest disposal. Returns literal True only.
     """
 
     def __init__(self, run, hosts, plan, bound, rdevs, digest, opener, deadline,
-                 clock=time.monotonic, rand=os.urandom):
+                 clock=time.monotonic, rand=os.urandom, stream=None):
         _check_trusted(run, hosts, plan, bound, rdevs, digest)
-        if not callable(opener) or type(deadline) not in (int, float):
+        if type(deadline) not in (int, float):
             _fail("invalid trusted pins")
+        if stream is None:
+            if not callable(opener):
+                _fail("invalid trusted pins")
+        elif (opener is not None or not math.isfinite(deadline)
+              or not callable(getattr(stream, "exchange", None))
+              or not callable(getattr(stream, "abort", None))
+              or not callable(getattr(stream, "check", None))):
+            # Stream mode (initial_stream.StreamPair): one bounded framed
+            # exchange per call; never mixed with the fresh-socket opener.
+            _fail("invalid trusted pins")
+        self._stream = stream
         self._pins = (run, hosts, plan, bound, rdevs, digest)
         self._opener, self._deadline, self._clock, self._rand = opener, deadline, clock, rand
         self._seq = 0
@@ -197,39 +210,47 @@ class Probe:
     def done(self):
         return not self.poisoned and self._seq == len(SCHEDULE)
 
-    def check_window(self):
-        """Keep the original probe deadline through the final Ready checks."""
-        try:
-            remaining = _remaining(self._deadline, self._clock)
-            with self._lock:
-                if self.poisoned or self._busy or remaining >= 60:
-                    _fail("probe refused")
-                return True
-        except BaseException:
-            with self._lock:
-                self.poisoned = True
-            raise ProbeError("probe refused") from None
+    def _guard(self):
+        remaining = _remaining(self._deadline, self._clock)
+        with self._lock:
+            if self.poisoned or remaining >= 60:
+                _fail("probe refused")
+        return remaining
 
-    def __call__(self, i, env):
+    def _run(self, action, advance):
         with self._lock:
             if self.poisoned or self._busy:
                 self.poisoned = True
                 _fail("probe refused")
             self._busy = True
         try:
-            self._call(i, env)
-            _remaining(self._deadline, self._clock)
+            self._guard()
+            action()
+            self._guard()
             with self._lock:
                 if self.poisoned:
                     _fail("probe refused")
-                self._seq += 1
+                if advance:
+                    self._seq += 1
                 self._busy = False
                 return True
         except BaseException:
             with self._lock:
                 self.poisoned = True
                 self._busy = False
+            if self._stream is not None:
+                self._stream.abort()
             raise ProbeError("probe refused") from None
+
+    def check_window(self):
+        """Keep the original probe deadline through the final Ready checks."""
+        def check():
+            if self._stream is not None and self._stream.check() is not True:
+                _fail("probe refused")
+        return self._run(check, False)
+
+    def __call__(self, i, env):
+        return self._run(lambda: self._call(i, env), True)
 
     def _call(self, i, env):
         if self._seq >= len(SCHEDULE):
@@ -249,16 +270,22 @@ class Probe:
         frame = canonical(req)
         if len(frame) > MAX_FRAME:
             _fail("frame oversized")
-        sock = self._opener(i, _remaining(self._deadline, self._clock))
-        if not isinstance(sock, socket.socket):
-            _fail("channel")
-        try:
-            if self.poisoned:
-                _fail("probe refused")
-            _send_half_close(sock, frame, self._deadline, self._clock)
-            raw = _read_eof(sock, self._deadline, self._clock, MAX_FRAME)
-        finally:
-            sock.close()
+        if self._stream is not None:
+            self._guard()
+            raw = self._stream.exchange(i, frame, self._guard)
+            if type(raw) is not bytes:
+                _fail("channel")
+        else:
+            sock = self._opener(i, self._guard())
+            if not isinstance(sock, socket.socket):
+                _fail("channel")
+            try:
+                if self.poisoned:
+                    _fail("probe refused")
+                _send_half_close(sock, frame, self._deadline, self._clock)
+                raw = _read_eof(sock, self._deadline, self._clock, MAX_FRAME)
+            finally:
+                sock.close()
         # A late observation has no authority even if correct.
         _remaining(self._deadline, self._clock)
         rep = parse_frame(raw)
@@ -404,6 +431,28 @@ def serve_once(sock, expected, seen, deadline, clock=time.monotonic, exe=GUEST_E
         if exe != GUEST_EXE:
             _fail("executable foreign")
         raw = _read_eof(sock, deadline, clock, MAX_FRAME)
+        rep = handle_request(raw, expected, seen, deadline, clock, exe=exe, boot_id=boot_id,
+                             hostname=hostname, runner=runner, open_exe=open_exe)
+        _send_half_close(sock, rep, deadline, clock)
+        _remaining(deadline, clock)
+        return True
+    except Exception:
+        raise ProbeError("guest probe refused") from None
+    finally:
+        sock.close()
+
+
+def handle_request(raw, expected, seen, deadline, clock=time.monotonic, exe=GUEST_EXE,
+                   boot_id=_boot_id, hostname=_hostname, runner=run_test, open_exe=_open_exe):
+    """Guest: validate one raw request frame and run its one test.
+
+    Shared by `serve_once` (fresh socket) and `initial_stream.serve_stream`
+    (framed pipe). Returns the exact canonical pass reply bytes; raises
+    ProbeError on every refusal. `seen` must be retained until guest exit.
+    """
+    try:
+        if exe != GUEST_EXE:
+            _fail("executable foreign")
         req = parse_frame(raw)
         if set(req) != _REQ_KEYS:
             _fail("request malformed")
@@ -435,10 +484,7 @@ def serve_once(sock, expected, seen, deadline, clock=time.monotonic, exe=GUEST_E
         rep = {"v": 1, "kind": expected["kind"], "seq": expected["seq"], "challenge": ch,
                "node": expected["node"], "run": expected["run"], "phase": expected["phase"],
                "result": "pass"}
-        _send_half_close(sock, canonical(rep), deadline, clock)
         _remaining(deadline, clock)
-        return True
+        return canonical(rep)
     except Exception:
         raise ProbeError("guest probe refused") from None
-    finally:
-        sock.close()

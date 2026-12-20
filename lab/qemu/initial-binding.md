@@ -301,7 +301,7 @@ binding rounds (`detached`/`detached` twice, `ready`/`detached` twice,
 `ready`/`ready` twice). Before sending, each call is checked against a tuple
 pinned from trusted records: node, host, run, boot (`bound[i][6]`), plan,
 executable SHA-256, phase and raw rdev. A drifted node or env is refused
-before anything is sent. Each call opens a fresh socket from the injected
+before anything is sent. In socket mode each call opens a fresh socket from the injected
 exclusive opener and sends one canonical ASCII JSON frame plus LF (at most
 8192 bytes) with a fresh 32-byte challenge, then half-closes. It reads one
 reply to EOF and checks that reply against the challenge, sequence, node,
@@ -356,4 +356,42 @@ Additional trusted assumptions:
 - Every observation holds only at the moment it is read. These checks do
   not claim continuous exclusion, a copy, or anything about sync.
 
-No live transport is implemented here.
+The guest channel still requires external authentication and supervision.
+
+#### Framed stream transport (`initial_stream.py`, observation only)
+
+`Probe(..., opener=None, deadline=end, stream=StreamPair(...))` uses
+one stdin/stdout pipe pair per guest for the entire schedule. The lab
+controller starts and owns each original guest supervisor process and its
+authenticated transport. It transfers four distinct, unbuffered descriptors
+to the pair, with each tuple ordered as (write to guest, read from guest).
+Each guest gets its pins independently at construction. The protocol has no
+setup request.
+
+Each frame has a four-byte big-endian length in 1..8192 followed by that
+many bytes. Nonblocking reads and writes use selectors and stop exactly
+at the frame boundary. Supply the same absolute monotonic deadline to the
+controller probe and its stream pair. Both socket and stream probes now
+require positive time remaining below 60 seconds before preflight I/O.
+Each guest enforces its own local monotonic deadline.
+
+Before and after every exchange and on every check, `custody()` must
+return literal True after confirming both original processes and exclusive
+controller ownership. Each check requires that neither stream has pending
+data or EOF. Future bytes can only be detected at a later check.
+Recheck the probe after custody and before sending. A swallowed reentry,
+lost custody, late or malformed reply, wrong challenge or unexpected EOF
+poisons both sessions. An in-flight check finishes unwinding before the
+descriptors close to prevent reuse. There is no reconnect or retry.
+
+The guest `serve_stream` runs its seven scheduled steps through
+`handle_request`, the same validator and test runner as `serve_once`.
+It retains its history and waits for EOF after the last reply.
+`Probe.check_window()` checks both streams before peer launch and Ready.
+Keep the final streams alive until explicit closure by the controller.
+
+The lab controller and watchdog still own VM creation, provisioning records,
+management authentication, killing and reaping descendants, bounding blocking
+calls, keeping the executable immutable and quarantining guests after any
+refusal. The stream tests use separate local processes with simulated
+observations. They grant no storage authority.

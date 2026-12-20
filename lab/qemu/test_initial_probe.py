@@ -290,7 +290,7 @@ class Coordinator(unittest.TestCase):
             with self.subTest(kind=kind):
                 self.tearDown()
                 self.setUp()
-                p = self.mk(replay_then(kind), deadline=self.clock.t + (0.3 if kind == "noeof" else 1e6))
+                p = self.mk(replay_then(kind), deadline=self.clock.t + (0.3 if kind == "noeof" else 50))
                 if kind == "noeof":
                     p._clock = time.monotonic
                     p._deadline = time.monotonic() + 0.3
@@ -338,11 +338,12 @@ class Coordinator(unittest.TestCase):
                 self.assertTrue(self.t._poisoned)
 
     def test_window_must_end_before_native_hold(self):
-        p = self.mk(deadline=self.clock.t + 60)
-        self.t.preflight_lvs(self.plan, self.ib, p)
-        with self.assertRaises(RelayError):
-            self.start(probe=p)
-        self.assertTrue(p.poisoned)
+        for deadline in (self.clock.t + 60, float("inf"), float("nan")):
+            p = self.mk(deadline=deadline)
+            with self.assertRaises(ip.ProbeError):
+                p(0, ip.expected_request(0, *self.pins)["env"])
+            self.assertTrue(p.poisoned)
+        self.assertEqual(self.olog, [])
         self.assertEqual(self.launches(), [])
 
     def test_expired_deadline_and_late_reply(self):
