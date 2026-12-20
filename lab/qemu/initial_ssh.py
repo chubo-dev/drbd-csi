@@ -1,0 +1,189 @@
+"""Supervised loopback SSH children for the #12 blank-pair observation phase.
+
+Standard library only. Observation only: this module spawns exactly two fixed
+`/usr/bin/ssh` children to two independently pinned fresh loopback guests,
+each running only the fixed remote command `exec /root/initial-observer`, and
+hands their pipes once to `initial_stream.observe_pair`. No shell, no
+logging, no pins on the stream, no retry, no change to the protocol.
+
+Caller prerequisites (not established here): the guest observer executable
+and its pins are provisioned separately; the controller has independently
+verified the identity, known_hosts files and guest host keys, and that these
+paths are immutable and private; `custody()` proves VM identity and
+exclusion; an external watchdog owns hung calls, remote descendants and
+quarantine.
+"""
+
+import os
+import re
+import selectors
+import subprocess
+import time
+
+import initial_probe as ip
+import initial_stream as st
+from initial_probe import ProbeError
+
+SSH = "/usr/bin/ssh"
+REMOTE = "exec /root/initial-observer"
+REAP = 2.0  # bounded local cleanup wait per owned child
+_PATH = re.compile(r"/[A-Za-z0-9._/-]+\Z")
+
+
+def _fail():
+    raise ProbeError("ssh observation refused")
+
+
+def _pid():
+    return os.getpid()
+
+
+def _path_ok(p):
+    if type(p) is not str or not p.isascii() or not _PATH.match(p):
+        return False
+    segs = p.split("/")[1:]
+    return all(s and s not in (".", "..") for s in segs) and os.path.normpath(p) == p
+
+
+def endpoints_ok(endpoints):
+    """Exact tuple of two distinct (port, identity, known_hosts) tuples."""
+    if type(endpoints) is not tuple or len(endpoints) != 2:
+        return False
+    for e in endpoints:
+        if type(e) is not tuple or len(e) != 3:
+            return False
+        port, ident, known = e
+        if type(port) is not int or not 1024 <= port <= 65535:
+            return False
+        if not (_path_ok(ident) and _path_ok(known)):
+            return False
+    ports = {e[0] for e in endpoints}
+    paths = {p for e in endpoints for p in e[1:]}
+    return len(ports) == 2 and len(paths) == 4
+
+
+def argv(endpoint):
+    port, ident, known = endpoint
+    return (SSH, "-F", "/dev/null", "-T",
+            "-o", "BatchMode=yes",
+            "-o", "IdentitiesOnly=yes",
+            "-o", "IdentityAgent=none",
+            "-o", "ClearAllForwardings=yes",
+            "-o", "ForwardAgent=no",
+            "-o", "StrictHostKeyChecking=yes",
+            "-o", "UpdateHostKeys=no",
+            "-o", "GlobalKnownHostsFile=/dev/null",
+            "-o", "UserKnownHostsFile=" + known,
+            "-o", "ControlMaster=no",
+            "-o", "ControlPath=none",
+            "-o", "ConnectionAttempts=1",
+            "-o", "ConnectTimeout=3",
+            "-i", ident, "-p", str(port), "root@127.0.0.1", REMOTE)
+
+
+def _eof(fd, deadline, clock):
+    """Exactly EOF on fd under the deadline; any trailing byte refuses."""
+    os.set_blocking(fd, False)
+    while True:
+        st._wait(fd, selectors.EVENT_READ, deadline, clock)
+        try:
+            b = os.read(fd, 1)
+        except BlockingIOError:
+            continue
+        if b:
+            _fail()
+        return
+
+
+def observe_ssh(trial, plan, rdevs, digest, endpoints, custody, inspect_bound, launch, observe,
+                deadline, clock=time.monotonic):
+    """Spawn two supervised ssh children and run `observe_pair` over them once.
+
+    Returns None. Any failure closes owned fds, kills and reaps only the owned
+    local ssh children (bounded), poisons the trial and raises only
+    ProbeError("ssh observation refused"). No retry.
+    """
+    import initial
+    pid = _pid()
+    procs = []
+    loose = []  # dup fds owned here until transferred
+    transferred = False
+
+    def held():
+        return (_pid() == pid and custody() is True and len(procs) == 2
+                and all(p.poll() is None for p in procs)
+                and st._window(deadline, clock) > 0)
+
+    try:
+        if (type(trial) is not initial.BlankTrial or not endpoints_ok(endpoints)
+                or not callable(custody) or not callable(clock) or not st._deadline_ok(deadline)):
+            _fail()
+        for ep in endpoints:
+            st._window(deadline, clock)
+            if (_pid() != pid or custody() is not True
+                    or not all(p.poll() is None for p in procs)):
+                _fail()
+            st._window(deadline, clock)
+            procs.append(subprocess.Popen(
+                list(argv(ep)), bufsize=0, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL, close_fds=True))
+        pipes = []
+        for p in procs:
+            w = os.dup(p.stdin.fileno())
+            loose.append(w)
+            r = os.dup(p.stdout.fileno())
+            loose.append(r)
+            pipes.append((w, r))
+            p.stdin.close()
+            p.stdin = None
+        if not held():
+            _fail()
+        transferred, loose = True, []  # observe_pair owns these even on refusal
+        st.observe_pair(trial, plan, rdevs, digest, tuple(pipes), held, inspect_bound, launch,
+                        observe, deadline, clock)
+        for p in procs:
+            if p.wait(ip._remaining(deadline, clock)) != 0:
+                _fail()
+        for p in procs:
+            _eof(p.stdout.fileno(), deadline, clock)
+        if _pid() != pid or custody() is not True:
+            _fail()
+        st._window(deadline, clock)
+        trial._check()
+        with trial._lock:
+            if trial._poisoned is not False:
+                _fail()
+        st._window(deadline, clock)
+        if _pid() != pid:
+            _fail()
+    except BaseException:
+        if not transferred:
+            for f in loose:
+                try:
+                    os.close(f)
+                except OSError:
+                    pass
+        for p in procs:
+            for f in (p.stdin, p.stdout):
+                if f is not None:
+                    try:
+                        f.close()
+                    except OSError:
+                        pass
+            try:
+                if p.poll() is None:
+                    p.kill()
+                p.wait(REAP)
+            except Exception:
+                pass  # the external watchdog owns a child that will not reap
+        if type(trial) is initial.BlankTrial:
+            with trial._lock:
+                trial._poisoned = True
+        raise ProbeError("ssh observation refused") from None
+    finally:
+        for p in procs:
+            if p.stdout is not None:
+                try:
+                    p.stdout.close()
+                except OSError:
+                    pass

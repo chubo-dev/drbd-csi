@@ -421,6 +421,44 @@ error is `ProbeError("observation refused")`; there is no retry. It starts
 no process, adds no authority and authorizes no sync. Authentication,
 custody, the watchdog and quarantine remain caller prerequisites.
 
+#### Supervised loopback SSH children (`initial_ssh.py`, observation only)
+
+`initial_ssh.observe_ssh(trial, plan, rdevs, digest, endpoints, custody,
+inspect_bound, launch, observe, deadline, clock=time.monotonic)` ties one
+`observe_pair` call to two specific supervised local `ssh` children and the
+original controller process. `endpoints` is an exact tuple of two
+`(port, identity, known_hosts)` tuples: plain int unprivileged ports
+(1024..65535), distinct, and four distinct absolute normalized ASCII paths
+of `[A-Za-z0-9._/-]` with no empty, `.` or `..` segment. Bad endpoints are
+refused before any spawn.
+
+Each child runs fixed argv `/usr/bin/ssh -F /dev/null -T` with `BatchMode`,
+`IdentitiesOnly`, `IdentityAgent=none`, `ClearAllForwardings`,
+`ForwardAgent=no`, `StrictHostKeyChecking=yes`, `UpdateHostKeys=no`,
+`GlobalKnownHostsFile=/dev/null`, the given `UserKnownHostsFile`,
+`ControlMaster=no`, `ControlPath=none`, `ConnectionAttempts=1`,
+`ConnectTimeout=3`, `-i identity -p port root@127.0.0.1` and only the remote
+command `exec /root/initial-observer`. No shell, unbuffered binary pipes,
+stderr to DEVNULL, `close_fds`, no logging. Pins are never sent on the stream.
+
+The controller pid is pinned at entry. Before each spawn and as the custody
+callback throughout `observe_pair`, it requires the original pid, literal
+True from the external `custody()`, both original Popen handles live and the
+same under-60-second absolute window. Dup'd pipe ends are transferred once;
+the original stdout readers are kept. After closure both children must exit
+0 under the same deadline and each stdout must reach EOF with no trailing
+byte; then custody, pid, trial health and the window are rechecked. Any
+failure closes owned fds, kills and reaps only owned local ssh children
+(bounded), poisons the trial and raises `ProbeError("ssh observation
+refused")`. No retry. Tests patch Popen to a local child; no network.
+
+Remaining prerequisites: real guest endpoints and loopback forwarding,
+authentication and host key provisioning (verified independently and
+immutable), provisioning of `/root/initial-observer` and its pins,
+compatibility of ssh's pipe fds with `StreamPair` FIFO checks, the external
+watchdog for hung calls and remote descendants, and uninterrupted VM
+exclusion between checks.
+
 The lab controller and watchdog still own VM creation, provisioning records,
 management authentication, killing and reaping descendants, bounding blocking
 calls, keeping the executable immutable and quarantining guests after any
