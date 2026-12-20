@@ -32,6 +32,10 @@ def wpeer(args):
     if mode == "close":
         s.close()
         time.sleep(3600)
+    if mode == "exit":
+        # Wait until Manifest has checked the live handle and Watchdog
+        # has read the hello. This byte is private to the exit test.
+        os._exit(0 if s.recv(1) == b"x" else 4)
     buf = b""
     while buf != b"DISPOSE\n":
         b = s.recv(64)
@@ -46,14 +50,15 @@ def wpeer(args):
 
 
 def wcontroller(args):
-    mode, tempfile.tempdir = args
+    mode, tempfile.tempdir, dl = args
+    deadline = float.fromhex(dl)  # the parent's own absolute monotonic deadline
     r, w = os.dup(0), os.dup(1)
     null = os.open(os.devnull, os.O_RDWR)
     os.dup2(null, 0)
     os.dup2(null, 1)
     os.close(null)
     import initial_watchdog as wd
-    hb = wd.Heartbeat(r, w)
+    hb = wd.Heartbeat(r, w, deadline)
     if mode == "busy":
         while hb():
             pass
@@ -111,9 +116,11 @@ def wcontroller(args):
 
     tc.oib = oib
 
-    def fn(t, plan, rdevs, digest, eps, custody, ib, _l, _o, _s, deadline, clock):
+    def fn(t, plan, rdevs, digest, eps, custody, ib, _l, _o, _s, _deadline, _clock):
+        # Parent deadline on the same real monotonic clock, not run_terminal's
+        # synthetic later one.
         return it.observe_terminal_channels(t, plan, rdevs, digest, tc.inv, eps, custody, hb,
-                                            ib, deadline, clock)
+                                            ib, deadline, time.monotonic)
 
     code = 2
     try:
@@ -161,15 +168,28 @@ class Watchdog(unittest.TestCase):
                 if f is not None:
                     f.close()
 
-    def peer(self, ident, mode=""):
+    def peer(self, ident, mode="", retain=False):
         a, b = socket.socketpair()
         p = subprocess.Popen([sys.executable, "-I", "-B", os.path.abspath(__file__), "wpeer",
                               str(b.fileno()), ident, mode], pass_fds=(b.fileno(),),
                              close_fds=True, stdin=subprocess.DEVNULL,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        b.close()  # parent keeps only its own end
         self.kids.append(p)
+        if retain:
+            self.held = b  # independent inherited endpoint outliving the original peer
+            self.addCleanup(b.close)
+        else:
+            b.close()  # parent keeps only its own end
         return p, a
+
+    def controller(self, w, mode, deadline):
+        self.ctl = subprocess.Popen([sys.executable, "-I", "-B", os.path.abspath(__file__),
+                                     "wcontroller", mode, self.scratch, deadline.hex()],
+                                    bufsize=0, stdin=subprocess.PIPE,
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    close_fds=True)
+        self.kids.append(self.ctl)
+        w.attach(self.ctl)
 
     def start(self, mode, peers=("", ""), said=VMS, window=8.0, kill_after=None):
         pairs = [self.peer(said[i], peers[i]) for i in (0, 1)]
@@ -178,12 +198,7 @@ class Watchdog(unittest.TestCase):
         self.t0 = time.monotonic()
         self.window = window
         w = wd.Watchdog(m, self.t0 + window)  # deadline fixed before the controller exists
-        self.ctl = subprocess.Popen([sys.executable, "-I", "-B", os.path.abspath(__file__),
-                                     "wcontroller", mode, self.scratch], bufsize=0, stdin=subprocess.PIPE,
-                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                    close_fds=True)
-        self.kids.append(self.ctl)
-        w.attach(self.ctl)
+        self.controller(w, mode, self.t0 + window)
         timer = None
         if kill_after is not None:
             timer = threading.Timer(kill_after, self.ctl.kill)  # owning handle only
@@ -199,7 +214,7 @@ class Watchdog(unittest.TestCase):
 
     def assertBlocked(self, rep):
         with open(os.path.join(self.scratch, "reached")) as f:
-            self.assertEqual(f.read(), self.ctl.args[-2])
+            self.assertEqual(f.read(), self.ctl.args[5])
         self.assertEqual(rep.reason, "deadline")
         self.assertTrue(rep.forced)
         self.assertEqual(rep.controller_rc, -9)
@@ -277,29 +292,116 @@ class Watchdog(unittest.TestCase):
     def test_withheld_ack_unresolved(self):
         rep = self.start("launch", peers=("withhold", ""), window=4.0)
         with open(os.path.join(self.scratch, "reached")) as f:
-            self.assertEqual(f.read(), self.ctl.args[-2])
+            self.assertEqual(f.read(), self.ctl.args[5])
         self.assertEqual(rep.reason, "deadline")
         self.assertEqual((rep.disposed, rep.unresolved), ((False, True), (0,)))
         self.assertIsNone(self.peers[0].poll())
         self.assertEqual(self.peers[1].returncode, 0)
         self.assertLess(self.elapsed, 4.0 + SLACK)
 
+    def echo_at(self, deadline, after):
+        """Heartbeat whose clock jumps to `after` only once a complete echo was read."""
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        now, reads = [0.0], []
+        real_read = os.read
+
+        def read(fd, n):
+            got = real_read(fd, n)
+            if fd == a.fileno():
+                reads.append(got)
+                if sum(map(len, reads)) >= wd.BEAT:
+                    now[0] = after
+            return got
+        hb = wd.Heartbeat(a.fileno(), a.fileno(), deadline, clock=lambda: now[0])
+        t = threading.Thread(target=lambda: b.sendall(b.recv(wd.BEAT)))
+        t.start()
+        with patch.object(wd.os, "read", read):
+            res = hb()
+        t.join(2)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(b"".join(reads), (1).to_bytes(wd.BEAT, "big"))  # the read happened
+        return hb, res
+
     def test_late_exact_echo_is_terminal(self):
-        # The answer becomes readable before select returns, but by the
-        # time the controller can use it the roundtrip bound has passed.
+        hb, res = self.echo_at(10.0, wd.BEAT_BOUND)  # per-call bound reached
+        self.assertFalse(res)
+        self.assertTrue(hb.dead)
+        self.assertFalse(hb())
+
+    def test_echo_at_parent_deadline_before_bound_is_terminal(self):
+        hb, res = self.echo_at(0.5, 0.5)  # deadline < per-call bound of 1.0
+        self.assertFalse(res)
+        self.assertTrue(hb.dead)
+
+    def test_timely_echo_accepted(self):
+        hb, res = self.echo_at(10.0, 0.25)
+        self.assertIs(res, True)
+
+    def test_expired_parent_deadline_never_writes(self):
         a, b = socket.socketpair()
         with a, b:
-            times = iter((0., 0., 1.))
-            hb = wd.Heartbeat(a.fileno(), a.fileno(), clock=lambda: next(times))
-            def echo():
-                b.sendall(b.recv(wd.BEAT))
-            t = threading.Thread(target=echo)
-            t.start()
+            now = [0.0]
+            hb = wd.Heartbeat(a.fileno(), a.fileno(), 1.0, clock=lambda: now[0])
+            now[0] = 1.0
             self.assertFalse(hb())
-            t.join(2)
-            self.assertFalse(t.is_alive())
             self.assertTrue(hb.dead)
-            self.assertFalse(hb())
+            now[0] = 0.0
+            self.assertFalse(hb())  # sticky
+            b.setblocking(False)
+            with self.assertRaises(BlockingIOError):
+                b.recv(64)  # nothing was written
+
+    def test_heartbeat_deadline_refusals(self):
+        a, b = socket.socketpair()
+        with a, b:
+            for dl in (55.0, float("inf"), float("nan"), 5, None):
+                with self.subTest(dl=dl), self.assertRaises(wd.WatchdogError):
+                    wd.Heartbeat(a.fileno(), a.fileno(), dl, clock=lambda: 0.0)
+
+    def exited_with_held_endpoint(self):
+        p0, s0 = self.peer(VMS[0], "exit", retain=True)
+        p1, s1 = self.peer(VMS[1])
+        self.peers = (p0, p1)
+        m = wd.Manifest(RUN, VMS, self.peers, (s0, s1))
+        w = wd.Watchdog(m, time.monotonic() + 10.0)
+        self.assertFalse(w.bad)  # hello accepted before the original exits
+        s0.sendall(b"x")
+        self.assertEqual(p0.wait(5), 0)  # original exit synchronized
+        return w
+
+    def assertHeldUntouched(self):
+        self.held.settimeout(1)
+        self.assertEqual(self.held.recv(64), b"")  # EOF without DISPOSE
+
+    def test_exited_peer_with_held_endpoint_dropped_in_watch(self):
+        w = self.exited_with_held_endpoint()
+        self.t0 = time.monotonic()
+        self.controller(w, "launch", w.deadline)
+        rep = w.watch()
+        self.assertEqual(rep.reason, "monitor")
+        self.assertEqual((rep.disposed, rep.unresolved), ((False, True), (0,)))
+        self.assertEqual(self.peers[1].returncode, 0)
+        self.assertHeldUntouched()
+        self.assertLess(time.monotonic() - self.t0, 10.0)
+
+    def test_exited_peer_with_held_endpoint_never_sent_disposal(self):
+        w = self.exited_with_held_endpoint()
+        self.assertEqual(w._dispose(), (False, True))  # polled right before the send
+        self.assertHeldUntouched()
+
+    def test_disposal_fault_still_reaps_controller(self):
+        pairs = [self.peer(VMS[i]) for i in (0, 1)]
+        self.peers = tuple(p for p, _ in pairs)
+        m = wd.Manifest(RUN, VMS, self.peers, tuple(s for _, s in pairs))
+        w = wd.Watchdog(m, time.monotonic() + 3.0)
+        self.controller(w, "launch", w.deadline)
+        with patch.object(wd.Watchdog, "_dispose_open", side_effect=RuntimeError("fault")):
+            with self.assertRaises(RuntimeError):
+                w.watch()
+        self.assertIsNotNone(self.ctl.returncode)
+        self.assertTrue(all(s.fileno() == -1 for _, s in pairs))  # channels closed anyway
 
     def test_refusals(self):
         (p0, s0), (p1, s1) = self.peer(VMS[0]), self.peer(VMS[1])

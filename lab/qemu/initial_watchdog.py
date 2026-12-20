@@ -25,6 +25,7 @@ retries, reopens a channel, acts on a PID or pathname alone, or proves a
 real VM identity. No QEMU adapter exists; peers are test fixtures.
 """
 
+import math
 import os
 import re
 import selectors
@@ -234,6 +235,11 @@ class Watchdog:
                     for key, _ in ev:  # monitors before any acknowledgement
                         if key.data != "c":
                             self._monitor(key.data)
+                    for i, peer in enumerate(self.m.procs):
+                        # An original peer that exited is never trusted again,
+                        # even if an inherited endpoint keeps its channel open.
+                        if self.owned[i] and peer.poll() is not None:
+                            self._drop(i, "monitor")
                     if self.bad:
                         break
                     if self.clock() >= self.deadline:
@@ -248,9 +254,13 @@ class Watchdog:
             raise
         finally:
             self.quarantine("watchdog")
-            self._revoke()
-            disposed = self._dispose()
-            rc, forced = self._reap()
+            try:
+                self._revoke()
+            finally:
+                try:
+                    disposed = self._dispose()
+                finally:
+                    rc, forced = self._reap()  # never skipped by a disposal fault
         return Report(self.reason, self.beats, rc, forced, disposed,
                       tuple(i for i in (0, 1) if not disposed[i]))
 
@@ -262,6 +272,13 @@ class Watchdog:
                 pass
 
     def _dispose(self):
+        try:
+            return self._dispose_open()
+        finally:
+            for s in self.m.chans:
+                s.close()  # never reopened, even after a fault
+
+    def _dispose_open(self):
         end = self.clock() + DISPOSE_BOUND
         acks, ok = {}, [False, False]
         for i in (0, 1):
@@ -269,7 +286,10 @@ class Watchdog:
                 continue
             self.owned[i] = False  # at most one request, never retried
             try:
-                if _quiet(self.m.chans[i]) and self.m.chans[i].send(DISPOSE) == len(DISPOSE):
+                # Original peer polled immediately before the send, after the
+                # quiet check: an exited peer stays unresolved, never written.
+                if (_quiet(self.m.chans[i]) and self.m.procs[i].poll() is None
+                        and self.m.chans[i].send(DISPOSE) == len(DISPOSE)):
                     acks[i] = b""
             except OSError:
                 pass
@@ -307,8 +327,6 @@ class Watchdog:
                             continue
                     done[i] = b == b"" and acks[i] == DISPOSED
                     sel.unregister(key.fileobj)
-        for s in self.m.chans:
-            s.close()  # never reopened
         return tuple(ok)
 
     def _reap(self):
@@ -330,8 +348,13 @@ class Heartbeat:
     it returns False forever.
     """
 
-    def __init__(self, rfd, wfd, bound=BEAT_BOUND, clock=time.monotonic):
+    def __init__(self, rfd, wfd, deadline, bound=BEAT_BOUND, clock=time.monotonic):
+        # `deadline` is the parent's finite absolute monotonic deadline.
+        if (type(deadline) is not float or not math.isfinite(deadline) or not callable(clock)
+                or deadline - clock() >= LIMIT):
+            _fail()
         self.r, self.w, self.bound, self.clock = rfd, wfd, bound, clock
+        self.deadline = deadline
         os.set_blocking(rfd, False)
         os.set_blocking(wfd, False)
         self.n, self.dead = 0, False
@@ -342,8 +365,12 @@ class Heartbeat:
         try:
             self.n += 1
             msg = self.n.to_bytes(BEAT, "big")
-            end = self.clock() + self.bound
-            if not _quiet(self.r) or os.write(self.w, msg) != BEAT:
+            # Every roundtrip, including the final exact echo, is clamped to
+            # both the per-call bound and the parent deadline.
+            now = self.clock()
+            end = min(now + self.bound, self.deadline)
+            if (now >= end or not _quiet(self.r) or self.clock() >= end
+                    or os.write(self.w, msg) != BEAT):
                 raise OSError
             got = b""
             with selectors.DefaultSelector() as sel:

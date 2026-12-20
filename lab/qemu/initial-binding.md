@@ -695,14 +695,53 @@ still trusted, waits a fixed bound for exact `DISPOSED`, EOF and exit 0, and
 reaps the controller, killing only its owning handle after a bound. A
 missing channel, substitute or unacknowledged disposal is reported in
 `Report.unresolved` even when the sibling exits. No retry, reopen or
-PID/path-only action.
+PID/path-only action. Both original peer handles are polled on every watch
+iteration and again immediately before each `DISPOSE`, after the quiet
+check: a peer that already exited is dropped as unresolved and never written
+to, even if an inherited endpoint keeps its channel open and could echo
+`DISPOSED`. Channel close and controller reap run in nested `finally`
+blocks, so a disposal fault cannot skip them.
+
+`Heartbeat(rfd, wfd, deadline)` takes the parent's finite absolute monotonic
+deadline (strictly less than `LIMIT` away). Every roundtrip, including the
+final exact echo, is clamped to both that deadline and the per-call bound; an
+expired deadline writes nothing and is sticky False. The test controller
+receives the deadline via `float.hex` and passes the same value, with the real
+monotonic clock, to `observe_terminal_channels`.
+
+`initial_inert.run_inert(window)` is a fixed inert-only launch: no CLI,
+executable or path injection, preexisting handles or adoption. It creates a
+fresh private temp dir, independent socket pairs, a random nonzero run and
+ordered distinct ids, launches this tree's `test_initial_watchdog.py` `wpeer`
+pair, and only starts `wcontroller ok` if both hellos were accepted, both
+handles are alive, both sockets are quiet and more than `BEAT_BOUND` remains.
+It then runs `Watchdog.watch`. On every path it closes all channels, revokes
+the controller pipe and reaps each child within `REAP`, killing only through
+its owning handle. Cleanup failure raises. Time budget: the window (which
+includes controller startup), plus `DISPOSE_BOUND`, plus `REAP` before and
+after the controller kill, plus up to `REAP` per peer when cleanup has to kill
+it.
+
+Residual limits: a peer can exit between the final poll and `send` (a narrow
+race, so `DISPOSE` may still reach an inherited endpoint). Descendants of a
+child are not tracked (no process groups). If the supervising parent dies,
+nothing cleans up. A `Report` never grants authority.
 
 Tests (`test_initial_watchdog.py`) run the real
 `observe_terminal_channels` path in a controller subprocess with inert
 peers and stall it inside launch, observe, the stopped readback, before the
 second stop and in final cleanup. They also kill it through its handle and
 cover heartbeat EOF, replay, busy heartbeats until expiry, a closed peer
-endpoint, a substituted identity and a withheld acknowledgement.
+endpoint, a substituted identity and a withheld acknowledgement. They also
+cover an exited peer whose held endpoint stays open (dropped in watch, and
+never sent `DISPOSE` at disposal), a disposal fault that still reaps the
+controller, and heartbeat echoes read at the per-call bound, at an earlier
+parent deadline, and timely. A deterministic clock advances only after the
+complete read, and the tests assert that read happened. They also cover an
+expired deadline and deadline refusals. `test_initial_inert.py` runs the real
+fixed launch through `observe_terminal_channels`, and checks bad identity
+(no controller), second-peer, controller-spawn and attach failures (no leaked
+children or fds) and window refusals.
 
 This is not proof of VM identity or QEMU custody. No QEMU adapter exists.
 Before real guests: review the pinned QEMU launch and monitor adapter, prove
