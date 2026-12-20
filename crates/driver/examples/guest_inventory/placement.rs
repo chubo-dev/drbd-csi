@@ -87,12 +87,13 @@ pub fn install_run(host: &str, left: &str, right: &str, run: Option<&str>) -> Re
 }
 
 /// Modes that accept the opt-in leading `--run RUN`.
-pub const RUN_MODES: [&str; 7] = [
+pub const RUN_MODES: [&str; 8] = [
     "apply-create-pair",
     "recover-binding-pair",
     "monitor-next-pair",
     "monitor-pending-pair",
     "init-pair-agree",
+    "init-pair-stop",
     "audit-pair-agree",
     "diagnose-pair-agree",
 ];

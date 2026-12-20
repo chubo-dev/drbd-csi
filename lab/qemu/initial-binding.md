@@ -524,3 +524,35 @@ extra byte, changed binding, lost custody or attempted start stops the
 trial. Check for no starting record, metadata attempt, users or kernel
 resources, deactivate the mappings and discard both fixtures. This
 trial never reaches Ready or establishes synchronization authority.
+
+### Terminal Ready caller (native half only)
+
+The separate `init-pair-stop` lab mode requires an explicit `--run`
+and a private stdin pipe. It spends the normal metadata attempt and uses
+the same witnessed agree2 plan, guarded attach and Ready prefix as the
+agreement caller. It also begins a strict quiet window before Ready.
+The ordinary agreement caller and the existing observation and relay
+protocols cannot select this continuation.
+
+A future exclusive supervisor must choose this mode before provisioning,
+authenticate both guests and retain both original children and pipes.
+It must verify the two whole-LV preflights, the full binding schedule,
+both live Ready identities and uninterrupted custody under one deadline
+before sending anything. Only that supervisor may write one ASCII
+`Stop-v1 NODE PLAN` to each original pipe and close the writer. NODE is
+the local decimal index and PLAN includes its single final LF. Bytes
+alone cannot prove when they were written or authenticate the sender.
+
+After the exact line and EOF, two complete Ready gates and a final quiet
+check precede the standalone reverse steps. The same 60-second hold
+bounds the wait and each reverse dispatch. No Connect, Disconnect,
+approval, resume or sync is available here. Success requires normal
+postchecks, the final allocation measurement, PairStopped and clean exit.
+Any lost channel, stale identity, uncertain result or refusal leaves the
+attempt spent. Quarantine both guests without further storage commands.
+
+The existing Python controller still selects the original command. Do
+not run this mode live until the dedicated supervisor, independent review
+and external watchdog are in place. The watchdog must dispose of only the
+original isolated VMs on loss of control, even if a guest process blocks.
+A terminal success cannot authorize another trial.

@@ -477,6 +477,7 @@ fn continue_attach(
         watch: None,
     };
     match pair {
+        Some(p) if p.stops() => crate::attach::run_stop(&mut live, c.host, p),
         Some(p) if p.connects() => crate::attach::run_connect(&mut live, c.host, p),
         Some(p) if p.holds() => crate::attach::run_hold(&mut live, c.host, p),
         Some(p) => crate::attach::run_pair(&mut live, c.host, p),
@@ -526,6 +527,22 @@ pub fn init_pair_connect(
 
 /// `init-pair-agree`: the connect flow, but the private plan is the
 /// validated two-sided `agree1` line and approvals are `-v2 N`.
+/// Terminal-only lab mode. Reject missing run or pipe before spending intent.
+pub fn init_pair_stop(
+    vg: &str,
+    pool: &str,
+    host: &str,
+    left: &str,
+    right: &str,
+) -> Result<FreshStructure, String> {
+    crate::placement::installed()
+        .and_then(|p| p.run())
+        .ok_or("stop requires --run")?;
+    crate::attach::require_stdin_pipe()?;
+    let pair = crate::attach::Pair::new_stop(host, left, right)?;
+    init(vg, pool, host, true, Some(&pair), None)
+}
+
 pub fn init_pair_agree(
     vg: &str,
     pool: &str,

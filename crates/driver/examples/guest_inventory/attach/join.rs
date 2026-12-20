@@ -811,18 +811,19 @@ mod agree_approval_tests {
     }
 }
 
-pub(super) fn connected(
+#[path = "stop.rs"]
+pub(super) mod stop;
+
+/// Shared through the last clock check after Ready. A terminal caller
+/// additionally holds a strict invalidation window across the wait.
+fn ready_prefix(
     g: &mut impl Effects,
     host: &str,
     pair: &Pair,
-    line: &str,
-) -> Result<(), String> {
-    if !pair.connect || pair.hold || Pair::new(host, &pair.left, &pair.right)?.side != pair.side {
-        return Err("pair direction changed".into());
-    }
-    let ap = approvals_for(pair, line)?;
-    let mut m = Marks::default();
-    approvals(g, &ap, &m)?;
+    ap: &Approvals,
+) -> Result<Clock, String> {
+    let m = Marks::default();
+    approvals(g, ap, &m)?;
     g.minor_absent()?;
     for i in 0..CONNECT {
         pair_check(g, host, pair, i)?;
@@ -838,12 +839,12 @@ pub(super) fn connected(
             3.. => g.attached()?,
             _ => {}
         }
-        approvals(g, &ap, &m)?;
+        approvals(g, ap, &m)?;
         send(g, pair, i, None)?;
         pair_check(g, host, pair, i + 1)?;
     }
     hold_gate(g, host, pair)?;
-    approvals(g, &ap, &m)?;
+    approvals(g, ap, &m)?;
     g.side_free(pair.side)?;
     let last = g.now();
     let deadline = last.checked_add(HOLD_LIMIT).ok_or("clock overflow")?;
@@ -855,17 +856,43 @@ pub(super) fn connected(
         // through Initial (previously only the stable joined pair). Any
         // begin error, including drift of its bracketed baseline, stops
         // here before Ready and Connect. Every Ready gate is then repeated.
+        if pair.stop {
+            g.begin_quiet()?;
+        }
         g.begin_watch()
             .map_err(|e| format!("joined watch begin failed: {e}"))?;
         clock.tick(g)?;
         hold_gate(g, host, pair)?;
-        approvals(g, &ap, &m)?;
+        approvals(g, ap, &m)?;
         g.side_free(pair.side)?;
         clock.tick(g)?;
+    }
+    if pair.stop {
+        quiet_check(g, &mut clock, false)?;
     }
     let tag = format!("{} {} {}\n", pair.left, pair.right, pair.side.local());
     g.ready(&format!("Ready {tag}"))?;
     clock.tick(g)?;
+    Ok(clock)
+}
+
+pub(super) fn connected(
+    g: &mut impl Effects,
+    host: &str,
+    pair: &Pair,
+    line: &str,
+) -> Result<(), String> {
+    if pair.stop
+        || !pair.connect
+        || pair.hold
+        || Pair::new(host, &pair.left, &pair.right)?.side != pair.side
+    {
+        return Err("pair direction changed".into());
+    }
+    let ap = approvals_for(pair, line)?;
+    let mut m = Marks::default();
+    let mut clock = ready_prefix(g, host, pair, &ap)?;
+    let tag = format!("{} {} {}\n", pair.left, pair.right, pair.side.local());
     await_approval(g, &mut clock, &ap, &mut m, Which::Release, |g| {
         hold_gate(g, host, pair)
     })?;

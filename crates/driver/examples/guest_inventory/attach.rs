@@ -161,6 +161,30 @@ trait Effects {
         host: &str,
         side: Option<plan::Side>,
         window: Option<timing::Window>,
+    ) -> Result<(), String> {
+        timing::require_window(step, side, window)?;
+        self.dispatch(step, host, side, window)
+    }
+    /// Only the standalone reverse steps, always under the original hold.
+    fn send_stop(
+        &mut self,
+        step: Step,
+        host: &str,
+        side: plan::Side,
+        window: timing::Window,
+    ) -> Result<(), String> {
+        if !SEQUENCE[7..].contains(&step) {
+            return Err("invalid terminal step".into());
+        }
+        self.dispatch(step, host, Some(side), Some(window))
+    }
+    /// Common exchange. Both entry paths above validate the step and window.
+    fn dispatch(
+        &mut self,
+        step: Step,
+        host: &str,
+        side: Option<plan::Side>,
+        window: Option<timing::Window>,
     ) -> Result<(), String>;
     /// Hold mode only. `None` only when the release file is absent;
     /// otherwise its exact private contents and (dev, ino).
@@ -346,6 +370,7 @@ pub struct Pair {
     hold: bool,
     connect: bool,
     agree: bool,
+    stop: bool,
 }
 
 impl Pair {
@@ -356,6 +381,15 @@ impl Pair {
             agree: true,
             ..Self::new_connect(host, left, right)?
         })
+    }
+    pub fn new_stop(host: &str, left: &str, right: &str) -> Result<Self, String> {
+        Ok(Self {
+            stop: true,
+            ..Self::new_agree(host, left, right)?
+        })
+    }
+    pub fn stops(&self) -> bool {
+        self.stop
     }
     pub fn agrees(&self) -> bool {
         self.agree
@@ -407,6 +441,7 @@ impl Pair {
             hold: false,
             connect: false,
             agree: false,
+            stop: false,
         })
     }
     pub fn plan(&self, local: &str) -> String {
@@ -501,6 +536,14 @@ pub fn run_hold(g: &mut Live<'_, '_>, host: &str, pair: &Pair) -> Result<(), Str
 pub fn run_connect(g: &mut Live<'_, '_>, host: &str, pair: &Pair) -> Result<(), String> {
     let line = g.line.to_owned();
     join::connected(g, host, pair, &line)
+}
+
+pub use join::stop::require_stdin_pipe;
+
+pub fn run_stop(g: &mut Live<'_, '_>, host: &str, pair: &Pair) -> Result<(), String> {
+    let line = g.line.to_owned();
+    let run = crate::placement::installed().and_then(|p| p.run());
+    join::stop::stopped(g, host, pair, &line, run, join::stop::stdin_wait)
 }
 
 fn pair_check(g: &mut impl Effects, host: &str, pair: &Pair, stage: usize) -> Result<(), String> {
@@ -863,14 +906,13 @@ impl Effects for Live<'_, '_> {
 
     // Without cfg(test) the observer lines vanish and `r` is returned as is.
     #[cfg_attr(not(test), allow(clippy::let_and_return))]
-    fn send(
+    fn dispatch(
         &mut self,
         step: Step,
         host: &str,
         side: Option<plan::Side>,
         window: Option<timing::Window>,
     ) -> Result<(), String> {
-        timing::require_window(step, side, window)?;
         // The sample that passed the last full capacity gate; nothing
         // ticks between that gate and here. Original origin, lower bound.
         let sample = self.outer.observation().map(|o| o.observed_at);
@@ -1284,6 +1326,7 @@ mod tests {
                     hold: false,
                     connect: false,
                     agree: false,
+                    stop: false,
                 }
                 .state(self.done),
                 None => expected(self.done, HOST),
@@ -1390,7 +1433,7 @@ mod tests {
         fn delete_refusal(&mut self) -> Result<(), String> {
             self.hit("delete_refusal")
         }
-        fn send(
+        fn dispatch(
             &mut self,
             step: Step,
             resource: &str,
@@ -1401,7 +1444,7 @@ mod tests {
             assert_eq!(resource, HOST);
             // Same pure send-boundary checks as Live::send, on the fake
             // clock without advancing it; a refusal records no send.
-            timing::require_window(step, side, window)?;
+
             // Pre-delay sample and floor; the guard reads the elapsed time
             // after any scripted dispatch delay.
             let sample = self.clock_ms;
@@ -1760,6 +1803,122 @@ mod tests {
     fn run_agree_fake(f: &mut Fake, host: &str) -> Result<(), String> {
         let p = Pair::new_agree(host, HOST, "csi43").unwrap();
         join::connected(f, host, &p, &agree_line(host))
+    }
+
+    fn terminal(f: &mut Fake, host: &str, edit: impl FnOnce(&mut Vec<u8>)) -> Result<(), String> {
+        let p = Pair::new_stop(host, HOST, "csi43")?;
+        let run = "0123456789abcdef0123456789abcdef";
+        let line = format!("agree2 {run} simulated-plan\n");
+        join::stop::stopped(f, host, &p, &line, Some(run), |remaining, limit| {
+            assert!(remaining <= HOLD_LIMIT);
+            let mut input = format!("Stop-v1 {} {line}", p.local_index()).into_bytes();
+            assert_eq!(limit, input.len() + 1);
+            edit(&mut input);
+            Ok(input)
+        })
+    }
+
+    #[test]
+    fn terminal_only_reverses_under_the_original_window() {
+        for host in [HOST, "csi43"] {
+            let pair = Pair::new_stop(host, HOST, "csi43").unwrap();
+            let fresh = || Fake {
+                side: Some(pair.side),
+                step_ms: 10,
+                ..Fake::default()
+            };
+            let mut ok = fresh();
+            assert!(join::connected(&mut ok, host, &pair, "agree1 bad\n").is_err());
+            assert!(
+                join::stop::stopped(
+                    &mut ok,
+                    host,
+                    &pair,
+                    "agree1 bad\n",
+                    None,
+                    |_, _| unreachable!()
+                )
+                .is_err()
+            );
+            assert!(ok.calls.is_empty());
+            terminal(&mut ok, host, |_| {}).unwrap();
+            assert_eq!(ok.sent, [&SEQUENCE[..5], &SEQUENCE[7..]].concat());
+            assert_eq!(
+                ok.readies,
+                [format!("Ready {HOST} csi43 {}\n", pair.local_index())]
+            );
+            assert_eq!(ok.hold_pauses, 0);
+            assert!(ok.pending_watch && ok.quiet_used && !ok.pending_quiet);
+            for (i, _, w) in &ok.windows {
+                assert_eq!(w.is_some(), *i >= 5);
+            }
+            for i in 5..10 {
+                let mut late = Fake {
+                    dispatch_ms: Some((i, 60_000)),
+                    ..fresh()
+                };
+                assert!(terminal(&mut late, host, |_| {}).is_err());
+                assert_eq!(late.sent, ok.sent[..i]);
+                let mut lost = Fake {
+                    lose_reply: Some(i + 3),
+                    ..fresh()
+                };
+                assert!(terminal(&mut lost, host, |_| {}).is_err());
+                assert_eq!(lost.sent, ok.sent[..=i]);
+                assert_eq!(lost.recoveries, 1);
+            }
+            // Every fallible observation and send, including postchecks.
+            for i in 0..ok.calls.len() {
+                let mut fail = Fake {
+                    fail_at: Some(i),
+                    ..fresh()
+                };
+                assert!(terminal(&mut fail, host, |_| {}).is_err(), "{i}");
+                assert_eq!(fail.calls, ok.calls[..=i]);
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_rejects_bad_input_or_activity_before_reversing() {
+        for host in [HOST, "csi43"] {
+            let pair = Pair::new_stop(host, HOST, "csi43").unwrap();
+            let fresh = || Fake {
+                side: Some(pair.side),
+                ..Fake::default()
+            };
+            for edit in 0..6 {
+                let mut f = fresh();
+                assert!(
+                    terminal(&mut f, host, |v| match edit {
+                        0 => v.clear(),
+                        1 => v.push(0),
+                        2 => v[8] ^= 1,
+                        3 => v[17] ^= 1,
+                        4 => {
+                            v.pop();
+                        }
+                        _ => *v = b"connect-v2 0 stale\n".to_vec(),
+                    })
+                    .is_err()
+                );
+                assert_eq!(f.sent, SEQUENCE[..5]);
+            }
+            let mut marker = Fake {
+                pre_release: true,
+                ..fresh()
+            };
+            assert!(terminal(&mut marker, host, |_| unreachable!()).is_err());
+            assert!(marker.sent.is_empty());
+            for n in 0..5 {
+                let mut f = Fake {
+                    quiet_loss: Some(n),
+                    ..fresh()
+                };
+                assert!(terminal(&mut f, host, |_| {}).is_err());
+                assert_eq!(f.sent, SEQUENCE[..5]);
+            }
+        }
     }
 
     #[test]
