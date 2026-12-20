@@ -333,6 +333,71 @@ allocated space is double counted; it says nothing about physical
 exhaustion. `monitor-next-pair` is unchanged and still requires its
 witness.
 
+#### Interrupted VG transaction during a single-guest `lvcreate`
+
+The ignored test `create::interrupt::tests::interrupted_vg_commit` drives
+the real v2 sequence through `Real` with every gate and the one
+reservation owner. Before any observation it requires exactly
+`DRBD_CSI_VG_INTERRUPT=YES`, no `DRBD_CSI_PAIR_LEFT`/`DRBD_CSI_PAIR_RIGHT`
+(not even empty) and the same validated environment as
+`lost_lvcreate_result`. `/root/lifecycle/vg-schedule` must be absent as an
+lstat entry (a symlink refuses) before the sequence and again immediately
+before dispatch. The single dispatch, without a shell, is:
+
+```
+/usr/bin/strace --kill-on-exit -qq -P /dev/vdb -e trace=lseek,write -e raw=write \
+  -e inject=write:error=EIO:signal=SIGKILL:when=3 \
+  -o /root/lifecycle/vg-schedule \
+  /sbin/lvcreate --config 'global { use_aio=0 }' <the fixed lvcreate arguments>
+```
+
+The fixed arguments are the same constant the normal guest `lvcreate` uses.
+A test-only wrapper caps dispatch at one and refuses and counts
+verification and witness. The trial passes only if the sequence stops
+uncertain with exactly the signalled `/usr/bin/strace` error, after one
+dispatch. A zero exit, a nonzero exit, a timeout, a missing tracer, a
+skipped or second dispatch, or any verification or witness attempt fails
+it. It then reruns the read-only post-dispatch guards with the original
+boot and the exact spent intent. It runs no other LVM command and never
+retries, repairs or cleans up.
+
+```sh
+DRBD_CSI_VG_INTERRUPT=YES \
+  DRBD_CSI_DISPOSABLE_HOST=csiNNN DRBD_CSI_VG_UUID=... DRBD_CSI_POOL_UUID=... \
+  cargo test --example guest_inventory \
+  create::interrupt::tests::interrupted_vg_commit -- --ignored --exact
+```
+
+A pass, or a signal on its own, does not show that the VG commit was
+interrupted. The expected write order is a hypothesis for LVM 2.03.35 with
+synchronous bcache: PV metadata text, then precommit, then the commit
+header (`format-text.c` `_vg_commit_raw_rlocn`). It must be proven
+separately on the same fresh guest:
+
+1. Record the exact `lvm version` and `strace -V` versions. Anything other
+   than LVM 2.03.35 invalidates the trial.
+2. From the schedule, using only syscall names, offsets, sizes and return
+   values (no buffer contents), check that exactly three `write`s on
+   `/dev/vdb` were attempted. Require the first two to complete and
+   the third to fail at injection. Account for aligned bcache writes.
+   The first range must cover the new metadata text. Both following
+   ranges must cover the same header and end at its sector boundary.
+   Independently verify the original committed location in slot zero
+   and the new precommit location in slot one, with valid checksums,
+   before and after reboot. Never log device bytes. Incomplete evidence
+   or a different schedule invalidates the trial.
+3. Before rebooting, record privately (never share) a digest of the intent,
+   the VG UUID, the pool UUID and the VG seqno. After rebooting, check
+   that the identity and the intent digest are unchanged. Record from a
+   read-only inventory whether `trial` exists, without assuming either
+   outcome. The create outcome stays unknown.
+4. `create-observed`, `binding`, `delete-attempt`, `metadata-plan` and
+   `metadata-attempt` are absent, even as dangling symlinks.
+   `recover-binding VG_UUID POOL_UUID HOST` refuses because the witness is
+   missing and writes no binding. Do not replay the create.
+5. Discard the guest and its disks. Do not repair or tear down in place, and
+   do not run anything on the host.
+
 #### Simulated result loss after a real `lvremove`
 
 The ignored test `delete::loss::tests::lost_lvremove_result` pins exactly
