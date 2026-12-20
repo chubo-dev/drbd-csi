@@ -31,7 +31,7 @@
 //! power-loss, hostile-storage or real ownership claim is made. Any commit
 //! failure poisons the runtime permanently (`Unavailable`, including reads).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::sync::{Arc, Mutex};
 
@@ -376,8 +376,72 @@ fn lab_topology() -> v1::Topology {
     }
 }
 
-fn is_lab(t: &v1::Topology) -> bool {
-    t.segments.len() == 1 && t.segments.get(TOPOLOGY_KEY).map(String::as_str) == Some(TOPOLOGY_ZONE)
+/// Incoming topology with validated, canonical keys (lowercase prefix as
+/// required, ASCII-lowercased name) and exact, case-sensitive values.
+type Canonical<'a> = BTreeMap<String, &'a str>;
+
+/// Whether `t` is exactly the single lab segment. Keys compare case
+/// insensitively (already canonical), values exactly.
+fn is_lab(t: &Canonical<'_>) -> bool {
+    t.len() == 1 && t.get(TOPOLOGY_KEY).copied() == Some(TOPOLOGY_ZONE)
+}
+
+/// One name or value segment: 1..63 ASCII bytes, alphanumeric at both
+/// edges, interior alphanumeric, '.', '_' or '-'.
+fn valid_segment(s: &str) -> bool {
+    let b = s.as_bytes();
+    (1..=63).contains(&b.len())
+        && b[0].is_ascii_alphanumeric()
+        && b[b.len() - 1].is_ascii_alphanumeric()
+        && b.iter()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+}
+
+/// Key prefix: 1..63 bytes total lowercase DNS subdomain of nonempty
+/// dot-separated labels, each lowercase alphanumeric at the edges with
+/// only lowercase alphanumeric or '-' inside.
+fn valid_prefix(p: &str) -> bool {
+    let lower_alnum = |c: &u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+    (1..=63).contains(&p.len())
+        && p.split('.').all(|label| {
+            let b = label.as_bytes();
+            !b.is_empty()
+                && lower_alnum(&b[0])
+                && lower_alnum(&b[b.len() - 1])
+                && b.iter().all(|c| lower_alnum(c) || *c == b'-')
+        })
+}
+
+/// Validates one incoming topology against the supported subset of the
+/// pinned CSI v1.11 Topology rules and returns its canonical form, or
+/// `None` if it is empty, malformed, or has keys that collide under ASCII
+/// case folding. Supported subset: key is `name` or `prefix/name` (one
+/// slash); name and values per [`valid_segment`]; prefix per
+/// [`valid_prefix`] and lowercase. Linear in the map size.
+fn canonical_topology(t: &v1::Topology) -> Option<Canonical<'_>> {
+    if t.segments.is_empty() {
+        return None;
+    }
+    let mut out = BTreeMap::new();
+    for (k, v) in &t.segments {
+        let (prefix, name) = match k.split_once('/') {
+            Some((p, n)) => (Some(p), n),
+            None => (None, k.as_str()),
+        };
+        if !valid_segment(name) || !valid_segment(v) || !prefix.is_none_or(valid_prefix) {
+            return None;
+        }
+        // Prefix is already required lowercase; folding the whole key is
+        // then equivalent to folding the name.
+        if out.insert(k.to_ascii_lowercase(), v.as_str()).is_some() {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+fn invalid_topology() -> Status {
+    Status::invalid_argument("invalid topology segments")
 }
 
 fn valid_name(name: &str) -> bool {
@@ -385,13 +449,6 @@ fn valid_name(name: &str) -> bool {
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-}
-
-fn valid_topology(t: &v1::Topology) -> bool {
-    !t.segments.is_empty()
-        && t.segments
-            .iter()
-            .all(|(k, v)| !k.is_empty() && !v.is_empty())
 }
 
 /// Whether one capability is well formed; `Ok(true)` if it is the supported
@@ -468,16 +525,27 @@ fn check_create(req: &v1::CreateVolumeRequest) -> Result<Checked, Status> {
                     "topology requirement needs requisite or preferred",
                 ));
             }
-            if !t.requisite.iter().chain(&t.preferred).all(valid_topology) {
-                return Err(Status::invalid_argument("invalid topology segments"));
-            }
-            if !t.requisite.is_empty() && !t.preferred.iter().all(|p| t.requisite.contains(p)) {
+            // Validate every entry, including late preferred ones, before
+            // any membership or placement decision.
+            let requisite = t
+                .requisite
+                .iter()
+                .map(canonical_topology)
+                .collect::<Option<BTreeSet<_>>>()
+                .ok_or_else(invalid_topology)?;
+            let preferred = t
+                .preferred
+                .iter()
+                .map(canonical_topology)
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(invalid_topology)?;
+            if !requisite.is_empty() && !preferred.iter().all(|p| requisite.contains(p)) {
                 return Err(Status::invalid_argument(
                     "preferred topology must be within requisite",
                 ));
             }
             // Preferred is only a hint; requisite must include the lab zone.
-            t.requisite.is_empty() || t.requisite.iter().any(is_lab)
+            requisite.is_empty() || requisite.iter().any(is_lab)
         }
     };
 
@@ -614,10 +682,8 @@ impl Controller for FakeController {
             supported &= capability_supported(cap)?;
         }
         if let Some(t) = &req.accessible_topology {
-            if !valid_topology(t) {
-                return Err(Status::invalid_argument("invalid topology segments"));
-            }
-            supported &= is_lab(t);
+            let t = canonical_topology(t).ok_or_else(invalid_topology)?;
+            supported &= is_lab(&t);
         }
         let free = self
             .runtime
