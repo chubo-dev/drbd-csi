@@ -1,12 +1,13 @@
-//! Strictly fake CSI Controller conformance fixture.
+//! Strictly fake CSI Identity plus Controller conformance fixture.
 //!
 //! Nothing here touches devices, DRBD, LVM or persistent storage. The ledger
 //! lives only in a shared in-memory [`FakeRuntime`]; cloning the runtime and
-//! serving it again models a controller restart over the same backend. This
-//! service is not registered by any production entry point. The test
-//! client supplies the assumed topology support. This Controller-only
-//! harness omits Identity and ValidateVolumeCapabilities and cannot
-//! serve as a CSI plugin. IDs are unique only within this runtime.
+//! serving it again models a controller restart over the same backend. These
+//! services are not registered by any production entry point. The fake
+//! Identity uses a distinct plugin name and always reports explicitly
+//! unready. ValidateVolumeCapabilities confirms only the single block
+//! SINGLE_NODE_WRITER profile for live ledger volumes and implies no
+//! attachment. IDs are unique only within this runtime.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -17,6 +18,8 @@ use crate::MAX_MESSAGE_BYTES;
 use crate::v1;
 use crate::v1::controller_server::Controller;
 use crate::v1::controller_service_capability::{self as csc, rpc::Type as RpcType};
+use crate::v1::identity_server::Identity;
+use crate::v1::plugin_capability::{self as pc, service::Type as ServiceType};
 use crate::v1::volume_capability::{AccessType, access_mode::Mode};
 
 /// Topology key of the single fixed segment.
@@ -326,9 +329,59 @@ impl Controller for FakeController {
 
     async fn validate_volume_capabilities(
         &self,
-        _: Request<v1::ValidateVolumeCapabilitiesRequest>,
+        request: Request<v1::ValidateVolumeCapabilitiesRequest>,
     ) -> Result<Response<v1::ValidateVolumeCapabilitiesResponse>, Status> {
-        unimplemented()
+        let req = request.into_inner();
+        if req.volume_id.is_empty() {
+            return Err(Status::invalid_argument("volume_id is required"));
+        }
+        if req.volume_capabilities.is_empty() {
+            return Err(Status::invalid_argument("volume capabilities are required"));
+        }
+        if !req.secrets.is_empty() {
+            return Err(Status::invalid_argument("secrets are not supported"));
+        }
+        if !req.parameters.is_empty() {
+            return Err(Status::invalid_argument("parameters are not supported"));
+        }
+        if !req.mutable_parameters.is_empty() {
+            return Err(Status::invalid_argument(
+                "mutable parameters are not supported",
+            ));
+        }
+        if !req.volume_context.is_empty() {
+            return Err(Status::invalid_argument("volume context is not supported"));
+        }
+        // Validate every entry before any lookup so a malformed later entry
+        // is rejected even after an unsupported one.
+        let mut supported = req.volume_capabilities.len() == 1;
+        for cap in &req.volume_capabilities {
+            supported &= capability_supported(cap)?;
+        }
+        let live = self
+            .runtime
+            .with_ledger(|ledger| ledger.by_id.contains_key(&req.volume_id))?;
+        if !live {
+            return Err(Status::not_found("volume does not exist"));
+        }
+        let response = if supported {
+            v1::ValidateVolumeCapabilitiesResponse {
+                confirmed: Some(v1::validate_volume_capabilities_response::Confirmed {
+                    volume_context: HashMap::new(),
+                    volume_capabilities: req.volume_capabilities,
+                    parameters: HashMap::new(),
+                    mutable_parameters: HashMap::new(),
+                }),
+                message: String::new(),
+            }
+        } else {
+            v1::ValidateVolumeCapabilitiesResponse {
+                confirmed: None,
+                message: "only a single block SINGLE_NODE_WRITER capability is supported"
+                    .to_owned(),
+            }
+        };
+        Ok(Response::new(response))
     }
 
     async fn list_volumes(
@@ -381,8 +434,52 @@ impl Controller for FakeController {
     }
 }
 
-/// Serves only the fake CSI Controller service over `runtime` on a prebound
-/// Unix listener until `shutdown` completes, then drains gracefully.
+/// Plugin name reported by the fake Identity; distinct from the real one.
+const FIXTURE_PLUGIN_NAME: &str = "fixture.drbd.csi.chubo.dev";
+
+#[derive(Debug, Default, Clone, Copy)]
+struct FakeIdentity;
+
+#[tonic::async_trait]
+impl Identity for FakeIdentity {
+    async fn get_plugin_info(
+        &self,
+        _: Request<v1::GetPluginInfoRequest>,
+    ) -> Result<Response<v1::GetPluginInfoResponse>, Status> {
+        Ok(Response::new(v1::GetPluginInfoResponse {
+            name: FIXTURE_PLUGIN_NAME.to_owned(),
+            vendor_version: env!("CARGO_PKG_VERSION").to_owned(),
+            manifest: Default::default(),
+        }))
+    }
+
+    async fn get_plugin_capabilities(
+        &self,
+        _: Request<v1::GetPluginCapabilitiesRequest>,
+    ) -> Result<Response<v1::GetPluginCapabilitiesResponse>, Status> {
+        let service = |t: ServiceType| v1::PluginCapability {
+            r#type: Some(pc::Type::Service(pc::Service { r#type: t as i32 })),
+        };
+        Ok(Response::new(v1::GetPluginCapabilitiesResponse {
+            capabilities: vec![
+                service(ServiceType::ControllerService),
+                service(ServiceType::VolumeAccessibilityConstraints),
+            ],
+        }))
+    }
+
+    async fn probe(
+        &self,
+        _: Request<v1::ProbeRequest>,
+    ) -> Result<Response<v1::ProbeResponse>, Status> {
+        // Absent `ready` means ready in CSI; the fake is never storage-ready.
+        Ok(Response::new(v1::ProbeResponse { ready: Some(false) }))
+    }
+}
+
+/// Serves the fake CSI Identity and Controller services over `runtime` on
+/// one prebound Unix listener until `shutdown` completes, then drains
+/// gracefully.
 #[cfg(unix)]
 pub async fn serve_fake_controller<F>(
     listener: tokio::net::UnixListener,
@@ -395,7 +492,11 @@ where
     let controller = v1::controller_server::ControllerServer::new(FakeController { runtime })
         .max_decoding_message_size(MAX_MESSAGE_BYTES)
         .max_encoding_message_size(MAX_MESSAGE_BYTES);
+    let identity = v1::identity_server::IdentityServer::new(FakeIdentity)
+        .max_decoding_message_size(MAX_MESSAGE_BYTES)
+        .max_encoding_message_size(MAX_MESSAGE_BYTES);
     tonic::transport::Server::builder()
+        .add_service(identity)
         .add_service(controller)
         .serve_with_incoming_shutdown(
             tokio_stream::wrappers::UnixListenerStream::new(listener),

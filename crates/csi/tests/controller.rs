@@ -8,10 +8,14 @@ use std::time::Duration;
 use drbd_csi_rpc::fixture::{FakeRuntime, VOLUME_BYTES, serve_fake_controller};
 use drbd_csi_rpc::v1::{
     CapacityRange, ControllerGetCapabilitiesRequest, ControllerPublishVolumeRequest,
-    CreateVolumeRequest, DeleteVolumeRequest, GetCapacityRequest, Topology, TopologyRequirement,
-    Volume, VolumeCapability,
+    CreateVolumeRequest, DeleteVolumeRequest, GetCapacityRequest, GetPluginCapabilitiesRequest,
+    GetPluginInfoRequest, ProbeRequest, Topology, TopologyRequirement,
+    ValidateVolumeCapabilitiesRequest, ValidateVolumeCapabilitiesResponse, Volume,
+    VolumeCapability,
     controller_client::ControllerClient,
     controller_service_capability::{Type as CapType, rpc::Type as RpcType},
+    identity_client::IdentityClient,
+    plugin_capability::{Type as PluginCapType, service::Type as ServiceType},
     volume_capability::{AccessMode, AccessType, BlockVolume, MountVolume, access_mode::Mode},
 };
 use hyper_util::rt::TokioIo;
@@ -26,6 +30,7 @@ struct Server {
     stop: tokio::sync::oneshot::Sender<()>,
     task: JoinHandle<Result<(), tonic::transport::Error>>,
     client: ControllerClient<Channel>,
+    identity: IdentityClient<Channel>,
 }
 
 impl Server {
@@ -53,12 +58,14 @@ impl Server {
         Self {
             stop,
             task,
+            identity: IdentityClient::new(channel.clone()),
             client: ControllerClient::new(channel),
         }
     }
 
     async fn shutdown(self) {
         drop(self.client);
+        drop(self.identity);
         self.stop.send(()).expect("server alive");
         tokio::time::timeout(BOUND, self.task)
             .await
@@ -412,6 +419,195 @@ async fn retries_topology_capacity_and_restart_share_one_ledger() {
             create(c, req("pvc-a")).await.expect("successor kept"),
             again
         );
+    })
+    .await
+    .expect("rpcs within bound");
+    s.shutdown().await;
+}
+
+fn vreq(id: &str, caps: Vec<VolumeCapability>) -> ValidateVolumeCapabilitiesRequest {
+    ValidateVolumeCapabilitiesRequest {
+        volume_id: id.to_owned(),
+        volume_capabilities: caps,
+        ..Default::default()
+    }
+}
+
+async fn validate(
+    c: &mut ControllerClient<Channel>,
+    r: ValidateVolumeCapabilitiesRequest,
+) -> Result<ValidateVolumeCapabilitiesResponse, Code> {
+    c.validate_volume_capabilities(r)
+        .await
+        .map(|resp| {
+            let resp = resp.into_inner();
+            assert!(!format!("{resp:?}").contains(SECRET), "secret echoed");
+            resp
+        })
+        .map_err(|s| {
+            assert!(!s.message().contains(SECRET), "secret echoed");
+            s.code()
+        })
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn identity_and_validation_share_one_endpoint() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut s = Server::start(&dir, "csi.sock", FakeRuntime::default()).await;
+    tokio::time::timeout(BOUND, async {
+        let id = &mut s.identity;
+        let info = id
+            .get_plugin_info(GetPluginInfoRequest {})
+            .await
+            .expect("info")
+            .into_inner();
+        assert_eq!(info.name, "fixture.drbd.csi.chubo.dev");
+        assert_ne!(info.name, drbd_csi_rpc::PLUGIN_NAME);
+        assert_eq!(info.vendor_version, env!("CARGO_PKG_VERSION"));
+        assert!(info.manifest.is_empty());
+        let caps = id
+            .get_plugin_capabilities(GetPluginCapabilitiesRequest {})
+            .await
+            .expect("plugin caps")
+            .into_inner();
+        let mut types: Vec<i32> = caps
+            .capabilities
+            .iter()
+            .map(|c| match c.r#type {
+                Some(PluginCapType::Service(ref svc)) => svc.r#type,
+                ref other => panic!("unexpected plugin capability {other:?}"),
+            })
+            .collect();
+        types.sort_unstable();
+        assert_eq!(
+            types,
+            vec![
+                ServiceType::ControllerService as i32,
+                ServiceType::VolumeAccessibilityConstraints as i32
+            ]
+        );
+        let probe = id.probe(ProbeRequest {}).await.expect("probe").into_inner();
+        assert_eq!(probe.ready, Some(false));
+
+        let c = &mut s.client;
+        let full = 2 * VOLUME_BYTES;
+        let vol = create(c, req("pvc-v")).await.expect("create");
+        assert_eq!(free(c).await, VOLUME_BYTES);
+
+        // Supported profile confirms and echoes exactly.
+        let ok = validate(c, vreq(&vol.volume_id, vec![block_rwo()]))
+            .await
+            .expect("validate");
+        let confirmed = ok.confirmed.expect("confirmed");
+        assert_eq!(confirmed.volume_capabilities, vec![block_rwo()]);
+        assert!(confirmed.volume_context.is_empty());
+        assert!(confirmed.parameters.is_empty());
+        assert!(confirmed.mutable_parameters.is_empty());
+
+        // Well-formed but unsupported: OK with no confirmation.
+        let mut mount = block_rwo();
+        mount.access_type = Some(AccessType::Mount(MountVolume::default()));
+        let mut multi = block_rwo();
+        multi.access_mode = Some(AccessMode {
+            mode: Mode::MultiNodeMultiWriter as i32,
+        });
+        let mut ro = block_rwo();
+        ro.access_mode = Some(AccessMode {
+            mode: Mode::SingleNodeReaderOnly as i32,
+        });
+        let mut msgs = Vec::new();
+        for caps in [
+            vec![mount.clone()],
+            vec![multi],
+            vec![ro],
+            vec![block_rwo(), block_rwo()],
+            vec![block_rwo(), mount.clone()],
+        ] {
+            let r = validate(c, vreq(&vol.volume_id, caps))
+                .await
+                .expect("unsupported is ok");
+            assert!(r.confirmed.is_none());
+            assert!(!r.message.is_empty());
+            msgs.push(r.message);
+        }
+        assert!(msgs.windows(2).all(|w| w[0] == w[1]), "constant message");
+
+        // Malformed input, including a malformed entry after an unsupported one.
+        let mut no_mode = block_rwo();
+        no_mode.access_mode = None;
+        let mut unknown = block_rwo();
+        unknown.access_mode = Some(AccessMode {
+            mode: Mode::Unknown as i32,
+        });
+        let mut cases = vec![
+            vreq("", vec![block_rwo()]),
+            vreq(&vol.volume_id, vec![]),
+            vreq(&vol.volume_id, vec![mount.clone(), no_mode.clone()]),
+            vreq(&vol.volume_id, vec![block_rwo(), unknown]),
+            // Malformed beats unknown ID.
+            vreq("fake-unknown", vec![no_mode]),
+        ];
+        let mut r = vreq(&vol.volume_id, vec![block_rwo()]);
+        r.secrets.insert("token".to_owned(), SECRET.to_owned());
+        cases.push(r);
+        let mut r = vreq(&vol.volume_id, vec![block_rwo()]);
+        r.parameters.insert("k".to_owned(), SECRET.to_owned());
+        cases.push(r);
+        let mut r = vreq(&vol.volume_id, vec![block_rwo()]);
+        r.mutable_parameters
+            .insert("k".to_owned(), SECRET.to_owned());
+        cases.push(r);
+        let mut r = vreq(&vol.volume_id, vec![block_rwo()]);
+        r.volume_context
+            .insert("foreign".to_owned(), SECRET.to_owned());
+        cases.push(r);
+        for r in cases {
+            assert_eq!(validate(c, r).await.err(), Some(Code::InvalidArgument));
+        }
+
+        // Unknown IDs never confirm.
+        assert_eq!(
+            validate(c, vreq("fake-unknown", vec![block_rwo()]))
+                .await
+                .err(),
+            Some(Code::NotFound)
+        );
+        assert_eq!(
+            validate(c, vreq(SECRET, vec![block_rwo()])).await.err(),
+            Some(Code::NotFound)
+        );
+
+        // Validation has no ledger side effects.
+        assert_eq!(free(c).await, VOLUME_BYTES);
+        assert_eq!(create(c, req("pvc-v")).await.expect("retry"), vol);
+
+        // Delete, then same-name replacement: the stale ID must not validate.
+        c.delete_volume(DeleteVolumeRequest {
+            volume_id: vol.volume_id.clone(),
+            ..Default::default()
+        })
+        .await
+        .expect("delete");
+        assert_eq!(free(c).await, full);
+        assert_eq!(
+            validate(c, vreq(&vol.volume_id, vec![block_rwo()]))
+                .await
+                .err(),
+            Some(Code::NotFound)
+        );
+        let next = create(c, req("pvc-v")).await.expect("recreate");
+        assert_ne!(next.volume_id, vol.volume_id);
+        assert_eq!(
+            validate(c, vreq(&vol.volume_id, vec![block_rwo()]))
+                .await
+                .err(),
+            Some(Code::NotFound)
+        );
+        let ok = validate(c, vreq(&next.volume_id, vec![block_rwo()]))
+            .await
+            .expect("validate successor");
+        assert!(ok.confirmed.is_some());
+        assert_eq!(free(c).await, VOLUME_BYTES);
     })
     .await
     .expect("rpcs within bound");
