@@ -147,7 +147,7 @@ cargo test -p drbd-csi --example guest_inventory -- \
 
 `DRBD_CSI_CREATE_BOOT` and `LV_UUID` are the create boot and LV UUID that
 the supervisor witnessed and retained outside the guest at creation, as for
-`init-metadata`; never read them back from the guest. All five single-guest
+`init-metadata`; never read them back from the guest. All single-guest
 tests in this file require both. Immediately after pinning the guest's
 create proof, and before the attempt check or any arming, each test
 requires the pinned create boot and binding to equal those two values and
@@ -287,12 +287,75 @@ identical partial state, attempt marker and binding after a reboot. The test
 never reads or logs device bytes. No retry, resume or reinitialization. Any
 unknown outcome means discard the guest.
 
+## Exit before drbdmeta
+
+This ignored Linux test (#11) checks that abrupt loss of the real guest
+initialization process, immediately after the one-time authorization is
+spent and before any utility call, cannot cause a second dispatch after a
+reboot. Unlike `stop_before_drbdmeta`, the call never returns, so unwinding
+and destructors are not a confounder. Use one new dedicated disposable
+single v2 guest, prepared exactly as for the interruption test above. Never
+reuse a guest, and never use one that has run any `init-*` mode or another
+test in this file.
+
+Before running, independently record the LV identity, verify the entire LV
+reads as zero, check the bound LV UUID against the original witness, and
+verify the plan and the absence of `/root/lifecycle/metadata-attempt`.
+Use the already verified Linux test executable for the example, installed
+as `/root/guest-tests` in the guest. Run only the exact test in its own
+process so you can observe its exit status directly.
+
+```sh
+if DRBD_CSI_EXIT_METADATA=YES VG_UUID=... POOL_UUID=... HOSTNAME=csiN \
+  DRBD_CSI_CREATE_BOOT=... LV_UUID=... \
+  /root/guest-tests --ignored --exact initialize::stop::exit_before_drbdmeta --test-threads=1
+then
+  exit 1
+else
+  status=$?
+fi
+test "$status" = 86 || exit 1
+```
+
+Only the exact `DRBD_CSI_EXIT_METADATA=YES` enables this test, and it
+enables no other; `DRBD_CSI_STOP_METADATA` and the other opt-ins do not
+enable it. Inputs and preconditions are refused before dispatch exactly as
+for `stop_before_drbdmeta`, through the same shared setup and exact plan
+check. It then runs `init-attach`'s path (attach, no pair, mandatory caller
+history) with every real guard and the full outer charge. At the final tool
+closure only, it calls `std::process::exit(86)`: no panic, no Rust
+destructors and no utility. Any return from the guarded path fails the
+test. A normal test result, including "ok", is never proof.
+
+The trial is valid only if all of these hold, checked independently:
+
+1. The test process exit status is exactly 86. Any other status, an earlier
+   refusal or failure, or an ordinary pass invalidates the trial.
+2. With read-only commands, the attempt marker equals the original plan
+   line, the plan marker, binding and create witness are unchanged, and the
+   whole LV still reads as zeros. The minor is absent and DRBD is idle.
+3. Reboot the guest and record a boot ID distinct from both the create boot
+   and the boot that ran this test (the init boot).
+4. Repeat the read-only checks in step 2.
+5. Run `reboot_spent_attempt` below with `DRBD_CSI_INIT_BOOT` set to the
+   init boot from your own records. It must pass with the exact
+   `... already exists` refusal and zero closure calls.
+6. Repeat the read-only checks once more, then discard the guest.
+
+Absent or wrong opt-in, wrong caller history, a missing plan, an earlier
+failure, an ordinary success, a wrong exit status, a marker mismatch, a
+nonblank LV or a reused boot ID invalidates the trial. Do not retry on any
+ambiguity. Never delete the attempt or make a spend retryable, never run the
+real `drbdmeta` and never attach. This is a process exit, not a power
+failure or SIGKILL, and it shows nothing about a completed utility call. Do
+not log raw device bytes.
+
 ## Spent attempt after another reboot
 
 This ignored Linux test (#11) checks that the real single-guest
 initialization caller still refuses a spent attempt after another reboot.
-Use only a disposable guest that already ran one interruption, lost-success
-or partial-write test above, then rebooted with its markers retained. Hold
+Use only a disposable guest that already ran one interruption, lost-success,
+partial-write or exit test above, then rebooted with its markers retained. Hold
 the isolated fixture exclusively throughout. Order: spend the attempt,
 record that boot ID externally, reboot, run your independent read-only
 device and checksum checks, run this test, then repeat those checks. The
