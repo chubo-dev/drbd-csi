@@ -287,6 +287,39 @@ identical partial state, attempt marker and binding after a reboot. The test
 never reads or logs device bytes. No retry, resume or reinitialization. Any
 unknown outcome means discard the guest.
 
+## Spent attempt after another reboot
+
+This ignored Linux test (#11) checks that the real single-guest
+initialization caller still refuses a spent attempt after another reboot.
+Use only a disposable guest that already ran one interruption, lost-success
+or partial-write test above, then rebooted with its markers retained. Hold
+the isolated fixture exclusively throughout. Order: spend the attempt,
+record that boot ID externally, reboot, run your independent read-only
+device and checksum checks, run this test, then repeat those checks. The
+create and init boot IDs come from the supervisor's own records, never from
+the guest. As root:
+
+```sh
+DRBD_CSI_REBOOT_SPENT=YES VG_UUID=... POOL_UUID=... HOSTNAME=csiN \
+DRBD_CSI_CREATE_BOOT=... DRBD_CSI_INIT_BOOT=... LV_UUID=... \
+cargo test -p drbd-csi --example guest_inventory -- \
+  --ignored --exact initialize::stop::reboot_spent_attempt
+```
+
+Only the exact `DRBD_CSI_REBOOT_SPENT=YES` enables this test, and it
+enables no other. It requires single mode, a create boot, init boot and
+current boot that are all valid and distinct, the pinned witnessed create
+proof matching the caller history and `LV_UUID`, and plan and attempt
+markers both pinned to the exact plan line for the init boot. A delete
+attempt refuses the test. It then makes one `init-metadata` call (no attach)
+with a refusal-only closure, and passes only on the exact
+`... already exists` refusal with zero closure calls. Afterwards it requires
+the same boot, the original proof and both original marker pins. It does
+not read DRBD state or device bytes, and it never recreates markers, cleans
+up, attaches or reinitializes. A spent marker is never a completion receipt.
+A pass does not show that restored state is identical. Only your independent
+checks can show that.
+
 ## Lost final DelResource acknowledgement
 
 This ignored Linux test shows how the real single-guest diskful
