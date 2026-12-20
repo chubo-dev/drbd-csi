@@ -249,6 +249,50 @@ def _opened(plan):
     return out
 
 
+def _make_pins(plan, base, parent_fd, deadline, opened, held, _lsof, _files,
+               dead=lambda p: p.poll() is not None):
+    """Exact listener and opened-file pins for held[0]. `dead` lets an
+    observer that must not wait (the guardian's session) substitute its own
+    liveness view; the owner of the child keeps the default poll()."""
+    files = paths(plan)
+    expected = "127.0.0.1:%d" % plan.port
+    state = {"calls": 0}
+
+    def pins(p):
+        state["calls"] += 1
+        first = state["calls"] == 1
+        if not held or p is not held[0]:
+            return False
+        while True:
+            try:
+                _verify(plan, base)
+            except LaunchError:
+                return False
+            if dead(p):
+                return False
+            names = listeners(_lsof(p.pid), p.pid)
+            if dead(p):
+                return False
+            if names == [expected]:
+                ok = initial_disks.opened_ok(_files(p.pid, list(files)), p.pid, opened)
+                if dead(p) or ok is not True:
+                    return False
+                try:
+                    _verify(plan, base)
+                except LaunchError:
+                    return False
+                return True
+            if names != [] or not first:
+                return False
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return False
+            if select.select([parent_fd], [], [], min(STARTUP_STEP, left))[0]:
+                return False
+
+    return pins
+
+
 def run_trial(plan, parent_fd, deadline, *, _popen=subprocess.Popen, _lsof=run_lsof,
               _bind=bind_free, _files=initial_disks.run_files):
     """Validate disks and the base digest, probe the port, spawn the fixed QEMU
@@ -265,10 +309,7 @@ def run_trial(plan, parent_fd, deadline, *, _popen=subprocess.Popen, _lsof=run_l
         raise LaunchError("plan files unavailable") from None
     if len(opened) != 4:
         raise LaunchError("file identity")
-    files = paths(plan)
-    expected = "127.0.0.1:%d" % plan.port
     held = []
-    state = {"calls": 0}
 
     def spawn():
         if held:
@@ -282,38 +323,7 @@ def run_trial(plan, parent_fd, deadline, *, _popen=subprocess.Popen, _lsof=run_l
         held.append(p)
         return p
 
-    def pins(p):
-        state["calls"] += 1
-        first = state["calls"] == 1
-        if not held or p is not held[0]:
-            return False
-        while True:
-            try:
-                _verify(plan, base)
-            except LaunchError:
-                return False
-            if p.poll() is not None:
-                return False
-            names = listeners(_lsof(p.pid), p.pid)
-            if p.poll() is not None:
-                return False
-            if names == [expected]:
-                ok = initial_disks.opened_ok(_files(p.pid, list(files)), p.pid, opened)
-                if p.poll() is not None or ok is not True:
-                    return False
-                try:
-                    _verify(plan, base)
-                except LaunchError:
-                    return False
-                return True
-            if names != [] or not first:
-                return False
-            left = deadline - time.monotonic()
-            if left <= 0:
-                return False
-            if select.select([parent_fd], [], [], min(STARTUP_STEP, left))[0]:
-                return False
-
+    pins = _make_pins(plan, base, parent_fd, deadline, opened, held, _lsof, _files)
     report = initial_qmp.run_owned(spawn, parent_fd, plan.host, plan.uuid, pins, deadline)
     proc = held[0] if held else None
     reaped = bool(report.disposed and proc is not None and proc.returncode is not None)
