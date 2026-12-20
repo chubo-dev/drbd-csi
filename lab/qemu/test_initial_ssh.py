@@ -360,10 +360,228 @@ class SshTrial(unittest.TestCase):
         self.assertEqual(self.argvs, [])
 
 
-for _n in ("inspect_disk", "scan", "setup", "inspect", "create", "go", "assertPoisoned", "snapshot",
-           "ib", "probe", "argv", "launches", "observe", "oib", "olaunch", "oobserve", "cprobe",
-           "start", "env", "binding_probes", "logged", "mk"):
+    def test_ordinary_trial_refuses_terminal_route(self):
+        with self.assertRaises(ip.ProbeError):
+            run_terminal(self)
+        self.assertEqual(self.argvs, [])
+        self.assertEqual(self.stops, [])
+        self.assertTrue(self.t._poisoned)
+
+
+# ---------------------------------------------------- terminal init-pair-stop
+
+STOPPED = (0, b"AfterDetach mapped_bytes=65536 budget_bytes=134217728\nPairStopped\n")
+
+
+def run_terminal(tc, window=30.0, stop=None, fn=None, custody=None):
+    """Like SshTrial.run_ssh, through observe_terminal_ssh with a stop double."""
+    tc.children, tc.argvs, tc.kws, tc.attempts, tc.stops = [], [], [], [], []
+    tc.owner, tc.extra = True, 0.0
+    tc.replies = getattr(tc, "replies", {})
+    ports = {EP[0][0]: 0, EP[1][0]: 1}
+
+    def popen(args, **kw):
+        tc.argvs.append(tuple(args))
+        tc.kws.append(kw)
+        k = ports[int(args[args.index("-p") + 1])]
+        p = REAL_POPEN([sys.executable, "-I", "-B", os.path.abspath(__file__), "child",
+                        str(k), json.dumps(tc.pins), "", ""], **kw)
+        tc.children.append(p)
+        return p
+
+    real_write = st.write_frame
+
+    def write(fd, payload, deadline, clock):
+        if payload.startswith(b"{"):
+            tc.attempts.append(ip.parse_frame(payload)["seq"])
+        return real_write(fd, payload, deadline, clock)
+
+    def ib(i, phase=None):
+        b = tc.ib(i) if phase is None else tc.oib(i, phase)
+        return (b, getattr(tc, "mapped", 65536)) if phase == "stopped" else b
+
+    def dstop(i, line):
+        # Only after both observers exited and were reaped.
+        tc.done_before_stop = all(p.poll() is not None for p in tc.children)
+        tc.stops.append((i, line))
+        tc.log.append(("stop", i))
+        if stop is not None:
+            r = stop(i, line)
+            if r is not None:
+                return r
+        return tc.replies.get(i, STOPPED)
+
+    def clock():
+        return tc.ctl() + tc.extra
+
+    with patch.object(subprocess, "Popen", popen), patch.object(st, "write_frame", write):
+        return (fn or ssh.observe_terminal_ssh)(
+            tc.t, tc.plan, tip.ti.RDEVS, tip.DIGEST, EP, custody or (lambda: tc.owner), ib,
+            tc.olaunch, tc.oobserve, dstop, clock() + window, clock)
+
+
+class TerminalSsh(unittest.TestCase):
+    def setUp(self):
+        orig = initial.BlankTrial.__init__
+
+        def init(s, d, h, *, terminal=True):
+            orig(s, d, h, terminal=terminal)
+        with patch.object(initial.BlankTrial, "__init__", init):
+            tis.StreamTrial.setUp(self)
+        self.assertIs(self.t._terminal, True)
+
+    tearDown = SshTrial.tearDown
+    assertReaped = SshTrial.assertReaped
+
+    def argv(self, i):
+        b = self.bound[i]
+        return ("guest_inventory", "init-pair-stop", "--run", self.t.run,
+                b[3], b[4], b[1], tip.ti.HOSTS[0], tip.ti.HOSTS[1])
+
+    def line(self, i):
+        return ("Stop-v1 %d %s" % (i, self.plan)).encode("ascii")
+
+    def refused(self, n_stops, **kw):
+        with self.assertRaises(ip.ProbeError) as cm:
+            run_terminal(self, **kw)
+        self.assertEqual(str(cm.exception), "ssh observation refused")
+        self.assertTrue(self.t._poisoned)
+        self.assertEqual([s[0] for s in self.stops], list(range(n_stops)))
+        self.assertReaped()
+
+    def test_fourteen_then_exact_two_stops(self):
+        self.assertIsNone(run_terminal(self))
+        self.assertEqual(self.attempts, list(range(14)))
+        self.assertEqual([a for a in self.argvs], [ssh.argv(e) for e in EP])  # observers unchanged
+        launched = [e[2] for e in self.log if e[0] == "launch"]
+        self.assertEqual(launched, [self.argv(0), self.argv(1)])
+        self.assertEqual(self.stops, [(0, self.line(0)), (1, self.line(1))])
+        self.assertTrue(self.line(1).endswith(b"\n") and self.line(1).isascii())
+        self.assertTrue(self.done_before_stop)
+        # Node 0 stopped binding witnessed before node 1 is revalidated and stopped.
+        tail = [e for e in self.log if e[0] == "stop" or e[0] == "observe" or e[-1] == "stopped"]
+        self.assertEqual(tail[-7:], [("observe", 0), ("observe", 1), ("stop", 0),
+                                     ("bound", 0, "stopped"), ("observe", 1), ("stop", 1),
+                                     ("bound", 1, "stopped")])
+        i0 = self.log.index(("stop", 0))
+        self.assertIn(("bound", 0, "stopped"), self.log[i0:self.log.index(("stop", 1))])
+        self.assertIn(("observe", 1), self.log[i0:self.log.index(("stop", 1))])
+        self.assertEqual(self.log[-1], ("bound", 1, "stopped"))
+        self.assertTrue(self.t._poisoned)  # terminal: success poisons
+        self.assertReaped()
+        with self.assertRaises(initial.RelayError):
+            self.t.stop_terminal(self.plan, None, None, None, lambda: True,
+                                 _terminal=initial._TERMINAL)
+
+    def test_bad_first_reply_no_second_stop(self):
+        for bad in ((1, STOPPED[1]), (0, STOPPED[1][:-12]), (0, STOPPED[1] + b"x"),
+                    (0, STOPPED[1].replace(b"65536", b"065536")),
+                    (0, STOPPED[1].replace(b"65536", b"134217729")),
+                    (0, STOPPED[1].decode()), (False, STOPPED[1]), [0, STOPPED[1]], None):
+            with self.subTest(bad=bad):
+                self.tearDown()
+                self.setUp()
+                self.replies = {0: bad}
+                self.refused(1)
+
+    def test_independent_allocation_must_agree(self):
+        self.mapped = 131072
+        self.refused(1)
+
+    def test_native_allocation_shape(self):
+        for n in (0, 1, 512, 65535, 65537, 134217729):
+            raw = STOPPED[1].replace(b"65536", str(n).encode("ascii"))
+            self.assertIsNone(initial._stopped_bytes((0, raw)))
+        raw = STOPPED[1].replace(b"65536", b"134217728")
+        self.assertEqual(initial._stopped_bytes((0, raw)), 134217728)
+
+    def test_bad_second_reply_refused(self):
+        self.replies = {1: (0, b"")}
+        self.refused(2)
+
+    def test_lost_first_response(self):
+        def stop(i, line):
+            raise OSError("lost")
+        self.refused(1, stop=stop)
+
+    def test_second_dead_after_first_stop(self):
+        def stop(i, line):
+            if i == 0:
+                self.pids[1] = (self.pids[1][0], self.pids[1][1] + 1)  # stale ticks
+        self.refused(1, stop=stop)
+
+    def test_stopped_binding_changed(self):
+        real = self.oib
+
+        def oib(i, phase):
+            r = real(i, phase)
+            return r[:6] + ("x",) if phase == "stopped" else r
+        self.oib = oib
+        self.refused(1)
+
+    def test_swallowed_reentry_and_custody_and_deadline(self):
+        def reenter(i, line):
+            try:
+                self.t.start_ready(self.plan, None, None, None)
+            except Exception:
+                pass
+
+        def lose(i, line):
+            self.owner = False
+
+        def expire(i, line):
+            self.extra = 1000.0
+        for s in (reenter, lose, expire):
+            with self.subTest(s=s.__name__):
+                self.tearDown()
+                self.setUp()
+                self.refused(1, stop=s)
+
+    def test_tampered_mode_refused_before_spawn(self):
+        self.t._terminal = False
+        self.refused(0)
+        self.assertEqual(self.argvs, [])
+
+    def test_wide_window_refused_before_spawn(self):
+        self.refused(0, window=56.0)
+        self.assertEqual(self.argvs, [])
+
+    def test_ordinary_routes_refuse_terminal_trial(self):
+        for fn in (lambda *a: ssh.observe_ssh(*a[:9], *a[10:]),
+                   lambda *a: ssh.observe_detached_ssh(*a[:7], *a[10:])):
+            self.tearDown()
+            self.setUp()
+            self.refused(0, fn=fn)
+            self.assertEqual(self.argvs, [])
+        self.tearDown()
+        self.setUp()
+        with self.assertRaises(initial.RelayError):
+            self.t.start_ready(self.plan, None, None, None)
+        self.assertTrue(self.t._poisoned)
+
+    def test_strict_bool_mode(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            os.chmod(d, 0o700)
+            for bad in (1, None, "yes"):
+                with self.assertRaises(initial.RelayError):
+                    initial.BlankTrial(d, tip.ti.HOSTS, terminal=bad)
+            self.assertEqual(os.listdir(d), [])
+            t = initial.BlankTrial(d, tip.ti.HOSTS, terminal=True)
+            with open(os.path.join(d, "source-" + t.run)) as f:
+                self.assertTrue(f.read().startswith("source-stop-v1 "))
+            os.close(t._dfd)
+
+
+import initial  # noqa: E402
+
+_HELPERS = ("inspect_disk", "scan", "setup", "inspect", "create", "go", "assertPoisoned", "snapshot",
+            "ib", "probe", "argv", "launches", "observe", "oib", "olaunch", "oobserve", "cprobe",
+            "start", "env", "binding_probes", "logged", "mk")
+for _n in _HELPERS:
     setattr(SshTrial, _n, getattr(tip.Coordinator, _n))
+    if _n != "argv":
+        setattr(TerminalSsh, _n, getattr(tip.Coordinator, _n))
 
 
 if __name__ == "__main__":

@@ -551,8 +551,42 @@ postchecks, the final allocation measurement, PairStopped and clean exit.
 Any lost channel, stale identity, uncertain result or refusal leaves the
 attempt spent. Quarantine both guests without further storage commands.
 
-The existing Python controller still selects the original command. Do
-not run this mode live until the dedicated supervisor, independent review
+### Terminal controller orchestration (test doubles only)
+
+`BlankTrial(directory, hosts, terminal=True)` (strict bool, default
+False) pins `source-stop-v1` instead of `source-v1` before provisioning;
+every journal check compares it, so a changed mode stops the trial. The
+mode never comes from the wire. Only `initial_ssh.observe_terminal_ssh`
+threads a private sentinel through the stream controller into
+`start_checked`, `start_observed` and `start_ready`, which then launch
+`guest_inventory init-pair-stop --run RUN VG POOL HOST LEFT RIGHT`. A
+terminal trial refuses `observe_ssh`, `observe_detached_ssh`, the pair
+controllers and every direct start; an ordinary trial refuses the
+sentinel and keeps its exact `init-pair-agree` argv. The SSH observer
+command and argv are unchanged, and observers never launch.
+
+The whole sequence shares one absolute deadline with at most 55 seconds
+left before the first SSH spawn. After the 14 exchanges, both observer
+exits, EOFs and the final pid, custody and journal checks,
+`trial.stop_terminal` runs node 0 then node 1. Before each stop, every
+still-ready caller is revalidated with a fresh `inspect_bound(i, "ready")`,
+`observe(i)` against the stored VM, pid, ticks, argv, boot, plan and Ready
+line, the journal, custody, deadline and reentry poison. Trusted
+`stop(i, line)` gets the exact ASCII bytes `Stop-v1 NODE PLAN` (PLAN
+ending in LF), writes them and EOF once on the original child pipe, and
+returns `(0, b"AfterDetach mapped_bytes=N budget_bytes=134217728\nPairStopped\n")`.
+N is canonical decimal, positive after metadata initialization, a multiple
+of the fixed 64 KiB thin chunk and at most the budget. Then
+`inspect_bound(i, "stopped")` must return the original binding and the same
+mapped byte count from a separate closed-device check. Any doubt stops before the next
+dispatch. The trial is always poisoned afterwards, even on success.
+
+Still missing: real exclusive guest child channels behind `launch`,
+`observe` and `stop`, the external watchdog for hung callbacks, proof of
+uninterrupted exclusion, and acceptance evidence. No Connect, release,
+sync, approval or production authority exists here.
+
+Do not run this mode live until the dedicated guest supervisor, independent review
 and external watchdog are in place. The watchdog must dispose of only the
 original isolated VMs on loss of control, even if a guest process blocks.
 A terminal success cannot authorize another trial.

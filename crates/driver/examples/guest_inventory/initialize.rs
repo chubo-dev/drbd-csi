@@ -525,8 +525,6 @@ pub fn init_pair_connect(
     init(vg, pool, host, true, Some(&pair), None)
 }
 
-/// `init-pair-agree`: the connect flow, but the private plan is the
-/// validated two-sided `agree1` line and approvals are `-v2 N`.
 /// Terminal-only lab mode. Reject missing run or pipe before spending intent.
 pub fn init_pair_stop(
     vg: &str,
@@ -543,6 +541,8 @@ pub fn init_pair_stop(
     init(vg, pool, host, true, Some(&pair), None)
 }
 
+/// `init-pair-agree`: the connect flow, but the private plan is the
+/// validated two-sided `agree1` line and approvals are `-v2 N`.
 pub fn init_pair_agree(
     vg: &str,
     pool: &str,

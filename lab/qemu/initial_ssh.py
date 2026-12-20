@@ -127,8 +127,35 @@ def observe_detached_ssh(trial, plan, rdevs, digest, endpoints, custody, inspect
         trial._poisoned = True
 
 
+TERMINAL_WINDOW = 55.0  # whole terminal sequence, one absolute deadline
+
+
+def observe_terminal_ssh(trial, plan, rdevs, digest, endpoints, custody, inspect_bound, launch,
+                         observe, stop, deadline, clock=time.monotonic):
+    """Terminal init-pair-stop trial: the full 14-exchange schedule, then two guarded stops.
+
+    Only for a `BlankTrial(..., terminal=True)`. Same supervision, observer
+    command and SSH argv as `observe_ssh`; launch argv is
+    `guest_inventory init-pair-stop --run RUN VG POOL HOST LEFT RIGHT`.
+    Only after both SSH observers succeeded (exit, EOF, pid, custody,
+    journal) is `trial.stop_terminal` called with the trusted `stop(i, line)`
+    for node 0 then node 1 under the same custody and deadline. The trial is
+    poisoned afterwards even on success. Real child channels, the external
+    watchdog and uninterrupted exclusion are the caller's; nothing here runs
+    live. Any failure raises only ProbeError("ssh observation refused").
+    """
+    import initial
+    try:
+        _observe_ssh(trial, plan, rdevs, digest, endpoints, custody, inspect_bound,
+                     (launch, observe), deadline, clock, terminal=initial._TERMINAL, stop=stop)
+    finally:
+        if type(trial) is initial.BlankTrial:
+            with trial._lock:
+                trial._poisoned = True
+
+
 def _observe_ssh(trial, plan, rdevs, digest, endpoints, custody, inspect_bound, full, deadline,
-                 clock):
+                 clock, terminal=None, stop=None):
     import initial
     remote = REMOTE if full is not None else REMOTE_DETACHED
     pid = _pid()
@@ -146,6 +173,12 @@ def _observe_ssh(trial, plan, rdevs, digest, endpoints, custody, inspect_bound, 
                 or not callable(custody) or not callable(clock) or not st._deadline_ok(deadline)):
             _fail()
         if trial._pid != pid:
+            _fail()
+        mode = trial._terminal
+        if type(mode) is not bool or mode is not (terminal is initial._TERMINAL):
+            _fail()
+        if mode and (full is None or not callable(stop)
+                     or not 0 < st._window(deadline, clock) <= TERMINAL_WINDOW):
             _fail()
         trial._check()
         for ep in endpoints:
@@ -169,7 +202,10 @@ def _observe_ssh(trial, plan, rdevs, digest, endpoints, custody, inspect_bound, 
         if not held():
             _fail()
         transferred, loose = True, []  # observe_pair owns these even on refusal
-        if full is not None:
+        if terminal is not None:
+            st._observe(trial, plan, rdevs, digest, tuple(pipes), held, inspect_bound, full,
+                        deadline, clock, terminal=terminal)
+        elif full is not None:
             st.observe_pair(trial, plan, rdevs, digest, tuple(pipes), held, inspect_bound,
                             full[0], full[1], deadline, clock)
         else:
@@ -191,6 +227,13 @@ def _observe_ssh(trial, plan, rdevs, digest, endpoints, custody, inspect_bound, 
         with trial._lock:
             if trial._poisoned is not False:
                 _fail()
+        if terminal is not None:
+            # Both observers fully succeeded; the stops reuse the same pid,
+            # custody and absolute deadline. Observer children are gone.
+            def window():
+                return (_pid() == pid and custody() is True
+                        and st._window(deadline, clock) > 0 and _pid() == pid)
+            trial.stop_terminal(plan, inspect_bound, full[1], stop, window, _terminal=terminal)
     except BaseException:
         if not transferred:
             for f in loose:

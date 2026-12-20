@@ -395,8 +395,15 @@ class BlankTrial(Trial):
     `provision` and `relay` always refuse and poison; this class never sends.
     """
 
-    def __init__(self, directory, hosts):
+    def __init__(self, directory, hosts, *, terminal=False):
+        # Opt-in terminal init-pair-stop mode, chosen before provisioning and
+        # pinned durably; never read from the wire. Strict bool only.
+        if type(terminal) is not bool:
+            _fail("invalid mode")
         super().__init__(directory, hosts)
+        self._terminal = terminal
+        self._live = None  # terminal: per-node (vm, pid, ticks, argv, boot, plan, ready)
+        self._stop_called = False
         self._src = None
         self._dpins = []  # (name, body, stat) disk witnesses, node order
         self._disk = [None, None]
@@ -409,7 +416,7 @@ class BlankTrial(Trial):
         self._ready = None  # validated caller identities, memory only
         try:
             name = "source-" + self.run
-            body = "source-v1 %s 0 %s %s\n" % (self.run, self.hosts[0], self.hosts[1])
+            body = self._source_body()
             try:
                 st = _write_excl(name, body, self._dfd)
             except FileExistsError:
@@ -427,11 +434,18 @@ class BlankTrial(Trial):
             self._poisoned = True
         _fail(msg)
 
+    def _source_body(self):
+        if type(self._terminal) is not bool:
+            _fail("mode changed")
+        tag = "source-stop-v1" if self._terminal else "source-v1"
+        return "%s %s 0 %s %s\n" % (tag, self.run, self.hosts[0], self.hosts[1])
+
     def _check(self, spent=None):
         super()._check(spent)
         if self._src is None:
             _fail("source record missing")
-        if self._src[1] != "source-v1 %s 0 %s %s\n" % (self.run, *self.hosts):
+        # A tampered in-memory mode no longer matches the durable pin.
+        if self._src[1] != self._source_body():
             _fail("source record changed")
         self._record(*self._src)
         for i, p in enumerate(self._dpins):
@@ -618,7 +632,7 @@ class BlankTrial(Trial):
                 _fail("blank preflight not witnessed")
         both()
 
-    def start_ready(self, plan, inspect_bound, launch, observe, *, _window=None):
+    def start_ready(self, plan, inspect_bound, launch, observe, *, _window=None, _terminal=None):
         """Start both run-bound `init-pair-agree` callers once and witness Ready.
 
         One-shot, only after a successful `preflight_lvs` in this process.
@@ -638,6 +652,10 @@ class BlankTrial(Trial):
             if not self._preflighted or self._bound is None or self._bpin is None or not self._blanked:
                 _fail("start before preflight")
             self._start_called = True
+            # A terminal trial starts only through the private sentinel
+            # chain; an ordinary trial never accepts it.
+            if type(self._terminal) is not bool or self._terminal is not (_terminal is _TERMINAL):
+                _fail("start mode differs")
             self._start_ready(plan, inspect_bound, launch, observe, _window)
             ok = True
         except Exception:
@@ -664,8 +682,9 @@ class BlankTrial(Trial):
             _fail("witness missing")
         bound = self._bound[0]
         ready = ["Ready %s %s %d\n" % (self.hosts[0], self.hosts[1], i) for i in range(2)]
+        verb = "init-pair-stop" if self._terminal is True else "init-pair-agree"
         argvs = [
-            ("guest_inventory", "init-pair-agree", "--run", self.run,
+            ("guest_inventory", verb, "--run", self.run,
              bound[i][3], bound[i][4], bound[i][1], self.hosts[0], self.hosts[1])
             for i in range(2)
         ]
@@ -730,7 +749,7 @@ class BlankTrial(Trial):
             _fail("caller missing")
         self._ready = tuple(idents)
 
-    def start_observed(self, plan, inspect_bound, launch, observe, *, _window=None):
+    def start_observed(self, plan, inspect_bound, launch, observe, *, _window=None, _terminal=None):
         """Opt-in `start_ready` with guest-side process identity rechecks.
 
         Delegates exclusively to `start_ready`, which owns poisoning, order,
@@ -782,9 +801,124 @@ class BlankTrial(Trial):
             ident = "proc-v1:%s:%s:%d:%d" % (hosts[i], self._bound[0][i][6], pid, ticks)
             return (got[0], ident, got[1], got[2], got[3])
 
-        return self.start_ready(plan, wrapped_bound, wrapped_launch, wrapped_observe, _window=_window)
+        self.start_ready(plan, wrapped_bound, wrapped_launch, wrapped_observe, _window=_window,
+                         _terminal=_terminal)
+        if _terminal is _TERMINAL and self._terminal is True:
+            # Memory only: the exact live callers the terminal stop revalidates.
+            with self._lock:
+                if self._poisoned or self._ready is None or None in launched or self._live is not None:
+                    self._poisoned = True
+                    _fail("caller missing")
+                self._live = tuple(
+                    (self._made[i][0], launched[i][0], launched[i][1], launched[i][2],
+                     self._bound[0][i][6], plan, "Ready %s %s %d\n" % (hosts[0], hosts[1], i))
+                    for i in range(2))
+        return None
 
-    def start_checked(self, plan, rdevs, inspect_bound, probe, launch, observe):
+    def stop_terminal(self, plan, inspect_bound, observe, stop, window, *, _terminal=None):
+        """Terminal trial only: guarded sequential Stop-v1 to both Ready callers.
+
+        Reached only through `initial_ssh.observe_terminal_ssh` after both
+        authenticated observers fully succeeded. Trusted callbacks:
+          inspect_bound(i, 'ready'): fresh exact prepared tuple.
+          inspect_bound(i, 'stopped'): (fresh closed binding, mapped bytes)
+            from an independent check of the detached LV.
+          observe(i): as in start_observed, for a still-ready caller.
+          stop(i, line): on the original exclusive child pipe of node i,
+            writes exactly `line` (ASCII bytes) then EOF once, waits for exit
+            and returns (exit_code, remaining_stdout_bytes).
+          window(): literal True while custody and the deadline hold.
+        Node 0 then node 1; any doubt stops before the next dispatch. The
+        trial is always poisoned afterwards, even on success.
+        """
+        try:
+            self._enter()
+        except Exception:
+            with self._lock:
+                self._poisoned = True
+            raise RelayError("terminal stop refused; trial poisoned, discard both guests") from None
+        try:
+            if _terminal is not _TERMINAL or self._terminal is not True:
+                _fail("stop mode differs")
+            if self._stop_called:
+                _fail("stop repeated")
+            self._stop_called = True
+            if (self._live is None or self._ready is None or self._spin is None
+                    or self._bound is None or not callable(window)):
+                _fail("stop before ready")
+            self._stop_pair(plan, inspect_bound, observe, stop, window)
+        except Exception:
+            raise RelayError("terminal stop refused; trial poisoned, discard both guests") from None
+        finally:
+            self._leave(False)  # terminal: success poisons too
+
+    def _stop_pair(self, plan, inspect_bound, observe, stop, window):
+        def check():
+            self._check()
+            if window() is not True:
+                _fail("stop window closed")
+            if self._poisoned:
+                _fail("trial poisoned")
+
+        check()
+        if type(plan) is not str or plan != self._bound[1] or self._bpin[1] != "bound-v1 " + plan:
+            _fail("plan differs")
+        bound, live = self._bound[0], self._live
+
+        def binding(j, phase, mapped=None):
+            check()
+            try:
+                b = inspect_bound(j, phase)
+            except Exception:
+                raise RelayError("binding inspection failed") from None
+            check()
+            if phase == "stopped":
+                if type(b) is not tuple or len(b) != 2 or type(b[1]) is not int or b[1] != mapped:
+                    _fail("detached allocation changed")
+                b = b[0]
+            if type(b) is not tuple or len(b) != 7 or not all(type(x) is str for x in b) or b != bound[j]:
+                _fail("binding changed")
+
+        def still_ready(j):
+            vm, pid, ticks, argv, boot, pl, line = live[j]
+            binding(j, "ready")
+            try:
+                got = observe(j)
+            except Exception:
+                raise RelayError("observe failed") from None
+            check()
+            if type(got) is not tuple or len(got) != 5 or not all(type(x) is str for x in got[:4]):
+                _fail("caller not ready or mismatched")
+            p = got[4]
+            if (
+                got[:4] != (vm, boot, pl, line)
+                or not _proc_id_ok(p, 3)
+                or type(p[2]) is not tuple
+                or len(p[2]) != len(argv)
+                or not all(type(x) is str for x in p[2])
+                or (p[0], p[1], p[2]) != (pid, ticks, argv)
+            ):
+                _fail("caller not ready or mismatched")
+            binding(j, "ready")
+
+        for i in range(2):
+            for j in range(i, 2):
+                still_ready(j)
+            check()
+            line = ("Stop-v1 %d %s" % (i, plan)).encode("ascii")
+            try:
+                r = stop(i, line)
+            except Exception:
+                raise RelayError("stop failed") from None
+            # A swallowed reentry or any drift poisons; checked before the reply.
+            check()
+            mapped = _stopped_bytes(r)
+            if mapped is None:
+                _fail("stop not witnessed")
+            binding(i, "stopped", mapped)
+        check()
+
+    def start_checked(self, plan, rdevs, inspect_bound, probe, launch, observe, *, _terminal=None):
         """Opt-in `start_observed` with a guest backing check at every phase.
 
         Delegates exclusively to `start_observed`; nothing is validated
@@ -843,7 +977,23 @@ class BlankTrial(Trial):
             return b
 
         return self.start_observed(plan, wrapped_bound, launch, observe,
-                                   _window=lambda: probe.check_window())
+                                   _window=lambda: probe.check_window(), _terminal=_terminal)
+
+
+_TERMINAL = object()  # private sentinel; only initial_ssh.observe_terminal_ssh threads it
+STOP_BUDGET = 134217728
+_STOPPED = re.compile(rb"AfterDetach mapped_bytes=(0|[1-9][0-9]{0,19}) budget_bytes=134217728\nPairStopped\n\Z")
+
+
+def _stopped_bytes(r):
+    """Match the native output and the fixed 64 KiB thin chunk geometry."""
+    if type(r) is not tuple or len(r) != 2 or type(r[0]) is not int or type(r[1]) is not bytes:
+        return None
+    m = _STOPPED.fullmatch(r[1])
+    if r[0] != 0 or m is None:
+        return None
+    n = int(m.group(1))
+    return n if 0 < n <= STOP_BUDGET and n % 65536 == 0 else None
 
 
 PID_MAX = 4194304

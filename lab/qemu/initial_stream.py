@@ -387,13 +387,21 @@ def _plain_bound(b, want):
             and b == want)
 
 
-def _observe(trial, plan, rdevs, digest, pipes, custody, inspect_bound, full, deadline, clock):
+def _observe(trial, plan, rdevs, digest, pipes, custody, inspect_bound, full, deadline, clock,
+             terminal=None):
     import initial
     sp = None
     detached = full is None
     try:
         sp = StreamPair(pipes, custody, deadline, clock)
         if type(trial) is not initial.BlankTrial or type(trial._bound) is not tuple:
+            _fail("observation refused")
+        # Terminal trials run only the full schedule via the private sentinel
+        # (from initial_ssh.observe_terminal_ssh); ordinary trials never take it.
+        mode = trial._terminal
+        if type(mode) is not bool or mode is not (terminal is initial._TERMINAL):
+            _fail("observation refused")
+        if mode and (detached or terminal is not initial._TERMINAL):
             _fail("observation refused")
         bound, bplan = trial._bound
         if type(plan) is not str or type(bplan) is not str or plan != bplan:
@@ -423,7 +431,8 @@ def _observe(trial, plan, rdevs, digest, pipes, custody, inspect_bound, full, de
         probe.check_window()  # refuse stale custody before the first inspection
         trial.preflight_lvs(plan, lambda i: inspect_bound(i, None), probe)
         if not detached:
-            trial.start_checked(plan, rdevs, inspect_bound, probe, launch, observe)
+            trial.start_checked(plan, rdevs, inspect_bound, probe, launch, observe,
+                                _terminal=terminal)
             if not probe.done or sp.exchanges != len(SCHEDULE):
                 _fail("observation refused")
         else:

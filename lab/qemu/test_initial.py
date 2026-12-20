@@ -1736,7 +1736,8 @@ class BlankChecked(unittest.TestCase):
 
     def test_unknown_phase_refused(self):
         # Drive the wrapper with an unknown phase via a patched delegate.
-        def bad_delegate(t, plan, ib, launch, observe, *, _window):
+        def bad_delegate(t, plan, ib, launch, observe, *, _window, _terminal):
+            self.assertIsNone(_terminal)
             return initial.BlankTrial.start_ready(t, plan, lambda i: ib(i, "attached"),
                                                   launch, observe)
 
