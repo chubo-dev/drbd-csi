@@ -116,11 +116,48 @@ chubo_preflight VG VG_UUID POOL POOL_UUID
 - Run it as a privileged one-shot under the isolated LVM configuration above,
   after reactivation and before scheduling.
 
+### Opt-in single-PV form
+
+```sh
+chubo_preflight VG VG_UUID POOL POOL_UUID --single-pv BOOT_ID MAJ:MIN
+```
+
+- The v1 form above is unchanged. The fifth argument `--single-pv` selects
+  this form, which takes exactly seven UTF-8 arguments. `BOOT_ID` must be a
+  canonical lowercase nonzero UUID. `MAJ:MIN` must be canonical decimal `u32`
+  values with a nonzero major and no padding. All arguments are validated
+  before any probe.
+- The trusted OS maps the approved stable disk identity to `BOOT_ID` and
+  `MAJ:MIN` on each boot. The preflight never guesses, discovers, opens
+  devices or falls back to another layout.
+- It reads `/proc/sys/kernel/random/boot_id` and `/sys/block` only, before
+  and after the unchanged v1 profile/poll/profile run. Each observation
+  requires the approved boot, exactly one `dm-N` whose `dm/uuid` is
+  `LVM-<VG_UUID without hyphens><POOL_UUID without hyphens>-tpool`, exactly
+  two distinct `dm-N` slaves, and under each exactly one identical direct
+  slave. That slave must be a whole disk under `/sys/block` (no `partition`),
+  not a DM device, with no slaves of its own and `dev` equal to `MAJ:MIN`.
+  Each slave link must resolve to the corresponding entry in the same
+  sysfs tree. Device numbers must be distinct across the four devices.
+  Reads and listings are bounded and names must be simple. The two
+  observations must match on boot and on every sorted name and device number.
+- No `lvs` runs unless the first observation matches. On success it prints
+  only `chubo-preflight-v2 single-pv graph-profile-pool-profile-graph matched`.
+  Any failure prints the same `chubo_preflight: refused`.
+- Reauthorize every boot, including after a rollback. Obtain a fresh
+  `BOOT_ID` and `MAJ:MIN` approval from the trusted OS for the current boot.
+- Limits: it trusts sysfs to be complete and stable between reads. A device
+  number is a per-boot approval, not a stable identity. Success does not mean
+  exclusive access or readiness. A change followed by reversal can escape
+  observation. The OS must prevent device number reuse during approval.
+
 ## Remaining proof
 
 - Unprivileged unit tests (`cargo test --example chubo_preflight`) cover
   argument parsing, call ordering and counts, pool mismatch, timeout, drift and
-  reboot mismatch with fake inputs. They simulate reactivation. Chubo verification remains open.
+  reboot mismatch with fake inputs. The single-PV tests also cover stale boot
+  approval, ambiguous and missing devices, misdirected links, split backing
+  and graph changes. They simulate reactivation. Chubo verification remains open.
 - Remaining checks include
   - a run on a Chubo guest with the real module set and a preprovisioned pool,
     plus adverse runs (helper enabled, module absent, wrong UUID, inactive
