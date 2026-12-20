@@ -480,6 +480,21 @@ inode through teardown.
   Initial lines may
   the harness write `arm-v2` on the right and continue with step 2 and
   the same ordinary disconnect path.
+- Virgin-lineage samples (both the check before Joined and the one before
+  Initial) also refuse prior-role and pending I/O state. The two samples
+  must keep identical device flags. In each sample the flags must be 0 or
+  only `MDF_AL_CLEAN` (bit 7). Any other bit is refused, including primary,
+  crashed primary, lost quorum, consistent, was up to date, AL disabled,
+  have quorum and unknown bits. The device read and write sectors, upper
+  and lower pending, and the peer received and sent sectors, pending and
+  unacked counts must all be zero in both samples. A nonzero value in
+  either sample stops the sequence without replay. The gate is never
+  relaxed to accept counts seen on a real guest. AL and bitmap writes are
+  excluded from these counters. Zero counters do not prove continuous
+  inactivity, because a reconnect resets them, and a clean sample says
+  nothing about history. Lost event coverage, prior-role history, exclusive
+  ownership, open users and in-flight connection statistics still need
+  separate proof.
 
 This is sequential evidence on an exclusive disposable fixture, not an
 atomic or remote-liveness proof. It issues only additional reads,
