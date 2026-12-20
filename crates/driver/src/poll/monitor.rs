@@ -125,6 +125,32 @@ impl<'a, R: Runner, C: Clock> PoolMonitor<'a, R, C> {
         outcome
     }
 
+    /// Read the capacity clock to start a bounded sample. Rollback
+    /// invalidates capacity at the last known time and refuses with
+    /// [`Refusal::Future`]. Reservations are kept. This is a veto only.
+    pub fn sample_start(&mut self) -> Result<Millis, Refusal> {
+        self.poller.capacity_time()
+    }
+
+    /// Veto a sample started at `start` once it is older than
+    /// `policy.max_age` (inclusive bound passes). Rollback relative to the
+    /// last read or to `start` refuses with [`Refusal::Future`]; an aged
+    /// sample refuses with [`Refusal::Stale`]. Either refusal invalidates
+    /// capacity at the last known time and keeps reservations.
+    pub fn check_sample_age(&mut self, start: Millis) -> Result<(), Refusal> {
+        let now = self.poller.capacity_time()?;
+        let p = &mut self.poller;
+        let Some(age) = now.checked_sub(start) else {
+            p.model.invalidate(p.last);
+            return Err(Refusal::Future);
+        };
+        if age > self.policy.max_age {
+            p.model.invalidate(p.last);
+            return Err(Refusal::Stale);
+        }
+        Ok(())
+    }
+
     /// Admit against the current observation under the fixed policy.
     pub fn admit(&mut self, id: ReservationId, demand: Demand) -> Result<(), Refusal> {
         self.poller.admit(&self.policy, id, demand)
@@ -349,6 +375,58 @@ mod tests {
             Err(Refusal::DuplicateReservation)
         );
         assert_eq!(m.poller.runner.calls, 2);
+    }
+
+    fn start(m: &mut M, at: Millis) -> Result<Millis, Refusal> {
+        m.poller.clock.0.push_back(at);
+        m.sample_start()
+    }
+
+    fn age(m: &mut M, at: Millis, s: Millis) -> Result<(), Refusal> {
+        m.poller.clock.0.push_back(at);
+        m.check_sample_age(s)
+    }
+
+    #[test]
+    fn sample_age_inclusive_and_stale_invalidates_keeping_reservations() {
+        let mut m = monitor(1_000).unwrap();
+        polled_ok(tick(&mut m, &[0, 1, 2], Some(Ok(report()))));
+        assert_eq!(admit(&mut m, 3, 1), Ok(()));
+        let s = start(&mut m, 10).unwrap();
+        assert_eq!(s, 10);
+        assert_eq!(age(&mut m, 2_010, s), Ok(()));
+        assert!(m.observation().is_some());
+        assert_eq!(age(&mut m, 2_011, s), Err(Refusal::Stale));
+        assert_eq!(m.observation(), None);
+        assert_eq!(m.poller.runner.calls, 1);
+        polled_ok(tick(&mut m, &[2_012, 2_013, 2_014], Some(Ok(report()))));
+        assert_eq!(admit(&mut m, 2_015, 1), Err(Refusal::DuplicateReservation));
+    }
+
+    #[test]
+    fn sample_split_delay_is_cumulative() {
+        let mut m = monitor(1_000).unwrap();
+        polled_ok(tick(&mut m, &[0, 1, 2], Some(Ok(report()))));
+        let s = start(&mut m, 2).unwrap();
+        assert_eq!(age(&mut m, 1_502, s), Ok(()));
+        assert_eq!(age(&mut m, 2_003, s), Err(Refusal::Stale));
+        assert_eq!(m.observation(), None);
+    }
+
+    #[test]
+    fn sample_rollback_invalidates_keeping_reservations() {
+        let mut m = monitor(1_000).unwrap();
+        polled_ok(tick(&mut m, &[0, 10, 20], Some(Ok(report()))));
+        assert_eq!(admit(&mut m, 30, 1), Ok(()));
+        assert_eq!(start(&mut m, 25), Err(Refusal::Future));
+        assert_eq!(m.observation(), None);
+        polled_ok(tick(&mut m, &[1_030, 1_031, 1_032], Some(Ok(report()))));
+        // Start ahead of the clock read: checked subtraction refuses.
+        assert_eq!(age(&mut m, 1_040, 1_050), Err(Refusal::Future));
+        assert_eq!(m.observation(), None);
+        assert_eq!(m.poller.last, 1_040);
+        polled_ok(tick(&mut m, &[2_040, 2_041, 2_042], Some(Ok(report()))));
+        assert_eq!(admit(&mut m, 2_043, 1), Err(Refusal::DuplicateReservation));
     }
 
     #[test]

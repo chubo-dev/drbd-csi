@@ -120,7 +120,14 @@ pub fn run_geom<R: Runner, C: Clock>(
                 sleep(due - t);
             }
         }
+        // One bounded sample: the clock is read immediately before the first
+        // guard, and both guards, `lvs`, admission and the final check must fall
+        // within `policy.max_age` of it (inclusive).
+        let start = m.sample_start().map_err(|e| format!("capacity: {e:?}"))?;
         let pre = guard()?;
+        // A slow first guard means no poll.
+        m.check_sample_age(start)
+            .map_err(|e| format!("capacity: {e:?}"))?;
         let o = match m.tick() {
             Tick::Polled(Ok(o)) => o,
             Tick::Polled(Err(e)) => return Err(format!("poll failed: {e:?}")),
@@ -137,11 +144,17 @@ pub fn run_geom<R: Runner, C: Clock>(
                 _ => return Err(GEOMETRY_MISSING.into()),
             }
         }
+        m.check_sample_age(start)
+            .map_err(|e| format!("capacity: {e:?}"))?;
         let r = if held {
             m.revalidate(ID, demand)
         } else {
             m.admit(ID, demand)
         };
+        // A late sample cannot be reported. Keep any admitted charge
+        // until the monitor is dropped.
+        m.check_sample_age(start)
+            .map_err(|e| format!("capacity: {e:?}"))?;
         let status = match r {
             Ok(()) => {
                 held = true;
@@ -771,6 +784,71 @@ mod tests {
             assert_eq!(lines.len() as u32, at / 2 - 1);
             assert_eq!(r.script.borrow().len() as u32, 3 - at / 2);
         }
+    }
+
+    fn delay_at(plan: Vec<(u32, Millis)>) -> impl FnMut(u32, &Cell<Millis>) -> Result<(), String> {
+        move |k, c| {
+            for &(at, ms) in &plan {
+                if k == at {
+                    c.set(c.get() + ms);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn slow_first_guard_means_no_poll() {
+        let mut r = rig(vec![fits(), fits()]);
+        let (res, lines) = go_with(&mut r, 2, delay_at(vec![(1, POLICY.max_age + 1)]));
+        assert_eq!(res, Err("capacity: Stale".into()));
+        assert!(lines.is_empty());
+        assert_eq!(r.script.borrow().len(), 2, "no poll");
+        assert!(!r.m.release(ID), "no charge");
+    }
+
+    #[test]
+    fn slow_later_first_guard_keeps_held_charge_without_poll() {
+        let mut r = rig(vec![fits(), fits(), fits()]);
+        let (res, lines) = go_with(&mut r, 3, delay_at(vec![(3, POLICY.max_age + 1)]));
+        assert_eq!(res, Err("capacity: Stale".into()));
+        assert_eq!(statuses(&lines), ["Held"]);
+        assert_eq!(r.script.borrow().len(), 2, "no further polls");
+        assert!(r.m.release(ID) && !r.m.release(ID), "exactly one charge");
+    }
+
+    #[test]
+    fn split_guard_delays_are_cumulative() {
+        // The poll itself takes 10 ms of fake time.
+        let a = POLICY.max_age / 2;
+        for (first, later) in [(1, 2), (3, 4)] {
+            // Exact inclusive boundary passes.
+            let b = POLICY.max_age - 10 - a;
+            let mut r = rig(vec![fits(), fits()]);
+            let (res, lines) = go_with(&mut r, 2, delay_at(vec![(first, a), (later, b)]));
+            assert_eq!(res, Ok(false));
+            assert_eq!(statuses(&lines), ["Held", "Held"]);
+            assert!(r.m.release(ID) && !r.m.release(ID));
+            // One more millisecond: no admission, no line, no later poll.
+            let mut r = rig(vec![fits(), fits(), fits()]);
+            let (res, lines) = go_with(&mut r, 3, delay_at(vec![(first, a), (later, b + 1)]));
+            assert_eq!(res, Err("capacity: Stale".into()));
+            let done = (first / 2) as usize;
+            assert_eq!(lines.len(), done);
+            assert_eq!(r.script.borrow().len(), 2 - done, "no later poll");
+            assert_eq!(r.m.release(ID), done == 1, "no leaked proposed charge");
+        }
+    }
+
+    #[test]
+    fn first_guard_at_exact_boundary_then_poll_is_stale() {
+        let mut r = rig(vec![fits(), fits()]);
+        let (res, lines) = go_with(&mut r, 2, delay_at(vec![(1, POLICY.max_age)]));
+        // Passes the pre-tick check, but the poll's 10 ms ages it out.
+        assert_eq!(res, Err("capacity: Stale".into()));
+        assert!(lines.is_empty());
+        assert_eq!(r.script.borrow().len(), 1);
+        assert!(!r.m.release(ID));
     }
 
     #[test]
