@@ -169,7 +169,9 @@ pub fn run_geom<R: Runner, C: Clock>(
 /// retried or switched on failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
-    /// `monitor-pool`: strict `csilab-pool` name lookup ([`kernel::check`]).
+    /// `monitor-pool`: strict `csilab-pool` name lookup
+    /// ([`kernel::InactiveGuard`]), pinned to the first verified target and
+    /// geometry for the whole invocation.
     Inactive,
     /// `monitor-active`: hidden `csilab-pool-tpool` by exact UUID
     /// ([`kernel::ActiveGuard`]), pinned to the first verified target and
@@ -178,24 +180,37 @@ pub enum Mode {
 }
 
 impl Mode {
-    /// `active` is the invocation-local pin; only [`Mode::Active`] uses it.
-    /// Active returns the verified totals of its one status read and feeds
-    /// that same decoded status to `usage` when present; inactive returns
-    /// no totals.
+    /// `active` and `inactive` are the invocation-local pins; each mode uses
+    /// only its own. Both return the verified exact totals of their one
+    /// status read. Active also feeds that same decoded status to `usage`
+    /// when present.
     pub fn kernel_check(
         self,
         active: &mut kernel::ActiveGuard,
+        inactive: &mut kernel::InactiveGuard,
         usage: Option<&mut Usage>,
         vg_uuid: &str,
         pool_uuid: &str,
     ) -> Result<Totals, String> {
         match self {
-            Mode::Inactive => kernel::check(vg_uuid, pool_uuid).map(|()| None),
+            Mode::Inactive => inactive_totals_with(inactive, &mut kernel::Real, vg_uuid, pool_uuid),
             Mode::Active => {
                 active_totals_with(active, &mut kernel::Real, usage, vg_uuid, pool_uuid)
             }
         }
     }
+}
+
+/// The `monitor-pool` guard path: one pinned verified status read through
+/// the strict alias resolver, then its exact totals for the geometry check.
+pub(crate) fn inactive_totals_with(
+    inactive: &mut kernel::InactiveGuard,
+    io: &mut impl kernel::Io,
+    vg_uuid: &str,
+    pool_uuid: &str,
+) -> Result<Totals, String> {
+    let s = inactive.status_with(io, vg_uuid, pool_uuid)?;
+    Ok(Some((s.data_total, s.meta_total)))
 }
 
 /// The one shared active guard path for `monitor-active` and
@@ -216,9 +231,10 @@ pub(crate) fn active_totals_with(
 }
 
 impl Mode {
-    /// Whether this mode's guards must report kernel totals.
+    /// Whether this mode's guards must report kernel totals: both modes
+    /// compare each guard's totals with the same sample's `lvs` totals.
     pub fn geometry(self) -> bool {
-        self == Mode::Active
+        matches!(self, Mode::Active | Mode::Inactive)
     }
 }
 
@@ -435,6 +451,7 @@ fn monitor_mode(
     let mut clock = Mono(start);
     // One pin per invocation: never reset, so drift ends the run.
     let mut active = kernel::ActiveGuard::default();
+    let mut inactive = kernel::InactiveGuard::default();
     run_geom(
         &mut m,
         samples,
@@ -445,9 +462,14 @@ fn monitor_mode(
                 b if b == boot => {}
                 _ => return Err("boot changed".into()),
             }
-            // Independent kernel veto on both sides of each poll; active
-            // totals are compared with the same sample's `lvs` geometry.
-            mode.kernel_check(&mut active, usage.as_deref_mut(), vg_uuid, pool_uuid)
+            // Both kernel reads must match this sample's `lvs` geometry.
+            mode.kernel_check(
+                &mut active,
+                &mut inactive,
+                usage.as_deref_mut(),
+                vg_uuid,
+                pool_uuid,
+            )
         },
         || clock.now(),
         |ms| std::thread::sleep(Duration::from_millis(ms)),
@@ -940,6 +962,256 @@ mod tests {
         assert_eq!(f.borrow().status_calls, 4);
         let e = format!("{:?}", shorts.map(|(_, e)| e));
         assert!(!e.contains(VU) && !e.contains(LU) && !e.contains("253"));
+    }
+
+    /// The actual `monitor-pool` caller path: [`run_geom`] with
+    /// [`Mode::Inactive`] geometry and one invocation-owned
+    /// [`kernel::InactiveGuard`] through [`inactive_totals_with`]. `edit`
+    /// mutates the kernel fake just before guard call `at` (odd = pre-poll).
+    fn go_inactive(
+        r: &mut Rig,
+        n: u32,
+        f: Rc<RefCell<kernel::fake::Fake>>,
+        at: u32,
+        edit: impl Fn(&mut kernel::fake::Fake),
+    ) -> (Result<bool, String>, Vec<String>) {
+        let mut g = kernel::InactiveGuard::default();
+        let mut lines = Vec::new();
+        let mut k = 0;
+        let (c1, c2) = (r.clk.0.clone(), r.clk.0.clone());
+        let res = run_geom(
+            &mut r.m,
+            n,
+            D,
+            Mode::Inactive.geometry(),
+            || {
+                k += 1;
+                if k == at {
+                    edit(&mut f.borrow_mut());
+                }
+                inactive_totals_with(&mut g, &mut *f.borrow_mut(), VU, LU)
+            },
+            || c1.get(),
+            |ms| c2.set(c2.get() + ms),
+            |l| {
+                lines.push(l);
+                Ok(())
+            },
+        );
+        (res, lines)
+    }
+
+    /// Mapper-resolved inactive fixture over the 512 MiB pool.
+    fn big_mapper(status: Vec<Result<Vec<u8>, String>>) -> kernel::fake::Fake {
+        use kernel::fake::*;
+        let mut f = with_mapper(status);
+        f.files.insert(
+            "/sys/dev/block/253:4/size".into(),
+            format!("{BIG_SECTORS}\n").into_bytes(),
+        );
+        f
+    }
+
+    #[test]
+    fn inactive_rejects_replaced_identity_even_with_matching_arguments() {
+        let mut f = kernel::fake::with_mapper(vec![kernel::fake::healthy()]);
+        let mut g = kernel::InactiveGuard::default();
+        g.status_with(&mut f, VU, LU).unwrap();
+        let other = "CCCCCC-bbbb-cccc-dddd-eeee-ffff-gggggg";
+        f.files.insert(
+            "/sys/dev/block/253:4/dm/uuid".into(),
+            format!("{}\n", kernel::expected_uuid(other, LU)).into_bytes(),
+        );
+        assert_eq!(
+            g.status_with(&mut f, other, LU).unwrap_err(),
+            kernel::ACTIVE_DRIFT
+        );
+        assert_eq!(f.status_calls, 1);
+    }
+
+    #[test]
+    fn inactive_geometry_is_required_and_usage_churn_passes() {
+        use kernel::fake::*;
+        assert!(Mode::Inactive.geometry() && Mode::Active.geometry());
+        let f = Rc::new(RefCell::new(with_mapper(vec![
+            data_line(500),
+            meta_line(200),
+            healthy(),
+            data_line(600),
+        ])));
+        let mut r = rig(vec![fits(), report(256, "20.00", 8, "3.00")]);
+        let (res, lines) = go_inactive(&mut r, 2, f.clone(), 0, |_| {});
+        assert_eq!(res, Ok(false));
+        assert_eq!(statuses(&lines), ["Held", "Held"]);
+        assert_eq!(f.borrow().status_calls, 4, "exactly one read per guard");
+        assert!(r.script.borrow().is_empty());
+    }
+
+    #[test]
+    fn inactive_target_or_geometry_drift_stops_without_line() {
+        use kernel::fake::Fake;
+        use kernel::fake::*;
+        let rebind = |g: &mut Fake| {
+            // Same UUID, name and size behind another device number.
+            for k in ["dev", "dm/name", "dm/uuid", "size"] {
+                let v = g.files[&format!("/sys/dev/block/253:4/{k}")].clone();
+                g.files.insert(format!("/sys/dev/block/253:5/{k}"), v);
+            }
+            g.files
+                .insert("/sys/dev/block/253:5/dev".into(), b"253:5\n".to_vec());
+            g.mapper = Some((253 << 8) | 5);
+        };
+        let grow = |g: &mut Fake| {
+            g.files.insert(
+                "/sys/dev/block/253:4/size".into(),
+                format!("{BIG_SECTORS}\n").into_bytes(),
+            );
+        };
+        let missing = |g: &mut Fake| {
+            g.files.remove("/sys/dev/block/253:4/dm/uuid");
+        };
+        type Case = (
+            &'static str,
+            u32,
+            Box<dyn Fn(&mut Fake)>,
+            Option<&'static str>,
+        );
+        let cases: Vec<Case> = vec![
+            (
+                "rebind between ticks",
+                3,
+                Box::new(rebind),
+                Some(kernel::ACTIVE_DRIFT),
+            ),
+            (
+                "rebind within poll",
+                4,
+                Box::new(rebind),
+                Some(kernel::ACTIVE_DRIFT),
+            ),
+            (
+                "sectors between ticks",
+                3,
+                Box::new(grow),
+                Some(kernel::ACTIVE_DRIFT),
+            ),
+            (
+                "sectors within poll",
+                4,
+                Box::new(grow),
+                Some(kernel::ACTIVE_DRIFT),
+            ),
+            ("missing target", 3, Box::new(missing), None),
+            ("missing within poll", 4, Box::new(missing), None),
+        ];
+        for (what, at, edit, want) in cases {
+            let f = Rc::new(RefCell::new(with_mapper(vec![healthy(); 4])));
+            let mut r = rig(vec![fits(), fits(), fits()]);
+            let (res, lines) = go_inactive(&mut r, 3, f.clone(), at, edit);
+            let e = res.unwrap_err();
+            if let Some(w) = want {
+                assert_eq!(e, w, "{what}");
+            }
+            assert!(!e.contains(VU) && !e.contains(LU) && !e.contains("253"));
+            assert_eq!(statuses(&lines), ["Held"], "{what}: earlier line kept");
+            assert_eq!(f.borrow().status_calls, at - 1, "{what}: no status");
+            let left = if at == 3 { 2 } else { 1 };
+            assert_eq!(r.script.borrow().len(), left, "{what}: no continuation");
+            assert!(r.m.release(ID) && !r.m.release(ID), "{what}: one charge");
+        }
+        // Healthy but enlarged metadata, on the first post-poll (no line,
+        // no charge) and between ticks after Held.
+        let bigger = || line("7 100/4096 400/4096 - rw discard_passdown queue_if_no_space - 1024 ");
+        for (st, held, left) in [
+            (vec![healthy(), bigger()], 0, 1),
+            (vec![healthy(), healthy(), bigger()], 1, 1),
+        ] {
+            let n = st.len() as u32;
+            let f = Rc::new(RefCell::new(with_mapper(st)));
+            let mut r = rig(vec![fits(), fits()]);
+            let (res, lines) = go_inactive(&mut r, 2, f.clone(), 0, |_| {});
+            assert_eq!(res, Err(kernel::ACTIVE_DRIFT.into()));
+            assert_eq!(lines.len(), held, "no Held on drift");
+            assert_eq!(f.borrow().status_calls, n, "no extra status");
+            assert_eq!(r.script.borrow().len(), left);
+        }
+        // Failed read after Held: no line, no retry.
+        let f = Rc::new(RefCell::new(with_mapper(vec![
+            healthy(),
+            healthy(),
+            healthy(),
+            Err("dmsetup failed".into()),
+        ])));
+        let mut r = rig(vec![fits(), fits(), fits()]);
+        let (res, lines) = go_inactive(&mut r, 3, f.clone(), 0, |_| {});
+        assert!(res.is_err());
+        assert_eq!(statuses(&lines), ["Held"]);
+        assert_eq!(f.borrow().status_calls, 4, "never retried");
+        assert_eq!(r.script.borrow().len(), 1);
+    }
+
+    #[test]
+    fn inactive_stale_lvs_geometry_is_refused_before_admission() {
+        use kernel::fake::*;
+        for stale in [
+            report(512, "10.00", 8, "1.00"),
+            report(128, "10.00", 8, "1.00"),
+            report(256, "10.00", 16, "1.00"),
+            report(256, "10.00", 4, "1.00"),
+        ] {
+            // First sample: nothing printed, nothing charged.
+            let f = Rc::new(RefCell::new(with_mapper(vec![healthy(); 2])));
+            let mut r = rig(vec![stale.clone(), fits()]);
+            let (res, lines) = go_inactive(&mut r, 2, f.clone(), 0, |_| {});
+            assert_eq!(res, Err(GEOMETRY_MISMATCH.into()));
+            assert!(lines.is_empty());
+            assert_eq!(f.borrow().status_calls, 2);
+            assert_eq!(r.script.borrow().len(), 1, "no next poll");
+            assert!(!r.m.release(ID), "no charge taken");
+            // After Held: earlier line kept, no revalidation, no next poll.
+            let f = Rc::new(RefCell::new(with_mapper(vec![healthy(); 4])));
+            let mut r = rig(vec![fits(), stale, fits()]);
+            let (res, lines) = go_inactive(&mut r, 3, f.clone(), 0, |_| {});
+            assert_eq!(res, Err(GEOMETRY_MISMATCH.into()));
+            assert_eq!(statuses(&lines), ["Held"]);
+            assert_eq!(f.borrow().status_calls, 4);
+            assert_eq!(r.script.borrow().len(), 1);
+        }
+    }
+
+    #[test]
+    fn inactive_shortage_then_fresh_guard_after_expansion_recovers() {
+        use kernel::fake::*;
+        for (b, e) in [
+            (data_line(data_edge() + 1), kernel::DATA_SHORT),
+            (meta_line(meta_edge() + 1), kernel::META_SHORT),
+        ] {
+            let f = Rc::new(RefCell::new(with_mapper(vec![healthy(), healthy(), b])));
+            let mut r = rig(vec![fits(), fits(), fits()]);
+            let (res, lines) = go_inactive(&mut r, 3, f.clone(), 0, |_| {});
+            assert_eq!(res, Err(e.into()));
+            assert_eq!(statuses(&lines), ["Held"], "no Held one block short");
+            assert_eq!(f.borrow().status_calls, 3, "never retried");
+            assert_eq!(r.script.borrow().len(), 2, "no next poll");
+        }
+        // The pre-expansion guard refuses the extended pool...
+        let f = Rc::new(RefCell::new(with_mapper(vec![healthy(), healthy()])));
+        let mut r = rig(vec![fits(), big_fits()]);
+        let (res, lines) = go_inactive(&mut r, 2, f.clone(), 3, |g| {
+            let b = big_mapper(vec![big_healthy()]);
+            g.files = b.files;
+            g.status = b.status;
+        });
+        assert_eq!(res, Err(kernel::ACTIVE_DRIFT.into()));
+        assert_eq!(statuses(&lines), ["Held"]);
+        assert_eq!(f.borrow().status_calls, 2);
+        // ...and a fresh invocation with a fresh guard and matching lvs passes.
+        let f = Rc::new(RefCell::new(big_mapper(vec![big_healthy(); 4])));
+        let mut r = rig(vec![big_fits(), big_fits()]);
+        let (res, lines) = go_inactive(&mut r, 2, f.clone(), 0, |_| {});
+        assert_eq!(res, Ok(false));
+        assert_eq!(statuses(&lines), ["Held", "Held"]);
+        assert_eq!(f.borrow().status_calls, 4);
     }
 
     fn active_guard(

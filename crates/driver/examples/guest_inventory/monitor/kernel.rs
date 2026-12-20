@@ -192,29 +192,95 @@ fn parse_line(raw: &[u8], sectors: u64) -> Result<PoolStatus, String> {
     decode(&payload, CHUNK_BYTES, sectors).map_err(|e| format!("pool status: {e:?}"))
 }
 
-/// Identity, one status read, identity again; then decode and veto. The
-/// same decoded status must then independently cover the single monitor
-/// charge: `create::LV_BYTES + POLICY.data_reserve` data and
+/// Unpinned test-only reference for one [`InactiveGuard`] check: identity,
+/// one status read, identity again; then decode and veto. The same decoded
+/// status must then independently cover the single monitor charge:
+/// `create::LV_BYTES + POLICY.data_reserve` data and
 /// `create::META_CHARGE + POLICY.meta_reserve` metadata in exact bytes
 /// (the kernel metadata used count already includes its reserve, so the
 /// reserve is counted once). Equality passes. No further read, no retry.
+#[cfg(test)]
 pub fn check_with(io: &mut impl Io, vg_uuid: &str, pool_uuid: &str) -> Result<(), String> {
-    let uuid = expected_uuid(vg_uuid, pool_uuid);
-    let before = identity(io, &uuid)?;
-    let (major, minor) = before.0.split_once(':').ok_or("missing device number")?;
-    let raw = io.dmsetup(&["status", "--noflush", "-j", major, "-m", minor])?;
-    if identity(io, &uuid).map_err(|_| String::from("pool mapping changed"))? != before {
-        return Err("pool mapping changed during observation".into());
+    InactiveGuard::default()
+        .status_with(io, vg_uuid, pool_uuid)
+        .map(|_| ())
+}
+
+/// Target pinned by the first successful inactive guard of an invocation:
+/// verified `(MAJ:MIN, sectors)` under the expected DM UUID and decoded
+/// totals in bytes.
+#[derive(Debug, PartialEq)]
+struct InactivePin {
+    uuid: String,
+    id: (String, u64),
+    data_total: u64,
+    meta_total: u64,
+}
+
+/// Invocation-local `monitor-pool` veto state, analogous to
+/// [`ActiveGuard`] but over the strict `csilab-pool` alias resolver. The
+/// first fully successful check pins the verified identity (expected DM
+/// UUID, `MAJ:MIN`, sector count) and decoded `data_total`/`meta_total`;
+/// every later check must match exactly. Identity drift (same UUID on
+/// another device, changed sectors) is refused before any status is issued;
+/// geometry drift (even growth, even with headroom) after decode, before
+/// the cover. Used counters may vary. Never reset; recovery (for example
+/// after a pool extension) is by a fresh invocation only. This cannot
+/// detect a swap and restoration between observations and never grants
+/// admission.
+#[derive(Debug, Default)]
+pub struct InactiveGuard {
+    pinned: Option<InactivePin>,
+}
+
+impl InactiveGuard {
+    /// One guarded read: identity, one status read, identity again, decode,
+    /// full/health veto, pinned geometry, single-charge cover. Returns the
+    /// decoded status only after all pass. No further read, no retry.
+    pub(crate) fn status_with(
+        &mut self,
+        io: &mut impl Io,
+        vg_uuid: &str,
+        pool_uuid: &str,
+    ) -> Result<PoolStatus, String> {
+        let uuid = expected_uuid(vg_uuid, pool_uuid);
+        let before = identity(io, &uuid)?;
+        if self
+            .pinned
+            .as_ref()
+            .is_some_and(|p| p.uuid != uuid || p.id != before)
+        {
+            return Err(ACTIVE_DRIFT.into());
+        }
+        let (major, minor) = before.0.split_once(':').ok_or("missing device number")?;
+        let raw = io.dmsetup(&["status", "--noflush", "-j", major, "-m", minor])?;
+        if identity(io, &uuid).map_err(|_| String::from("pool mapping changed"))? != before {
+            return Err("pool mapping changed during observation".into());
+        }
+        let s = veto(&raw, before.1)?;
+        if let Some(p) = &self.pinned
+            && (p.meta_total != s.meta_total || p.data_total != s.data_total)
+        {
+            return Err(ACTIVE_DRIFT.into());
+        }
+        use crate::create::{LV_BYTES, META_CHARGE, POLICY};
+        covers(
+            &s,
+            LV_BYTES,
+            POLICY.data_reserve,
+            META_CHARGE,
+            POLICY.meta_reserve,
+        )?;
+        if self.pinned.is_none() {
+            self.pinned = Some(InactivePin {
+                uuid,
+                id: before,
+                data_total: s.data_total,
+                meta_total: s.meta_total,
+            });
+        }
+        Ok(s)
     }
-    let s = veto(&raw, before.1)?;
-    use crate::create::{LV_BYTES, META_CHARGE, POLICY};
-    covers(
-        &s,
-        LV_BYTES,
-        POLICY.data_reserve,
-        META_CHARGE,
-        POLICY.meta_reserve,
-    )
 }
 
 pub const DATA_SHORT: &str = "kernel pool data cannot cover outstanding charge";
@@ -230,10 +296,6 @@ fn veto(raw: &[u8], sectors: u64) -> Result<PoolStatus, String> {
         return Err("kernel pool metadata full".into());
     }
     Ok(s)
-}
-
-pub fn check(vg_uuid: &str, pool_uuid: &str) -> Result<(), String> {
-    check_with(&mut Real, vg_uuid, pool_uuid)
 }
 
 /// Names the `-tpool` UUID may carry on the post-reboot `*-next` paths:
