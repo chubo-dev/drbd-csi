@@ -999,6 +999,32 @@ a reserve shortfall; physical metadata exhaustion remains untested.
 This monitor alone cannot measure sparse resync, which still needs its
 own test.
 
+### Sampled allocation growth (`monitor-usage`)
+
+`guest_inventory monitor-usage VG_UUID POOL_UUID HOSTNAME SAMPLES` is
+`monitor-active` with the same validation, schedule, deadlines, pinned
+guard, sample lines and nonzero exit on pressure. It additionally records
+kernel `data_used` and `meta_used` in bytes from the same verified status
+read of every guard, on both sides of every poll. The first successful
+guard is the baseline and is never reset. Any later reading whose data used
+exceeds the baseline by more than `create::LV_BYTES`, or whose metadata
+used exceeds it by more than `create::META_CHARGE`, stops the run before
+that sample is printed (equality and decreases pass), even with ample
+headroom. A transient peak counts even if the counter falls later. The
+full-charge kernel cover still applies independently. Only on full success
+without pressure and exactly `2 * SAMPLES` readings is one flushed line
+`usage reads=N data_first=… data_peak=… data_last=… meta_first=…
+meta_peak=… meta_last=…` appended; any failure, drift, stale sample,
+output failure or pressure prints no summary.
+
+Procedure and limits: establish the baseline before the activity being
+measured and take a separate last run after it; a single run does not
+bracket the activity by itself. The counters cover the entire pool,
+including every thin and the kernel metadata reserve, not one volume.
+Sampling at one-second ticks may miss peaks between reads. This is not
+proof of attribution, complete transfer, sparse resync, exhaustion
+behavior, continuous identity between reads or production authority.
+
 ## Next-volume admission after reboot
 
 `guest_inventory check-next VG_UUID POOL_UUID HOSTNAME` is read-only and

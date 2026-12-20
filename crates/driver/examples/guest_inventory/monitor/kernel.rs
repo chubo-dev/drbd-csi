@@ -380,6 +380,17 @@ impl ActiveGuard {
         vg_uuid: &str,
         pool_uuid: &str,
     ) -> Result<(), String> {
+        self.status_with(io, vg_uuid, pool_uuid).map(|_| ())
+    }
+
+    /// [`Self::check_with`] returning the same decoded status it verified,
+    /// only after the pin, veto and cover checks pass. No further read.
+    pub(crate) fn status_with(
+        &mut self,
+        io: &mut impl Io,
+        vg_uuid: &str,
+        pool_uuid: &str,
+    ) -> Result<PoolStatus, String> {
         let pinned = self.pinned.as_ref().map(|p| &p.id);
         let (raw, id) = next_read_named(io, vg_uuid, pool_uuid, Some(ACTIVE_NAME), pinned)?;
         let s = veto(&raw, id.size)?;
@@ -403,11 +414,15 @@ impl ActiveGuard {
                 data_total: s.data_total,
             });
         }
-        Ok(())
+        Ok(s)
     }
 
     pub fn check(&mut self, vg_uuid: &str, pool_uuid: &str) -> Result<(), String> {
         self.check_with(&mut Real, vg_uuid, pool_uuid)
+    }
+
+    pub(crate) fn status(&mut self, vg_uuid: &str, pool_uuid: &str) -> Result<PoolStatus, String> {
+        self.status_with(&mut Real, vg_uuid, pool_uuid)
     }
 }
 
