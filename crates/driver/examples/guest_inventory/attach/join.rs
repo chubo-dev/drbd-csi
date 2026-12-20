@@ -287,8 +287,25 @@ fn await_approval<G: Effects>(
     Err(format!("{} approval samples exhausted", w.name()))
 }
 
+/// Agreement only: one strict quiet checkpoint bracketed by the deadline.
+/// A veto only; passing proves nothing and authorizes nothing.
+fn quiet_check(g: &mut impl Effects, clock: &mut Clock, last: bool) -> Result<(), String> {
+    clock.tick(g)?;
+    let r = if last {
+        g.quiet_finish()
+    } else {
+        g.quiet_check()
+    };
+    r.map_err(|e| format!("quiet window: {e}"))?;
+    clock.tick(g)
+}
+
 /// After Connect: only the exact Connecting (or Unconnected) stage 6 may
-/// precede the join; then two consecutive exact joined samples.
+/// precede the join; then two consecutive exact joined samples. With
+/// `quiet` (agreement only) the strict quiet window begins at the first
+/// exact joined candidate, before its retained `joined_initial`, the state
+/// gate is reconfirmed after subscription, and it is checked before
+/// WhileJoined.
 fn await_join(
     g: &mut impl Effects,
     host: &str,
@@ -296,6 +313,7 @@ fn await_join(
     ap: &Approvals,
     m: &Marks,
     clock: &mut Clock,
+    quiet: bool,
 ) -> Result<u64, String> {
     let joined = joined_state(pair);
     let waiting = [
@@ -319,6 +337,16 @@ fn await_join(
         approvals(g, ap, m)?;
         clock.tick(g)?;
         if good == 1 {
+            if quiet {
+                clock.tick(g)?;
+                let begun = g.begin_quiet();
+                clock.tick(g)?;
+                begun.map_err(|e| format!("quiet window begin failed: {e}"))?;
+                // Reconfirmed after subscription, before any retained sample.
+                state_gate(g, host, 6, &joined, true)?;
+                approvals(g, ap, m)?;
+                clock.tick(g)?;
+            }
             // Bracketed by the two consecutive exact joined gates. First-use
             // generation and effective size are refused before any read.
             g.joined_initial(&joined)
@@ -328,6 +356,9 @@ fn await_join(
         }
         if good == 2 {
             let (bytes, budget) = measured.ok_or("joined allocation missing")?;
+            if quiet {
+                quiet_check(g, clock, false)?;
+            }
             g.ready(&format!(
                 "WhileJoined mapped_bytes={bytes} budget_bytes={budget}\n"
             ))?;
@@ -833,7 +864,11 @@ pub(super) fn connected(
     g.side_free(pair.side)?;
     clock.tick(g)?;
     send(g, pair, CONNECT)?;
-    let budget = await_join(g, host, pair, &ap, &m, &mut clock)?;
+    let quiet = ap.initial.is_some();
+    let budget = await_join(g, host, pair, &ap, &m, &mut clock, quiet)?;
+    if quiet {
+        quiet_check(g, &mut clock, false)?;
+    }
     g.ready(&format!("Joined {tag}"))?;
     clock.tick(g)?;
     let joined = joined_state(pair);
@@ -853,6 +888,9 @@ pub(super) fn connected(
         state_gate(g, host, 6, &joined, true)?;
         approvals(g, &ap, &m)?;
         clock.tick(g)?;
+        // The quiet window retained since the first joined candidate is
+        // consumed immediately before Initial. Veto only.
+        quiet_check(g, &mut clock, true)?;
         g.ready(&format!("Initial {tag}"))?;
         clock.tick(g)?;
         // Guest evidence only: reason, no state, never a protocol line.

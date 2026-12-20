@@ -266,6 +266,36 @@ impl Drbd934TrialWatch {
     }
 }
 
+/// Lab-only, read-only strict quiet window, separate from
+/// [`Drbd934TrialWatch`]. `begin` uses a fresh normal-buffer socket (not
+/// starved), pins the family and `events` group, subscribes exactly once
+/// and drops a complete profile-checked baseline. `check` verifies the same
+/// group and does one nonblocking receive: only EAGAIN passes. Any datagram,
+/// ACK, empty or truncated read, overflow, interruption or other error
+/// fails and latches permanently. `finish` is the last check and consumes
+/// the window. No filtering, wait, retry or resubscription. An invalidation
+/// guard only: never proof of historical exclusion, never an authorization.
+#[cfg(target_os = "linux")]
+pub struct Drbd934QuietWindow(events::QuietWindow<events::Live>);
+
+#[cfg(target_os = "linux")]
+impl Drbd934QuietWindow {
+    /// Subscribe once and discard a complete, profile-checked baseline.
+    pub fn begin() -> io::Result<Self> {
+        events::QuietWindow::begin(events::Live::default()).map(Self)
+    }
+
+    /// Refuse queued data, loss or group drift and latch any failure.
+    pub fn check(&mut self) -> io::Result<()> {
+        self.0.check()
+    }
+
+    /// Perform one last nonblocking check and consume the subscription.
+    pub fn finish(self) -> io::Result<()> {
+        self.0.finish()
+    }
+}
+
 /// Lab-only: full fresh resnapshot after an uncertain command outcome,
 /// without waiting. Never issues or replays any command.
 #[cfg(target_os = "linux")]

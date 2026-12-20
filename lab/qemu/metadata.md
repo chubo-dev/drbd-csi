@@ -480,6 +480,25 @@ inode through teardown.
   Initial lines may
   the harness write `arm-v2` on the right and continue with step 2 and
   the same ordinary disconnect path.
+- Strict quiet window (agreement only, separate from the trial watch
+  above). When the join first sees an exact joined candidate, before its
+  first retained lineage sample, the member opens a fresh normal-buffer
+  socket (not starved), pins the family and `events` group, subscribes
+  once and drops a complete bracketed baseline, then reconfirms the joined
+  state gate. The same window spans both lineage reads, both allocations,
+  the Joined relay and the trial watch. It is checked before `WhileJoined`
+  and before `Joined`, and consumed immediately before `Initial`, each
+  bracketed by the hold clock. A check verifies the same group and does one
+  nonblocking receive; only EAGAIN passes. Any datagram (event, ACK, empty
+  or truncated), overflow, interruption, group drift, reuse or missing
+  window stops the spent trial with no further send or line, even when
+  every snapshot is identical. Failure latches; there is no filtering,
+  wait, retry or resubscription. Ordinary starved-watch `Overflow` remains
+  an accepted wake reason and is distinct from strict-window loss. The
+  window is an invalidation veto only: it is not proof that nothing
+  happened before subscription and authorizes nothing. Pre-join
+  continuity, initial flags, fresh paired evidence and independent
+  first-copy authorization remain outstanding.
 - Virgin-lineage samples (both the check before Joined and the one before
   Initial) also refuse prior-role and pending I/O state. The two samples
   must keep identical device flags. In each sample the flags must be 0 or
