@@ -836,3 +836,58 @@ Before real guests: review the pinned QEMU launch and monitor adapter, prove
 disposal with fresh disposable guests, and independently review paired
 Ready and guarded stop. Also require verified disk, process, network and key
 pins and sole immutable command authority before provisioning.
+
+#### Fixed QEMU launcher (`initial_launch.py`, private, rehearsal only)
+
+`run_trial(plan, parent_fd, deadline)` runs inside the trusted dedicated
+owner and wires `initial_qmp.run_owned` (unchanged) to one fixed
+`/usr/local/bin/qemu-system-x86_64` (QEMU 9.1.0) launch of a single blank
+guest. It yields historical identity and positive disposal evidence only. It adds no CLI,
+storage commands, Ready, pair, SSH or production authority.
+
+`Plan` comes only from the trusted fresh provisioning supervisor. That
+supervisor keeps the private directory fd and the original regular-file fds
+for `vm.qcow2` (preverified SHA512 read-only base backing), new blank
+`data.qcow2` and `seed.iso` open through exit. Filenames are fixed and none
+come from input. Before spawn, inside `spawn` and on every pins call the
+launcher rechecks several things. The directory must have a canonical absolute
+path, be owned by the effective uid and have mode `0700`. Path and fd identity
+must match. Each file must be regular, single-link and owner-matched, on the
+same device, with distinct `dev+ino` agreeing across fd, `dir_fd` entry and
+path. Host and serial are `csi` plus 1 to 8 digits. The UUID is canonical
+lowercase and nonzero. The MAC is lowercase local unicast. The port is an
+integer from 1024 to 65535.
+
+The argv matches the design exactly. `Popen` uses `stdin/stdout=PIPE`,
+`stderr=DEVNULL`, `bufsize=0`, `close_fds=True`, no `pass_fds`, cwd set to
+the private directory and env `{PATH=/usr/bin:/bin, LC_ALL=C}`. An exclusive
+loopback bind probe (no `SO_REUSE*`, never `listen`) must succeed before
+spawn.
+
+`pins(proc)` accepts only the original handle while it is unreaped. Its
+listener query is a bounded (`LSOF_TIMEOUT`)
+`/usr/sbin/lsof -nP -a -p PID -iTCP -sTCP:LISTEN -Fpn`. It requires exactly
+one listener, `127.0.0.1:PORT`, and treats wrong pid, malformed, extra or
+changed listeners as failure. The PID is used only while the original child
+is unreaped, which is checked on both sides of the query. Only the first
+pins call, which precedes the greeting, may wait for a missing listener. It
+waits in `STARTUP_STEP` slices that recheck parent loss, the deadline,
+liveness and files. After the first pin there is no retry.
+
+`Trial.disposed` is True only when `run_owned` actually reaped the original
+child and a later exclusive bind of the port succeeded. Otherwise
+`Trial.proc` keeps the original handle. There is no escalation.
+
+Tests (`test_initial_launch.py`) go through the real `run_owned` using temporary
+dummy files, an injected `Popen` that runs a Python fake QMP peer with the
+launcher's exact kwargs, and an injected listener observer. They cover exact
+argv and kwargs, successful exchange and disposal, startup wait, no retry
+after pin, extra, changed, wrong-pid and malformed listeners, missing-listener
+timeout, swaps before and during, hardlink, symlink, non-private directory,
+field refusals, busy port, parent loss, SIGTERM-ignoring child and a port
+that is not reclaimed.
+
+Missing: no run against real QEMU, hvf, lsof or a guest. External lifetime
+containment of the owner and child (for example a watchdog or launchd job)
+and independent live verification of identity, listener and disposal are
+still required.
