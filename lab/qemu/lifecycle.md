@@ -174,16 +174,20 @@ capacity, a planted marker, intent drift, any other uncertainty or a
 partial sync reports an uncertain outcome (`do not retry`) with the intent
 spent; nothing is retried or removed.
 
-Single-guest recovery pins the optional witness at entry (identity, metadata and exact
-bytes; only `NotFound` counts as absent) and every guard requires it
-unchanged, including continued absence. If present, it must byte-match the
-witness line for each pass's candidate UUID before binding, so a
-same-tag, same-name replacement with a different UUID refuses. A changed,
-hard-linked, symlinked or malformed witness refuses. The witness grants no
-authority by itself; all existing recovery checks still apply. Without a
-witness recovery keeps the existing ambiguous-create path, which cannot
-detect a same-tag replacement and relies on the trusted exclusive
-fixture. The shell oracle stays separate and is never read. VG commit
+Single-guest recovery pins the mandatory witness at entry (identity,
+metadata and exact bytes; only `NotFound` counts as absent) and every guard
+requires it unchanged. Absence refuses with `single create witness missing; LV
+quarantined` before any charge admission, observation or binding, as in
+paired recovery. An unwitnessed LV may be an unrelated same-name,
+same-tag replacement. The witness must byte-match the witness line for
+each pass's candidate UUID before binding, so a replacement with a
+different UUID refuses. A changed, hard-linked, symlinked or malformed
+witness refuses. The witness grants no authority by itself; all existing
+recovery checks still apply. A quarantined LV is never adopted, repaired,
+initialized or removed by these tools. Pool-only pending-charge
+monitoring, pre-create absence checks and read-only create/loss inspection
+deliberately run without a witness. The shell oracle stays separate and is
+never read. VG commit
 interruption and sparse resync remain open.
 
 #### Simulated result loss after a real `lvcreate`
@@ -213,8 +217,13 @@ DRBD_CSI_DISPOSABLE_HOST=csiNNN DRBD_CSI_VG_UUID=... DRBD_CSI_POOL_UUID=... \
 ```
 
 Without all three non-empty variables it refuses before any observation.
-Afterwards the guest holds a spent intent and an unwitnessed LV; discard
-the guest and its disks instead of cleaning up. If `DRBD_CSI_PAIR_LEFT` or
+Afterwards the guest holds a spent intent and an unwitnessed LV. Before
+discarding it, optionally inspect refusal: reboot the guest, then run
+`recover-binding` once. It must stop nonzero with a `create witness missing`
+error. Check that the LV reported by `lvs`, the
+private records and the absence of `binding`, `create-observed` and
+`delete-attempt` are unchanged. Never replay `lvcreate` or any other
+mutation. Then discard the guest and its disks instead of cleaning up. If `DRBD_CSI_PAIR_LEFT` or
 `DRBD_CSI_PAIR_RIGHT` is present, this v2 test refuses so the paired
 variant cannot be skipped by accident.
 
@@ -512,19 +521,18 @@ any failed recheck, observation or proof reports an uncertain outcome
 trusted single writer and settled effects; it is not fencing.
 
 Before reading the attempt, both `apply-delete` and `check-allocation` pin
-the optional private witness `/root/lifecycle/create-observed` once
-(`None` only on `NotFound`; symlinked, hard-linked, non-regular,
-inaccessible or changing records refuse). If present it must byte-match
+the mandatory private witness `/root/lifecycle/create-observed` once
+(absence refuses; symlinked, hard-linked, non-regular,
+inaccessible or changing records refuse). It must byte-match
 `observed-v1 BINDING ` plus the exact canonical intent line, so a binding
 swapped to a same-tag, same-size replacement refuses while the witness
 still names the original, before any attempt, observation or removal.
 Every recheck above, including those after the absence proof and around
 the allocation measurement, requires the same inode identity, metadata and
-bytes, or continued absence; substitution (even with identical bytes),
-appearance or disappearance refuses, and after dispatch is reported as an
-uncertain outcome with the marker kept. Absence of the witness infers no
-identity or authority; it only keeps the existing no-witness path for
-uncertain create recovery under trusted exclusive fixture ownership.
+bytes; substitution (even with identical bytes) or disappearance refuses,
+and after dispatch is reported as an uncertain outcome with the marker
+kept. A missing witness quarantines the LV: no attempt, removal or
+allocation, including already-deleted reconciliation.
 Errors carry no record payloads.
 
 #### Guest refusal procedure (disposable fixture only)
@@ -553,13 +561,12 @@ tests, not by the guest procedure.
 ### Metadata initialization after binding
 
 Every metadata initialization mode pins the original boot, canonical
-intent, binding UUID and optional `create-observed` file at entry. The
-witness must name that UUID and contain exactly the canonical intent.
+intent, binding UUID and mandatory `create-observed` file at entry; absence
+refuses with `create witness does not bind`. The witness must name that UUID and contain exactly the canonical intent.
 The caller checks the records again on both sides of the metadata
 attempt, after blocking observations, before dispatch, around readback
 and throughout native attachment and teardown. A changed witness inode,
-metadata or content, appearance or disappearance stops the run. Without
-a witness, recovery still relies on an exclusive fixture. Consistent
+metadata or content, or disappearance stops the run. Consistent
 replacement of the original boot and intent before entry can go undetected.
 
 To test refusal in a fresh disposable guest after binding, prepare the
@@ -1003,37 +1010,56 @@ unchanged and refuses inside a paired process.
    CONF
    ```
 
-4. On the first boot only, set `serial` to the expected unique disk
-   serial. Provision the blank fixture and simulate an unrecorded create.
+4. On the first boot only of a freshly created guest, in the same shell
+   as step 3, set `serial` to the expected unique disk serial. Provision
+   the blank fixture and simulate an unrecorded create.
 
    ```sh
-   test "$(id -u)" = 0
-   test "$(cat /sys/class/dmi/id/sys_vendor)" = QEMU
-   test "$(hostname)" = "$serial"
-   test "$(cat /sys/block/vdb/serial)" = "$serial"
-   test -b /dev/vdb
-   test ! -L /dev/vdb
-   test "$(cat /sys/block/vdb/size)" = 4194304
-   test "$(lsblk -nro NAME /dev/vdb)" = vdb
-   holders=$(ls -A /sys/block/vdb/holders)
-   mounts=$(lsblk -dnro MOUNTPOINTS /dev/vdb)
-   signatures=$(wipefs -n --noheadings --output TYPE /dev/vdb)
-   existing=$(vgs --noheadings -o vg_name)
-   test -z "$holders$mounts$signatures$existing"
-   vgcreate csilab /dev/vdb
-   lvcreate --type thin-pool -L 768M --poolmetadatasize 8M --chunksize 64K -n pool csilab
-   ash /root/lifecycle.sh create "$serial"
+   ash /root/lifecycle.sh provision "$serial"
    reboot
    ```
 
-   For the admission pressure variant use a separate blank guest and
-   replace the last three lines with the following.
+   `provision` first runs a read-only preflight and stops before any
+   change unless every check passes: root in a QEMU guest whose hostname
+   and `/dev/vdb` serial equal `csi` plus digits; `/dev/vdb` is a real
+   block node, not a link, at 253:16 in both sysfs and `lsblk`, with
+   4,194,304 sectors; `lsblk` lists only `vdb` (no partitions); there are
+   no holders, mounts or signatures; `pvs` and `vgs` report nothing; no
+   `/root/lifecycle` exists, even as a dangling link; and the step 3 LVM
+   configuration and `guest_inventory` are present. Every probe must exit
+   0 and print exactly the expected line, or nothing for empty reports.
+   Signature-free is not blank, so it then runs the read-only
+   `guest_inventory check-blank HOST` (exactly one host argument), which
+   rechecks the QEMU vendor, hostname, serial, sysfs `253:16` and size and
+   empty holders, requires `/dev/vdb` to be a real block node with that
+   device number, opens it read-only with `O_NOFOLLOW|O_EXCL` (Linux
+   x86_64 only; other architectures refuse), checks the descriptor and
+   path are the same inode before and after reading all 2,147,483,648
+   bytes, requires every byte to be zero and rechecks the identity. Only
+   the exact line `blank-v1 HOST 2147483648` with exit 0 is accepted; any
+   refusal, extra output or failed exit stops before any change, with no
+   retry. The full preflight then runs once more. This trusts the
+   exclusive disposable guest; it does not prove the disk's history or
+   authorize its use, and nothing else may open `/dev/vdb` meanwhile.
+   Only then does it run `vgcreate csilab /dev/vdb` (without force),
+   recheck the identity including the single `/dev/vdb:csilab` PV row,
+   create the pool with the fixed geometry below and continue as `create`.
+
+   For the admission pressure variant use a separate fresh guest and run
+   `provision-pressure` instead, which creates a 160 MiB data and 4 MiB
+   metadata pool and continues as `create-pressure`.
 
    ```sh
-   lvcreate --type thin-pool -L 160M --poolmetadatasize 4M --chunksize 64K -n pool csilab
-   ash /root/lifecycle.sh create-pressure "$serial"
+   ash /root/lifecycle.sh provision-pressure "$serial"
    reboot
    ```
+
+   The normal pool is 768 MiB data and 8 MiB metadata, both with 64 KiB
+   chunks. Never retry or resume provisioning. Any failure, including a
+   refusal after `vgcreate`, means the guest and its disks are discarded
+   and the run starts again from step 2. Exclusive use of the guest and a
+   freshly written trusted LVM filter from step 3 remain the operator's
+   responsibility; the script cannot prove them. Never attach a host disk.
 
 5. Repeat the runtime setup from step 3 and set `serial` again. Use the
    same guest and disks. The saved UUID serves as a test oracle only.

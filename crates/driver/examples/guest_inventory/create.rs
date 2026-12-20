@@ -409,8 +409,7 @@ pub fn run_tool(cmd: &str, args: &[&str]) -> Result<(), String> {
         .map_err(|_| format!("{cmd} spawn failed"))?;
     loop {
         match child.try_wait() {
-            Ok(Some(st)) if st.success() && Instant::now() < deadline => return Ok(()),
-            Ok(Some(_)) => return Err(format!("{cmd} failed; outcome unknown, do not retry")),
+            Ok(Some(st)) => return classify_wait(cmd, st.code(), Instant::now() < deadline),
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
             _ => {
                 let _ = child.kill();
@@ -418,6 +417,22 @@ pub fn run_tool(cmd: &str, args: &[&str]) -> Result<(), String> {
                 return Err(format!("{cmd} timed out; outcome unknown, do not retry"));
             }
         }
+    }
+}
+
+/// Pure classification of a reaped child. Only a timely `Some(0)` is success.
+/// Only a timely `Some(nonzero)` yields the exact "failed" message, the one
+/// caller-visible sign of a real nonzero exit (still not proof of anything on
+/// its own). A late result, even success, is the timed-out unknown outcome; a
+/// signal (`None`) at any time is a distinct unknown outcome. Never retried.
+fn classify_wait(cmd: &str, code: Option<i32>, timely: bool) -> Result<(), String> {
+    match (code, timely) {
+        (Some(0), true) => Ok(()),
+        (Some(_), true) => Err(format!("{cmd} failed; outcome unknown, do not retry")),
+        (Some(_), false) => Err(format!("{cmd} timed out; outcome unknown, do not retry")),
+        (None, _) => Err(format!(
+            "{cmd} killed by signal; outcome unknown, do not retry"
+        )),
     }
 }
 
@@ -616,6 +631,20 @@ mod loss;
 mod tests {
     use super::*;
     use drbd_csi::pool::{Demand, PoolModel, PoolObservation, Refusal, ReservationId};
+
+    #[test]
+    fn classify_wait_distinguishes_timely_nonzero() {
+        let c = "/usr/bin/strace";
+        let failed = "/usr/bin/strace failed; outcome unknown, do not retry";
+        let late = "/usr/bin/strace timed out; outcome unknown, do not retry";
+        let sig = "/usr/bin/strace killed by signal; outcome unknown, do not retry";
+        assert_eq!(classify_wait(c, Some(0), true), Ok(()));
+        assert_eq!(classify_wait(c, Some(0), false), Err(late.into()));
+        assert_eq!(classify_wait(c, Some(1), true), Err(failed.into()));
+        assert_eq!(classify_wait(c, Some(1), false), Err(late.into()));
+        assert_eq!(classify_wait(c, None, true), Err(sig.into()));
+        assert_eq!(classify_wait(c, None, false), Err(sig.into()));
+    }
 
     /// The demand `CreateReservations::admit` charges for the fixed intent.
     fn demand() -> Demand {

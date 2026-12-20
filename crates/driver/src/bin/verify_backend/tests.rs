@@ -372,3 +372,175 @@ fn arguments_are_exact() {
         assert_eq!(ok(bad), None);
     }
 }
+
+#[test]
+fn checkpoint_argument_is_exact_and_final() {
+    let mode = |a: &[&str]| {
+        parse_mode(&a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())
+            .ok()
+            .map(|(s, p, c)| (s.to_owned(), p, c))
+    };
+    assert_eq!(
+        mode(&["--backend=wonton", "--port=4646"]),
+        Some(("--backend=wonton".to_owned(), 4646, false))
+    );
+    assert_eq!(
+        mode(&["--backend=wonton", "--port=4646", "--checkpoint"]),
+        Some(("--backend=wonton".to_owned(), 4646, true))
+    );
+    for bad in [
+        &["--checkpoint", "--backend=wonton", "--port=4646"][..],
+        &["--backend=wonton", "--checkpoint", "--port=4646"],
+        &[
+            "--backend=wonton",
+            "--port=4646",
+            "--checkpoint",
+            "--checkpoint",
+        ],
+        &["--backend=wonton", "--port=4646", "--checkpoint="],
+        &["--backend=wonton", "--port=4646", "--Checkpoint"],
+        &["--backend=wonton", "--checkpoint"],
+        &["--backend=wonton", "--port=1023", "--checkpoint"],
+    ] {
+        assert_eq!(mode(bad), None, "{bad:?}");
+    }
+}
+
+const ID: [u8; 16] = [0xab; 16];
+const HOLD: [u8; 16] = [0x22; 16];
+
+fn att(id: &[u8], hold: &[u8]) -> String {
+    format!(
+        "{{\"id\":\"{}\",\"hold\":\"{}\",\"clean\":true,\"exclusive\":true,\"drained\":true}}\n",
+        hex(id),
+        hex(hold)
+    )
+}
+
+fn go_cp(mock: &Mock, stdin: &str) -> (Result<(), Refused>, String, usize) {
+    let transport = HttpTransport::new(mock.clone(), PORT);
+    let mut input = Cursor::new(stdin.as_bytes().to_vec());
+    let mut out = Vec::new();
+    let r = run_checkpoint(BACKEND_SELECTION, &transport, &mut input, &mut out);
+    let left = stdin.len() - input.position() as usize;
+    (r, String::from_utf8(out).unwrap_or_default(), left)
+}
+
+fn full_mock() -> Mock {
+    mock(vec![
+        epoch_reply(),
+        eof_reply("a", 1, 2, b"x"),
+        epoch_reply(),
+    ])
+}
+
+#[test]
+fn checkpoint_matches_with_exact_prompts_and_wire() {
+    let man = manifest_line(&[("a", 1, 2, b"x")]);
+    let a = att(&ID, &HOLD);
+    let m = full_mock();
+    let padded = format!("{}{a}", " ".repeat(input::MAX_CHECKPOINT_LINE - a.len()));
+    let (r, out, left) = go_cp(&m, &format!("{man}{padded}{man}{a}{man}"));
+    assert_eq!(r, Ok(()));
+    assert_eq!(out, "checkpoint\ncheckpoint\n");
+    assert_eq!(left, 0);
+    let log = m.0.borrow();
+    assert_eq!(log.connects, 3);
+    assert_eq!(
+        log.written,
+        vec![wire("meta/epoch"), wire("a"), wire("meta/epoch")]
+    );
+}
+
+/// Stale comparison input and stale service in the same generation, fresh
+/// provider: refused before any GET.
+#[test]
+fn checkpoint_stale_input_stops_before_get() {
+    let stale = manifest_line(&[("a", 1, 2, b"x")]);
+    let fresh = manifest_line(&[("a", 1, 3, b"y")]);
+    let m = full_mock();
+    let (r, out, _) = go_cp(&m, &format!("{stale}{}{fresh}", att(&ID, &HOLD)));
+    assert_eq!(r, Err(Refused));
+    assert_eq!(out, "checkpoint\n");
+    assert_eq!(m.0.borrow().connects, 0);
+}
+
+#[test]
+fn checkpoint_bad_first_answer_sends_nothing() {
+    let man = manifest_line(&[("a", 1, 2, b"x")]);
+    let good = att(&ID, &HOLD);
+    let cases = [
+        att(&[0; 16], &HOLD),
+        att(&ID, &[0; 16]),
+        att(&ID[..15], &HOLD),
+        good.replace(&hex(&ID), &hex(&ID).to_uppercase()),
+        good.replace("\"clean\":true", "\"clean\":false"),
+        good.replace("\"exclusive\":true", "\"exclusive\":false"),
+        good.replace("\"drained\":true", "\"drained\":false"),
+        good.replace(",\"drained\":true", ""),
+        good.replace("\"drained\":true", "\"drained\":true,\"drained\":true"),
+        good.replace("\"drained\":true", "\"drained\":true,\"extra\":1"),
+        good.replace("\"clean\":true", "\"clean\":\"true\""),
+        // A syntactically valid line one byte past the cap, LF included.
+        format!(
+            "{}{good}",
+            " ".repeat(input::MAX_CHECKPOINT_LINE + 1 - good.len())
+        ),
+        format!("[\"{}\",\"{}\",true,true,true]\n", hex(&ID), hex(&HOLD)),
+        good.trim_end().to_owned(),
+        // Old generation format is not accepted in checkpoint mode.
+        gen_line(NS, &EPOCH),
+        String::new(),
+    ];
+    let missing = full_mock();
+    let (r, out, _) = go_cp(&missing, &format!("{man}{good}"));
+    assert_eq!(r, Err(Refused));
+    assert_eq!(out, "checkpoint\n");
+    assert_eq!(missing.0.borrow().connects, 0);
+    for case in cases {
+        let m = full_mock();
+        assert_ne!(case, good);
+        let tail = &man;
+        let (r, out, _) = go_cp(&m, &format!("{man}{case}{tail}"));
+        assert_eq!(r, Err(Refused), "{case:.80}");
+        assert_eq!(out, "checkpoint\n");
+        assert_eq!(m.0.borrow().connects, 0);
+    }
+}
+
+#[test]
+fn checkpoint_final_drift_refuses_after_scan() {
+    let man = manifest_line(&[("a", 1, 2, b"x")]);
+    let a = att(&ID, &HOLD);
+    let lasts = [
+        // Changed bytes at the same indexes.
+        format!("{a}{}", manifest_line(&[("a", 1, 2, b"z")])),
+        // Seed omitted / extra slot.
+        format!(
+            "{a}{}",
+            manifest_line(&[("s", 3, 3, b""), ("a", 1, 2, b"x")])
+        ),
+        // Hold replaced, or new checkpoint with identical inventory.
+        format!("{}{man}", att(&ID, &[0x33; 16])),
+        format!("{}{man}", att(&[0x44; 16], &HOLD)),
+        // Dirty or undrained, hold lost.
+        format!("{}{man}", a.replace("\"clean\":true", "\"clean\":false")),
+        format!(
+            "{}{man}",
+            a.replace("\"drained\":true", "\"drained\":false")
+        ),
+        format!(
+            "{}{man}",
+            a.replace("\"exclusive\":true", "\"exclusive\":false")
+        ),
+        // EOF.
+        String::new(),
+    ];
+    for last in lasts {
+        let m = full_mock();
+        let (r, out, _) = go_cp(&m, &format!("{man}{a}{man}{last}"));
+        assert_eq!(r, Err(Refused), "{last:.80}");
+        assert_eq!(out, "checkpoint\ncheckpoint\n");
+        assert_eq!(m.0.borrow().connects, 3);
+    }
+}

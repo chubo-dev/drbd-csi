@@ -1,7 +1,8 @@
 //! Read-only `--backend=wonton` verification against a loopback OpenWonton.
 //!
-//! Usage: `verify-backend --backend=wonton --port=N`, `N` canonical decimal
-//! in 1024..=65535. Protocol and limits are documented in
+//! Usage: `verify-backend --backend=wonton --port=N [--checkpoint]`, `N`
+//! canonical decimal in 1024..=65535. `--checkpoint` selects the explicit
+//! checkpoint comparison. Protocol and limits are documented in
 //! `docs/design/store.md`. Prints `matched` and exits 0 only on success;
 //! every other outcome is an opaque nonzero exit.
 
@@ -9,7 +10,7 @@ use std::io::{self, BufRead, Write};
 use std::process::ExitCode;
 
 use drbd_csi::wonton::Transport;
-use drbd_csi::wonton::bootstrap::{BACKEND_SELECTION, Refused, verify_backend};
+use drbd_csi::wonton::bootstrap::{BACKEND_SELECTION, Refused, verify_backend, verify_checkpoint};
 
 #[path = "verify_backend/http.rs"]
 mod http;
@@ -44,6 +45,39 @@ fn parse_args(args: &[String]) -> Result<(&str, u16), Refused> {
     Ok((selection, parse_port(port)?))
 }
 
+/// Optional exact final argument selecting checkpoint comparison.
+const CHECKPOINT_FLAG: &str = "--checkpoint";
+
+/// Validates arguments, returning the selection, port and whether the exact
+/// final `--checkpoint` argument was given.
+fn parse_mode(args: &[String]) -> Result<(&str, u16, bool), Refused> {
+    match args {
+        [head @ .., last] if head.len() == 2 && last == CHECKPOINT_FLAG => {
+            parse_args(head).map(|(s, p)| (s, p, true))
+        }
+        _ => parse_args(args).map(|(s, p)| (s, p, false)),
+    }
+}
+
+/// Reads the manifest, then runs the checkpoint comparison, asking for each
+/// checkpoint on demand with a flushed `checkpoint` line, answered by one
+/// attestation line and one manifest line.
+fn run_checkpoint(
+    selection: &str,
+    transport: &impl Transport,
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+) -> Result<(), Refused> {
+    let manifest = input::read_manifest(input)?;
+    verify_checkpoint(selection, transport, &manifest, || {
+        output
+            .write_all(b"checkpoint\n")
+            .and_then(|()| output.flush())
+            .map_err(|_| Refused)?;
+        input::read_checkpoint(input)
+    })
+}
+
 /// Reads the manifest, then runs the check, asking for each generation on
 /// demand with a flushed `current` line.
 fn run(
@@ -70,11 +104,15 @@ fn main() -> ExitCode {
     else {
         return ExitCode::FAILURE;
     };
-    let outcome = parse_args(&args).and_then(|(selection, port)| {
+    let outcome = parse_mode(&args).and_then(|(selection, port, checkpoint)| {
         let transport = http::HttpTransport::new(http::Loopback { port }, port);
         let stdin = io::stdin();
         let mut stdout = io::stdout();
-        run(selection, &transport, &mut stdin.lock(), &mut stdout)?;
+        if checkpoint {
+            run_checkpoint(selection, &transport, &mut stdin.lock(), &mut stdout)?;
+        } else {
+            run(selection, &transport, &mut stdin.lock(), &mut stdout)?;
+        }
         stdout
             .write_all(b"matched\n")
             .and_then(|()| stdout.flush())

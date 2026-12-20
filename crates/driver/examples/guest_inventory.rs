@@ -44,6 +44,9 @@ mod attach;
 #[path = "guest_inventory/attach/wire.rs"]
 mod attach_wire;
 #[cfg(target_os = "linux")]
+#[path = "guest_inventory/blank.rs"]
+mod blank;
+#[cfg(target_os = "linux")]
 #[path = "guest_inventory/create.rs"]
 mod create;
 #[cfg(target_os = "linux")]
@@ -70,6 +73,21 @@ mod users;
 
 #[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
+    // Read-only whole-disk blank check of the fixed /dev/vdb (blank.rs).
+    if std::env::args().nth(1).as_deref() == Some("check-blank") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        let result = blank::parse(&args).and_then(|h| blank::check_blank(h).map(|()| h));
+        return match result {
+            Ok(host) => {
+                println!("blank-v1 {host} {}", blank::SIZE);
+                std::process::ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("guest_inventory: check-blank refused: {e}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
     // Paired modes install their one immutable placement before anything else.
     if let Some(
         mode @ ("apply-create-pair"
