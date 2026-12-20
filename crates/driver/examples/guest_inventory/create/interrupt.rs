@@ -11,6 +11,14 @@
 //! `SIGKILL` to `lvcreate`, followed by the identical fixed arguments of the
 //! normal guest command. No shell and no alternate command.
 //!
+//! LVM 2.03.35 initializes `use_aio` from `lvm.conf` before `--config`, so
+//! `--config` alone left `io_submit` in use. Before any intent the test
+//! requires [`LVM_CONF`] to be the exact [`PRIVATE_CONFIG`] (regular,
+//! root-owned, 0600, one link, bounded, in a non-group/world-writable
+//! [`LVM_DIR`]) and rechecks the same identity and bytes immediately before
+//! strace. No fallback or rewrite. The config alone does not prove
+//! synchronous I/O; see `lab/qemu/lifecycle.md`.
+//!
 //! With LVM 2.03.35 and synchronous bcache (`use_aio=0`) the expected write
 //! order is PV metadata text, precommit, then the commit header
 //! (`format-text.c` `_vg_commit_raw_rlocn`), so the third write is expected
@@ -79,6 +87,114 @@ pub(super) fn opt_in_value(v: Option<&str>) -> Result<(), String> {
         Some("YES") => Ok(()),
         _ => Err(format!("{OPT_IN}=YES required; refusing")),
     }
+}
+
+/// The fixed `LVM_SYSTEM_DIR` of [`run_tool`] and its private config.
+pub(super) const LVM_DIR: &str = "/run/drbd-csi/lvm";
+pub(super) const LVM_CONF: &str = "/run/drbd-csi/lvm/lvm.conf";
+/// Exactly the documented step 3 bytes plus the synchronous I/O setting.
+/// LVM 2.03.35 reads `use_aio` from `lvm.conf` before `--config`, so the
+/// command-line setting alone is not enough.
+pub(super) const PRIVATE_CONFIG: &str = "devices {\n    use_devicesfile = 0\n    filter = [ \"a|^/dev/vdb$|\", \"r|.*|\" ]\n    global_filter = [ \"a|^/dev/vdb$|\", \"r|.*|\" ]\n}\nactivation {\n    monitoring = 0\n}\nglobal { use_aio=0 }\n";
+const CONFIG_MAX: u64 = 4096;
+
+/// Pure metadata check: regular, owned by `want_uid`, exactly 0600, one
+/// link and bounded.
+pub(super) fn config_facts(
+    is_file: bool,
+    uid: u32,
+    want_uid: u32,
+    mode: u32,
+    nlink: u64,
+    len: u64,
+) -> Result<(), String> {
+    if !is_file || uid != want_uid || mode & 0o7777 != 0o600 || nlink != 1 || len > CONFIG_MAX {
+        return Err(format!("unsafe {LVM_CONF}; refusing"));
+    }
+    Ok(())
+}
+
+/// Pure content check: byte-exact, no fallback or rewrite.
+pub(super) fn config_bytes(s: &str) -> Result<(), String> {
+    if s != PRIVATE_CONFIG {
+        return Err(format!(
+            "{LVM_CONF} is not the exact synchronous config; refusing"
+        ));
+    }
+    Ok(())
+}
+
+/// Identity and bytes of the verified config.
+#[derive(Debug)]
+pub(super) struct PinnedConfig {
+    // Hold the original file so unlink and recreation cannot reuse its inode.
+    _held: std::fs::File,
+    dev: u64,
+    ino: u64,
+    bytes: String,
+}
+
+/// Bounded read of the private config, following the fixture read pattern
+/// (lstat, open, same identity, bounded read, same length).
+pub(super) fn read_config(dir: &str, path: &str, uid: u32) -> Result<PinnedConfig, String> {
+    use std::io::Read as _;
+    use std::os::unix::fs::MetadataExt as _;
+    let d = std::fs::symlink_metadata(dir).map_err(|_| format!("missing {dir}"))?;
+    if !d.file_type().is_dir() || d.uid() != uid || d.mode() & 0o022 != 0 {
+        return Err(format!("unsafe {dir}; refusing"));
+    }
+    let before = std::fs::symlink_metadata(path).map_err(|_| format!("missing {path}"))?;
+    config_facts(
+        before.file_type().is_file(),
+        before.uid(),
+        uid,
+        before.mode(),
+        before.nlink(),
+        before.len(),
+    )?;
+    let f = std::fs::File::open(path).map_err(|_| format!("cannot read {path}"))?;
+    let m = f.metadata().map_err(|_| format!("cannot read {path}"))?;
+    if m.dev() != before.dev() || m.ino() != before.ino() {
+        return Err(format!("{path} changed during read"));
+    }
+    let mut s = String::new();
+    (&f).take(CONFIG_MAX + 1)
+        .read_to_string(&mut s)
+        .map_err(|_| format!("malformed {path}"))?;
+    if s.len() as u64 != before.len() {
+        return Err(format!("{path} changed during read"));
+    }
+    config_bytes(&s)?;
+    Ok(PinnedConfig {
+        _held: f,
+        dev: before.dev(),
+        ino: before.ino(),
+        bytes: s,
+    })
+}
+
+/// Re-verify the same identity and bytes as `pin`.
+pub(super) fn recheck_config(
+    pin: &PinnedConfig,
+    dir: &str,
+    path: &str,
+    uid: u32,
+) -> Result<(), String> {
+    let now = read_config(dir, path, uid)?;
+    if (now.dev, now.ino, &now.bytes) != (pin.dev, pin.ino, &pin.bytes) {
+        return Err(format!("{path} replaced after verification; refusing"));
+    }
+    Ok(())
+}
+
+/// The ordered pre-dispatch check: schedule absent, then the config
+/// recheck last, immediately before strace.
+pub(super) fn preflight(
+    schedule: impl FnOnce() -> Result<(), String>,
+    config: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    schedule()?;
+    config()
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -340,6 +456,167 @@ mod tests {
     }
 
     #[test]
+    fn config_refusal_skips_dispatch_and_fails_verdict() {
+        let mut g = wrap(
+            Err(format!("{LVM_CONF} replaced after verification; refusing")),
+            Err(signalled()),
+        );
+        let r = run(&mut g);
+        assert!(r.as_ref().unwrap_err().contains("uncertain"));
+        assert_eq!((g.counts.attempts, g.counts.dispatched), (1, 0));
+        assert_eq!(g.inner.lvcreates, 0);
+        assert!(verdict(&r, &g.counts).is_err());
+    }
+
+    #[test]
+    fn preflight_order_and_short_circuit() {
+        assert_eq!(preflight(|| Ok(()), || Ok(())), Ok(()));
+        let mut config_ran = false;
+        let r = preflight(
+            || Err("schedule".into()),
+            || {
+                config_ran = true;
+                Ok(())
+            },
+        );
+        assert_eq!(r, Err("schedule".into()));
+        assert!(!config_ran);
+        assert_eq!(
+            preflight(|| Ok(()), || Err("cfg".into())),
+            Err("cfg".into())
+        );
+    }
+
+    #[test]
+    fn exact_private_config_bytes() {
+        assert_eq!(config_bytes(PRIVATE_CONFIG), Ok(()));
+        assert!(PRIVATE_CONFIG.ends_with("}\nglobal { use_aio=0 }\n"));
+        assert_eq!(LVM_CONF, format!("{LVM_DIR}/lvm.conf"));
+        let base = PRIVATE_CONFIG
+            .strip_suffix("global { use_aio=0 }\n")
+            .unwrap();
+        for bad in [
+            String::new(),
+            base.to_string(),
+            format!("{base}global {{ use_aio=1 }}\n"),
+            format!("{base}global {{ use_aio = 0 }}\n"),
+            format!("{base}global {{ use_aio=0 }}"),
+            format!("{base}global {{ use_aio=0 }}\n\n"),
+            format!("{PRIVATE_CONFIG}global {{ use_aio=0 }}\n"),
+            format!("{base}global {{ use_aio=0 use_aio=0 }}\n"),
+            PRIVATE_CONFIG.replace("use_devicesfile = 0", "use_devicesfile = 1"),
+            PRIVATE_CONFIG.replace("monitoring = 0", "monitoring = 1"),
+            PRIVATE_CONFIG.replace("    filter = [ \"a|^/dev/vdb$|\", \"r|.*|\" ]\n", ""),
+            PRIVATE_CONFIG.replace("/dev/vdb", "/dev/vdc"),
+        ] {
+            assert!(config_bytes(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn config_facts_are_exact() {
+        assert_eq!(config_facts(true, 0, 0, 0o100600, 1, 200), Ok(()));
+        for (f, uid, mode, nlink, len) in [
+            (false, 0, 0o600, 1, 200),
+            (true, 1000, 0o600, 1, 200),
+            (true, 0, 0o640, 1, 200),
+            (true, 0, 0o602, 1, 200),
+            (true, 0, 0o4600, 1, 200),
+            (true, 0, 0o600, 2, 200),
+            (true, 0, 0o600, 1, CONFIG_MAX + 1),
+        ] {
+            assert!(config_facts(f, uid, 0, mode, nlink, len).is_err());
+        }
+    }
+
+    /// Private temporary fixture directory owned by the test user.
+    fn fixture(name: &str) -> (std::path::PathBuf, u32) {
+        use std::os::unix::fs::MetadataExt as _;
+        let d = std::env::temp_dir().join(format!("drbd-csi-vgconf-{}-{name}", std::process::id()));
+        use std::os::unix::fs::DirBuilderExt as _;
+        std::fs::DirBuilder::new().mode(0o700).create(&d).unwrap();
+        let uid = std::fs::metadata(&d).unwrap().uid();
+        (d, uid)
+    }
+
+    fn put(path: &std::path::Path, body: &str, mode: u32) {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::write(path, body).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn read_in(d: &std::path::Path, uid: u32) -> Result<PinnedConfig, String> {
+        let c = d.join("lvm.conf");
+        read_config(d.to_str().unwrap(), c.to_str().unwrap(), uid)
+    }
+
+    #[test]
+    fn filesystem_config_guard() {
+        let (d, uid) = fixture("guard");
+        let c = d.join("lvm.conf");
+        assert!(read_in(&d, uid).is_err(), "omitted");
+        put(&c, PRIVATE_CONFIG, 0o600);
+        let pin = read_in(&d, uid).expect("exact config");
+        assert!(read_in(&d, uid.wrapping_add(1)).is_err(), "owner");
+        put(&c, PRIVATE_CONFIG, 0o644);
+        assert!(read_in(&d, uid).is_err(), "mode");
+        put(&c, &PRIVATE_CONFIG.replace("use_aio=0", "use_aio=1"), 0o600);
+        assert!(read_in(&d, uid).is_err(), "wrong setting");
+        put(&c, &"#".repeat(CONFIG_MAX as usize + 1), 0o600);
+        assert!(read_in(&d, uid).is_err(), "oversized");
+        // Hard link.
+        put(&c, PRIVATE_CONFIG, 0o600);
+        std::fs::hard_link(&c, d.join("extra")).unwrap();
+        assert!(read_in(&d, uid).is_err(), "nlink");
+        std::fs::remove_file(d.join("extra")).unwrap();
+        // Symlink to an exact config.
+        std::fs::remove_file(&c).unwrap();
+        put(&d.join("real"), PRIVATE_CONFIG, 0o600);
+        std::os::unix::fs::symlink(d.join("real"), &c).unwrap();
+        assert!(read_in(&d, uid).is_err(), "symlink");
+        std::fs::remove_file(&c).unwrap();
+        // Nonregular.
+        std::fs::create_dir(&c).unwrap();
+        assert!(read_in(&d, uid).is_err(), "directory");
+        std::fs::remove_dir(&c).unwrap();
+        drop(pin);
+        std::fs::remove_file(d.join("real")).unwrap();
+        std::fs::remove_dir(&d).unwrap();
+    }
+
+    #[test]
+    fn filesystem_recheck_detects_replacement() {
+        let (d, uid) = fixture("recheck");
+        let c = d.join("lvm.conf");
+        let (ds, cs) = (d.to_str().unwrap(), c.to_str().unwrap());
+        put(&c, PRIVATE_CONFIG, 0o600);
+        let pin = read_config(ds, cs, uid).unwrap();
+        assert_eq!(recheck_config(&pin, ds, cs, uid), Ok(()));
+        // Identical bytes, new inode (old one held open so it is not reused).
+        assert!(pin._held.metadata().unwrap().is_file());
+        put(&d.join("new"), PRIVATE_CONFIG, 0o600);
+        std::fs::rename(d.join("new"), &c).unwrap();
+        assert!(recheck_config(&pin, ds, cs, uid).is_err(), "replaced");
+        // Same inode, changed bytes.
+        let pin = read_config(ds, cs, uid).unwrap();
+        put(&c, &PRIVATE_CONFIG.replace("use_aio=0", "use_aio=1"), 0o600);
+        assert!(recheck_config(&pin, ds, cs, uid).is_err(), "rewritten");
+        // Removed.
+        std::fs::remove_file(&c).unwrap();
+        assert!(recheck_config(&pin, ds, cs, uid).is_err(), "removed");
+        // Unsafe directory.
+        put(&c, PRIVATE_CONFIG, 0o600);
+        let pin = read_config(ds, cs, uid).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o720)).unwrap();
+        }
+        assert!(recheck_config(&pin, ds, cs, uid).is_err(), "writable dir");
+        std::fs::remove_file(c).unwrap();
+        std::fs::remove_dir(&d).unwrap();
+    }
+
+    #[test]
     fn early_refusal_never_dispatches() {
         let mut g = wrap(Ok(()), Err(signalled()));
         let r = sequence(&mut g, |_| Ok("X\n".into()));
@@ -430,6 +707,9 @@ mod tests {
             lv_uuid: &pool,
         };
         id.validate().expect("invalid identity");
+        // Exact private synchronous config, verified before any intent.
+        let pin = read_config(LVM_DIR, LVM_CONF, 0)
+            .unwrap_or_else(|e| panic!("refused before intent: {e}"));
         // Absent as an lstat entry: a symlink or any entry refuses.
         crate::intent::absent(SCHEDULE).expect("schedule absent before sequence");
         let mut g = Interrupting {
@@ -442,7 +722,12 @@ mod tests {
                 boot: None,
                 sample: None,
             },
-            pre: || crate::intent::absent(SCHEDULE),
+            pre: || {
+                preflight(
+                    || crate::intent::absent(SCHEDULE),
+                    || recheck_config(&pin, LVM_DIR, LVM_CONF, 0),
+                )
+            },
             dispatch: || run_tool(STRACE, &strace_args()),
             counts: Counts::default(),
         };

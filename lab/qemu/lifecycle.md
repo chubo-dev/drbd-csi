@@ -342,7 +342,57 @@ reservation owner. Before any observation it requires exactly
 (not even empty) and the same validated environment as
 `lost_lvcreate_result`. `/root/lifecycle/vg-schedule` must be absent as an
 lstat entry (a symlink refuses) before the sequence and again immediately
-before dispatch. The single dispatch, without a shell, is:
+before dispatch.
+
+LVM 2.03.35 initializes `use_aio` from `lvm.conf` in
+`lib/commands/toolcontext.c` before it applies command-line overrides. On
+the previous guest `lvs` still used `io_submit` with `--config` alone, so
+that trial did not exercise synchronous I/O. The test therefore requires a
+dedicated private `/run/drbd-csi/lvm/lvm.conf` (the fixed
+`LVM_SYSTEM_DIR`) whose bytes are exactly the step 3 file followed by one
+final line:
+
+```
+global { use_aio=0 }
+```
+
+with a final newline and nothing else (only the `/dev/vdb` filters, no
+devices file, no monitoring). It must be a regular root-owned file with
+mode 0600, one link, at most 4096 bytes, not a symlink, in a root-owned
+directory without group or world write. A wrong, missing or duplicated
+setting, any other byte difference, a link, a nonregular or oversized file
+refuses before any intent. The same device, inode and bytes are rechecked
+after the schedule check and immediately before dispatch. A replacement
+or rewrite after persistence refuses without dispatch (the outcome is then
+reported uncertain with a spent intent). There is no fallback and the test
+never writes or repairs the config. Write it in the step 3 shell:
+
+```sh
+cat >"$LVM_SYSTEM_DIR/lvm.conf" <<'CONF'
+devices {
+    use_devicesfile = 0
+    filter = [ "a|^/dev/vdb$|", "r|.*|" ]
+    global_filter = [ "a|^/dev/vdb$|", "r|.*|" ]
+}
+activation {
+    monitoring = 0
+}
+global { use_aio=0 }
+CONF
+chmod 0600 "$LVM_SYSTEM_DIR/lvm.conf"
+```
+
+The config alone is not proof. Before the trial, on the same brand new
+guest and under the same environment and config, the fixture owner must
+trace a read-only `lvs` twice with `strace -f -qq -e raw=all`. Use
+`-e trace=io_setup,io_submit,io_uring_enter,lseek` to exclude asynchronous
+I/O, then `-P /dev/vdb -e trace=lseek,read,pread64,readv,preadv,preadv2`
+to confirm successful plain reads of that PV. Never decode read buffers.
+Otherwise do not run the trial. Also record
+beforehand, without logging device bytes, that slot zero holds a valid
+committed location and slot one (precommit) is empty.
+
+The single dispatch, without a shell, is:
 
 ```
 /usr/bin/strace --kill-on-exit -qq -P /dev/vdb -e trace=lseek,write -e raw=write \
@@ -382,10 +432,19 @@ separately on the same fresh guest:
    the third to fail at injection. Account for aligned bcache writes.
    The first range must cover the new metadata text. Both following
    ranges must cover the same header and end at its sector boundary.
-   Independently verify the original committed location in slot zero
-   and the new precommit location in slot one, with valid checksums,
-   before and after reboot. Never log device bytes. Incomplete evidence
-   or a different schedule invalidates the trial.
+   First verify the same injection on a private regular file inside
+   this guest. With strace 6.19 and `raw=write` the third return is
+   `?` followed by `+++ killed by SIGKILL +++` without an `INJECTED`
+   marker. Require this precise outcome on both traces and exactly two
+   completed writes. This does not establish that LVM received EIO.
+   Never infer the targeted write from
+   the signal. Independently verify that slot zero still holds the
+   unchanged original committed location and that slot one, empty
+   before dispatch, now holds the new precommit location, with valid
+   checksums, before and after reboot. Never log device bytes.
+   Incomplete evidence or a different schedule invalidates the trial.
+   An unexpected successful command is a failed trial. If `trial`
+   exists, never bind, replay, delete or initialize it.
 3. Before rebooting, record privately (never share) a digest of the intent,
    the VG UUID, the pool UUID and the VG seqno. After rebooting, check
    that the identity and the intent digest are unchanged. Record from a
