@@ -117,7 +117,48 @@ pub fn run<R: Runner, C: Clock>(
     Ok(pressure)
 }
 
+/// Which kernel veto the guards run. Fixed for the whole invocation: never
+/// retried or switched on failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// `monitor-pool`: strict `csilab-pool` name lookup ([`kernel::check`]).
+    Inactive,
+    /// `monitor-active`: hidden `csilab-pool-tpool` by exact UUID
+    /// ([`kernel::check_active`]); the alias is never read.
+    Active,
+}
+
+impl Mode {
+    pub fn kernel_check(self, vg_uuid: &str, pool_uuid: &str) -> Result<(), String> {
+        match self {
+            Mode::Inactive => kernel::check(vg_uuid, pool_uuid),
+            Mode::Active => kernel::check_active(vg_uuid, pool_uuid),
+        }
+    }
+}
+
 pub fn monitor_pool(
+    vg_uuid: &str,
+    pool_uuid: &str,
+    host: &str,
+    samples: &str,
+) -> Result<bool, String> {
+    monitor_mode(Mode::Inactive, vg_uuid, pool_uuid, host, samples)
+}
+
+/// `monitor-active VG_UUID POOL_UUID HOSTNAME SAMPLES`: `monitor-pool` with
+/// the active-layout kernel veto, for a thin LV active in the lab fixture.
+pub fn monitor_active(
+    vg_uuid: &str,
+    pool_uuid: &str,
+    host: &str,
+    samples: &str,
+) -> Result<bool, String> {
+    monitor_mode(Mode::Active, vg_uuid, pool_uuid, host, samples)
+}
+
+fn monitor_mode(
+    mode: Mode,
     vg_uuid: &str,
     pool_uuid: &str,
     host: &str,
@@ -150,7 +191,7 @@ pub fn monitor_pool(
                 _ => return Err("boot changed".into()),
             }
             // Independent kernel veto on both sides of each poll.
-            kernel::check(vg_uuid, pool_uuid)
+            mode.kernel_check(vg_uuid, pool_uuid)
         },
         || clock.now(),
         |ms| std::thread::sleep(Duration::from_millis(ms)),
@@ -649,6 +690,90 @@ mod tests {
         assert_eq!(f.borrow().status_calls, 4);
         let e = format!("{:?}", shorts.map(|(_, e)| e));
         assert!(!e.contains(VU) && !e.contains(LU) && !e.contains("253"));
+    }
+
+    fn active_guard(
+        f: Rc<RefCell<kernel::fake::Fake>>,
+    ) -> impl FnMut(u32, &Cell<Millis>) -> Result<(), String> {
+        move |_, _| kernel::check_active_with(&mut *f.borrow_mut(), VU, LU)
+    }
+
+    #[test]
+    fn active_mode_reads_hidden_tpool_on_both_sides() {
+        use kernel::fake::*;
+        let f = Rc::new(RefCell::new(active_layout(vec![healthy(); 4])));
+        let mut r = rig(vec![fits(), fits()]);
+        let (res, lines) = go_with(&mut r, 2, active_guard(f.clone()));
+        assert_eq!(res, Ok(false));
+        assert_eq!(statuses(&lines), ["Held", "Held"]);
+        assert_eq!(f.borrow().status_calls, 4);
+        assert!(r.script.borrow().is_empty());
+    }
+
+    #[test]
+    fn active_identity_failure_precedes_status_and_poll() {
+        use kernel::fake::*;
+        let f = Rc::new(RefCell::new(active_layout(vec![healthy()])));
+        f.borrow_mut()
+            .files
+            .insert("/sys/block/dm-4/dm/name".into(), b"csilab-pool\n".to_vec());
+        let mut r = rig(vec![fits()]);
+        let (res, lines) = go_with(&mut r, 1, active_guard(f.clone()));
+        assert!(res.is_err());
+        assert!(lines.is_empty());
+        assert_eq!(f.borrow().status_calls, 0);
+        assert_eq!(r.script.borrow().len(), 1, "no poll");
+    }
+
+    #[test]
+    fn active_post_poll_pressure_masks_good_lvs_then_fresh_run_recovers() {
+        use kernel::fake::*;
+        for (b, e) in [
+            (data_line(data_edge() + 1), kernel::DATA_SHORT),
+            (meta_line(meta_edge() + 1), kernel::META_SHORT),
+            (data_line(4096), "kernel pool data full"),
+            (meta_line(2048), "kernel pool metadata full"),
+        ] {
+            let f = Rc::new(RefCell::new(active_layout(vec![
+                healthy(),
+                healthy(),
+                healthy(),
+                b,
+            ])));
+            let mut r = rig(vec![fits(), fits(), fits()]);
+            let (res, lines) = go_with(&mut r, 3, active_guard(f.clone()));
+            assert_eq!(res, Err(e.into()));
+            assert_eq!(statuses(&lines), ["Held"], "no Held for vetoed tick");
+            assert_eq!(f.borrow().status_calls, 4, "never retried");
+            assert_eq!(r.script.borrow().len(), 1, "no subsequent sample");
+        }
+        // Fresh invocation after fixture expansion (bigger pool) recovers.
+        let f = Rc::new(RefCell::new(big_layout(vec![big_healthy(); 4])));
+        let mut r = rig(vec![fits(), fits()]);
+        let (res, lines) = go_with(&mut r, 2, active_guard(f.clone()));
+        assert_eq!(res, Ok(false));
+        assert_eq!(statuses(&lines), ["Held", "Held"]);
+    }
+
+    #[test]
+    fn active_drift_across_post_poll_status_stops() {
+        use kernel::fake::*;
+        let f = Rc::new(RefCell::new(active_layout(vec![healthy(); 2])));
+        {
+            let mut g = f.borrow_mut();
+            let q = g.drift.entry("/sys/block/dm-4/dm/name".into()).or_default();
+            // Pre-poll guard: two identity reads; post-poll: first ok, then renamed.
+            for _ in 0..3 {
+                q.push_back(b"csilab-pool-tpool\n".to_vec());
+            }
+            q.push_back(b"csilab-pool\n".to_vec());
+        }
+        let mut r = rig(vec![fits(), fits()]);
+        let (res, lines) = go_with(&mut r, 2, active_guard(f.clone()));
+        assert!(res.unwrap_err().contains("changed"));
+        assert!(lines.is_empty());
+        assert_eq!(f.borrow().status_calls, 2);
+        assert_eq!(r.m.admit(ID, D), Ok(()), "no charge taken");
     }
 
     #[test]

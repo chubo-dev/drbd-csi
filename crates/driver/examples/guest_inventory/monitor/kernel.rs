@@ -306,14 +306,54 @@ pub fn check_next_with(io: &mut impl Io, vg_uuid: &str, pool_uuid: &str) -> Resu
 /// The one bounded `*-next` status read shared by [`check_next_with`] and
 /// [`check_charge_with`]: identity, status by device number, identity again.
 fn next_read(io: &mut impl Io, vg_uuid: &str, pool_uuid: &str) -> Result<(Vec<u8>, u64), String> {
+    next_read_named(io, vg_uuid, pool_uuid, None)
+}
+
+/// [`next_read`] with an optional required exact name (with LF). When set,
+/// the first identity must carry it before any status is issued; the
+/// second must equal the first, so it carries it too.
+fn next_read_named(
+    io: &mut impl Io,
+    vg_uuid: &str,
+    pool_uuid: &str,
+    require: Option<&str>,
+) -> Result<(Vec<u8>, u64), String> {
     let uuid = expected_uuid(vg_uuid, pool_uuid);
     let before = next_identity(io, &uuid)?;
+    if require.is_some_and(|n| n != before.name) {
+        return Err("pool mapping not in active layout".into());
+    }
     let (major, minor) = before.dev.split_once(':').ok_or("missing device number")?;
     let raw = io.dmsetup(&["status", "--noflush", "-j", major, "-m", minor])?;
     if next_identity(io, &uuid).map_err(|_| String::from("pool mapping changed"))? != before {
         return Err("pool mapping changed during observation".into());
     }
     Ok((raw, before.size))
+}
+
+/// Exact name of the hidden thin-pool target while a thin is active.
+pub const ACTIVE_NAME: &str = "csilab-pool-tpool\n";
+
+/// `monitor-active` veto: the unique exact `-tpool` UUID found by
+/// [`next_identity`] must be named `csilab-pool-tpool` on both sides of the
+/// one status read by its device number (the `csilab-pool` alias is never
+/// read or trusted), then the same full/health veto and single-charge cover
+/// as [`check_charge_with`]. No retry, no fallback to another layout.
+pub fn check_active_with(io: &mut impl Io, vg_uuid: &str, pool_uuid: &str) -> Result<(), String> {
+    let (raw, sectors) = next_read_named(io, vg_uuid, pool_uuid, Some(ACTIVE_NAME))?;
+    let s = veto(&raw, sectors)?;
+    use crate::create::{LV_BYTES, META_CHARGE, POLICY};
+    covers(
+        &s,
+        LV_BYTES,
+        POLICY.data_reserve,
+        META_CHARGE,
+        POLICY.meta_reserve,
+    )
+}
+
+pub fn check_active(vg_uuid: &str, pool_uuid: &str) -> Result<(), String> {
+    check_active_with(&mut Real, vg_uuid, pool_uuid)
 }
 
 pub fn check_next(vg_uuid: &str, pool_uuid: &str) -> Result<(), String> {
@@ -979,6 +1019,130 @@ mod tests {
             assert!(covers_two(&s, u64::MAX / 2 + 1, 0, 0, 0).is_err());
             assert!(covers_two(&s, u64::MAX / 2, 2, 0, 0).is_err());
             assert!(covers_two(&s, 0, 0, u64::MAX / 2 + 1, 0).is_err());
+        }
+    }
+
+    mod active {
+        use super::super::fake::*;
+        use super::super::*;
+
+        fn run(f: &mut Fake) -> Result<(), String> {
+            check_active_with(f, VU, LU)
+        }
+
+        #[test]
+        fn hidden_tpool_reads_exact_device_once() {
+            let mut f = active_layout(vec![healthy()]);
+            assert_eq!(run(&mut f), Ok(()));
+            assert_eq!(f.status_calls, 1);
+        }
+
+        #[test]
+        fn identity_failures_stop_before_status() {
+            let tp = format!("{}\n", expected_uuid(VU, LU)).into_bytes();
+            let cases: Vec<(&str, Box<dyn Fn(&mut Fake)>)> = vec![
+                (
+                    "alias alone",
+                    Box::new(|f: &mut Fake| f.names.retain(|n| n != "dm-4")),
+                ),
+                (
+                    "alias carrying tpool uuid alone",
+                    Box::new({
+                        let tp = tp.clone();
+                        move |f: &mut Fake| {
+                            f.names.retain(|n| n != "dm-4");
+                            f.files.insert("/sys/block/dm-3/dm/uuid".into(), tp.clone());
+                        }
+                    }),
+                ),
+                (
+                    "inactive name",
+                    Box::new(|f: &mut Fake| {
+                        f.files
+                            .insert("/sys/block/dm-4/dm/name".into(), b"csilab-pool\n".to_vec());
+                    }),
+                ),
+                (
+                    "multiple matches",
+                    Box::new(move |f: &mut Fake| {
+                        f.files.insert("/sys/block/dm-3/dm/uuid".into(), tp.clone());
+                    }),
+                ),
+                (
+                    "malformed dev",
+                    Box::new(|f: &mut Fake| {
+                        f.files
+                            .insert("/sys/block/dm-4/dev".into(), b"253:04\n".to_vec());
+                    }),
+                ),
+                (
+                    "missing uuid",
+                    Box::new(|f: &mut Fake| {
+                        f.files.remove("/sys/block/dm-4/dm/uuid");
+                    }),
+                ),
+                (
+                    "malformed uuid",
+                    Box::new(|f: &mut Fake| {
+                        f.files.insert(
+                            "/sys/block/dm-4/dm/uuid".into(),
+                            expected_uuid(VU, LU).into_bytes(),
+                        );
+                    }),
+                ),
+            ];
+            for (what, edit) in cases {
+                let mut f = active_layout(vec![healthy()]);
+                edit(&mut f);
+                assert!(run(&mut f).is_err(), "{what}");
+                assert_eq!(f.status_calls, 0, "{what}");
+            }
+        }
+
+        #[test]
+        fn rename_or_drift_across_status_is_refused() {
+            for (k, first, second) in [
+                ("dm/name", "csilab-pool-tpool\n", "csilab-pool\n"),
+                ("dev", "253:4\n", "253:5\n"),
+                ("size", "524288\n", "1048576\n"),
+            ] {
+                let mut f = active_layout(vec![healthy()]);
+                let q = f.drift.entry(format!("/sys/block/dm-4/{k}")).or_default();
+                q.push_back(first.as_bytes().to_vec());
+                q.push_back(second.as_bytes().to_vec());
+                assert!(run(&mut f).is_err(), "{k}");
+                assert_eq!(f.status_calls, 1, "never retried");
+            }
+        }
+
+        #[test]
+        fn pressure_and_health_veto_without_retry() {
+            let (d, m) = (data_edge(), meta_edge());
+            for (s, want) in [
+                (data_line(d), Ok(())),
+                (meta_line(m), Ok(())),
+                (data_line(d + 1), Err(DATA_SHORT)),
+                (meta_line(m + 1), Err(META_SHORT)),
+                (data_line(4096), Err("kernel pool data full")),
+                (meta_line(2048), Err("kernel pool metadata full")),
+            ] {
+                let mut f = active_layout(vec![s]);
+                assert_eq!(run(&mut f), want.map_err(String::from));
+                assert_eq!(f.status_calls, 1);
+            }
+            for s in [
+                line("7 100/2048 400/4096 - ro discard_passdown queue_if_no_space - 1024 "),
+                line(
+                    "7 100/2048 400/4096 - rw discard_passdown queue_if_no_space needs_check 1024 ",
+                ),
+                line("Fail"),
+                Err("dmsetup failed".into()),
+            ] {
+                let mut f = active_layout(vec![s.clone()]);
+                let e = run(&mut f).unwrap_err();
+                assert!(!e.contains("LVM-") && !e.contains("253"), "{e}");
+                assert_eq!(f.status_calls, 1, "{s:?}");
+            }
         }
     }
 

@@ -946,6 +946,42 @@ metadata exhaustion is not demonstrated: only injected status text is
 tested. The identity reads before and after the status read cannot detect
 ABA changes between them.
 
+### Active-layout probe
+
+`guest_inventory monitor-active VG_UUID POOL_UUID HOSTNAME SAMPLES` is
+`monitor-pool` (same argument validation, `check_guest` with the boot
+pinned at start, `lvs` poller, freshness, single hypothetical charge,
+timing and output) for when a thin LV is active. On Alpine the thin-pool
+target then sits behind the hidden `csilab-pool-tpool` mapping, while
+`csilab-pool` may be a linear alias that `monitor-pool`'s name lookup
+cannot measure. `monitor-pool` is unchanged and still requires the
+inactive layout.
+
+The mode is fixed per invocation; neither command retries or falls back
+to the other. Each guard, before and after every poll, scans `/sys/block`
+for the unique `dm-N` whose `dm/uuid` is exactly
+`LVM-<VG_UUID><POOL_UUID>-tpool` (hyphens removed), requires a canonical
+`dev` with minor `N`, positive `size` and name exactly
+`csilab-pool-tpool` before issuing one bounded
+`dmsetup status --noflush -j MAJ -m MIN`, then requires the same
+identity again. The alias cannot supply status. The lookup uses sysfs
+instead of a mapper node. The alias alone, the inactive name, several matches,
+malformed or missing identity, a rename or `dev`/size drift, unhealthy
+state, full data or metadata, a shortfall of even one block against the
+charge plus reserves, or a status error stops with a terminal error. A
+veto after a good `lvs` poll prints no line for that tick and takes no
+further sample. A fresh invocation after the fixture is expanded may
+succeed.
+
+Preconditions: the exclusive 64 KiB-chunk fixture in one disposable
+guest, a thin LV active, nothing else using `csilab`. A `Held` line is
+read-only evidence of headroom at that instant; it reserves nothing and
+authorizes no create. Measurement procedure: confirm by hand with
+`dmsetup info -c -o name,uuid` that `csilab-pool-tpool` carries the
+`-tpool` UUID, run `monitor-active` and record the exit status and lines.
+Use independent kernel counters to distinguish physical exhaustion from
+a reserve shortfall. This monitor alone cannot measure sparse resync.
+
 ## Next-volume admission after reboot
 
 `guest_inventory check-next VG_UUID POOL_UUID HOSTNAME` is read-only and
