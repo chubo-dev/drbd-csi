@@ -168,7 +168,7 @@ impl CreateProof {
     }
 
     /// The saved original (create) boot pinned at entry.
-    pub(super) fn original(&self) -> &str {
+    pub(crate) fn original(&self) -> &str {
         &self.original
     }
 
