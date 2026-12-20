@@ -44,6 +44,8 @@ def tchild(args):
     import initial_terminal as it
     k, pins, mdir, mode = int(args[0]), json.loads(args[1]), args[2], args[3]
     drain = (int(args[4]),) if len(args) > 4 else ()  # inert drain write end, kept to exit
+    # Private test-only rendezvous dir (the inert launch's fresh tmp) and hold flag.
+    hdir, hold = (args[5], args[6] == "1") if len(args) > 6 else (None, False)
     _, ready = it.derive(k, pins)
     line = ("Stop-v1 %d %s" % (k, pins["plan"])).encode("ascii")
     rec = {}
@@ -70,12 +72,37 @@ def tchild(args):
         ticks = TICKS + int(mode == "stale" and rec["probes"] > 2)
         return (pid, ticks, rec["argv"]) if pid == rec["p"].pid else None
 
+    def note(name, pid):  # fresh (O_EXCL) marker; a PID observation, never authority
+        fd = os.open(os.path.join(hdir, name), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        try:
+            os.write(fd, str(pid).encode("ascii"))
+        finally:
+            os.close(fd)
+
+    rc = 0
     try:
+        if hdir is not None:
+            note("pid-%d" % k, os.getpid())
         it.serve_terminal(0, 1, k, pins, time.monotonic() + 50, time.monotonic, spawn, probe,
                           marker)
     except Exception:
-        sys.exit(1)
-    sys.exit(0)
+        rc = 1
+    if hdir is not None:
+        try:
+            if "p" in rec:
+                note("leaf-%d" % k, rec["p"].pid)
+            if hold:  # serve_terminal has unwound; keep the drain writer for a bounded hold
+                note("held-%d" % k, os.getpid())
+                end = time.monotonic() + HOLD
+                while (not os.path.exists(os.path.join(hdir, "release"))
+                       and time.monotonic() < end):
+                    time.sleep(0.05)
+        except OSError:
+            rc = 1
+    sys.exit(rc)
+
+
+HOLD = 30.0  # bound on the private test hold of a real tchild after unwinding
 
 
 if __name__ == "__main__" and sys.argv[1:2] == ["inert"]:
@@ -133,6 +160,9 @@ class TerminalChannel(unittest.TestCase):
         if drain is not None:  # inert drain: pass only this fd, and its number to tchild
             kw = dict(kw, pass_fds=(drain,), close_fds=True)
             extra = (str(drain),)
+            hdir = getattr(self, "hold_dir", None)
+            if hdir is not None:  # private inert test rendezvous; never passed to the leaf
+                extra += (hdir, "1" if getattr(self, "hold", False) else "0")
         p = tis_ssh.REAL_POPEN([sys.executable, "-I", "-B", os.path.abspath(__file__), "tchild",
                                 str(k), json.dumps(self.terminal_pins(k)), self.mdir,
                                 self.modes.get(k, ""), *extra], **kw)

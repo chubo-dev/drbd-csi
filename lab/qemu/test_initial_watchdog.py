@@ -90,6 +90,8 @@ def wcontroller(args):
     if mode == "surplus" and drain_fd is not None:
         os.write(drain_fd, b"x")  # private seam: data on the drain is never success
     tc.drain_fd = drain_fd  # helpers inherit only this; heartbeat fds stay private
+    if drain_fd is not None:  # private test rendezvous in the launch's fresh tmp
+        tc.hold_dir, tc.hold = tempfile.tempdir, mode == "hold"
     real = {n: getattr(it.Channels, n) for n in ("launch", "observe", "stop", "close")}
     real_oib = tc.oib
 
@@ -101,7 +103,7 @@ def wcontroller(args):
     def observe(self, i):
         if mode == "observe":
             stall()
-        if mode == "die":  # private seam: lose the controller while helpers live
+        if mode in ("die", "hold"):  # private seam: lose the controller while helpers live
             with open(os.path.join(tempfile.tempdir, "died"), "x") as f:
                 f.write(str(len(tc.tprocs)))
             os._exit(9)

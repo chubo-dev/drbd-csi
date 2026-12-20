@@ -719,8 +719,8 @@ It then runs `Watchdog.watch`. On every path it closes all channels, revokes
 the controller pipe and reaps each child within `REAP`, killing only through
 its owning handle. Cleanup failure raises. Time budget: the window (which
 includes controller startup), plus `DISPOSE_BOUND`, plus `REAP` before and
-after the controller kill, plus up to `REAP` per peer when cleanup has to kill
-it.
+after the controller kill, up to two `REAP` waits per peer during partial
+construction, and one final `REAP` for the drain.
 
 Before the controller starts, `run_inert` creates a private pipe. It passes
 the write end to the controller and closes its own copy immediately after
@@ -732,8 +732,11 @@ leaves the directory in place and raises `WatchdogError`. A removal error
 also raises and may leave partial contents.
 
 This relies on the fixed helpers keeping their descriptors open. EOF
-only establishes closure of the writers. If the parent dies, the directory
-and orphans may remain. A peer can exit even after receiving `DISPOSE`
+only establishes closure of the writers, not process exit. The drain wait
+adds one more `REAP` to the time budget. If it fails, live orphans may
+remain even while the parent is alive: `run_inert` never signals helpers it
+does not own and only preserves the directory. If the parent dies, the
+directory and orphans may remain. A peer can exit even after receiving `DISPOSE`
 while another holder of its endpoint acknowledges and closes. The fixed
 launcher forbids such inheritance. A `Report` never grants authority.
 
@@ -754,7 +757,22 @@ fixed launch through `observe_terminal_channels`, and checks bad identity
 children or fds) and window refusals. It also checks the drain fd is the only
 one passed to the controller and closed in the parent, and that a lost
 controller with a live writer, a surplus byte, heartbeat pipe loss and a
-removal failure never report success.
+removal failure never report success. The drain writer's close is checked
+at the close, before its number can be reused. In a private `hold` mode the
+controller exits during observe and each real terminal helper, after
+`serve_terminal` has unwound, keeps its drain writer for at most
+`test_initial_terminal.HOLD`. Rendezvous uses fresh marker files in the
+launch's private temp dir, passed only to the helper, not its caller. The
+test requires the cleanup refusal while each helper is marked held and still
+present, then releases it. It then requires a bounded quiet EOF on a
+duplicate drain reader and bounded `ESRCH` for each helper and caller PID
+recorded by the terminal helpers. Tests never send a signal, and a PID
+is never treated as authority. Every test records its temp dir, including
+partial spawns and attach failures. A retained dir is removed only after
+the same proof; otherwise it is preserved and the test fails. Limits: PID
+absence can be confounded by reuse and only covers recorded processes, and
+parent loss is not exercised. Real QEMU custody still needs its own owned
+monitor and process handles.
 
 This is not proof of VM identity or QEMU custody. No QEMU adapter exists.
 Before real guests: review the pinned QEMU launch and monitor adapter, prove
