@@ -365,23 +365,24 @@ fn check_dm_names(root: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
+/// The exact fixed `lvcreate` arguments, shared with the test-only
+/// interruption trial so both dispatch the identical command.
+const LVCREATE_ARGS: [&str; 10] = [
+    "--devices",
+    "/dev/vdb",
+    "--thinpool",
+    "csilab/pool",
+    "--virtualsize",
+    "128M",
+    "--name",
+    "trial",
+    "--addtag",
+    TAG,
+];
+
 /// One fixed `lvcreate`. No retry.
 fn lvcreate() -> Result<(), String> {
-    run_lvm(
-        "lvcreate",
-        &[
-            "--devices",
-            "/dev/vdb",
-            "--thinpool",
-            "csilab/pool",
-            "--virtualsize",
-            "128M",
-            "--name",
-            "trial",
-            "--addtag",
-            TAG,
-        ],
-    )
+    run_lvm("lvcreate", &LVCREATE_ARGS)
 }
 
 /// One fixed `/sbin/CMD` run as argv (no shell) with a cleared environment,
@@ -626,6 +627,10 @@ impl Gates for Real<'_> {
 #[cfg(test)]
 #[path = "create/loss.rs"]
 mod loss;
+
+#[cfg(test)]
+#[path = "create/interrupt.rs"]
+mod interrupt;
 
 #[cfg(test)]
 mod tests {

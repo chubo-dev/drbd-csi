@@ -333,6 +333,130 @@ allocated space is double counted; it says nothing about physical
 exhaustion. `monitor-next-pair` is unchanged and still requires its
 witness.
 
+#### Interrupted VG transaction during a single-guest `lvcreate`
+
+The ignored test `create::interrupt::tests::interrupted_vg_commit` drives
+the real v2 sequence through `Real` with every gate and the one
+reservation owner. Before any observation it requires exactly
+`DRBD_CSI_VG_INTERRUPT=YES`, no `DRBD_CSI_PAIR_LEFT`/`DRBD_CSI_PAIR_RIGHT`
+(not even empty) and the same validated environment as
+`lost_lvcreate_result`. `/root/lifecycle/vg-schedule` must be absent as an
+lstat entry (a symlink refuses) before the sequence and again immediately
+before dispatch.
+
+LVM 2.03.35 initializes `use_aio` from `lvm.conf` in
+`lib/commands/toolcontext.c` before it applies command-line overrides. On
+the previous guest `lvs` still used `io_submit` with `--config` alone, so
+that trial did not exercise synchronous I/O. The test therefore requires a
+dedicated private `/run/drbd-csi/lvm/lvm.conf` (the fixed
+`LVM_SYSTEM_DIR`) whose bytes are exactly the step 3 file followed by one
+final line:
+
+```
+global { use_aio=0 }
+```
+
+with a final newline and nothing else (only the `/dev/vdb` filters, no
+devices file, no monitoring). It must be a regular root-owned file with
+mode 0600, one link, at most 4096 bytes, not a symlink, in a root-owned
+directory without group or world write. A wrong, missing or duplicated
+setting, any other byte difference, a link, a nonregular or oversized file
+refuses before any intent. The same device, inode and bytes are rechecked
+after the schedule check and immediately before dispatch. A replacement
+or rewrite after persistence refuses without dispatch (the outcome is then
+reported uncertain with a spent intent). There is no fallback and the test
+never writes or repairs the config. Write it in the step 3 shell:
+
+```sh
+cat >"$LVM_SYSTEM_DIR/lvm.conf" <<'CONF'
+devices {
+    use_devicesfile = 0
+    filter = [ "a|^/dev/vdb$|", "r|.*|" ]
+    global_filter = [ "a|^/dev/vdb$|", "r|.*|" ]
+}
+activation {
+    monitoring = 0
+}
+global { use_aio=0 }
+CONF
+chmod 0600 "$LVM_SYSTEM_DIR/lvm.conf"
+```
+
+The config alone is not proof. Before the trial, on the same brand new
+guest and under the same environment and config, the fixture owner must
+trace a read-only `lvs` twice with `strace -f -qq -e raw=all`. Use
+`-e trace=io_setup,io_submit,io_uring_enter,lseek` to exclude asynchronous
+I/O, then `-P /dev/vdb -e trace=lseek,read,pread64,readv,preadv,preadv2`
+to confirm successful plain reads of that PV. Never decode read buffers.
+Otherwise do not run the trial. Also record
+beforehand, without logging device bytes, that slot zero holds a valid
+committed location and slot one (precommit) is empty.
+
+The single dispatch, without a shell, is:
+
+```
+/usr/bin/strace --kill-on-exit -qq -P /dev/vdb -e trace=lseek,write -e raw=write \
+  -e inject=write:error=EIO:signal=SIGKILL:when=3 \
+  -o /root/lifecycle/vg-schedule \
+  /sbin/lvcreate --config 'global { use_aio=0 }' <the fixed lvcreate arguments>
+```
+
+The fixed arguments are the same constant the normal guest `lvcreate` uses.
+A test-only wrapper caps dispatch at one and refuses and counts
+verification and witness. The trial passes only if the sequence stops
+uncertain with exactly the signalled `/usr/bin/strace` error, after one
+dispatch. A zero exit, a nonzero exit, a timeout, a missing tracer, a
+skipped or second dispatch, or any verification or witness attempt fails
+it. It then reruns the read-only post-dispatch guards with the original
+boot and the exact spent intent. It runs no other LVM command and never
+retries, repairs or cleans up.
+
+```sh
+DRBD_CSI_VG_INTERRUPT=YES \
+  DRBD_CSI_DISPOSABLE_HOST=csiNNN DRBD_CSI_VG_UUID=... DRBD_CSI_POOL_UUID=... \
+  cargo test --example guest_inventory \
+  create::interrupt::tests::interrupted_vg_commit -- --ignored --exact
+```
+
+A pass, or a signal on its own, does not show that the VG commit was
+interrupted. The expected write order is a hypothesis for LVM 2.03.35 with
+synchronous bcache: PV metadata text, then precommit, then the commit
+header (`format-text.c` `_vg_commit_raw_rlocn`). It must be proven
+separately on the same fresh guest:
+
+1. Record the exact `lvm version` and `strace -V` versions. Anything other
+   than LVM 2.03.35 invalidates the trial.
+2. From the schedule, using only syscall names, offsets, sizes and return
+   values (no buffer contents), check that exactly three `write`s on
+   `/dev/vdb` were attempted. Require the first two to complete and
+   the third to fail at injection. Account for aligned bcache writes.
+   The first range must cover the new metadata text. Both following
+   ranges must cover the same header and end at its sector boundary.
+   First verify the same injection on a private regular file inside
+   this guest. With strace 6.19 and `raw=write` the third return is
+   `?` followed by `+++ killed by SIGKILL +++` without an `INJECTED`
+   marker. Require this precise outcome on both traces and exactly two
+   completed writes. This does not establish that LVM received EIO.
+   Never infer the targeted write from
+   the signal. Independently verify that slot zero still holds the
+   unchanged original committed location and that slot one, empty
+   before dispatch, now holds the new precommit location, with valid
+   checksums, before and after reboot. Never log device bytes.
+   Incomplete evidence or a different schedule invalidates the trial.
+   An unexpected successful command is a failed trial. If `trial`
+   exists, never bind, replay, delete or initialize it.
+3. Before rebooting, record privately (never share) a digest of the intent,
+   the VG UUID, the pool UUID and the VG seqno. After rebooting, check
+   that the identity and the intent digest are unchanged. Record from a
+   read-only inventory whether `trial` exists, without assuming either
+   outcome. The create outcome stays unknown.
+4. `create-observed`, `binding`, `delete-attempt`, `metadata-plan` and
+   `metadata-attempt` are absent, even as dangling symlinks.
+   `recover-binding VG_UUID POOL_UUID HOST` refuses because the witness is
+   missing and writes no binding. Do not replay the create.
+5. Discard the guest and its disks. Do not repair or tear down in place, and
+   do not run anything on the host.
+
 #### Simulated result loss after a real `lvremove`
 
 The ignored test `delete::loss::tests::lost_lvremove_result` pins exactly
