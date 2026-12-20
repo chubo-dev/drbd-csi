@@ -357,3 +357,334 @@ fn blank_pair_preflight() {
     proof.check(host, vg, pool, &boot).unwrap();
     check_drbd_idle().unwrap();
 }
+
+// ---- Blank pair binding: live detached / Ready backing evidence ----------
+//
+// Observation only. Never writes, never calls `init*`, never authorizes a
+// release, connect or sync. See `lab/qemu/initial-binding.md`
+// ("Blank pair binding").
+
+const PHASE_IN: &str = "DRBD_CSI_PHASE";
+const RDEV_IN: &str = "DRBD_CSI_RDEV";
+/// sysfs `size` of the 128 MiB trial LV in 512-byte sectors.
+const TRIAL_SIZE: &[u8] = b"262144\n";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    Detached,
+    Ready,
+}
+
+/// Exact phase literal. Errors never echo the value.
+fn phase(get: impl Fn(&str) -> Option<String>) -> Result<Phase, String> {
+    match get(PHASE_IN).as_deref() {
+        Some("detached") => Ok(Phase::Detached),
+        Some("ready") => Ok(Phase::Ready),
+        Some(_) => Err("unknown phase".into()),
+        None => Err("phase missing".into()),
+    }
+}
+
+/// Canonical decimal positive u64: no sign, no leading zero, no whitespace.
+fn rdev(get: impl Fn(&str) -> Option<String>) -> Result<u64, String> {
+    let s = get(RDEV_IN).ok_or("rdev missing")?;
+    let bad = || "malformed rdev".to_owned();
+    if s.is_empty() || s.len() > 20 || !s.bytes().all(|b| b.is_ascii_digit()) || s.starts_with('0')
+    {
+        return Err(bad());
+    }
+    let v: u64 = s.parse().map_err(|_| bad())?;
+    if v == 0 || v.to_string() != s {
+        return Err(bad());
+    }
+    Ok(v)
+}
+
+/// Expected device-mapper UUID line: `LVM-` + dashless VG and LV UUIDs + LF.
+fn dm_uuid(vg: &str, lv: &str) -> Result<Vec<u8>, String> {
+    let (v, l) = (vg.replace('-', ""), lv.replace('-', ""));
+    if v.len() != 32
+        || l.len() != 32
+        || !(v.bytes().chain(l.bytes())).all(|b| b.is_ascii_alphanumeric())
+    {
+        return Err("invalid identity".into());
+    }
+    Ok(format!("LVM-{v}{l}\n").into_bytes())
+}
+
+/// Detached user decision on collected evidence: unmounted, zero opens,
+/// exact rdev, DM UUID and size.
+fn detached_users(e: &crate::users::Evidence, rdev: u64, uuid: &[u8]) -> Result<(), String> {
+    if !e.unmounted || e.open != 0 || e.rdev != rdev || e.dm_uuid != uuid || e.size != TRIAL_SIZE {
+        return Err("detached users refused".into());
+    }
+    Ok(())
+}
+
+/// Keep the same plan and (at Ready) attempt across both observations.
+/// A failed lookup must never be treated as evidence of presence.
+fn markers_ok(
+    p: Phase,
+    pins: &MarkerPin,
+    plan: &str,
+    read: &dyn Fn(&str) -> Result<Option<intent::Witness>, String>,
+    absent: &dyn Fn(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    match p {
+        Phase::Detached => {
+            pins.check_stage_with(plan, read, absent)?;
+            absent(ATTEMPT)?;
+        }
+        Phase::Ready => pins.check_both_with(plan, read, absent)?,
+    }
+    for path in PAIR_MARKERS {
+        absent(path)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn binding_phase_and_rdev_are_exact() {
+    assert_eq!(
+        phase(env_of(&[(PHASE_IN, "detached")])),
+        Ok(Phase::Detached)
+    );
+    assert_eq!(phase(env_of(&[(PHASE_IN, "ready")])), Ok(Phase::Ready));
+    for bad in [
+        "",
+        "Ready",
+        "ready\n",
+        " detached",
+        "attached",
+        "detached ready",
+    ] {
+        let e = phase(env_of(&[(PHASE_IN, bad)])).unwrap_err();
+        assert_eq!(e, "unknown phase");
+    }
+    assert!(phase(env_of(&[])).is_err());
+    assert_eq!(rdev(env_of(&[(RDEV_IN, "1")])), Ok(1));
+    assert_eq!(rdev(env_of(&[(RDEV_IN, "264241153")])), Ok(264241153));
+    assert_eq!(
+        rdev(env_of(&[(RDEV_IN, "18446744073709551615")])),
+        Ok(u64::MAX)
+    );
+    for bad in [
+        "",
+        "0",
+        "00",
+        "01",
+        "+1",
+        "-1",
+        " 1",
+        "1 ",
+        "1\n",
+        "0x10",
+        "1e3",
+        "18446744073709551616",
+        "99999999999999999999",
+        "123456789012345678901",
+    ] {
+        let e = rdev(env_of(&[(RDEV_IN, bad)])).unwrap_err();
+        assert_eq!(e, "malformed rdev", "{bad:?}");
+    }
+    assert!(rdev(env_of(&[])).is_err());
+}
+
+#[test]
+fn binding_dm_uuid_is_dashless_and_terminated() {
+    let u = dm_uuid(VG, LV).unwrap();
+    assert_eq!(
+        u,
+        concat!(
+            "LVM-",
+            "aaaaaabbbbccccddddeeeeffffgggggg",
+            "Lv0123456789abcdefghijklmnopqrst",
+            "\n"
+        )
+        .as_bytes()
+    );
+    assert!(dm_uuid("x", LV).is_err());
+    assert!(dm_uuid(VG, "Lv0123").is_err());
+    assert!(dm_uuid(VG, &LV.replace('L', "\n")).is_err());
+}
+
+#[test]
+fn binding_attempt_decision_per_phase() {
+    let plan = "agree2 x\n";
+    let pins = MarkerPin::default();
+    let attempt = Cell::new(None);
+    let read = |path: &str| match path {
+        PLAN => Ok(Some(intent::test_witness(plan, 1))),
+        ATTEMPT => Ok(attempt.get().map(|ino| intent::test_witness(plan, ino))),
+        _ => Err("unexpected path".into()),
+    };
+    let absent = |path: &str| {
+        if path == ATTEMPT && attempt.get().is_some() {
+            Err("attempt present".into())
+        } else {
+            Ok(())
+        }
+    };
+    pins.pin_plan_with(plan, &read).unwrap();
+    let check = |phase| markers_ok(phase, &pins, plan, &read, &absent);
+    check(Phase::Detached).unwrap();
+    assert!(check(Phase::Ready).is_err());
+    assert!(pins.pin_attempt_with(plan, &read).is_err());
+    attempt.set(Some(2));
+    assert!(check(Phase::Detached).is_err());
+    pins.pin_attempt_with(plan, &read).unwrap();
+    check(Phase::Ready).unwrap();
+    for path in PAIR_MARKERS.into_iter().chain([DELETE_ATTEMPT]) {
+        assert!(
+            markers_ok(Phase::Ready, &pins, plan, &read, &|q| {
+                if q == path {
+                    Err("unexpected marker".into())
+                } else {
+                    Ok(())
+                }
+            })
+            .is_err()
+        );
+    }
+    assert!(markers_ok(Phase::Ready, &pins, plan, &|_| Err("I/O".into()), &absent).is_err());
+    attempt.set(Some(3));
+    assert!(check(Phase::Ready).is_err());
+    attempt.set(None);
+    assert!(check(Phase::Ready).is_err());
+}
+
+#[test]
+fn binding_detached_users_are_exact() {
+    let uuid = dm_uuid(VG, LV).unwrap();
+    let ev = |f: &dyn Fn(&mut crate::users::Evidence)| {
+        let mut e = crate::users::Evidence {
+            dm_uuid: uuid.clone(),
+            size: TRIAL_SIZE.to_vec(),
+            unmounted: true,
+            open: 0,
+            rdev: 7,
+        };
+        f(&mut e);
+        e
+    };
+    assert!(detached_users(&ev(&|_| {}), 7, &uuid).is_ok());
+    assert!(detached_users(&ev(&|_| {}), 8, &uuid).is_err());
+    assert!(detached_users(&ev(&|e| e.open = 1), 7, &uuid).is_err());
+    assert!(detached_users(&ev(&|e| e.open = 2), 7, &uuid).is_err());
+    assert!(detached_users(&ev(&|e| e.unmounted = false), 7, &uuid).is_err());
+    assert!(detached_users(&ev(&|e| e.size = b"262144".to_vec()), 7, &uuid).is_err());
+    assert!(detached_users(&ev(&|e| e.size = b"262145\n".to_vec()), 7, &uuid).is_err());
+    assert!(
+        detached_users(
+            &ev(&|e| {
+                e.dm_uuid.pop();
+            }),
+            7,
+            &uuid
+        )
+        .is_err()
+    );
+    let other = dm_uuid(POOL, LV).unwrap();
+    assert!(detached_users(&ev(&|_| {}), 7, &other).is_err());
+}
+
+/// Real read-only binding check in one fresh isolated disposable QEMU guest,
+/// run by the trusted controller once per guest per phase. Writes nothing.
+#[test]
+#[ignore = "fresh isolated paired guest only; observation, never proof"]
+fn blank_pair_binding() {
+    let env = |k: &str| std::env::var(k).ok();
+    let i = inputs(env).map_err(|_| "binding: invalid inputs").unwrap();
+    let plan = expected_plan(env)
+        .map_err(|_| "binding: invalid plan")
+        .unwrap();
+    let p = phase(env).map_err(|_| "binding: invalid phase").unwrap();
+    let want = rdev(env).map_err(|_| "binding: invalid rdev").unwrap();
+    let uuid = dm_uuid(&i.vg, &i.lv)
+        .map_err(|_| "binding: invalid identity")
+        .unwrap();
+    let (vg, pool, host) = (i.vg.as_str(), i.pool.as_str(), i.host.as_str());
+    crate::placement::install_run(host, &i.left, &i.right, Some(&i.run))
+        .map_err(|_| "binding: run refused")
+        .unwrap();
+    let pl = crate::placement::installed().expect("binding: run missing");
+    assert!(pl.run() == Some(i.run.as_str()), "binding: foreign run");
+    let pair = crate::attach::Pair::new_agree(host, &i.left, &i.right)
+        .map_err(|_| "binding: invalid pair")
+        .unwrap();
+    let boot = crate::create::check_guest(vg, pool, host)
+        .map_err(|_| "binding: stale guest")
+        .unwrap();
+    let proof = CreateProof::pin(host, vg, pool, &boot)
+        .map_err(|_| "binding: proof refused")
+        .unwrap();
+    assert!(proof.witnessed(), "binding: create witness missing");
+    assert!(proof.binding() == i.lv, "binding: binding differs");
+    proof
+        .check_init_boot(&boot)
+        .map_err(|_| "binding: boot refused")
+        .unwrap();
+    let geometry = agreement_geometry(vg, pool, Incarnation(42))
+        .map_err(|_| "binding: geometry refused")
+        .unwrap();
+    let local = agreement::Local {
+        node: pair.local_index(),
+        host,
+        create_boot: proof.original(),
+        init_boot: &boot,
+        vg,
+        pool,
+        lv: &i.lv,
+        witnessed: proof.witnessed(),
+        run: pl.run(),
+    };
+    agreement::validate(&plan, &geometry, pair.left(), pair.right(), &local)
+        .map_err(|_| "binding: plan refused")
+        .unwrap();
+
+    let pins = MarkerPin::default();
+    pins.pin_plan(&plan)
+        .map_err(|_| "binding: plan pin refused")
+        .unwrap();
+    if p == Phase::Ready {
+        pins.pin_attempt(&plan)
+            .map_err(|_| "binding: attempt pin refused")
+            .unwrap();
+    }
+    let bracket = || {
+        markers_ok(p, &pins, &plan, &intent::read_marker, &intent::absent)
+            .map_err(|_| "binding: markers refused")
+            .unwrap();
+        let b = crate::create::check_guest(vg, pool, host)
+            .map_err(|_| "binding: stale guest")
+            .unwrap();
+        assert!(b == boot, "binding: boot changed");
+        proof
+            .check(host, vg, pool, &boot)
+            .map_err(|_| "binding: proof drift")
+            .unwrap();
+    };
+    bracket();
+    match p {
+        Phase::Detached => {
+            check_drbd_idle()
+                .map_err(|_| "binding: drbd not idle")
+                .unwrap();
+            let ev = crate::users::collect()
+                .map_err(|_| "binding: users unavailable")
+                .unwrap();
+            detached_users(&ev, want, &uuid)
+                .map_err(|_| "binding: users refused")
+                .unwrap();
+            check_drbd_idle()
+                .map_err(|_| "binding: drbd not idle")
+                .unwrap();
+        }
+        Phase::Ready => {
+            crate::users::attached(want, &uuid, TRIAL_SIZE)
+                .map_err(|_| "binding: attached users refused")
+                .unwrap();
+        }
+    }
+    bracket();
+}

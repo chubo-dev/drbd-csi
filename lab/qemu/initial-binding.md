@@ -242,3 +242,66 @@ Trusted boundary: the controller transport that runs the probe, executable
 digest and VM custody stay with the caller. Process identity alone cannot
 prove continuous exclusion or disk state. Readiness deadlines and a real
 transport are still required.
+
+### Blank pair binding (`start_checked`, #12, preparation only)
+
+`BlankTrial.start_checked(plan, rdevs, inspect_bound, probe, launch,
+observe)` is opt-in and delegates exclusively to `start_observed`. It adds a
+live guest check of the detached versus Ready backing at every bound
+inspection, including the detached check of node 1 immediately before its
+launch. It does no validation outside the delegate's poisoning flow, so any
+invalid input poisons the trial. It has no retry or fallback. It
+authorizes no release, connect or sync.
+
+- `rdevs` is the exact plain tuple of two plain ints `1 <= r < 2**64`. Each
+  is the raw `st_rdev` of `/dev/csilab/trial` that the trusted controller
+  recorded in guest i at the detached preflight. The two values may be equal
+  because they come from different VMs.
+- Wrapped `inspect_bound(i, phase)`: `phase` must be literal `detached` or
+  `ready`. The trusted callback first does its own VM, PV, inventory,
+  reservation, executable, user and deadline checks, then returns a fresh
+  original tuple. That tuple must be an exact plain tuple of seven plain
+  strings equal to the prepared binding. `self._check()` runs before and
+  after every callback, so a swallowed reentry poisons the trial.
+- `probe(i, env)` must return literal `True`. `env` is the preflight
+  environment plus `DRBD_CSI_PHASE` (`detached` or `ready`) and
+  `DRBD_CSI_RDEV` (the canonical decimal of `rdevs[i]`). The trusted
+  transport must run ONLY `initialize::blank::blank_pair_binding` (ignored
+  test) in guest i, with exactly `env` and a bounded deadline. It must
+  confirm that exactly one test ran and passed; zero tests is a failure.
+
+The Rust test only reads. It never writes and never calls `init*`. It runs
+these checks:
+
+- It validates the inputs, the exact plain phase and the canonical rdev.
+- It checks `install_run`, `Pair::new_agree`, `check_guest`,
+  `CreateProof::pin` (witnessed, same binding) and `check_init_boot`.
+- It validates the plan with `agreement::validate` against the local tuple,
+  the geometry and the current boot.
+- A bracket runs before and after the user check. It requires the exact
+  private saved `PLAN`, no `DELETE_ATTEMPT` and no `PAIR_MARKERS`. It also
+  requires an unchanged `check_guest` boot and `proof.check`. The plan and
+  any required attempt keep the same inode, metadata and contents across
+  both checks within one probe. The next probe establishes fresh pins.
+- In the detached phase, `ATTEMPT` must be absent and `check_drbd_idle` must
+  pass before and after. `users::collect` must report the LV unmounted, with
+  zero opens, the exact rdev, DM UUID `LVM-` + dashless VG UUID + dashless
+  LV UUID + LF, and size `262144\n`.
+- In the Ready phase, `ATTEMPT` must exist and equal the plan exactly
+  (spent). `users::attached` must pass with the same rdev, UUID and size
+  (exactly two opens by DRBD).
+
+Errors are fixed and redacted.
+
+Additional trusted assumptions:
+
+- The transport runs this one test with a deadline. The controller's rdev
+  record is correct.
+- The independent PV, reservation, process and VM checks are done by
+  `inspect_bound`.
+- "Zero opens" in the detached phase counts only device-mapper opens at the
+  read. It does not count client opens that race the read.
+- Every observation holds only at the moment it is read. These checks do
+  not claim continuous exclusion, a copy, or anything about sync.
+
+No live transport is implemented here.

@@ -1627,6 +1627,156 @@ class BlankObserved(unittest.TestCase):
         self.assertEqual(self.launches(), [])
 
 
+RDEVS = (264241153, 264241153)  # equal raw st_rdev across VMs is legal
+
+
+class BlankChecked(unittest.TestCase):
+    """start_checked over the real BlankTrial: guest binding probe per phase."""
+
+    tearDown = Blank.tearDown
+    inspect_disk, scan, setup, inspect, create = (
+        Blank.inspect_disk, Blank.scan, Blank.setup, Blank.inspect, Blank.create)
+    go, assertPoisoned = Blank.go, Blank.assertPoisoned
+    snapshot, ib, probe = BlankPreflight.snapshot, BlankPreflight.ib, BlankPreflight.probe
+    argv, launches, refused = BlankStart.argv, BlankStart.launches, BlankStart.refused
+    observe = BlankStart.observe
+    oib, olaunch, oobserve = BlankObserved.oib, BlankObserved.olaunch, BlankObserved.oobserve
+
+    def setUp(self, preflight=True):
+        BlankObserved.setUp(self, preflight)
+        self.replies = {}  # node -> scripted probe replies, else True
+
+    def cprobe(self, i, env):
+        self.log.append(("probe", i, dict(env)))
+        q = self.replies.get(i)
+        return q.pop(0) if q else True
+
+    def start(self, plan=..., rdevs=RDEVS, ib=None, probe=None, launch=None, observe=None):
+        return self.t.start_checked(self.plan if plan is ... else plan, rdevs, ib or self.oib,
+                                    probe or self.cprobe, launch or self.olaunch,
+                                    observe or self.oobserve)
+
+    def env(self, i, phase):
+        b = BOUND[i]
+        return {
+            "DRBD_CSI_BLANK_PAIR": "YES", "DRBD_CSI_HOSTNAME": b[1], "DRBD_CSI_VG_UUID": b[3],
+            "DRBD_CSI_POOL_UUID": b[4], "DRBD_CSI_LV_UUID": b[5], "DRBD_CSI_LEFT": HOSTS[0],
+            "DRBD_CSI_RIGHT": HOSTS[1], "DRBD_CSI_RUN": self.t.run, "DRBD_CSI_PLAN": self.plan,
+            "DRBD_CSI_PHASE": phase, "DRBD_CSI_RDEV": "%d" % RDEVS[i],
+        }
+
+    def binding_probes(self):
+        return [e for e in self.log if e[0] == "probe"]
+
+    def test_controller_traced_through_both_phases(self):
+        self.assertIsNone(self.start())
+        self.assertEqual(self.launches(), [0, 1])
+        d, r = "detached", "ready"
+        # Every bound inspection is followed by exactly one probe with its phase.
+        seq = [(e[0], e[1], e[2] if e[0] == "bound" else e[2]["DRBD_CSI_PHASE"])
+               for e in self.log if e[0] in ("bound", "probe")]
+        pairs = list(zip(seq[0::2], seq[1::2]))
+        self.assertEqual(len(seq) % 2, 0)
+        for b, p in pairs:
+            self.assertEqual((b[0], p[0]), ("bound", "probe"))
+            self.assertEqual(b[1:], p[1:])
+        phases = [b[1:] for b, _ in pairs]
+        dd, rd, rr = [(0, d), (1, d)], [(0, r), (1, d)], [(0, r), (1, r)]
+        self.assertEqual(phases, dd + dd + rd + rd + rr + rr)
+        for e in self.binding_probes():
+            self.assertEqual(e[2], self.env(e[1], e[2]["DRBD_CSI_PHASE"]))
+        # Node 1 is probed detached immediately before its launch.
+        k = [j for j, e in enumerate(self.log) if e[0] == "launch"][1]
+        before = [e for e in self.log[:k] if e[0] == "probe"][-2:]
+        self.assertEqual([(e[1], e[2]["DRBD_CSI_PHASE"]) for e in before], rd)
+
+    def test_first_detached_mismatch_never_launches(self):
+        S = type("S", (str,), {"__eq__": lambda s, o: True, "__hash__": str.__hash__})
+        for reply in (False, None, 1, "True", (True,)):
+            self.tearDown()
+            self.setUp()
+            self.replies[0] = [reply]
+            self.refused()
+            self.assertEqual(self.launches(), [])
+        for b in (BOUND[0][:6], BOUND[0] + ("x",), list(BOUND[0]),
+                  BOUND[0][:5] + ("Lv" + "f" * 30,) + BOUND[0][6:],
+                  (S(BOUND[0][0]),) + BOUND[0][1:], BOUND[1]):
+            self.tearDown()
+            self.setUp()
+            self.bound[0] = b
+            self.refused()
+            self.assertEqual(self.launches(), [])
+            self.assertEqual(self.binding_probes(), [], "probe only after exact binding")
+
+    def test_detached_peer_probe_failure_before_peer_launch(self):
+        # node 1 detached probes: two before launch 0, then two before launch 1.
+        self.replies[1] = [True, True, True, False]
+        self.refused()
+        self.assertEqual(self.launches(), [0], "no peer launch on mismatch")
+
+    def test_late_ready_probe_drift(self):
+        # node 0 probes: 2 detached, 2 ready before launch 1, 2 ready after; last drifts.
+        self.replies[0] = [True] * 5 + [False]
+        self.refused()
+        self.assertEqual(self.launches(), [0, 1])
+
+    def test_malformed_rdevs_poison_without_probe(self):
+        I = type("I", (int,), {})
+        for rdevs in ((0, 1), (1, 2 ** 64), (-1, 1), (1,), (1, 1, 1), [1, 1], (True, 1),
+                      (I(5), 5), (1.0, 1), ("1", 1), None):
+            self.tearDown()
+            self.setUp()
+            self.refused(rdevs=rdevs)
+            self.assertEqual(self.launches(), [])
+            self.assertEqual(self.binding_probes(), [])
+
+    def test_unknown_phase_refused(self):
+        # Drive the wrapper with an unknown phase via a patched delegate.
+        def bad_delegate(t, plan, ib, launch, observe):
+            return initial.BlankTrial.start_ready(t, plan, lambda i: ib(i, "attached"),
+                                                  launch, observe)
+
+        with mock.patch.object(initial.BlankTrial, "start_observed", bad_delegate):
+            self.refused()
+        self.assertEqual(self.launches(), [])
+        self.assertEqual([e for e in self.log if e[0] in ("bound", "probe")], [])
+
+    def test_failed_callbacks_are_redacted(self):
+        def ib(i, phase):
+            raise OSError("canary")
+
+        def probe(i, env):
+            raise OSError("canary")
+
+        self.refused(ib=ib)
+        self.assertEqual(self.launches(), [])
+        self.tearDown()
+        self.setUp()
+        self.refused(probe=probe)
+        self.assertEqual(self.launches(), [])
+
+    def test_reentry_in_probe_poisons(self):
+        def probe(i, env):
+            self.log.append(("probe", i, dict(env)))
+            try:
+                self.start()
+            except RelayError:
+                pass
+            return True
+
+        self.refused(probe=probe)
+        self.assertEqual(self.launches(), [])
+
+    def test_plan_and_preflight_required(self):
+        self.refused(plan=self.plan.replace("agree2", "agree1"))
+        self.assertEqual(self.launches(), [])
+        self.tearDown()
+        self.setUp(preflight=False)
+        self.refused()
+        self.assertEqual(self.launches(), [])
+        self.assertEqual(self.binding_probes(), [])
+
+
 def stat_line(pid=4242, comm="guest_inventory", state="S", ticks=987654):
     f = [state] + ["0"] * 18 + [str(ticks)] + ["0"] * 30
     return ("%d (%s) %s\n" % (pid, comm, " ".join(f))).encode()

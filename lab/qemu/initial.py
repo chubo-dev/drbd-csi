@@ -775,6 +775,65 @@ class BlankTrial(Trial):
 
         return self.start_ready(plan, wrapped_bound, wrapped_launch, wrapped_observe)
 
+    def start_checked(self, plan, rdevs, inspect_bound, probe, launch, observe):
+        """Opt-in `start_observed` with a guest backing check at every phase.
+
+        Delegates exclusively to `start_observed`; nothing is validated
+        outside its poisoning flow, so any invalid input poisons the trial.
+        `rdevs` is the exact plain tuple of two positive u64 raw st_rdev
+        values, recorded by the trusted controller at detached preflight.
+        Each `inspect_bound(i, phase)` call is wrapped: the trusted callback
+        returns the fresh original seven-string tuple (after its own VM, PV,
+        inventory, reservation, executable, user and deadline checks), which
+        must equal the prepared binding exactly; then `probe(i, env)` must
+        run ONLY `initialize::blank::blank_pair_binding` in guest i with
+        exactly `env`, require exactly one passed test, and return literal
+        True. Authorizes no release, connect or sync.
+        """
+        hosts = self.hosts
+
+        def wrapped_bound(i, phase):
+            if type(i) is not int or i not in (0, 1) or type(phase) is not str or phase not in ("detached", "ready"):
+                _fail("binding changed")
+            if (
+                type(rdevs) is not tuple
+                or len(rdevs) != 2
+                or not all(type(r) is int and 1 <= r < 2 ** 64 for r in rdevs)
+            ):
+                _fail("invalid rdev")
+            self._check()
+            b = inspect_bound(i, phase)
+            self._check()
+            want = self._bound[0][i]
+            # Exact plain types first, so no subclass __eq__ is consulted.
+            if type(b) is not tuple or len(b) != 7 or not all(type(x) is str for x in b) or b != want:
+                _fail("binding changed")
+            env = {
+                "DRBD_CSI_BLANK_PAIR": "YES",
+                "DRBD_CSI_HOSTNAME": b[1],
+                "DRBD_CSI_VG_UUID": b[3],
+                "DRBD_CSI_POOL_UUID": b[4],
+                "DRBD_CSI_LV_UUID": b[5],
+                "DRBD_CSI_LEFT": hosts[0],
+                "DRBD_CSI_RIGHT": hosts[1],
+                "DRBD_CSI_RUN": self.run,
+                "DRBD_CSI_PLAN": self._bound[1],
+                "DRBD_CSI_PHASE": phase,
+                "DRBD_CSI_RDEV": "%d" % rdevs[i],
+            }
+            self._check()
+            try:
+                r = probe(i, env)
+            except Exception:
+                raise RelayError("binding probe failed") from None
+            # A swallowed reentry or any drift poisons; checked before the reply.
+            self._check()
+            if r is not True:
+                _fail("binding probe not witnessed")
+            return b
+
+        return self.start_observed(plan, wrapped_bound, launch, observe)
+
 
 PID_MAX = 4194304
 _COMM = "guest_inventory"
