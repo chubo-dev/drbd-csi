@@ -19,12 +19,17 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 THIS = os.path.abspath(__file__)
 sys.path.insert(0, HERE)
 
+import hashlib  # noqa: E402
+
+import initial_disks as D  # noqa: E402
 import initial_launch as L  # noqa: E402
 import initial_qmp  # noqa: E402
+from test_initial_disks import qcow2  # noqa: E402
 
 HOST = "csi7"
 UUID = "3f2c1a4e-9b7d-4c21-8e5f-0a1b2c3d4e5f"
 MAC = "52:54:00:12:34:56"
+C_TRUNC = 2 * D.CLUSTER  # header cluster present, tables cut off
 
 
 def peer(mode, port):
@@ -75,11 +80,20 @@ class Base(unittest.TestCase):
         self.dir = os.path.realpath(tempfile.mkdtemp())
         os.chmod(self.dir, 0o700)
         self.fds = []
-        for name in L.FILES:
-            with open(os.path.join(self.dir, name), "wb") as f:
-                f.write(b"dummy")
+        self.bdir = os.path.realpath(tempfile.mkdtemp())
+        self.base = os.path.join(self.bdir, "base.qcow2")
+        qcow2(self.base, 1 << 30)
+        with open(self.base, "rb") as f:
+            self.sha = hashlib.sha512(f.read()).hexdigest()
+        qcow2(os.path.join(self.dir, "vm.qcow2"), D.OVERLAY_SIZE, backing=self.base.encode())
+        qcow2(os.path.join(self.dir, "data.qcow2"), D.DATA_SIZE)
+        with open(os.path.join(self.dir, "seed.iso"), "wb") as f:
+            f.write(b"seed")
         self.dfd = os.open(self.dir, os.O_RDONLY)
-        self.fds = [os.open(os.path.join(self.dir, n), os.O_RDONLY) for n in L.FILES]
+        self.fds = [os.open(os.path.join(self.dir, n), os.O_RDWR if n != "seed.iso"
+                            else os.O_RDONLY) for n in L.FILES]
+        self.fds.append(os.open(self.base, os.O_RDONLY))
+        self.files_calls = []
         self.port = free_port()
         self.r, self.w = os.pipe()
         self.calls = []
@@ -97,12 +111,25 @@ class Base(unittest.TestCase):
             except OSError:
                 pass
         shutil.rmtree(self.dir, ignore_errors=True)
+        shutil.rmtree(self.bdir, ignore_errors=True)
 
     def plan(self, **kw):
         a = dict(directory=self.dir, dir_fd=self.dfd, vm_fd=self.fds[0], data_fd=self.fds[1],
-                 seed_fd=self.fds[2], host=HOST, uuid=UUID, mac=MAC, port=self.port)
+                 seed_fd=self.fds[2], host=HOST, uuid=UUID, mac=MAC, port=self.port,
+                 base_fd=self.fds[3], base_path=self.base, base_sha512=self.sha)
         a.update(kw)
         return L.Plan(**a)
+
+    def opened(self, pid, access=(b"u", b"u", b"r", b"r"), extra=b""):
+        out = b"p%d\n" % pid
+        for i, (fd, a) in enumerate(zip(self.fds, access)):
+            st = os.fstat(fd)
+            out += b"f%d\na%s\ntREG\nD0x%x\ni%d\n" % (20 + i, a, st.st_dev, st.st_ino)
+        return out + extra
+
+    def good_files(self, pid, paths):
+        self.files_calls.append(list(paths))
+        return self.opened(pid)
 
     def popen(self, args, **kw):
         self.calls.append((list(args), dict(kw)))
@@ -121,9 +148,10 @@ class Base(unittest.TestCase):
             os.close(w)
         threading.Thread(target=cut, daemon=True).start()
 
-    def trial(self, lsof=None, bind=L.bind_free, secs=4.0, plan=None):
+    def trial(self, lsof=None, bind=L.bind_free, secs=4.0, plan=None, files=None):
         return L.run_trial(plan or self.plan(), self.r, time.monotonic() + secs,
-                           _popen=self.popen, _lsof=lsof or self.good_lsof, _bind=bind)
+                           _popen=self.popen, _lsof=lsof or self.good_lsof, _bind=bind,
+                           _files=files or self.good_files)
 
     def assert_disposed(self, t):
         self.assertTrue(t.reaped and t.reclaimed and t.disposed)
@@ -144,11 +172,18 @@ class Success(Base):
             "/usr/local/bin/qemu-system-x86_64", "-name", HOST, "-uuid", UUID,
             "-machine", "pc,accel=hvf", "-cpu", "host", "-smp", "2", "-m", "1280",
             "-display", "none", "-serial", "none", "-monitor", "none", "-qmp", "stdio",
-            "-drive", "file=vm.qcow2,if=none,id=os,format=qcow2",
+            "-blockdev", '{"backing":null,"driver":"qcow2","file":{"driver":"file",'
+            '"filename":"%s","read-only":true},"node-name":"base","read-only":true}'
+            % self.base,
+            "-blockdev", '{"backing":"base","driver":"qcow2","file":{"driver":"file",'
+            '"filename":"%s/vm.qcow2"},"node-name":"os"}' % self.dir,
+            "-blockdev", '{"backing":null,"driver":"qcow2","file":{"driver":"file",'
+            '"filename":"%s/data.qcow2"},"node-name":"data"}' % self.dir,
+            "-blockdev", '{"driver":"raw","file":{"driver":"file","filename":'
+            '"%s/seed.iso","read-only":true},"node-name":"seed","read-only":true}' % self.dir,
             "-device", "virtio-blk-pci,drive=os,bootindex=1",
-            "-drive", "file=data.qcow2,if=none,id=data,format=qcow2",
             "-device", "virtio-blk-pci,drive=data,serial=" + HOST,
-            "-cdrom", "seed.iso",
+            "-device", "ide-cd,drive=seed",
             "-netdev", "user,id=mgmt,restrict=on,hostfwd=tcp:127.0.0.1:%d-:2222" % self.port,
             "-device", "virtio-net-pci,romfile=,netdev=mgmt,mac=" + MAC])
         self.assertEqual(kw, dict(stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -156,6 +191,9 @@ class Success(Base):
                                   cwd=self.dir, env=L.ENV))
         self.assertNotIn("pass_fds", kw)
         self.assertGreater(self.lsof_calls, 3)
+        self.assertEqual(len(self.files_calls), self.lsof_calls)
+        self.assertEqual(self.files_calls[0], [os.path.join(self.dir, n) for n in L.FILES]
+                         + [self.base])
         for fd in [self.dfd] + self.fds:
             os.fstat(fd)  # supervisor fds untouched
 
@@ -224,6 +262,44 @@ class Adverse(Base):
         self.assertEqual(t.cause, "pins")
         self.assert_disposed(t)
 
+    def test_opened_files_mismatch(self):
+        cases = (
+            lambda pid, p: self.opened(pid, access=(b"u", b"u", b"u", b"r")),
+            lambda pid, p: self.opened(pid, access=(b"r", b"u", b"r", b"r")),
+            lambda pid, p: self.opened(pid, extra=b"f30\nar\ntREG\nD0x1\ni99\n"),
+            lambda pid, p: self.opened(pid).rsplit(b"f23", 1)[0],
+            lambda pid, p: self.opened(pid + 1),
+            lambda pid, p: None,
+            lambda pid, p: b"garbage\n",
+        )
+        for files in cases:
+            with self.subTest(files=files):
+                t = self.trial(files=files)
+                self.unverified(t)
+                self.assert_disposed(t)
+
+    def test_opened_late_mismatch(self):
+        n = []
+
+        def files(pid, p):
+            n.append(1)
+            return self.opened(pid) if len(n) == 1 else self.opened(pid, (b"u",) * 4)
+        t = self.trial(files=files)
+        self.assertEqual(t.cause, "pins")
+        self.assert_disposed(t)
+
+    def test_base_disappears_late(self):
+        n = []
+
+        def files(pid, p):
+            n.append(1)
+            if len(n) == 2:
+                os.rename(self.base, self.base + ".gone")
+            return self.opened(pid)
+        t = self.trial(files=files)
+        self.assertEqual(t.cause, "pins")
+        self.assert_disposed(t)
+
     def test_parent_lost_before_spawn(self):
         w, self.w = self.w, None
         os.close(w)
@@ -284,6 +360,55 @@ class Refusals(Base):
                    dict(data_fd=self.fds[0]), dict(vm_fd=-1)):
             with self.subTest(kw=kw):
                 self.refused(self.plan(**kw))
+
+    def test_disk_custody_refusals(self):
+        other = os.path.join(self.bdir, "other.qcow2")
+        qcow2(other, 1 << 30)
+        wfd = os.open(self.base, os.O_RDWR)
+        ofd = os.open(other, os.O_RDONLY)
+        self.fds += [wfd, ofd]
+        for kw in (dict(base_sha512="0" * 128), dict(base_sha512=self.sha.upper()),
+                   dict(base_fd=wfd), dict(base_fd=ofd), dict(base_path=other),
+                   dict(base_path=self.bdir + "/./base.qcow2"), dict(base_fd=self.fds[2])):
+            with self.subTest(kw=kw):
+                self.refused(self.plan(**kw))
+
+    def rewrite(self, name, size, **kw):
+        qcow2(os.path.join(self.dir, name) if name != "base" else self.base, size, **kw)
+
+    def test_header_refusals(self):
+        b = self.base.encode()
+        for name, size, kw in (
+                ("vm.qcow2", D.OVERLAY_SIZE, dict(backing=b"/tmp/evil.qcow2")),
+                ("vm.qcow2", D.OVERLAY_SIZE, dict()),
+                ("vm.qcow2", D.OVERLAY_SIZE, dict(backing=b, incompat=4)),
+                ("vm.qcow2", D.OVERLAY_SIZE, dict(backing=b, trunc=C_TRUNC)),
+                ("vm.qcow2", D.DATA_SIZE, dict(backing=b)),
+                ("data.qcow2", D.DATA_SIZE, dict(backing=b)),
+                ("data.qcow2", D.DATA_SIZE, dict(nb_snap=1)),
+                ("data.qcow2", D.DATA_SIZE, dict(crypt=1)),
+                ("data.qcow2", D.DATA_SIZE, dict(autoclear=2))):
+            with self.subTest(name=name, kw=kw):
+                self.rewrite("vm.qcow2", D.OVERLAY_SIZE, backing=b)
+                self.rewrite("data.qcow2", D.DATA_SIZE)
+                self.rewrite(name, size, **kw)  # same inode, rewritten in place
+                self.refused(self.plan())
+        self.rewrite("data.qcow2", D.DATA_SIZE)
+        self.setUp_base_backing()
+
+    def setUp_base_backing(self):
+        self.rewrite("vm.qcow2", D.OVERLAY_SIZE, backing=self.base.encode())
+        self.rewrite("base", 1 << 30, backing=b"/tmp/x.qcow2")
+        with open(self.base, "rb") as f:
+            sha = hashlib.sha512(f.read()).hexdigest()
+        self.refused(self.plan(base_sha512=sha))  # digest matches, base has backing
+
+    def test_sigchld_ignored(self):
+        old = signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+        try:
+            self.refused(self.plan())
+        finally:
+            signal.signal(signal.SIGCHLD, old)
 
     def test_swap_before(self):
         os.rename(os.path.join(self.dir, "seed.iso"), os.path.join(self.dir, "y"))

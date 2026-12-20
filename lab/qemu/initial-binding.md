@@ -892,10 +892,45 @@ The owner requires normal SIGCHLD disposition and exclusive wait ownership.
 Each listener check may delay loss detection by the subprocess timeout plus
 scheduling and cleanup. A bind proves availability only on that endpoint.
 
-Before live use, independently verify the entire backing chain and SHA512
-of the read-only base, exclude backing or external data files on the new
-scratch image, pin the seed as raw read-only media and verify which inodes
-QEMU actually opened. Path checks cannot prove any of these properties.
+Disk custody (`initial_disks.py`). `Plan` also carries the original
+read-only `base_fd`, the canonical absolute `base_path` and the trusted
+lowercase `base_sha512` of the upstream qcow2, supplied by the supervisor and
+never learned from the file. Before spawn the launcher requires `SIGCHLD` at
+`SIG_DFL` (again inside `spawn`), five distinct fds, a base fd opened
+`O_RDONLY`, a regular single-link same-owner base whose fd and path identity
+agree and differ from the three images, and the exact digest by bounded
+`pread` (at most `MAX_BASE_BYTES`, metadata unchanged across the read). The
+base metadata (dev, ino, mode, links, uid, size, mtime, ctime) is then pinned
+and checked on every later verification. Header validation reads only the first 64 KiB cluster of each
+image through its original fd. It must be qcow2 v3 with 64 KiB
+clusters, refcount order 4, header length 104 or 112 (zlib), no encryption,
+snapshots, incompatible, compatible or autoclear bits, cluster-aligned
+nonoverlapping L1 and refcount tables inside the file, and only the
+feature-name and backing-format extensions. `vm.qcow2` is 5 GiB with backing
+format `qcow2` and a backing name exactly equal to the bytes of `base_path`;
+`data.qcow2` is 2 GiB and the base (at most 5 GiB) have no backing. Unknown
+extensions (external data, bitmaps, encryption), truncation and invalid
+offsets refuse. No header pointer is followed to another path.
+
+QEMU gets an explicit `-blockdev` JSON graph: a read-only qcow2 `base` node
+with `backing: null` over a read-only `file` node, the `os` qcow2 overlay
+with `backing: "base"`, `data` with `backing: null`, and the seed as a
+read-only `raw` node on `ide-cd`. All file nodes use absolute paths.
+
+On every successful listener pin, between liveness checks, a bounded
+`/usr/sbin/lsof -nP -a -p PID -FpfatDi -- VM DATA SEED BASE` must return
+exactly one record for the pid with four distinct descriptors and unique `REG` device/inode pairs equal
+to the original fds, access `u` for vm and data and `r` for seed and base.
+Stderr, nonzero exit, oversize, malformed, missing, duplicate, extra or
+mismatched records fail the pin. A failed check ends the trial and runs disposal.
+Any earlier identity observation is historical only.
+
+Assumptions: trusted fresh `qemu-img` creation, an exclusive directory and
+no hostile process with the same uid. A header check is point in time; the
+base digest and metadata pin, not the header, bind its content. QEMU may
+open an image through more than one descriptor in some configurations; that
+fails closed as a duplicate. The lsof `D` field is assumed to be the hex
+`st_dev`. The tests use fake peers. Real QEMU behavior remains unverified.
 
 Missing: no run against real QEMU, hvf or a guest. External lifetime
 containment of the owner and child (for example a watchdog or launchd job)

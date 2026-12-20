@@ -7,9 +7,11 @@ commands, Ready, pair, SSH or production authority. External lifetime
 containment and independent live verification are still required.
 """
 
+import json
 import os
 import re
 import select
+import signal
 import socket
 import stat
 import subprocess
@@ -17,6 +19,7 @@ import time
 import uuid as _uuidmod
 from dataclasses import dataclass
 
+import initial_disks
 import initial_qmp
 
 QEMU_BIN = "/usr/local/bin/qemu-system-x86_64"
@@ -48,6 +51,9 @@ class Plan:
     uuid: str
     mac: str
     port: int
+    base_fd: int
+    base_path: str
+    base_sha512: str
 
 
 @dataclass(frozen=True)
@@ -70,8 +76,17 @@ def _fds(plan):
     return dict(zip(FILES, (plan.vm_fd, plan.data_fd, plan.seed_fd)))
 
 
-def _verify(plan):
-    """Raise LaunchError unless directory and files still match the original fds."""
+def _verify(plan, base):
+    """Raise LaunchError unless directory, files and the read-only base still
+    match the original fds and the base metadata pinned after its digest."""
+    try:
+        initial_disks.check_base_identity(plan.base_fd, plan.base_path, base)
+    except (initial_disks.DiskError, TypeError, ValueError, OverflowError):
+        raise LaunchError("base identity") from None
+    _verify_dir(plan, (base[0], base[1]))
+
+
+def _verify_dir(plan, base_ident):
     d = plan.directory
     try:
         if os.path.realpath(d) != d:
@@ -83,7 +98,7 @@ def _verify(plan):
             raise LaunchError("directory identity")
         if dst.st_uid != os.geteuid() or stat.S_IMODE(dst.st_mode) != 0o700:
             raise LaunchError("directory not private")
-        seen = set()
+        seen = {base_ident}
         for name, fd in _fds(plan).items():
             fst = os.fstat(fd)
             ent = os.stat(name, dir_fd=plan.dir_fd, follow_symlinks=False)
@@ -107,9 +122,12 @@ def _check_plan(plan):
     if (type(d) is not str or not os.path.isabs(d) or os.path.normpath(d) != d
             or d == "/"):
         raise LaunchError("bad directory")
-    for fd in (plan.dir_fd, plan.vm_fd, plan.data_fd, plan.seed_fd):
+    fds = (plan.dir_fd, plan.vm_fd, plan.data_fd, plan.seed_fd, plan.base_fd)
+    for fd in fds:
         if type(fd) is not int or fd < 0:
             raise LaunchError("bad fd")
+    if len(set(fds)) != len(fds):
+        raise LaunchError("bad fd")
     if type(plan.host) is not str or not _HOST.match(plan.host):
         raise LaunchError("bad host")
     u = plan.uuid
@@ -127,19 +145,51 @@ def _check_plan(plan):
         raise LaunchError("mac not local unicast")
     if type(plan.port) is not int or not 1024 <= plan.port <= 65535:
         raise LaunchError("bad port")
-    _verify(plan)
+    if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+        raise LaunchError("SIGCHLD disposition")
+    try:
+        base = initial_disks.check_base(plan.base_fd, plan.base_path, plan.base_sha512)
+        _verify(plan, base)
+        initial_disks.check_qcow2(plan.vm_fd, initial_disks.OVERLAY_SIZE,
+                                  os.fsencode(plan.base_path))
+        initial_disks.check_qcow2(plan.data_fd, initial_disks.DATA_SIZE, None)
+        initial_disks.check_base_header(plan.base_fd)
+    except (initial_disks.DiskError, TypeError, ValueError, OverflowError):
+        raise LaunchError("disk custody") from None
+    _verify(plan, base)
+    return base
+
+
+def paths(plan):
+    """The four absolute regular paths, in the order vm, data, seed, base."""
+    d = plan.directory
+    return [os.path.join(d, n) for n in FILES] + [plan.base_path]
+
+
+def _node(obj):
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"))
 
 
 def argv(plan):
     h = plan.host
+    vm, data, seed, base = paths(plan)
     return [QEMU_BIN, "-name", h, "-uuid", plan.uuid,
             "-machine", "pc,accel=hvf", "-cpu", "host", "-smp", "2", "-m", "1280",
             "-display", "none", "-serial", "none", "-monitor", "none", "-qmp", "stdio",
-            "-drive", "file=vm.qcow2,if=none,id=os,format=qcow2",
+            "-blockdev", _node({"driver": "qcow2", "node-name": "base", "read-only": True,
+                                "backing": None,
+                                "file": {"driver": "file", "filename": base,
+                                         "read-only": True}}),
+            "-blockdev", _node({"driver": "qcow2", "node-name": "os", "backing": "base",
+                                "file": {"driver": "file", "filename": vm}}),
+            "-blockdev", _node({"driver": "qcow2", "node-name": "data", "backing": None,
+                                "file": {"driver": "file", "filename": data}}),
+            "-blockdev", _node({"driver": "raw", "node-name": "seed", "read-only": True,
+                                "file": {"driver": "file", "filename": seed,
+                                         "read-only": True}}),
             "-device", "virtio-blk-pci,drive=os,bootindex=1",
-            "-drive", "file=data.qcow2,if=none,id=data,format=qcow2",
             "-device", "virtio-blk-pci,drive=data,serial=" + h,
-            "-cdrom", "seed.iso",
+            "-device", "ide-cd,drive=seed",
             "-netdev", "user,id=mgmt,restrict=on,hostfwd=tcp:127.0.0.1:%d-:2222" % plan.port,
             "-device", "virtio-net-pci,romfile=,netdev=mgmt,mac=" + plan.mac]
 
@@ -189,15 +239,33 @@ def listeners(out, pid):
     return [record[2].decode("ascii")]
 
 
+def _opened(plan):
+    """(dev, ino) -> lsof access letter for the four original fds."""
+    out = {}
+    for fd, access in ((plan.vm_fd, "u"), (plan.data_fd, "u"), (plan.seed_fd, "r"),
+                       (plan.base_fd, "r")):
+        st = os.fstat(fd)
+        out[(st.st_dev, st.st_ino)] = access
+    return out
+
+
 def run_trial(plan, parent_fd, deadline, *, _popen=subprocess.Popen, _lsof=run_lsof,
-              _bind=bind_free):
-    """Validate, probe the port, spawn the fixed QEMU through run_owned, then
-    prove disposal by actual reap plus a later exclusive bind. Raises
-    LaunchError only before spawning. `_popen`, `_lsof`, `_bind` are test seams."""
-    _check_plan(plan)
+              _bind=bind_free, _files=initial_disks.run_files):
+    """Validate disks and the base digest, probe the port, spawn the fixed QEMU
+    through run_owned, then prove disposal by actual reap plus a later
+    exclusive bind. Raises LaunchError only before spawning. `_popen`,
+    `_lsof`, `_bind`, `_files` are test seams."""
+    base = _check_plan(plan)
     if not _bind(plan.port):
         raise LaunchError("port busy before spawn")
-    _verify(plan)
+    _verify(plan, base)
+    try:
+        opened = _opened(plan)
+    except OSError:
+        raise LaunchError("plan files unavailable") from None
+    if len(opened) != 4:
+        raise LaunchError("file identity")
+    files = paths(plan)
     expected = "127.0.0.1:%d" % plan.port
     held = []
     state = {"calls": 0}
@@ -205,7 +273,9 @@ def run_trial(plan, parent_fd, deadline, *, _popen=subprocess.Popen, _lsof=run_l
     def spawn():
         if held:
             raise RuntimeError("one-shot")
-        _verify(plan)
+        if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+            raise LaunchError("SIGCHLD disposition")
+        _verify(plan, base)
         p = _popen(argv(plan), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                    stderr=subprocess.DEVNULL, bufsize=0, close_fds=True,
                    cwd=plan.directory, env=dict(ENV))
@@ -219,7 +289,7 @@ def run_trial(plan, parent_fd, deadline, *, _popen=subprocess.Popen, _lsof=run_l
             return False
         while True:
             try:
-                _verify(plan)
+                _verify(plan, base)
             except LaunchError:
                 return False
             if p.poll() is not None:
@@ -228,8 +298,11 @@ def run_trial(plan, parent_fd, deadline, *, _popen=subprocess.Popen, _lsof=run_l
             if p.poll() is not None:
                 return False
             if names == [expected]:
+                ok = initial_disks.opened_ok(_files(p.pid, list(files)), p.pid, opened)
+                if p.poll() is not None or ok is not True:
+                    return False
                 try:
-                    _verify(plan)
+                    _verify(plan, base)
                 except LaunchError:
                     return False
                 return True
