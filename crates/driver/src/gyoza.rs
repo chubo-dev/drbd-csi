@@ -21,7 +21,9 @@ use drbd_csi_store::Unavailable;
 use serde::de::{self, Deserialize, Deserializer, MapAccess, Visitor};
 
 mod probes;
+mod snapshots;
 pub use probes::probe_scratch;
+pub use snapshots::{SnapshotTransport, probe_snapshots};
 
 /// Largest request or response body.
 pub const MAX_BODY: usize = 64 * 1024;
@@ -359,6 +361,12 @@ fn decode_entry(full: &str, body: &[u8]) -> Option<Observation> {
         (Some(e), true) => e,
         _ => return None,
     };
+    check_entry(full, e)
+}
+
+/// Validates one decoded record entry for exactly `full`. Shared by the
+/// single-key reader and the prefix snapshot reader.
+fn check_entry(full: &str, e: Entry) -> Option<Observation> {
     let flags_ok = if e.create == e.modify {
         e.flags == 0
     } else {
