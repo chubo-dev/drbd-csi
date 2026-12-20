@@ -663,30 +663,6 @@ fn expectation_matches(
     }
 }
 
-/// Test-only wrapper for the guest interruption tests. Single runs pass the
-/// original boot and binding from a fresh pin of the guest's own markers;
-/// that proves no external history and only keeps those callsites working.
-#[cfg(all(test, target_os = "linux"))]
-fn init_with(
-    vg: &str,
-    pool: &str,
-    host: &str,
-    attach: bool,
-    pair: Option<&crate::attach::Pair>,
-    tool: impl FnOnce() -> Result<(), String>,
-) -> Result<FreshStructure, String> {
-    if pair.is_some() {
-        return init_with_expected(vg, pool, host, attach, pair, None, tool);
-    }
-    let boot = crate::create::check_guest(vg, pool, host)?;
-    let own = CreateProof::pin(host, vg, pool, &boot)?;
-    let e = Expected {
-        create_boot: own.original(),
-        lv: own.binding(),
-    };
-    init_with_expected(vg, pool, host, attach, None, Some(&e), tool)
-}
-
 #[cfg(all(test, target_os = "linux"))]
 #[path = "initialize/stop.rs"]
 mod stop;
