@@ -31,12 +31,11 @@
 //! drained (reboot, or its wrapper exited with no children).
 //!
 //! The private create witness (`/root/lifecycle/create-observed`) is pinned
-//! once before the attempt is read: if present it must byte-match
+//! once before the attempt is read: it must exist and byte-match
 //! `observed-v1 BINDING INTENT`, so a swapped binding naming a matching
 //! tagged replacement refuses before any attempt or removal. Every recheck
-//! requires the same inode identity, metadata and bytes, or continued
-//! absence. Absence infers no identity; it keeps the no-witness path for
-//! uncertain create recovery under trusted exclusive fixture ownership.
+//! requires the same inode identity, metadata and bytes. Absence refuses:
+//! an unwitnessed LV is quarantined and never removed.
 //!
 //! The boot, saved boot, binding, witness and canonical intent bytes are pinned once;
 //! a read-only recheck (also requiring `metadata-plan` absent) must
@@ -456,8 +455,13 @@ fn same_authority(p: &Pinned, s: &Snapshot, expected: bool) -> Result<(), String
     if s.binding != p.uuid {
         return Err("binding changed".into());
     }
-    // Exact inode identity, metadata and bytes, or continued absence. A
-    // witness appearing or disappearing after the pin refuses.
+    // The pin must hold a witness (the entry gate already refuses absence;
+    // checked again so no orchestration path acts on an unwitnessed LV).
+    if p.witness.is_none() {
+        return Err("create witness missing; LV quarantined".into());
+    }
+    // Exact inode identity, metadata and bytes. A witness disappearing or
+    // changing after the pin refuses.
     if s.witness != p.witness {
         return Err("create witness changed".into());
     }
@@ -683,9 +687,9 @@ fn pin_and_run(vg_uuid: &str, pool_uuid: &str, host: &str, mode: Mode) -> Result
     if !valid_uuid(&uuid) || uuid == pool_uuid || uuid == vg_uuid {
         return Err("malformed binding".into());
     }
-    // Pin the create witness once and require it, if present, to name this
+    // Pin the create witness once and require it to exist and name this
     // binding for this canonical intent before reading the attempt or acting.
-    // Absence grants nothing; it only keeps the existing no-witness path.
+    // Absence refuses (quarantine), including already-deleted reconciliation.
     let witness = crate::intent::pin_witness()?;
     crate::intent::witness_binds(&witness, &uuid, &intent_line)?;
     let attempt = attempt_line(&uuid, &intent_line)?;
@@ -1246,14 +1250,51 @@ mod tests {
         assert!(mapped_bytes(128, 0).is_err());
     }
 
+    /// The real entry gate refuses an absent witness, so every reachable pin
+    /// carries the exact witness for this binding and intent.
     fn pinned() -> Pinned {
         Pinned {
             boot: BOOT.replace('0', "2"),
             original: BOOT.into(),
             intent_line: intent_line("host"),
             uuid: LV.into(),
-            witness: None,
+            witness: Some(original_witness(17)),
         }
+    }
+
+    /// Unreachable through the gate; used to prove the orchestration also
+    /// refuses with no persist, removal or absence probe.
+    fn unwitnessed() -> Pinned {
+        Pinned {
+            witness: None,
+            ..pinned()
+        }
+    }
+
+    #[test]
+    fn absent_witness_quarantines_every_delete_path() {
+        let l = intent_line("host");
+        // Entry gate: absent from the start or lost before the pin.
+        let e = witness_binds(&None, LV, &l).unwrap_err();
+        assert!(e.contains("witness missing"), "{e}");
+        assert!(witness_binds(&None, NEW, &l).is_err());
+        for (observes, prior) in [
+            (vec![Ok(true), Ok(true), Ok(false)], false),
+            (vec![Ok(false)], false),
+            // Already-deleted reconciliation also needs intact evidence.
+            (vec![Ok(false)], true),
+        ] {
+            let mut d = drift(unwitnessed(), observes, None, None);
+            assert!(run(&mut d, prior).unwrap_err().contains("witness missing"));
+            assert_eq!((d.s.persists, d.s.removes, d.s.absences), (0, 0, 0));
+        }
+        let mut d = drift(unwitnessed(), vec![Ok(true), Ok(true)], None, None);
+        assert!(allocation(&mut d, false, BUDGET).is_err());
+        // Witness appearing after an absent pin is still refused.
+        let p = unwitnessed();
+        let mut s = snap(&p, false);
+        s.witness = Some(original_witness(7));
+        assert!(same_authority(&p, &s, false).is_err());
     }
 
     fn snap(p: &Pinned, prior: bool) -> Snapshot {
@@ -1288,7 +1329,7 @@ mod tests {
         let l = intent_line("host");
         let w = Some(original_witness(7));
         assert_eq!(witness_binds(&w, LV, &l), Ok(()));
-        assert_eq!(witness_binds(&None, NEW, &l), Ok(()));
+        assert!(witness_binds(&None, NEW, &l).is_err());
         // Binding swapped to a matching tagged replacement: refused at pin,
         // before the attempt is read, persisted or any removal.
         let e = witness_binds(&w, NEW, &l).unwrap_err();
@@ -1304,7 +1345,7 @@ mod tests {
     }
 
     #[test]
-    fn recheck_requires_unchanged_witness_or_continued_absence() {
+    fn recheck_requires_unchanged_witness() {
         let p = witnessed();
         assert_eq!(same_authority(&p, &snap(&p, false), false), Ok(()));
         let same_bytes = original_witness(8);
@@ -1330,7 +1371,7 @@ mod tests {
             );
         }
         // Appears after an absent pin.
-        let p = pinned();
+        let p = unwitnessed();
         let mut s = snap(&p, true);
         s.witness = Some(original_witness(7));
         assert!(same_authority(&p, &s, true).is_err());
@@ -1406,7 +1447,7 @@ mod tests {
     }
 
     #[test]
-    fn matching_and_absent_witness_paths_succeed() {
+    fn matching_witness_paths_succeed() {
         for p in [witnessed, pinned] {
             let mut d = drift(p(), vec![Ok(true), Ok(true), Ok(false)], None, None);
             assert_eq!(run(&mut d, false), Ok(()));

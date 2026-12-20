@@ -1,13 +1,12 @@
 //! Post-binding identity pin for every `init-*` mode and the live attach
 //! continuation. Pinned once at init entry: the saved original boot, the
 //! canonical intent for it, the saved binding UUID and the private create
-//! witness (or its absence). Every later revalidation reads them all again
+//! witness. Every later revalidation reads them all again
 //! and requires exact equality, so a substituted binding or a replaced
 //! boot/intent pair is refused even when device, tag, plan and replacement
 //! binding agree with each other. Errors carry no file contents.
 //!
-//! An absent witness grants nothing: the unwitnessed path relies only on the
-//! existing exclusive single-writer fixture assumptions.
+//! An absent witness prevents pinning even with a matching binding and intent.
 
 use crate::intent::{self, BINDING, INTENT, Witness};
 
@@ -193,8 +192,10 @@ mod tests {
     }
 
     #[test]
-    fn witnessed_and_unwitnessed_proofs_accept_exact_state() {
-        for w in [Some(7), None] {
+    fn exact_proof_requires_a_witness() {
+        let missing = CreateProof::from_observed(HOST, VG, POOL, obs(BOOT, LV, None));
+        assert_eq!(missing.unwrap_err(), "create witness does not bind");
+        for w in [Some(7), Some(10)] {
             let p = pinned(w);
             assert_eq!(p.binding(), LV);
             p.recheck(HOST, VG, POOL, &obs(BOOT, LV, w)).unwrap();
@@ -223,7 +224,7 @@ mod tests {
         o.witness = Some(intent::test_witness("observed-v1 garbage\n", 7));
         assert!(CreateProof::from_observed(HOST, VG, POOL, o).is_err());
         // Intent for a different boot than the saved original.
-        let mut o = obs(BOOT, LV, None);
+        let mut o = obs(BOOT, LV, Some(7));
         o.intent = intent::canonical(HOST, VG, POOL, BOOT2).unwrap();
         assert!(CreateProof::from_observed(HOST, VG, POOL, o).is_err());
         // Wrong host for the pinned intent.
@@ -232,14 +233,14 @@ mod tests {
 
     #[test]
     fn recheck_refuses_every_drift() {
-        for w in [Some(7), None] {
+        for w in [Some(7), Some(10)] {
             let p = pinned(w);
             let drifts = [
                 // Substituted binding with a self-consistent replacement witness.
                 obs(BOOT, LV2, w),
                 // Both saved boot and intent replaced consistently.
                 obs(BOOT2, LV, w),
-                // Same-bytes replacement (new inode) or witness appearing.
+                // Same-bytes replacement (new inode).
                 obs(BOOT, LV, Some(8)),
                 // Witness disappearing.
                 obs(BOOT, LV, None),
@@ -250,9 +251,6 @@ mod tests {
                 },
             ];
             for d in drifts {
-                if d == obs(BOOT, LV, w) {
-                    continue;
-                }
                 assert!(p.recheck(HOST, VG, POOL, &d).is_err(), "{w:?} {d:?}");
             }
             // Foreign host on recheck.
@@ -275,7 +273,7 @@ mod tests {
     /// effect: the effect never runs, and nothing retries.
     #[test]
     fn gate_never_dispatches_after_drift() {
-        for w in [Some(7), None] {
+        for w in [Some(7), Some(10)] {
             let p = pinned(w);
             let ran = Cell::new(0);
             let effect = || {
@@ -286,7 +284,12 @@ mod tests {
             p.gate(HOST, VG, POOL, || Ok(obs(BOOT, LV, w)), effect)
                 .unwrap();
             assert_eq!(ran.get(), 1);
-            for drift in [obs(BOOT, LV2, w), obs(BOOT2, LV, w), obs(BOOT, LV, Some(9))] {
+            for drift in [
+                obs(BOOT, LV2, w),
+                obs(BOOT2, LV, w),
+                obs(BOOT, LV, Some(9)),
+                obs(BOOT, LV, None),
+            ] {
                 let r = p.gate(HOST, VG, POOL, || Ok(drift.clone()), effect);
                 assert!(r.is_err());
             }

@@ -174,16 +174,20 @@ capacity, a planted marker, intent drift, any other uncertainty or a
 partial sync reports an uncertain outcome (`do not retry`) with the intent
 spent; nothing is retried or removed.
 
-Single-guest recovery pins the optional witness at entry (identity, metadata and exact
-bytes; only `NotFound` counts as absent) and every guard requires it
-unchanged, including continued absence. If present, it must byte-match the
-witness line for each pass's candidate UUID before binding, so a
-same-tag, same-name replacement with a different UUID refuses. A changed,
-hard-linked, symlinked or malformed witness refuses. The witness grants no
-authority by itself; all existing recovery checks still apply. Without a
-witness recovery keeps the existing ambiguous-create path, which cannot
-detect a same-tag replacement and relies on the trusted exclusive
-fixture. The shell oracle stays separate and is never read. VG commit
+Single-guest recovery pins the mandatory witness at entry (identity,
+metadata and exact bytes; only `NotFound` counts as absent) and every guard
+requires it unchanged. Absence refuses with `single create witness missing; LV
+quarantined` before any charge admission, observation or binding, as in
+paired recovery. An unwitnessed LV may be an unrelated same-name,
+same-tag replacement. The witness must byte-match the witness line for
+each pass's candidate UUID before binding, so a replacement with a
+different UUID refuses. A changed, hard-linked, symlinked or malformed
+witness refuses. The witness grants no authority by itself; all existing
+recovery checks still apply. A quarantined LV is never adopted, repaired,
+initialized or removed by these tools. Pool-only pending-charge
+monitoring, pre-create absence checks and read-only create/loss inspection
+deliberately run without a witness. The shell oracle stays separate and is
+never read. VG commit
 interruption and sparse resync remain open.
 
 #### Simulated result loss after a real `lvcreate`
@@ -213,8 +217,13 @@ DRBD_CSI_DISPOSABLE_HOST=csiNNN DRBD_CSI_VG_UUID=... DRBD_CSI_POOL_UUID=... \
 ```
 
 Without all three non-empty variables it refuses before any observation.
-Afterwards the guest holds a spent intent and an unwitnessed LV; discard
-the guest and its disks instead of cleaning up. If `DRBD_CSI_PAIR_LEFT` or
+Afterwards the guest holds a spent intent and an unwitnessed LV. Before
+discarding it, optionally inspect refusal: reboot the guest, then run
+`recover-binding` once. It must stop nonzero with a `create witness missing`
+error. Check that the LV reported by `lvs`, the
+private records and the absence of `binding`, `create-observed` and
+`delete-attempt` are unchanged. Never replay `lvcreate` or any other
+mutation. Then discard the guest and its disks instead of cleaning up. If `DRBD_CSI_PAIR_LEFT` or
 `DRBD_CSI_PAIR_RIGHT` is present, this v2 test refuses so the paired
 variant cannot be skipped by accident.
 
@@ -512,19 +521,18 @@ any failed recheck, observation or proof reports an uncertain outcome
 trusted single writer and settled effects; it is not fencing.
 
 Before reading the attempt, both `apply-delete` and `check-allocation` pin
-the optional private witness `/root/lifecycle/create-observed` once
-(`None` only on `NotFound`; symlinked, hard-linked, non-regular,
-inaccessible or changing records refuse). If present it must byte-match
+the mandatory private witness `/root/lifecycle/create-observed` once
+(absence refuses; symlinked, hard-linked, non-regular,
+inaccessible or changing records refuse). It must byte-match
 `observed-v1 BINDING ` plus the exact canonical intent line, so a binding
 swapped to a same-tag, same-size replacement refuses while the witness
 still names the original, before any attempt, observation or removal.
 Every recheck above, including those after the absence proof and around
 the allocation measurement, requires the same inode identity, metadata and
-bytes, or continued absence; substitution (even with identical bytes),
-appearance or disappearance refuses, and after dispatch is reported as an
-uncertain outcome with the marker kept. Absence of the witness infers no
-identity or authority; it only keeps the existing no-witness path for
-uncertain create recovery under trusted exclusive fixture ownership.
+bytes; substitution (even with identical bytes) or disappearance refuses,
+and after dispatch is reported as an uncertain outcome with the marker
+kept. A missing witness quarantines the LV: no attempt, removal or
+allocation, including already-deleted reconciliation.
 Errors carry no record payloads.
 
 #### Guest refusal procedure (disposable fixture only)
@@ -553,13 +561,12 @@ tests, not by the guest procedure.
 ### Metadata initialization after binding
 
 Every metadata initialization mode pins the original boot, canonical
-intent, binding UUID and optional `create-observed` file at entry. The
-witness must name that UUID and contain exactly the canonical intent.
+intent, binding UUID and mandatory `create-observed` file at entry; absence
+refuses with `create witness does not bind`. The witness must name that UUID and contain exactly the canonical intent.
 The caller checks the records again on both sides of the metadata
 attempt, after blocking observations, before dispatch, around readback
 and throughout native attachment and teardown. A changed witness inode,
-metadata or content, appearance or disappearance stops the run. Without
-a witness, recovery still relies on an exclusive fixture. Consistent
+metadata or content, or disappearance stops the run. Consistent
 replacement of the original boot and intent before entry can go undetected.
 
 To test refusal in a fresh disposable guest after binding, prepare the
