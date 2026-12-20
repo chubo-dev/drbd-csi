@@ -456,12 +456,18 @@ pub fn check_charge(vg_uuid: &str, pool_uuid: &str) -> Result<(), String> {
 /// reserves counted once. Equality passes. Shortfalls carry fixed two-charge
 /// errors; full, unhealthy, identity and command errors are unchanged. This
 /// only vetoes and never grants admission. No retry.
+/// Unpinned; live paths use [`NextGuard`].
+#[cfg(test)]
 pub fn check_two_with(io: &mut impl Io, vg_uuid: &str, pool_uuid: &str) -> Result<(), String> {
     let (raw, sectors) = next_read(io, vg_uuid, pool_uuid)?;
     let s = veto(&raw, sectors)?;
+    cover_two(&s)
+}
+
+fn cover_two(s: &PoolStatus) -> Result<(), String> {
     use crate::create::{LV_BYTES, META_CHARGE, POLICY};
     covers_two(
-        &s,
+        s,
         LV_BYTES,
         POLICY.data_reserve,
         META_CHARGE,
@@ -469,8 +475,50 @@ pub fn check_two_with(io: &mut impl Io, vg_uuid: &str, pool_uuid: &str) -> Resul
     )
 }
 
-pub fn check_two(vg_uuid: &str, pool_uuid: &str) -> Result<(), String> {
-    check_two_with(&mut Real, vg_uuid, pool_uuid)
+/// Invocation-local two-charge veto state for the `*-next` observers. The
+/// first fully successful check (either of [`NEXT_NAMES`]) pins the verified
+/// identity (name, dev, sector count) and decoded `data_total`/`meta_total`;
+/// every later check must match exactly: identity drift (even a switch
+/// between the allowed names) refuses before any status is issued, geometry
+/// drift (even growth) after decode. Every check still rescans the exact
+/// UUID, reads status once and applies the full veto and two-charge cover.
+/// No alias fallback, no retry; recovery is by a fresh invocation only.
+#[derive(Debug, Default)]
+pub struct NextGuard {
+    pinned: Option<Pinned>,
+}
+
+impl NextGuard {
+    /// One guarded read returning the decoded status, only after the pin,
+    /// veto and two-charge cover pass.
+    pub(crate) fn status_with(
+        &mut self,
+        io: &mut impl Io,
+        vg_uuid: &str,
+        pool_uuid: &str,
+    ) -> Result<PoolStatus, String> {
+        let pinned = self.pinned.as_ref().map(|p| &p.id);
+        let (raw, id) = next_read_named(io, vg_uuid, pool_uuid, None, pinned)?;
+        let s = veto(&raw, id.size)?;
+        if let Some(p) = &self.pinned
+            && (p.meta_total != s.meta_total || p.data_total != s.data_total)
+        {
+            return Err(ACTIVE_DRIFT.into());
+        }
+        cover_two(&s)?;
+        if self.pinned.is_none() {
+            self.pinned = Some(Pinned {
+                id,
+                meta_total: s.meta_total,
+                data_total: s.data_total,
+            });
+        }
+        Ok(s)
+    }
+
+    pub fn status(&mut self, vg_uuid: &str, pool_uuid: &str) -> Result<PoolStatus, String> {
+        self.status_with(&mut Real, vg_uuid, pool_uuid)
+    }
 }
 
 pub const TWO_DATA_SHORT: &str = "kernel pool data cannot cover outstanding and next charges";
@@ -1221,6 +1269,109 @@ mod tests {
                 let e = run(&mut f).unwrap_err();
                 assert!(!e.contains("LVM-") && !e.contains("253"), "{e}");
                 assert_eq!(f.status_calls, 1, "{s:?}");
+            }
+        }
+    }
+
+    mod next_guard {
+        use super::super::fake::*;
+        use super::super::*;
+
+        fn inactive(status: Vec<Result<Vec<u8>, String>>) -> Fake {
+            let mut f = big_layout(status);
+            f.files
+                .insert("/sys/block/dm-4/dm/name".into(), b"csilab-pool\n".to_vec());
+            f.files
+                .insert("/sys/block/dm-3/dm/uuid".into(), b"\n".to_vec());
+            f
+        }
+
+        #[test]
+        fn pins_either_name_then_requires_exact_match() {
+            for mut f in [
+                big_layout(vec![big_healthy(), big_line(500, 120)]),
+                inactive(vec![big_healthy(), big_line(500, 120)]),
+            ] {
+                let mut g = NextGuard::default();
+                let s = g.status_with(&mut f, VU, LU).unwrap();
+                assert_eq!(s.data_total, 8192 * CHUNK_BYTES);
+                // Changing usage within the cover is fine.
+                assert!(g.status_with(&mut f, VU, LU).is_ok());
+                assert_eq!(f.status_calls, 2);
+            }
+        }
+
+        #[test]
+        fn refusal_pins_nothing_and_fresh_guard_pins_anew() {
+            let mut g = NextGuard::default();
+            let mut f = big_layout(vec![big_line(two_data_edge() + 1, 100), big_healthy()]);
+            assert_eq!(g.status_with(&mut f, VU, LU), Err(TWO_DATA_SHORT.into()));
+            assert!(g.pinned.is_none());
+            assert!(g.status_with(&mut f, VU, LU).is_ok());
+            // A fresh guard accepts the other layout.
+            let mut f = inactive(vec![big_healthy()]);
+            assert!(NextGuard::default().status_with(&mut f, VU, LU).is_ok());
+        }
+
+        #[test]
+        fn identity_drift_refuses_before_status() {
+            let edits: Vec<(&str, &str, &str)> = vec![
+                ("name switch", "/sys/block/dm-4/dm/name", "csilab-pool\n"),
+                ("size growth", "/sys/block/dm-4/size", "2097152\n"),
+            ];
+            for (what, k, v) in edits {
+                let mut g = NextGuard::default();
+                let mut f = big_layout(vec![big_healthy(), big_healthy()]);
+                assert!(g.status_with(&mut f, VU, LU).is_ok());
+                f.files.insert(k.into(), v.as_bytes().to_vec());
+                assert_eq!(
+                    g.status_with(&mut f, VU, LU),
+                    Err(ACTIVE_DRIFT.into()),
+                    "{what}"
+                );
+                assert_eq!(f.status_calls, 1, "{what}");
+            }
+            // Same UUID moved to another dm-N (dev changes with it).
+            let mut g = NextGuard::default();
+            let mut f = big_layout(vec![big_healthy(), big_healthy()]);
+            assert!(g.status_with(&mut f, VU, LU).is_ok());
+            for p in ["dev", "dm/name", "dm/uuid", "size"] {
+                let v = f.files.remove(&format!("/sys/block/dm-4/{p}")).unwrap();
+                f.files.insert(format!("/sys/block/dm-5/{p}"), v);
+            }
+            f.files
+                .insert("/sys/block/dm-5/dev".into(), b"253:5\n".to_vec());
+            f.names.retain(|n| n != "dm-4");
+            f.names.push("dm-5".into());
+            assert_eq!(g.status_with(&mut f, VU, LU), Err(ACTIVE_DRIFT.into()));
+            assert_eq!(f.status_calls, 1);
+        }
+
+        #[test]
+        fn geometry_drift_refuses_even_when_ample() {
+            for later in [
+                big_raw("7 100/4096 400/8192 - rw discard_passdown queue_if_no_space - 1024 "),
+                big_raw("7 100/2048 400/8191 - rw discard_passdown queue_if_no_space - 1024 "),
+            ] {
+                let mut g = NextGuard::default();
+                let mut f = big_layout(vec![big_healthy(), later.clone()]);
+                assert!(g.status_with(&mut f, VU, LU).is_ok());
+                let r = g.status_with(&mut f, VU, LU);
+                assert!(r.is_err(), "{later:?}");
+                assert_eq!(f.status_calls, 2);
+            }
+        }
+
+        #[test]
+        fn pressure_by_one_block_refuses_after_pin() {
+            for (s, e) in [
+                (big_line(two_data_edge() + 1, 100), TWO_DATA_SHORT),
+                (big_line(400, two_meta_edge() + 1), TWO_META_SHORT),
+            ] {
+                let mut g = NextGuard::default();
+                let mut f = big_layout(vec![big_healthy(), s]);
+                assert!(g.status_with(&mut f, VU, LU).is_ok());
+                assert_eq!(g.status_with(&mut f, VU, LU), Err(e.into()));
             }
         }
     }

@@ -29,7 +29,9 @@
 //! even after recovery; any other failure stops immediately.
 //!
 //! Every path here (`check-next`, `monitor-next` and both paired monitors)
-//! also runs [`kernel::check_two`] immediately before and after each poll:
+//! also runs one invocation-local [`kernel::NextGuard`] immediately before
+//! and after each poll (pinning target identity and kernel totals, and
+//! requiring both reads to carry exactly that poll's `lvs` totals):
 //! a read-only kernel pool veto that resolves the unique `-tpool` UUID by a
 //! bounded `/sys/block/dm-N` scan, since a linear `csilab-pool` alias may
 //! sit over a hidden `csilab-pool-tpool` while a thin is active, and then
@@ -49,6 +51,7 @@ use drbd_csi::lvs::PoolIdentity;
 use drbd_csi::poll::monitor::{PoolMonitor, Tick};
 use drbd_csi::poll::process::LvsRunner;
 use drbd_csi::poll::{Clock, PoolPoller, Runner};
+use drbd_csi::pool::status::PoolStatus;
 use drbd_csi::pool::{Demand, Millis, Refusal, ReservationId};
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -109,17 +112,32 @@ pub fn hold_both<R: Runner, C: Clock>(
 pub fn check<R: Runner, C: Clock>(
     m: &mut PoolMonitor<'_, R, C>,
     demand: Demand,
-    mut kernel: impl FnMut() -> Result<(), String>,
+    mut kernel: impl FnMut() -> Result<PoolStatus, String>,
 ) -> Result<(), CheckError> {
     let veto = |e: String| CheckError::Poll(format!("kernel: {e}"));
-    kernel().map_err(veto)?;
-    match m.tick() {
-        Tick::Polled(Ok(_)) => {}
+    let before = kernel().map_err(veto)?;
+    let o = match m.tick() {
+        Tick::Polled(Ok(o)) => o,
         Tick::Polled(Err(e)) => return Err(CheckError::Poll(format!("failed: {e:?}"))),
         t => return Err(CheckError::Poll(format!("unexpected tick: {t:?}"))),
-    }
-    kernel().map_err(veto)?;
+    };
+    let after = kernel().map_err(veto)?;
+    agree(&before, &after, o.data_total, o.meta_total).map_err(veto)?;
     hold_both(m, demand)
+}
+
+pub const GEOMETRY_MISMATCH: &str = "kernel and lvs pool totals differ";
+
+/// Both kernel reads bracketing one poll must report exactly that poll's
+/// `data_total` and `meta_total`. Used counts are not compared (rounding
+/// differs between the sources).
+fn agree(before: &PoolStatus, after: &PoolStatus, data: u64, meta: u64) -> Result<(), String> {
+    for s in [before, after] {
+        if s.data_total != data || s.meta_total != meta {
+            return Err(GEOMETRY_MISMATCH.into());
+        }
+    }
+    Ok(())
 }
 
 /// Current boot and exact intent bytes, after the guest, persisted-intent and
@@ -185,7 +203,8 @@ pub fn check_next(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<(), Stri
     let start = Instant::now();
     let poller = PoolPoller::new(id, LvsRunner, Mono(start), POLL_TIMEOUT).map_err(|_| "poller")?;
     let mut m = PoolMonitor::new(poller, POLICY, INTERVAL).map_err(|_| "monitor")?;
-    check(&mut m, demand, || kernel::check_two(vg_uuid, pool_uuid)).map_err(|e| e.to_string())?;
+    let mut g = kernel::NextGuard::default();
+    check(&mut m, demand, || g.status(vg_uuid, pool_uuid)).map_err(|e| e.to_string())?;
     pinned(vg_uuid, pool_uuid, host, &pin)?;
     // Both charges are dropped with the monitor; nothing is released early.
     drop(m);
@@ -199,11 +218,17 @@ pub fn check_next(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<(), Stri
 /// poll emits no line for that sample. 7 is admitted once (retried only after
 /// the next poll if refused) and then revalidated; it is never released. 8 is
 /// probed only when 7 fits and released right after both revalidate.
+///
+/// `kernel` runs right after `guard` on both sides of every poll; both of
+/// its statuses must carry exactly that poll's totals before admission,
+/// revalidation or output.
+#[allow(clippy::too_many_arguments)]
 pub fn run<R: Runner, C: Clock>(
     m: &mut PoolMonitor<'_, R, C>,
     samples: u32,
     demand: Demand,
     mut guard: impl FnMut() -> Result<(), String>,
+    mut kernel: impl FnMut() -> Result<PoolStatus, String>,
     mut now: impl FnMut() -> Millis,
     mut sleep: impl FnMut(Millis),
     mut out: impl FnMut(String),
@@ -222,12 +247,15 @@ pub fn run<R: Runner, C: Clock>(
             }
         }
         guard()?;
+        let before = kernel()?;
         let o = match m.tick() {
             Tick::Polled(Ok(o)) => o,
             Tick::Polled(Err(e)) => return Err(format!("poll failed: {e:?}")),
             t => return Err(format!("unexpected tick: {t:?}")),
         };
         guard()?;
+        let after = kernel()?;
+        agree(&before, &after, o.data_total, o.meta_total)?;
         let r = if held {
             m.revalidate(OUTSTANDING, demand)
         } else {
@@ -300,19 +328,17 @@ pub fn monitor_next(
 /// timing, printed lines. The outstanding charge is dropped with the
 /// monitor, never released.
 ///
-/// The two-charge kernel veto ([`kernel::check_two`]) runs after `guard` on
-/// both sides of every poll, so kernel uncertainty or shortfall stops before
-/// any line.
+/// One invocation-local [`kernel::NextGuard`] runs after `guard` on both
+/// sides of every poll, so kernel uncertainty, drift, shortfall or totals
+/// differing from the poll stop before any line.
 fn monitor_common(
     id: PoolIdentity<'_>,
     samples: u32,
-    mut guard: impl FnMut() -> Result<(), String>,
+    guard: impl FnMut() -> Result<(), String>,
 ) -> Result<bool, String> {
     let (vg_uuid, pool_uuid) = (id.vg_uuid, id.lv_uuid);
-    let guard = move || {
-        guard()?;
-        kernel::check_two(vg_uuid, pool_uuid)
-    };
+    let mut g = kernel::NextGuard::default();
+    let kernel = move || g.status(vg_uuid, pool_uuid);
     let demand = fixed_demand()?;
     let start = Instant::now();
     let poller = PoolPoller::new(id, LvsRunner, Mono(start), POLL_TIMEOUT).map_err(|_| "poller")?;
@@ -323,6 +349,7 @@ fn monitor_common(
         samples,
         demand,
         guard,
+        kernel,
         || clock.now(),
         |ms| std::thread::sleep(Duration::from_millis(ms)),
         |line| println!("{line}"),
@@ -529,9 +556,64 @@ mod tests {
         (PoolMonitor::new(p, POLICY, INTERVAL).unwrap(), clk, script)
     }
 
+    fn status(data: u64, meta: u64) -> PoolStatus {
+        PoolStatus {
+            transaction_id: 0,
+            meta_used: 0,
+            meta_total: meta,
+            data_used: 0,
+            data_total: data,
+            metadata_low_water_mark: 0,
+        }
+    }
+
+    /// Test-only kernel stand-in for the lvs-only tests: each pre-poll call
+    /// peeks the next scripted lvs report from this [`rig`] and returns
+    /// its exact totals; the post-poll call repeats them. The agreement
+    /// check itself still runs.
+    fn mirror(input: &Script) -> impl FnMut() -> Result<PoolStatus, String> {
+        let script = input.clone();
+        let mut n = 0u32;
+        let mut last = (0, 0);
+        move || {
+            n += 1;
+            if n % 2 == 1 {
+                last = script
+                    .borrow()
+                    .front()
+                    .and_then(|r| r.as_ref().ok())
+                    .map(|b| {
+                        let v: serde_json::Value = serde_json::from_slice(b).unwrap();
+                        let lv = &v["report"][0]["lv"][0];
+                        let n = |k: &str| lv[k].as_str().unwrap().parse::<u64>().unwrap();
+                        (n("lv_size"), n("lv_metadata_size"))
+                    })
+                    .unwrap_or((0, 0));
+            }
+            Ok(status(last.0, last.1))
+        }
+    }
+
+    #[test]
+    fn agreement_requires_exact_totals_on_both_reads() {
+        let ok = status(1024 * MIB, 8 * MIB);
+        assert_eq!(agree(&ok, &ok, 1024 * MIB, 8 * MIB), Ok(()));
+        for bad in [
+            status(1024 * MIB + 1, 8 * MIB),
+            status(1024 * MIB, 16 * MIB),
+        ] {
+            for (a, b) in [(&bad, &ok), (&ok, &bad)] {
+                assert_eq!(
+                    agree(a, b, 1024 * MIB, 8 * MIB),
+                    Err(GEOMETRY_MISMATCH.into())
+                );
+            }
+        }
+    }
+
     fn one(out: Result<Vec<u8>, RunError>) -> Result<(), CheckError> {
         let (mut m, _, script) = rig(vec![out]);
-        let r = check(&mut m, D, || Ok(()));
+        let r = check(&mut m, D, mirror(&script));
         assert!(script.borrow().is_empty());
         r
     }
@@ -584,7 +666,7 @@ mod tests {
         let (mut m, _, script) = rig(vec![report(1024, "10.00", 8, "1.00")]);
         assert!(matches!(m.tick(), Tick::Polled(Ok(_))));
         // Not due again: the tick is not a fresh poll.
-        let r = check(&mut m, D, || Ok(()));
+        let r = check(&mut m, D, mirror(&script));
         assert!(matches!(r, Err(CheckError::Poll(_))), "{r:?}");
         assert!(script.borrow().is_empty());
     }
@@ -626,6 +708,7 @@ mod tests {
     fn go_with(
         m: &mut PoolMonitor<'static, Fake, Clk>,
         clk: &Clk,
+        script: &Script,
         n: u32,
         fail_at: Option<u32>,
         skew: Option<(u32, Millis)>,
@@ -650,6 +733,7 @@ mod tests {
                     Ok(())
                 }
             },
+            mirror(script),
             || c1.get(),
             |ms| c2.set(c2.get() + ms),
             |l| lines.push(l),
@@ -675,7 +759,7 @@ mod tests {
             both(),
             next_data(),
         ]);
-        let (res, lines, calls) = go_with(&mut m, &clk, 7, None, None);
+        let (res, lines, calls) = go_with(&mut m, &clk, &script, 7, None, None);
         assert_eq!(res, Ok(true), "pressure is sticky after recovery");
         assert_eq!(
             statuses(&lines),
@@ -704,8 +788,8 @@ mod tests {
 
     #[test]
     fn refused_outstanding_admitted_on_later_poll_only() {
-        let (mut m, clk, _) = rig(vec![out_data(), out_meta(), next_data(), both()]);
-        let (res, lines, _) = go_with(&mut m, &clk, 4, None, None);
+        let (mut m, clk, script) = rig(vec![out_data(), out_meta(), next_data(), both()]);
+        let (res, lines, _) = go_with(&mut m, &clk, &script, 4, None, None);
         assert_eq!(res, Ok(true));
         assert_eq!(
             statuses(&lines),
@@ -722,8 +806,8 @@ mod tests {
 
     #[test]
     fn steady_headroom_succeeds_on_schedule() {
-        let (mut m, clk, _) = rig(vec![both(), both(), both()]);
-        let (res, lines, _) = go_with(&mut m, &clk, 3, None, None);
+        let (mut m, clk, script) = rig(vec![both(), both(), both()]);
+        let (res, lines, _) = go_with(&mut m, &clk, &script, 3, None, None);
         assert_eq!(res, Ok(false));
         assert_eq!(statuses(&lines), ["NextAdmissible"; 3]);
         assert_eq!(m.next_due(), Some(3_030));
@@ -733,7 +817,7 @@ mod tests {
     #[test]
     fn end_guard_drift_stops_before_output_and_charge() {
         let (mut m, clk, script) = rig(vec![both(), both()]);
-        let (res, lines, calls) = go_with(&mut m, &clk, 2, Some(2), None);
+        let (res, lines, calls) = go_with(&mut m, &clk, &script, 2, Some(2), None);
         assert_eq!(res, Err("persisted intent changed".into()));
         assert!(lines.is_empty());
         assert_eq!(calls, 2);
@@ -745,7 +829,7 @@ mod tests {
     #[test]
     fn start_guard_drift_stops_before_poll() {
         let (mut m, clk, script) = rig(vec![both(), both()]);
-        let (res, lines, _) = go_with(&mut m, &clk, 2, Some(3), None);
+        let (res, lines, _) = go_with(&mut m, &clk, &script, 2, Some(3), None);
         assert!(res.is_err());
         assert_eq!(lines.len(), 1);
         assert_eq!(script.borrow().len(), 1);
@@ -754,7 +838,7 @@ mod tests {
     #[test]
     fn poll_error_stops_before_output() {
         let (mut m, clk, script) = rig(vec![both(), Err(RunError::NonZero), both()]);
-        let (res, lines, calls) = go_with(&mut m, &clk, 3, None, None);
+        let (res, lines, calls) = go_with(&mut m, &clk, &script, 3, None, None);
         assert_eq!(res, Err("poll failed: Run(NonZero)".into()));
         assert_eq!(lines.len(), 1);
         assert_eq!(calls, 3);
@@ -763,8 +847,15 @@ mod tests {
 
     #[test]
     fn stale_clock_aborts_not_pressure() {
-        let (mut m, clk, _) = rig(vec![both()]);
-        let (res, lines, _) = go_with(&mut m, &clk, 1, None, Some((2, POLICY.max_age + 1)));
+        let (mut m, clk, script) = rig(vec![both()]);
+        let (res, lines, _) = go_with(
+            &mut m,
+            &clk,
+            &script,
+            1,
+            None,
+            Some((2, POLICY.max_age + 1)),
+        );
         let e = res.unwrap_err();
         assert!(e.starts_with("outstanding create: "), "{e}");
         assert!(lines.is_empty());
@@ -774,12 +865,21 @@ mod tests {
     fn early_wakeup_is_an_error() {
         let (mut m, clk, script) = rig(vec![both(), both()]);
         let c = clk.0.clone();
-        let res = run(&mut m, 2, D, || Ok(()), || c.get(), |_| {}, |_| {});
+        let res = run(
+            &mut m,
+            2,
+            D,
+            || Ok(()),
+            mirror(&script),
+            || c.get(),
+            |_| {},
+            |_| {},
+        );
         assert_eq!(res, Err("unexpected tick: Idle".into()));
         assert_eq!(script.borrow().len(), 1);
-        let (mut m, clk, _) = rig(vec![]);
-        assert!(go_with(&mut m, &clk, 0, None, None).0.is_err());
-        assert!(go_with(&mut m, &clk, 61, None, None).0.is_err());
+        let (mut m, clk, script) = rig(vec![]);
+        assert!(go_with(&mut m, &clk, &script, 0, None, None).0.is_err());
+        assert!(go_with(&mut m, &clk, &script, 61, None, None).0.is_err());
     }
 
     mod pair {
@@ -882,6 +982,7 @@ mod tests {
                     };
                     pair_check(Some(&p), &pin, &w, &pin, &nw, LV)
                 },
+                mirror(&script),
                 || c.get(),
                 |ms| c.set(c.get() + ms),
                 |l| lines.push(l),
@@ -894,13 +995,14 @@ mod tests {
         #[test]
         fn pressure_sticky_under_pair_guard() {
             let (p, pin, w) = fx();
-            let (mut m, clk, _) = rig(vec![next_data(), both()]);
+            let (mut m, clk, script) = rig(vec![next_data(), both()]);
             let c = clk.0.clone();
             let res = run(
                 &mut m,
                 2,
                 D,
                 || pair_check(Some(&p), &pin, &w, &pin, &w, LV),
+                mirror(&script),
                 || c.get(),
                 |ms| c.set(c.get() + ms),
                 |_| {},
@@ -1013,6 +1115,7 @@ mod tests {
                     let w = if witness_at(k) { present() } else { Ok(()) };
                     pending_check(Some(&p), &pin, &now_at(k), w)
                 },
+                mirror(&script),
                 || c.get(),
                 |ms| c.set(c.get() + ms),
                 |l| lines.push(l),
@@ -1098,7 +1201,44 @@ mod tests {
             Fake as KFake, VU as KVU, big_healthy as healthy, big_layout as active_layout,
             big_line, big_raw, two_data_edge, two_meta_edge,
         };
-        use crate::monitor::kernel::{TWO_DATA_SHORT, TWO_META_SHORT, check_two_with};
+        use crate::monitor::kernel::{NextGuard, TWO_DATA_SHORT, TWO_META_SHORT};
+
+        fn both() -> Result<Vec<u8>, RunError> {
+            report(512, "10.00", 8, "1.00")
+        }
+
+        fn guarded(k: &RefCell<KFake>) -> impl FnMut() -> Result<PoolStatus, String> {
+            let mut pin = NextGuard::default();
+            move || pin.status_with(&mut *k.borrow_mut(), VU, LU)
+        }
+
+        #[test]
+        fn mismatched_lvs_geometry_stops_before_charging_or_reporting() {
+            for bad in [
+                report(768, "0.00", 8, "0.00"),
+                report(512, "0.00", 12, "0.00"),
+            ] {
+                let k = RefCell::new(active_layout(vec![healthy(); 2]));
+                let (mut m, _, _) = rig(vec![bad.clone()]);
+                assert_eq!(
+                    check(&mut m, D, guarded(&k)),
+                    Err(CheckError::Poll(format!("kernel: {GEOMETRY_MISMATCH}")))
+                );
+                assert!(!m.release(OUTSTANDING));
+                assert!(!m.release(NEXT));
+                let (res, lines, mut m, script, k) = go(
+                    vec![both(), bad, both()],
+                    3,
+                    active_layout(vec![healthy(); 6]),
+                );
+                assert_eq!(res, Err(GEOMETRY_MISMATCH.into()));
+                assert_eq!(statuses(&lines), ["NextAdmissible"]);
+                assert_eq!(script.borrow().len(), 1);
+                assert_eq!(k.borrow().status_calls, 4);
+                assert!(m.release(OUTSTANDING));
+                assert!(!m.release(NEXT));
+            }
+        }
 
         fn full_meta() -> Result<Vec<u8>, String> {
             big_raw("7 2048/2048 400/8192 - rw discard_passdown queue_if_no_space - 1024 ")
@@ -1173,12 +1313,12 @@ mod tests {
             for (s, e) in shortfalls() {
                 let k = Rc::new(RefCell::new(active_layout(vec![s.clone()])));
                 let (mut m, _, script) = rig(vec![both()]);
-                let r = check(&mut m, D, || check_two_with(&mut *k.borrow_mut(), VU, LU));
+                let r = check(&mut m, D, guarded(&k));
                 assert_eq!(r, Err(CheckError::Poll(format!("kernel: {e}"))));
                 assert_eq!(script.borrow().len(), 1, "no poll");
                 let k = Rc::new(RefCell::new(active_layout(vec![healthy(), s])));
                 let (mut m, _, script) = rig(vec![both()]);
-                let r = check(&mut m, D, || check_two_with(&mut *k.borrow_mut(), VU, LU));
+                let r = check(&mut m, D, guarded(&k));
                 assert_eq!(r, Err(CheckError::Poll(format!("kernel: {e}"))));
                 assert!(script.borrow().is_empty());
                 assert_eq!(k.borrow().status_calls, 2);
@@ -1213,7 +1353,8 @@ mod tests {
                 &mut m,
                 n,
                 D,
-                || check_two_with(&mut *kk.borrow_mut(), VU, LU),
+                || Ok(()),
+                guarded(&kk),
                 || c.get(),
                 |ms| c.set(c.get() + ms),
                 |l| lines.push(l),
@@ -1284,16 +1425,13 @@ mod tests {
         fn check_next_brackets_its_single_poll() {
             let k = Rc::new(RefCell::new(active_layout(vec![healthy(), healthy()])));
             let (mut m, _, script) = rig(vec![both()]);
-            assert_eq!(
-                check(&mut m, D, || check_two_with(&mut *k.borrow_mut(), VU, LU)),
-                Ok(())
-            );
+            assert_eq!(check(&mut m, D, guarded(&k)), Ok(()));
             assert_eq!(k.borrow().status_calls, 2);
             assert!(script.borrow().is_empty());
             // Post-poll exhaustion: no charge, kernel error.
             let k = Rc::new(RefCell::new(active_layout(vec![healthy(), full_meta()])));
             let (mut m, _, _) = rig(vec![both()]);
-            let r = check(&mut m, D, || check_two_with(&mut *k.borrow_mut(), VU, LU));
+            let r = check(&mut m, D, guarded(&k));
             assert_eq!(
                 r,
                 Err(CheckError::Poll("kernel: kernel pool metadata full".into()))
@@ -1304,7 +1442,7 @@ mod tests {
             kf.names.push("dm-9".into());
             let k = Rc::new(RefCell::new(kf));
             let (mut m, _, script) = rig(vec![both()]);
-            assert!(check(&mut m, D, || check_two_with(&mut *k.borrow_mut(), VU, LU)).is_err());
+            assert!(check(&mut m, D, guarded(&k)).is_err());
             assert_eq!(script.borrow().len(), 1);
         }
     }

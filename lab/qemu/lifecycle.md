@@ -1097,6 +1097,16 @@ behavior, continuous identity between reads or production authority.
 
 ## Next-volume admission after reboot
 
+For each invocation of `check-next`, `monitor-next`, `monitor-next-pair`
+or `monitor-pending-pair`, the first healthy two-charge kernel check
+pins the target name, device number, sector count and both pool totals.
+Either supported layout may be present initially. A switch between them
+stops that run, even under the same UUID. Both reads around each poll
+must match its LVM data and metadata totals before either charge or any
+sample output. Used counters can differ. After resizing, start a fresh
+observation. This check grants no write authority and cannot detect a
+change reversed entirely between observations.
+
 `guest_inventory check-next VG_UUID POOL_UUID HOSTNAME` is read-only and
 runs after the reboot, before `recover-binding`. It repeats the
 `check_guest` identity checks and requires a changed boot, the exact
