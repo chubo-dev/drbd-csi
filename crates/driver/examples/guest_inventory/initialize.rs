@@ -414,6 +414,7 @@ fn continue_attach(
 ) -> Result<(), String> {
     let mut live = crate::attach::Live {
         vg: c.vg,
+        guard: Default::default(),
         pool: c.pool,
         host: c.host,
         boot: c.boot,

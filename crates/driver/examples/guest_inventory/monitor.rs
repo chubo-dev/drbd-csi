@@ -238,6 +238,35 @@ impl Usage {
     }
 }
 
+/// Invocation-owned lifetime veto for the native attach caller: one
+/// [`kernel::ActiveGuard`] (active hidden name mandatory, pinned target and
+/// geometry) composed with one [`Usage`] fed the very same verified status.
+/// Each check is exactly one kernel read with strict charge plus reserve,
+/// then growth above the original baseline is bounded by one charge. Never
+/// reset: not on idle ticks, decreased usage or teardown. Recovery is by a
+/// fresh invocation only. Point checks; this does not prove resync fits.
+#[derive(Debug, Default)]
+pub struct Lifetime {
+    pub(crate) active: kernel::ActiveGuard,
+    pub(crate) usage: Usage,
+}
+
+impl Lifetime {
+    pub fn check_with(
+        &mut self,
+        io: &mut impl kernel::Io,
+        vg_uuid: &str,
+        pool_uuid: &str,
+    ) -> Result<(), String> {
+        let s = self.active.status_with(io, vg_uuid, pool_uuid)?;
+        self.usage.observe(&s)
+    }
+
+    pub fn check(&mut self, vg_uuid: &str, pool_uuid: &str) -> Result<(), String> {
+        self.check_with(&mut kernel::Real, vg_uuid, pool_uuid)
+    }
+}
+
 /// After [`run`]: on success without pressure, append the summary through
 /// `out` (its failure propagates). Pressure or failure prints nothing more.
 pub fn finish(
