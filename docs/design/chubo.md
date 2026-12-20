@@ -151,6 +151,32 @@ chubo_preflight VG VG_UUID POOL POOL_UUID --single-pv BOOT_ID MAJ:MIN
   exclusive access or readiness. A change followed by reversal can escape
   observation. The OS must prevent device number reuse during approval.
 
+### Refusal stage exit codes
+
+On Linux every refusal still prints only `chubo_preflight: refused`. The exit
+code identifies the stage that refused in both forms.
+
+| Code | Stage |
+| ---- | ----- |
+| 2 | invalid arguments (no probe ran) |
+| 3 | first single-PV graph observation (no profile or `lvs` ran) |
+| 4 | first profile check (no `lvs` ran) |
+| 5 | pool poll |
+| 6 | final profile check |
+| 7 | final single-PV graph observation |
+
+Codes 3 and 7 occur only in the single-PV form. A code identifies the stage
+only. It carries no detail, no argument value and no readiness meaning. Exit 0
+still requires every observation to match. Non-Linux always exits 1.
+
+Run `cargo test --locked -p drbd-csi --example chubo_preflight` on Unix to
+simulate reboot and rollback. The tests drive CLI dispatch and module-tree
+checks against temporary fixture trees with fake `lvs` and netlink, and check
+stage codes, call counts, a stale approval refused after reboot, a fresh
+approval passing and both previous approvals refused on a third boot.
+The rollback simulation requires fresh approval and the original pool UUID.
+A live Chubo reboot and rollback remain untested.
+
 ## Remaining proof
 
 - Unprivileged unit tests (`cargo test --example chubo_preflight`) cover
