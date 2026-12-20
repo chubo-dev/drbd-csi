@@ -178,14 +178,23 @@ never reset, not on an `Idle` tick, decreased usage or teardown): the
 and geometry pinned) with the strict charge plus reserve, then
 `monitor::Usage` on that same status, refusing growth above the original
 baseline by more than one data charge or `META_CHARGE` (equality passes).
-No caching and no retry. A refusal (one data chunk or one metadata block
-short or over the growth budget, missing or foreign pool, wrong alias,
-failed `dmsetup`, target or geometry drift) stops before the next send with
+Between that read and `Usage`, the kernel `data_total`/`meta_total` bytes
+must exactly equal the `lvs` totals of the one outer observation retained
+after the tick and revalidation (the same observation whose time feeds the
+freshness check, also on an `Idle` tick); a missing observation or either
+total different, even when both sides have ample room, is terminal
+`LVS_DRIFT` with usage unchanged. Used counters are not compared and no
+extra read is made. No caching and no retry. A refusal (one data chunk or
+one metadata block short or over the growth budget, missing or foreign
+pool, wrong alias, failed `dmsetup`, target or geometry drift, `lvs`/kernel
+totals mismatch, including at the final detached check) stops before the next send with
 the attempt spent and no compensating effect. The freshness check still
 follows the kernel gate. Live and fake gates share `kernel_gate`; the
 example tests drive the real `check_charge_with` against the fake kernel
 at both exact edges, and route the scripted kernel through the same
-`Lifetime` guard for late vetoes. These are point checks only: actual
+`Lifetime` guard for late vetoes, injecting fixture-matching `lvs` totals
+with a scripted mismatch at the first, a middle and the last capacity
+call. These are sampled point checks only: actual
 resync must still be exercised. Remaining gaps: the gates still observe accounting only, so
 physical exhaustion, actual resync allocation and production use are not
 covered, and guest evidence for the attach-path veto is still to be
@@ -1100,7 +1109,8 @@ every sample, including the first, must report kernel `data_total` and
 A mismatch on either side (for example an ample 768 MiB `lvs` pool against
 512 MiB in the kernel, or 12 MiB against 8 MiB metadata) or a missing
 total stops before that sample with no summary and no later poll; earlier
-lines stand. Used counters are not compared. `monitor-pool` is unchanged.
+lines stand. Used counters are not compared. `monitor-pool` (inactive
+layout) applies the same geometry check to its guards.
 
 Procedure and limits: establish the baseline before the activity being
 measured and take a separate last run after it; a single run does not
