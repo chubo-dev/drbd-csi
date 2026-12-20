@@ -8,8 +8,29 @@ with no concurrent storage operations.
 
 The observer commands are read-only and use a simulated reservation.
 In this single-guest procedure, `guest_inventory apply-create VG_UUID POOL_UUID HOSTNAME` creates the LV
-and only `guest_inventory apply-delete VG_UUID POOL_UUID HOSTNAME` can remove it.
+and only `guest_inventory apply-delete VG_UUID POOL_UUID HOSTNAME CREATE_BOOT LV_UUID` can remove it.
 The recovery mode writes a private binding file.
+
+### Caller-retained create history
+
+On the first boot, the controller retains four values outside both guest
+disks. Check the VG and pool UUIDs against the provisioned pool, the
+create boot ID against the running kernel and the trial LV UUID against
+the successful witnessed create. The first-boot records under
+`/root/lifecycle` are `identity`, `boot` and `oracle`, respectively.
+Keep the verified values with the original fixture identity through reboot.
+Never reconstruct them from the rebooted guest.
+
+The recovery script requires the four literals to match those records
+before calling recovery. The current boot must differ. Every ordinary
+delete uses the same literals. The negative tests deliberately vary
+individual arguments. Rust checks the retained boot and LV against the
+pinned history before looking up an attempt, including on an absence
+retry. A coherent substitution of either value stops the trial.
+Before formatting, the read-only allocation check must report zero mapped
+bytes against the full 134217728-byte data charge. An identical rollback
+can still match all records. This procedure needs a fresh guest trial.
+
 Run it through the script, which verifies the PV, 4 MiB extents, 64 KiB
 chunks and a pool-only VG. Before allowing the create, the script tests
 that a wrong hostname fails and leaves the VG unchanged.
@@ -468,8 +489,9 @@ separately on the same fresh guest:
 
 #### Simulated result loss after a real `lvremove`
 
-The ignored test `delete::loss::tests::lost_lvremove_result` pins exactly
-as `apply-delete` does, so every live gate applies (identity, changed
+The ignored test `delete::loss::tests::lost_lvremove_result` shares the
+guest-side pins with `apply-delete` but takes no external create boot.
+It still checks the live gates (identity, changed
 boot, canonical v2 intent, binding, create witness, users, mapping and all
 rechecks). Before any effect it requires no prior delete attempt, the
 pinned binding equal to `DRBD_CSI_LV_UUID` and a present create witness.
@@ -561,11 +583,11 @@ remains a single-writer fixture.
 
 ## Guarded delete
 
-`apply-delete VG_UUID POOL_UUID HOSTNAME` repeats the guest identity
+`apply-delete VG_UUID POOL_UUID HOSTNAME CREATE_BOOT LV_UUID` repeats the guest identity
 checks, requires a changed boot ID and the same canonical intent as
-recovery, and reads the LV UUID only from the private one-line
-`/root/lifecycle/binding`. It never reads `lifecycle/oracle` and accepts
-no LV UUID argument. The request is the fixed intent with boot epoch 2,
+recovery, and compares the caller's create boot and LV UUID against the
+saved boot and private one-line `/root/lifecycle/binding`. Rust never reads
+`lifecycle/oracle`. The request is the fixed intent with boot epoch 2,
 the delete operation and that binding. A fresh poll and inventory must
 show exactly the pool plus at most `trial`.
 
@@ -681,7 +703,7 @@ namespace, so the fixture's own `/root/lifecycle` is unchanged.
    `/root/lifecycle` to a private `tmpfs` mounted over a scratch directory,
    replace the copy's `binding` with a different well-formed UUID (keeping
    mode 0600, one line), bind-mount the copy over `/root/lifecycle`, then
-   run `apply-delete VG_UUID POOL_UUID HOSTNAME` and
+   run `apply-delete VG_UUID POOL_UUID HOSTNAME CREATE_BOOT LV_UUID` and
    `check-allocation VG_UUID POOL_UUID HOSTNAME`. Both must fail with
    `create witness does not match candidate` and print no allocation.
 3. Outside the namespace confirm the LV UUID, `lvs` inventory, and every
@@ -721,7 +743,7 @@ initialization or remove the marker.
 ### Thin allocation check
 
 `guest_inventory check-allocation VG_UUID POOL_UUID HOSTNAME` is
-read-only and uses the same pinning as `apply-delete`. Any existing
+read-only and shares the guest-side pins without the caller history. Any existing
 delete attempt refuses before observation. It then requires a recheck
 (attempt absent, `metadata-plan` and `metadata-attempt` absent), a full
 observation classified `Delete` (used only as evidence that the LV is
@@ -1234,7 +1256,6 @@ unchanged and refuses inside a paired process.
 
    ```sh
    ash /root/lifecycle.sh provision "$serial"
-   reboot
    ```
 
    `provision` first runs a read-only preflight and stops before any
@@ -1269,7 +1290,6 @@ unchanged and refuses inside a paired process.
 
    ```sh
    ash /root/lifecycle.sh provision-pressure "$serial"
-   reboot
    ```
 
    The normal pool is 768 MiB data and 8 MiB metadata, both with 64 KiB
@@ -1279,12 +1299,17 @@ unchanged and refuses inside a paired process.
    freshly written trusted LVM filter from step 3 remain the operator's
    responsibility; the script cannot prove them. Never attach a host disk.
 
-5. Repeat the runtime setup from step 3 and set `serial` again. Use the
-   same guest and disks. The saved UUID serves as a test oracle only.
+   After either successful provisioning variant, retain and verify the
+   [create history](#caller-retained-create-history) outside the guest
+   **before** rebooting it. Stop if any value is uncertain.
+
+5. After reboot, use the same guest and disks. Repeat the runtime setup
+   from step 3. Set `serial`, `vg_uuid`, `pool_uuid`, `create_boot` and
+   `lv_uuid` from the original controller record.
 
    ```sh
    vgchange -ay csilab
-   ash /root/lifecycle.sh recover "$serial"
+   ash /root/lifecycle.sh recover "$serial" "$vg_uuid" "$pool_uuid" "$create_boot" "$lv_uuid"
    vgchange -an csilab
    dmsetup ls
    poweroff

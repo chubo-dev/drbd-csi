@@ -93,6 +93,46 @@ marker_matches() {
     { printf 'drbd-csi-delete v1 lv=%s ' "$uuid"; cat lifecycle/intent; } |
         cmp -s - lifecycle/delete-attempt
 }
+# Caller-retained create history for recover, kept outside the guest across
+# the reboot: exactly "recover HOST VG_UUID POOL_UUID CREATE_BOOT LV_UUID".
+# Sets rvg rpool rboot rlv from the literal arguments only, then requires
+# them to equal the saved identity, boot and oracle and the current boot to
+# differ. Never prints values. A full identical rollback still passes.
+retained_history() {
+    [ "$#" -eq 6 ]
+    [ "$1" = recover ]
+    rvg=$3
+    rpool=$4
+    rboot=$5
+    rlv=$6
+    for r in "$rvg" "$rpool" "$rlv"; do
+        case "$r" in
+        *[!A-Za-z0-9-]*|*-*-*-*-*-*-*-*) exit 1 ;;
+        ??????-????-????-????-????-????-??????) ;;
+        *) exit 1 ;;
+        esac
+    done
+    for r in "$rboot" "$boot"; do
+        case "$r" in
+        *[!0-9a-f-]*|*-*-*-*-*-*) exit 1 ;;
+        ????????-????-????-????-????????????) ;;
+        *) exit 1 ;;
+        esac
+    done
+    [ "$rvg" != "$rpool" ]
+    [ "$rlv" != "$rvg" ]
+    [ "$rlv" != "$rpool" ]
+    read -r saved_vg saved_pool saved_extra < lifecycle/identity
+    [ -z "$saved_extra" ]
+    [ "$saved_vg" = "$rvg" ]
+    [ "$saved_pool" = "$rpool" ]
+    read -r saved_boot < lifecycle/boot
+    [ "$saved_boot" = "$rboot" ]
+    read -r saved_lv < lifecycle/oracle
+    [ "$saved_lv" = "$rlv" ]
+    [ -n "$boot" ]
+    [ "$boot" != "$rboot" ]
+}
 # END read-only guards
 
 # Fresh disposable guest only, first boot, never retried: any failure here
@@ -277,6 +317,8 @@ create|create-pressure)
     echo 'Reboot the guest before recover.'
     ;;
 recover)
+    # Before any recovery call: the caller's retained history must match.
+    retained_history "$@"
     read -r previous < lifecycle/boot
     [ -n "$previous" ] && [ -n "$boot" ] || exit 1
     [ "$boot" != "$previous" ]
@@ -306,6 +348,8 @@ recover)
     [ "$bound" = "$uuid" ]
     expect create "$bound" Present
     expect create "$uuid" Present
+    # The bound LV must be detached, idle and within budget before formatting.
+    require_output 'mapped_bytes=0 budget_bytes=134217728' ./guest_inventory check-allocation "$rvg" "$rpool" "$2"
     # Fresh fixture only. Never format twice, even if a later assertion fails.
     signatures=$(wipefs -n --noheadings --output TYPE "$lv")
     [ -z "$signatures" ]
@@ -319,7 +363,7 @@ recover)
     sync
     expect delete "$uuid" 'Refuse Foreign'
     # Adverse: a mounted LV is never removed and keeps its UUID.
-    if ./guest_inventory apply-delete "$vg" "$pool" "$2" >/dev/null 2>&1; then exit 1; fi
+    if ./guest_inventory apply-delete "$rvg" "$rpool" "$2" "$rboot" "$rlv" >/dev/null 2>&1; then exit 1; fi
     trial_uuid
     [ "$found" = "$uuid" ]
     umount lifecycle/mnt
@@ -331,13 +375,26 @@ recover)
     # mountinfo and dmsetup open-count evidence. Require that exact decision.
     expect delete "$uuid" "Delete $uuid"
     # Adverse: a wrong host, or a malformed or missing binding, removes nothing.
-    if ./guest_inventory apply-delete "$vg" "$pool" "${2}0" >/dev/null 2>&1; then exit 1; fi
+    if ./guest_inventory apply-delete "$rvg" "$rpool" "${2}0" "$rboot" "$rlv" >/dev/null 2>&1; then exit 1; fi
     mv lifecycle/binding lifecycle/binding.good
     printf '%s\n%s\n' "$uuid" "$uuid" > lifecycle/binding
-    if ./guest_inventory apply-delete "$vg" "$pool" "$2" >/dev/null 2>&1; then exit 1; fi
+    if ./guest_inventory apply-delete "$rvg" "$rpool" "$2" "$rboot" "$rlv" >/dev/null 2>&1; then exit 1; fi
     rm lifecycle/binding
-    if ./guest_inventory apply-delete "$vg" "$pool" "$2" >/dev/null 2>&1; then exit 1; fi
+    if ./guest_inventory apply-delete "$rvg" "$rpool" "$2" "$rboot" "$rlv" >/dev/null 2>&1; then exit 1; fi
     mv lifecycle/binding.good lifecycle/binding
+    trial_uuid
+    [ "$found" = "$uuid" ]
+    # Adverse, all else valid: old arity, a substituted valid create boot, the
+    # current boot, or a substituted valid LV hit the retained-history gate.
+    other_lv=Zz0000-0000-0000-0000-0000-0000-000000
+    other_boot=00000000-0000-4000-8000-000000000000
+    [ "$other_lv" != "$rlv" ]
+    [ "$other_boot" != "$rboot" ]
+    if ./guest_inventory apply-delete "$rvg" "$rpool" "$2" >/dev/null 2>&1; then exit 1; fi
+    if ./guest_inventory apply-delete "$rvg" "$rpool" "$2" "$other_boot" "$rlv" >/dev/null 2>&1; then exit 1; fi
+    if ./guest_inventory apply-delete "$rvg" "$rpool" "$2" "$boot" "$rlv" >/dev/null 2>&1; then exit 1; fi
+    if ./guest_inventory apply-delete "$rvg" "$rpool" "$2" "$rboot" "$other_lv" >/dev/null 2>&1; then exit 1; fi
+    if ./guest_inventory apply-delete "$rvg" "$rpool" "$2" "$rlv" "$rboot" >/dev/null 2>&1; then exit 1; fi
     trial_uuid
     [ "$found" = "$uuid" ]
     # Refusals before the effect never consume the one delete attempt.
@@ -345,7 +402,7 @@ recover)
     [ ! -L lifecycle/delete-attempt ]
     check_trial
     # Rust effect: one fixed UUID-selected lvremove, then a verified absence.
-    result=$(./guest_inventory apply-delete "$vg" "$pool" "$2")
+    result=$(./guest_inventory apply-delete "$rvg" "$rpool" "$2" "$rboot" "$rlv")
     [ "$result" = Deleted ]
     # The marker persisted before removal still names this LV.
     [ -f lifecycle/delete-attempt ]
@@ -356,16 +413,16 @@ recover)
     mv lifecycle/delete-attempt lifecycle/attempt.good
     sed 's/lv=/lv=0/' lifecycle/attempt.good > lifecycle/delete-attempt
     chmod 600 lifecycle/delete-attempt
-    if ./guest_inventory apply-delete "$vg" "$pool" "$2" >/dev/null 2>&1; then exit 1; fi
+    if ./guest_inventory apply-delete "$rvg" "$rpool" "$2" "$rboot" "$rlv" >/dev/null 2>&1; then exit 1; fi
     head -c 20 lifecycle/attempt.good > lifecycle/delete-attempt
-    if ./guest_inventory apply-delete "$vg" "$pool" "$2" >/dev/null 2>&1; then exit 1; fi
+    if ./guest_inventory apply-delete "$rvg" "$rpool" "$2" "$rboot" "$rlv" >/dev/null 2>&1; then exit 1; fi
     rm lifecycle/delete-attempt
     ln -s /nonexistent lifecycle/delete-attempt
-    if ./guest_inventory apply-delete "$vg" "$pool" "$2" >/dev/null 2>&1; then exit 1; fi
+    if ./guest_inventory apply-delete "$rvg" "$rpool" "$2" "$rboot" "$rlv" >/dev/null 2>&1; then exit 1; fi
     rm lifecycle/delete-attempt
     mv lifecycle/attempt.good lifecycle/delete-attempt
     # A retry reconciles absence without any effect and keeps the marker intact.
-    result=$(./guest_inventory apply-delete "$vg" "$pool" "$2")
+    result=$(./guest_inventory apply-delete "$rvg" "$rpool" "$2" "$rboot" "$rlv")
     [ "$result" = Deleted ]
     cmp lifecycle/delete-attempt lifecycle/attempt.copy
     read -r bound < lifecycle/binding
@@ -383,7 +440,7 @@ recover)
     [ "$replacement" != "$uuid" ]
     expect create - 'Refuse Foreign'
     expect delete "$uuid" 'Refuse Foreign'
-    if ./guest_inventory apply-delete "$vg" "$pool" "$2" >/dev/null 2>&1; then exit 1; fi
+    if ./guest_inventory apply-delete "$rvg" "$rpool" "$2" "$rboot" "$rlv" >/dev/null 2>&1; then exit 1; fi
     trial_uuid
     [ "$found" = "$replacement" ]
     echo 'PASS'
