@@ -121,6 +121,62 @@ pub enum StatusError {
 /// equal the number of whole chunks in the target. A partial tail chunk
 /// contributes no capacity.
 pub fn decode(raw: &str, chunk_bytes: u64, target_sectors: u64) -> Result<PoolStatus, StatusError> {
+    let f = parse(raw, chunk_bytes, target_sectors, Expect::Rw)?;
+    let bytes = |n: u64, unit: u64| n.checked_mul(unit).ok_or(StatusError::Overflow);
+    Ok(PoolStatus {
+        transaction_id: f.transaction_id,
+        meta_used: bytes(f.meta_used, META_BLOCK_BYTES)?,
+        meta_total: bytes(f.meta_total, META_BLOCK_BYTES)?,
+        data_used: bytes(f.data_used, chunk_bytes)?,
+        data_total: bytes(f.data_total, chunk_bytes)?,
+        metadata_low_water_mark: f.metadata_low_water_mark,
+    })
+}
+
+/// Diagnostic only: whether one payload is exactly a strict `ro` pool with
+/// no held root, no `needs_check`, zero reported free metadata blocks
+/// (`meta_used == meta_total`) and data below its total, passing every
+/// geometry check of [`decode`].
+///
+/// Linux v6.18 reports `ro` both for `PM_OUT_OF_METADATA_SPACE` and for an
+/// ordinary read-only pool, and the reported metadata used count includes
+/// the kernel reserve. So `true` is consistent with metadata exhaustion but
+/// does not prove its cause, and never authorizes writes, repair or
+/// extension. `decode` still refuses the same payload.
+pub fn read_only_meta_full(raw: &str, chunk_bytes: u64, target_sectors: u64) -> bool {
+    match parse(raw, chunk_bytes, target_sectors, Expect::Ro) {
+        Ok(f) => f.meta_used == f.meta_total && f.data_used < f.data_total,
+        Err(_) => false,
+    }
+}
+
+/// Required pool mode for [`parse`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Expect {
+    /// Exactly `rw`, with the original [`decode`] error order.
+    Rw,
+    /// Exactly `ro`; every other mode is refused.
+    Ro,
+}
+
+/// Validated raw counts. Never exposed as a healthy [`PoolStatus`].
+struct Fields {
+    transaction_id: u64,
+    meta_used: u64,
+    meta_total: u64,
+    data_used: u64,
+    data_total: u64,
+    metadata_low_water_mark: u64,
+}
+
+/// Shared bounded parse: framing, fields, mode per `expect`, health and all
+/// geometry checks, including byte representability.
+fn parse(
+    raw: &str,
+    chunk_bytes: u64,
+    target_sectors: u64,
+    expect: Expect,
+) -> Result<Fields, StatusError> {
     if raw.len() > MAX_STATUS_LEN {
         return Err(StatusError::TooLong);
     }
@@ -148,9 +204,9 @@ pub fn decode(raw: &str, chunk_bytes: u64, target_sectors: u64) -> Result<PoolSt
         decimal(fields[3])?;
         return Err(StatusError::HeldRoot);
     }
-    match fields[4] {
-        "rw" => {}
-        "ro" | "out_of_data_space" => return Err(StatusError::NotWritable),
+    match (expect, fields[4]) {
+        (Expect::Rw, "rw") | (Expect::Ro, "ro") => {}
+        (_, "rw" | "ro" | "out_of_data_space") => return Err(StatusError::NotWritable),
         _ => return Err(StatusError::Unknown),
     }
     if !matches!(
@@ -187,16 +243,20 @@ pub fn decode(raw: &str, chunk_bytes: u64, target_sectors: u64) -> Result<PoolSt
         return Err(StatusError::Geometry);
     }
     let bytes = |n: u64, unit: u64| n.checked_mul(unit).ok_or(StatusError::Overflow);
-    let meta_total_bytes = bytes(meta_total, META_BLOCK_BYTES)?;
+    bytes(meta_total, META_BLOCK_BYTES)?;
     if meta_total > MAX_META_BLOCKS || metadata_low_water_mark > MAX_LOW_WATER_BLOCKS {
         return Err(StatusError::Geometry);
     }
-    Ok(PoolStatus {
+    // Same representability checks as the byte conversion in `decode`.
+    bytes(meta_used, META_BLOCK_BYTES)?;
+    bytes(data_used, chunk_bytes)?;
+    bytes(data_total, chunk_bytes)?;
+    Ok(Fields {
         transaction_id,
-        meta_used: bytes(meta_used, META_BLOCK_BYTES)?,
-        meta_total: meta_total_bytes,
-        data_used: bytes(data_used, chunk_bytes)?,
-        data_total: bytes(data_total, chunk_bytes)?,
+        meta_used,
+        meta_total,
+        data_used,
+        data_total,
         metadata_low_water_mark,
     })
 }
@@ -411,6 +471,65 @@ mod tests {
         for (raw, err) in cases {
             assert_eq!(decode(raw, MIN_CHUNK_BYTES, 128), Err(err), "{raw:?}");
         }
+    }
+
+    fn ro(meta: &str, data: &str) -> String {
+        format!("7 {meta} {data} - ro discard_passdown queue_if_no_space - 0 ")
+    }
+
+    #[test]
+    fn read_only_meta_full_exact_conjunction() {
+        let t = 4096 * MIN_CHUNK_BYTES / 512;
+        let c = MIN_CHUNK_BYTES;
+        // Zero reported free metadata (512/512) with data room.
+        assert!(read_only_meta_full(&ro("512/512", "400/4096"), c, t));
+        // decode still refuses the very same payload.
+        assert_eq!(
+            decode(&ro("512/512", "400/4096"), c, t),
+            Err(StatusError::NotWritable)
+        );
+        // One reported free block (511/512): the kernel reserve was already
+        // subtracted, so this is room, not exhaustion.
+        assert!(!read_only_meta_full(&ro("511/512", "400/4096"), c, t));
+        // Both full, data full alone.
+        assert!(!read_only_meta_full(&ro("512/512", "4096/4096"), c, t));
+        assert!(!read_only_meta_full(&ro("1/512", "4096/4096"), c, t));
+        // rw full is never this diagnostic; decode still reports it healthy.
+        let rw = line("512/512", "400/4096");
+        assert!(!read_only_meta_full(&rw, c, t));
+        assert!(decode(&rw, c, t).is_ok());
+        for raw in [
+            "7 512/512 400/4096 - ro discard_passdown queue_if_no_space needs_check 0 ".into(),
+            "7 512/512 400/4096 5 ro discard_passdown queue_if_no_space - 0 ".into(),
+            "7 512/512 400/4096 - out_of_data_space discard_passdown queue_if_no_space - 0 ".into(),
+            "7 512/512 400/4096 - RO discard_passdown queue_if_no_space - 0 ".into(),
+            "7 512/512 400/4096 - ro discard queue_if_no_space - 0 ".into(),
+            "7 512/512 400/4096 - ro discard_passdown queue_if_no_space - 0".into(),
+            "7 512/512 400/4096 - ro discard_passdown queue_if_no_space - 0 1 ".into(),
+            "Fail".into(),
+            "Error".into(),
+            ro("513/512", "400/4096"),
+            ro("512/512", "400/4095"),
+            ro("512/512", "400/4097"),
+            ro("0/0", "400/4096"),
+            ro("4161601/4161601", "400/4096"),
+            ro("512/512", "400/18446744073709551616"),
+        ] {
+            assert!(!read_only_meta_full(&raw, c, t), "{raw:?}");
+        }
+        // Overflow of geometry and invalid chunk sizes.
+        assert!(!read_only_meta_full(&ro("1/1", "0/1"), c, u64::MAX));
+        assert!(!read_only_meta_full(
+            &ro("512/512", "400/4096"),
+            32 * KIB,
+            t
+        ));
+        let max = u64::MAX.to_string();
+        assert!(!read_only_meta_full(
+            &ro(&format!("{max}/{max}"), "0/1"),
+            c,
+            128
+        ));
     }
 
     #[test]

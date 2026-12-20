@@ -175,6 +175,13 @@ fn identity(io: &mut impl Io, uuid: &str) -> Result<(String, u64), String> {
 /// keep or strip the payload's single trailing space; only that is
 /// normalized before decoding.
 fn parse_line(raw: &[u8], sectors: u64) -> Result<PoolStatus, String> {
+    let payload = frame(raw, sectors)?;
+    decode(&payload, CHUNK_BYTES, sectors).map_err(|e| format!("pool status: {e:?}"))
+}
+
+/// The common dmsetup line framing of [`parse_line`]: the payload with its
+/// single trailing space restored, undecoded.
+fn frame(raw: &[u8], sectors: u64) -> Result<String, String> {
     let bad = || String::from("malformed pool status");
     let line = raw.strip_suffix(b"\n").ok_or_else(bad)?;
     if line.contains(&b'\n') {
@@ -184,12 +191,36 @@ fn parse_line(raw: &[u8], sectors: u64) -> Result<PoolStatus, String> {
     let payload = line
         .strip_prefix(&format!("0 {sectors} thin-pool "))
         .ok_or_else(bad)?;
-    let payload = if payload.ends_with(' ') {
+    Ok(if payload.ends_with(' ') {
         payload.to_owned()
     } else {
         format!("{payload} ")
-    };
-    decode(&payload, CHUNK_BYTES, sectors).map_err(|e| format!("pool status: {e:?}"))
+    })
+}
+
+/// `inspect-read-only-full` read, diagnostic only: one unpinned
+/// [`next_read_named`] requiring [`ACTIVE_NAME`] on both sides of the one
+/// status read (no fallback, alias never read), the common [`frame`], then
+/// [`drbd_csi::pool::status::read_only_meta_full`] at the verified size.
+/// `Ok(true)` only for strict `ro` with zero reported free metadata and
+/// data room. That is consistent with, but does not prove,
+/// `PM_OUT_OF_METADATA_SPACE`; it grants nothing. No pin, retry or admission.
+pub fn read_only_meta_full_with(
+    io: &mut impl Io,
+    vg_uuid: &str,
+    pool_uuid: &str,
+) -> Result<bool, String> {
+    let (raw, id) = next_read_named(io, vg_uuid, pool_uuid, Some(ACTIVE_NAME), None)?;
+    let payload = frame(&raw, id.size)?;
+    Ok(drbd_csi::pool::status::read_only_meta_full(
+        &payload,
+        CHUNK_BYTES,
+        id.size,
+    ))
+}
+
+pub fn read_only_meta_full(vg_uuid: &str, pool_uuid: &str) -> Result<bool, String> {
+    read_only_meta_full_with(&mut Real, vg_uuid, pool_uuid)
 }
 
 /// Unpinned test-only reference for one [`InactiveGuard`] check: identity,
