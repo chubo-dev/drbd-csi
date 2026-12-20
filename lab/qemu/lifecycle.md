@@ -178,6 +178,18 @@ never reset, not on an `Idle` tick, decreased usage or teardown): the
 and geometry pinned) with the strict charge plus reserve, then
 `monitor::Usage` on that same status, refusing growth above the original
 baseline by more than one data charge or `META_CHARGE` (equality passes).
+After the growth check passes, the same status's absolute kernel
+`data_used` must not exceed one whole `LV_BYTES` charge (equality passes),
+else terminal `USAGE_DATA_ABSOLUTE`; this closes the case where growth from
+a nonzero first sample fits (for example 1 chunk then 2049) but the pool
+already holds more than one LV. `Usage` is observed on a copy and only
+committed when both checks pass, so a refused sample is never kept, and
+the shared `monitor-usage` semantics are unchanged. This assumes the
+exclusive single 128 MiB thin fixture with no other thin or snapshot;
+absolute metadata stays growth-only because pool metadata overhead makes
+it incomparable to the LV charge. Like the rest, it is a sampled point
+check: it does not prove actual sparse resync allocation or rule out
+exhaustion between samples.
 Between that read and `Usage`, the kernel `data_total`/`meta_total` bytes
 must exactly equal the `lvs` totals of the one outer observation retained
 after the tick and revalidation (the same observation whose time feeds the

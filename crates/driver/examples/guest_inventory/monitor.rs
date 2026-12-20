@@ -632,6 +632,9 @@ pub const USAGE_DATA_GROWTH: &str = "kernel pool data growth exceeds lab charge"
 /// Growth of kernel metadata used above the first guard's reading exceeded
 /// `create::META_CHARGE`.
 pub const USAGE_META_GROWTH: &str = "kernel pool metadata growth exceeds lab charge";
+/// [`Lifetime`] only: absolute kernel data used exceeded one whole
+/// `create::LV_BYTES` charge. Assumes the exclusive single-thin fixture.
+pub const USAGE_DATA_ABSOLUTE: &str = "kernel pool data used exceeds one lab charge";
 
 /// First, peak and last kernel bytes of one used counter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -665,7 +668,7 @@ impl Track {
 /// baseline by more than `create::LV_BYTES` or metadata used by more than
 /// `create::META_CHARGE` (equality passes, decreases pass). A refused
 /// reading is not recorded.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Usage {
     pub reads: u32,
     pub data: Option<Track>,
@@ -742,7 +745,17 @@ impl Lifetime {
         if lvs != Some((s.data_total, s.meta_total)) {
             return Err(kernel::LVS_DRIFT.into());
         }
-        self.usage.observe(&s)
+        // Observe on a clone so a refused sample is never committed. Growth
+        // errors keep precedence; then absolute data used must fit one whole
+        // LV charge (exclusive single-thin fixture). Metadata stays
+        // growth-only: pool overhead makes absolute metadata incomparable.
+        let mut next = self.usage.clone();
+        next.observe(&s)?;
+        if s.data_used > crate::create::LV_BYTES {
+            return Err(USAGE_DATA_ABSOLUTE.into());
+        }
+        self.usage = next;
+        Ok(())
     }
 
     pub fn check(&mut self, vg_uuid: &str, pool_uuid: &str, lvs: Totals) -> Result<(), String> {

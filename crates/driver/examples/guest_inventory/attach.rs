@@ -3430,13 +3430,14 @@ mod tests {
 
     #[test]
     fn lifetime_guard_success_holds_baseline() {
-        use crate::monitor::kernel::fake::{big_healthy, big_line};
+        use crate::monitor::kernel::fake::big_line;
         let c = charge_chunks();
-        // Exact growth, a decrease, exact growth again: all pass.
-        let mut st = vec![big_healthy()];
+        // From a zero baseline: exact growth (== one whole LV absolute), a
+        // decrease, exact growth again: all pass.
+        let mut st = vec![big_line(0, 100)];
         for i in 1..SEQUENCE.len() {
             st.push(if i % 2 == 1 {
-                big_line(400 + c, 100)
+                big_line(c, 100)
             } else {
                 big_line(300, 100)
             });
@@ -3447,14 +3448,12 @@ mod tests {
         assert_eq!(status_calls(&f), SEQUENCE.len());
         let u = &f.guard.usage;
         assert_eq!(u.reads as usize, SEQUENCE.len());
-        assert_eq!(
-            u.data.unwrap().first,
-            400 * crate::monitor::kernel::CHUNK_BYTES
-        );
+        assert_eq!(u.data.unwrap().first, 0);
         assert_eq!(
             u.data.unwrap().peak,
-            (400 + c) * crate::monitor::kernel::CHUNK_BYTES
+            c * crate::monitor::kernel::CHUNK_BYTES
         );
+        assert_eq!(u.data.unwrap().peak, crate::create::LV_BYTES);
         assert_eq!(
             u.meta.unwrap().first,
             100 * drbd_csi::pool::status::META_BLOCK_BYTES
@@ -3535,7 +3534,7 @@ mod tests {
             (0..n)
                 .map(|i| {
                     if i % 2 == 1 {
-                        big_line(400 + c, 100)
+                        big_line(c, 100)
                     } else {
                         big_healthy()
                     }
@@ -3650,6 +3649,86 @@ mod tests {
                 assert_eq!(f.sent, want, "{host} {n}");
                 assert_eq!(*f.calls.last().unwrap(), "capacity", "{host} {n}");
                 assert_eq!(status_calls(&f), n + 1, "{host} {n}");
+            }
+        }
+    }
+
+    /// Absolute data used above one whole LV is refused even when growth
+    /// from the first nonzero sample fits exactly (1 chunk then c + 1).
+    #[test]
+    fn lifetime_guard_absolute_data_refused_when_growth_fits() {
+        use crate::monitor::USAGE_DATA_ABSOLUTE;
+        use crate::monitor::kernel::CHUNK_BYTES;
+        use crate::monitor::kernel::fake::big_line;
+        let c = charge_chunks();
+        // Equality at the absolute limit passes from a nonzero baseline.
+        let mut st = vec![big_line(1, 100)];
+        st.extend((1..SEQUENCE.len()).map(|_| big_line(c, 100)));
+        let mut ok = guarded(st, None);
+        run_with(&mut ok, HOST).unwrap();
+        assert_eq!(ok.sent[..], SEQUENCE[..]);
+        assert_eq!(ok.guard.usage.data.unwrap().peak, crate::create::LV_BYTES);
+        // First status already beyond one LV: nothing sent, nothing kept.
+        let mut f = guarded(vec![big_line(c + 1, 100)], None);
+        let e = run_with(&mut f, HOST).unwrap_err();
+        assert!(e.contains(USAGE_DATA_ABSOLUTE), "{e}");
+        assert!(f.sent.is_empty());
+        assert_eq!(*f.calls.last().unwrap(), "capacity");
+        assert_eq!(status_calls(&f), 1);
+        assert_eq!(f.guard.usage, crate::monitor::Usage::default());
+        // Late: growth is exactly c (fits), absolute is c + 1; with and
+        // without a decrease then rebound before it.
+        for rebound in [false, true] {
+            for n in 1..SEQUENCE.len() {
+                let mut st = vec![big_line(1, 100); n];
+                if rebound && n > 1 {
+                    st[n - 1] = big_line(0, 100);
+                }
+                st.push(big_line(c + 1, 100));
+                let mut f = guarded(st, None);
+                let e = run_with(&mut f, HOST).unwrap_err();
+                assert!(e.contains(USAGE_DATA_ABSOLUTE), "{rebound} {n}: {e}");
+                assert_eq!(f.sent[..], SEQUENCE[..n], "{rebound} {n}");
+                assert_eq!(f.done, n, "{rebound} {n}");
+                assert_eq!(*f.calls.last().unwrap(), "capacity", "{rebound} {n}");
+                assert_eq!(status_calls(&f), n + 1, "{rebound} {n}");
+                let u = &f.guard.usage;
+                assert_eq!(u.reads as usize, n, "{rebound} {n}: rejected not kept");
+                let d = u.data.unwrap();
+                assert_eq!(d.first, CHUNK_BYTES, "{rebound} {n}");
+                assert!(d.peak <= CHUNK_BYTES, "{rebound} {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn lifetime_guard_absolute_data_stops_connected_and_trial_gates() {
+        use crate::monitor::USAGE_DATA_ABSOLUTE;
+        use crate::monitor::kernel::fake::{big_layout, big_line};
+        let c = charge_chunks();
+        for host in [HOST, "csi43"] {
+            for agree in [false, true] {
+                let build = if agree { agree_fake } else { connect_fake };
+                let run = if agree {
+                    run_agree_fake
+                } else {
+                    run_connect_fake
+                };
+                let mut ok = build(host);
+                run(&mut ok, host).unwrap();
+                for (n, sends) in capacity_vetoes(&ok) {
+                    let mut st = vec![big_line(1, 100); n];
+                    st.push(big_line(c + 1, 100));
+                    let mut f = build(host);
+                    f.kernel = Some(big_layout(st));
+                    f.lifetime = true;
+                    let e = run(&mut f, host).unwrap_err();
+                    assert!(e.contains(USAGE_DATA_ABSOLUTE), "{host} {agree} {n}: {e}");
+                    assert_eq!(f.sent, ok.sent[..sends], "{host} {agree} {n}");
+                    assert_eq!(*f.calls.last().unwrap(), "capacity");
+                    assert_eq!(status_calls(&f), n + 1);
+                    assert_eq!(f.guard.usage.reads as usize, n);
+                }
             }
         }
     }
