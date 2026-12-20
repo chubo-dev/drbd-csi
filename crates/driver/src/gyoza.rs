@@ -103,39 +103,72 @@ impl<T: Transport> Kv<T> {
 
     /// Consistent read of one existing key.
     pub fn get(&mut self, key: &str) -> Result<(Vec<u8>, Version), Error> {
+        self.observe(key).map(|o| (o.bytes, o.version))
+    }
+
+    /// One GET of `path`, decoded as the exact single entry for `full`.
+    fn read(&mut self, full: &str, path: &str) -> Option<Observation> {
+        let (status, body) = self.transport.send("GET", path, &[]).ok()?;
+        if status != 200 {
+            return None;
+        }
+        decode_entry(full, &body)
+    }
+
+    /// Takes a consistent snapshot of one existing key for [`Kv::wait`].
+    pub fn observe(&mut self, key: &str) -> Result<Observation, Error> {
         let full = self.full(key)?;
-        let path = format!("/v1/kv/{full}?consistent");
-        let (status, body) = self
-            .transport
-            .send("GET", &path, &[])
-            .map_err(|_| Error::Failed)?;
-        if status != 200 || body.len() > MAX_BODY {
-            return Err(Error::Failed);
+        self.read(&full, &format!("/v1/kv/{full}?consistent"))
+            .ok_or(Error::Failed)
+    }
+
+    /// Blocks once (server wait 1s; the transport owns the deadline) for a
+    /// change after `prior`, which is consumed.
+    ///
+    /// Sends `GET /v1/kv/<full>?consistent&index=<modify>&wait=1s`. A wake at
+    /// the same index with identical bytes is [`Wake::Unchanged`]. A wake at a
+    /// strictly later index with the same `CreateIndex` is confirmed by one
+    /// unconditional consistent GET, which must be at least as new as the wake
+    /// and, at the wake's index, carry identical bytes: [`Wake::Changed`].
+    ///
+    /// Every repeat must preserve Flags and every advance must name a
+    /// predecessor at least as recent as the previous observation.
+    /// Anything else (transport failure, bad reply, reversal, recreation,
+    /// equivocation) triggers one fresh consistent unindexed GET whose answer
+    /// is discarded, and returns [`Wake::Gap`]. A failed or inconsistent
+    /// confirmation GET is also a gap, without a further call. A gap
+    /// quarantines the run pending external reconciliation: continuity is
+    /// never rebased and no observation is handed back for reuse.
+    ///
+    /// Returns [`Error::Invalid`] before any I/O if `prior` is bound to a
+    /// different key or run.
+    pub fn wait(&mut self, key: &str, prior: Observation) -> Result<Wake, Error> {
+        let full = self.full(key)?;
+        let p = &prior.version;
+        if p.key != full || p.create == 0 || p.modify < p.create {
+            return Err(Error::Invalid);
         }
-        let mut entries: Vec<Entry> = serde_json::from_slice(&body).map_err(|_| Error::Failed)?;
-        let e = match (entries.pop(), entries.is_empty()) {
-            (Some(e), true) => e,
-            _ => return Err(Error::Failed),
+        let snapshot = format!("/v1/kv/{full}?consistent");
+        let path = format!("{snapshot}&index={}&wait=1s", p.modify);
+        let woke = self.read(&full, &path);
+        let gap = |kv: &mut Self| -> Result<Wake, Error> {
+            // Fresh snapshot only to observe the backend; never trusted.
+            let _ = kv.read(&full, &snapshot);
+            Ok(Wake::Gap)
         };
-        let flags_ok = if e.create == e.modify {
-            e.flags == 0
-        } else {
-            e.create <= e.flags && e.flags < e.modify
+        let Some(wake) = woke else {
+            return gap(self);
         };
-        if e.key != full || e.lock != 0 || e.create == 0 || e.modify < e.create || !flags_ok {
-            return Err(Error::Failed);
+        if !wake.follows(&prior) {
+            return gap(self);
         }
-        let enc = e.value.ok_or(Error::Failed)?;
-        let raw = STANDARD.decode(&enc).map_err(|_| Error::Failed)?;
-        if STANDARD.encode(&raw) != enc || raw.first() != Some(&1) || raw.len() > MAX_VALUE + 1 {
-            return Err(Error::Failed);
+        if wake.version.modify == p.modify {
+            return Ok(Wake::Unchanged(prior));
         }
-        let v = Version {
-            key: full,
-            create: e.create,
-            modify: e.modify,
-        };
-        Ok((raw[1..].to_vec(), v))
+        Ok(match self.read(&full, &snapshot) {
+            Some(fresh) if fresh.follows(&wake) => Wake::Changed(fresh),
+            _ => Wake::Gap,
+        })
     }
 
     /// Creates a key that must not exist.
@@ -181,6 +214,88 @@ impl<T: Transport> Kv<T> {
             _ => Err(Error::Ambiguous),
         }
     }
+}
+
+/// Consistent snapshot of one key. Opaque, not `Clone`, and carries no
+/// revision usable for writes. Only produced by this module.
+pub struct Observation {
+    predecessor: u64,
+    version: Version,
+    bytes: Vec<u8>,
+}
+
+impl Observation {
+    // Every successful update stores its expected ModifyIndex in Flags.
+    // Coalescing can skip writes, but cannot move the predecessor behind
+    // an already observed write or change it at the very same revision.
+    fn follows(&self, prior: &Self) -> bool {
+        self.version.create == prior.version.create
+            && if self.version.modify == prior.version.modify {
+                self.predecessor == prior.predecessor && self.bytes == prior.bytes
+            } else {
+                self.version.modify > prior.version.modify
+                    && self.predecessor >= prior.version.modify
+            }
+    }
+
+    /// The observed payload.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl fmt::Debug for Observation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Observation").finish_non_exhaustive()
+    }
+}
+
+/// Result of one [`Kv::wait`].
+#[derive(Debug)]
+pub enum Wake {
+    /// Same version and bytes as the prior observation.
+    Unchanged(Observation),
+    /// A confirmed, strictly newer snapshot of the same key incarnation.
+    Changed(Observation),
+    /// Continuity lost. The run is quarantined pending external
+    /// reconciliation; no observation is returned.
+    Gap,
+}
+
+/// Decodes a body that must be exactly one valid entry for `full`.
+fn decode_entry(full: &str, body: &[u8]) -> Option<Observation> {
+    if body.len() > MAX_BODY {
+        return None;
+    }
+    let mut entries: Vec<Entry> = serde_json::from_slice(body).ok()?;
+    let e = match (entries.pop(), entries.is_empty()) {
+        (Some(e), true) => e,
+        _ => return None,
+    };
+    let flags_ok = if e.create == e.modify {
+        e.flags == 0
+    } else {
+        e.create <= e.flags && e.flags < e.modify
+    };
+    if e.key != full || e.lock != 0 || e.create == 0 || e.modify < e.create || !flags_ok {
+        return None;
+    }
+    let enc = e.value?;
+    let raw = STANDARD.decode(&enc).ok()?;
+    if STANDARD.encode(&raw) != enc || raw.first() != Some(&1) || raw.len() > MAX_VALUE + 1 {
+        return None;
+    }
+    let v = Version {
+        key: full.to_owned(),
+        create: e.create,
+        modify: e.modify,
+    };
+    Some(Observation {
+        predecessor: e.flags,
+        bytes: raw[1..].to_vec(),
+        version: v,
+    })
 }
 
 fn txn_body(full: &str, idx: u64, enc: &str) -> String {

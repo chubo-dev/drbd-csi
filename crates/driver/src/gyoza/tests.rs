@@ -91,6 +91,166 @@ fn ver(create: u64, modify: u64) -> Version {
     }
 }
 
+const WAIT5: &str =
+    "/v1/kv/drbd-csi-scratch/0123456789abcdef0123456789abcdef/vol/a-1?consistent&index=5&wait=1s";
+
+fn one(flags: u64, payload: &[u8], create: u64, modify: u64) -> Reply {
+    let e = enc(payload);
+    reply(
+        200,
+        &format!("[{}]", entry(flags, Some(&e), create, modify)),
+    )
+}
+
+/// Observes `b"x"` at create 3, modify 5, then runs one wait with `rest`.
+fn watch(rest: Vec<Reply>) -> (Kv<Script>, Wake) {
+    let mut s = Script::default().expect("GET", GET, "", one(3, b"x", 3, 5));
+    for (i, r) in rest.into_iter().enumerate() {
+        s = s.expect("GET", if i == 0 { WAIT5 } else { GET }, "", r);
+    }
+    let mut kv = kv(s);
+    let obs = kv.observe(KEY).expect("observe");
+    assert_eq!(obs.bytes(), b"x");
+    let w = kv.wait(KEY, obs).expect("wait");
+    done(&kv);
+    (kv, w)
+}
+
+#[test]
+fn wait_unchanged_returns_observation() {
+    let (_, w) = watch(vec![one(3, b"x", 3, 5)]);
+    let Wake::Unchanged(o) = w else {
+        panic!("{w:?}")
+    };
+    assert_eq!(o.bytes(), b"x");
+}
+
+#[test]
+fn wait_changed_confirms_with_second_get() {
+    let (_, w) = watch(vec![one(5, b"y", 3, 7), one(5, b"y", 3, 7)]);
+    let Wake::Changed(o) = w else { panic!("{w:?}") };
+    assert_eq!(o.bytes(), b"y");
+    // Newer coalesced write in the confirmation is accepted.
+    let (_, w) = watch(vec![one(5, b"y", 3, 7), one(7, b"z", 3, 9)]);
+    let Wake::Changed(o) = w else { panic!("{w:?}") };
+    assert_eq!(o.bytes(), b"z");
+}
+
+#[test]
+fn wait_changed_then_waits_again_at_new_index() {
+    let wait7 = "/v1/kv/drbd-csi-scratch/0123456789abcdef0123456789abcdef/vol/a-1?consistent&index=7&wait=1s";
+    let mut kv = kv(Script::default()
+        .expect("GET", GET, "", one(3, b"x", 3, 5))
+        .expect("GET", WAIT5, "", one(5, b"y", 3, 7))
+        .expect("GET", GET, "", one(5, b"y", 3, 7))
+        .expect("GET", wait7, "", one(5, b"y", 3, 7)));
+    let o = kv.observe(KEY).expect("observe");
+    let Ok(Wake::Changed(o)) = kv.wait(KEY, o) else {
+        panic!()
+    };
+    assert!(matches!(kv.wait(KEY, o), Ok(Wake::Unchanged(_))));
+    done(&kv);
+}
+
+#[test]
+fn wait_gap_resnapshots_once() {
+    let cases: Vec<Vec<Reply>> = vec![
+        // Reversal, even though the fresh snapshot looks fine.
+        vec![one(0, b"x", 3, 3), one(3, b"x", 3, 5)],
+        // Recreated key.
+        vec![one(0, b"x", 9, 9), one(0, b"x", 9, 9)],
+        // A repeated index with a different predecessor is inconsistent.
+        vec![one(4, b"x", 3, 5), one(3, b"x", 3, 5)],
+        // A later CAS cannot have skipped backwards over the prior write.
+        vec![one(3, b"y", 3, 7), one(5, b"y", 3, 7)],
+        // Same modify, different payload.
+        vec![one(3, b"q", 3, 5), one(3, b"x", 3, 5)],
+        // Interrupted / dropped.
+        vec![Err(Unavailable), one(3, b"x", 3, 5)],
+        // Bad status, hidden key, malformed, oversized, empty, wrong key.
+        vec![reply(500, ""), Err(Unavailable)],
+        vec![reply(404, ""), one(3, b"x", 3, 5)],
+        vec![reply(200, "{"), one(3, b"x", 3, 5)],
+        vec![reply(200, &" ".repeat(MAX_BODY + 1)), one(3, b"x", 3, 5)],
+        vec![reply(200, "[]"), one(3, b"x", 3, 5)],
+        vec![
+            reply(
+                200,
+                &format!(
+                    "[{}]",
+                    entry(3, Some(&enc(b"x")), 3, 5).replace("a-1", "a-2")
+                ),
+            ),
+            one(3, b"x", 3, 5),
+        ],
+    ];
+    for rest in cases {
+        let (_, w) = watch(rest);
+        assert!(matches!(w, Wake::Gap), "{w:?}");
+    }
+}
+
+#[test]
+fn wait_dirty_confirmation_failures_are_gaps_without_third_call() {
+    let cases: Vec<Vec<Reply>> = vec![
+        vec![one(5, b"y", 3, 7), Err(Unavailable)],
+        vec![one(5, b"y", 3, 7), reply(404, "")],
+        // Confirmation changed the predecessor or skipped the wake.
+        vec![one(5, b"y", 3, 7), one(6, b"y", 3, 7)],
+        vec![one(5, b"y", 3, 7), one(5, b"z", 3, 9)],
+        // Behind the wake.
+        vec![one(5, b"y", 3, 7), one(3, b"x", 3, 5)],
+        // Same modify, different bytes.
+        vec![one(5, b"y", 3, 7), one(5, b"w", 3, 7)],
+        // Recreated.
+        vec![one(5, b"y", 3, 7), one(0, b"y", 8, 8)],
+    ];
+    for rest in cases {
+        let (_, w) = watch(rest);
+        assert!(matches!(w, Wake::Gap), "{w:?}");
+    }
+}
+
+#[test]
+fn wait_rejects_foreign_prior_before_io() {
+    let mut kv = kv(Script::default().expect("GET", GET, "", one(3, b"x", 3, 5)));
+    let o = kv.observe(KEY).expect("observe");
+    assert_eq!(kv.wait("vol/a-2", o).err(), Some(Error::Invalid));
+    let mut other = Kv::new("fedcba9876543210fedcba9876543210", Script::default()).expect("run");
+    let foreign = Observation {
+        predecessor: 3,
+        version: ver(3, 5),
+        bytes: b"x".to_vec(),
+    };
+    assert_eq!(other.wait(KEY, foreign).err(), Some(Error::Invalid));
+    assert_eq!(
+        kv.wait(
+            "Bad",
+            Observation {
+                predecessor: 3,
+                version: ver(3, 5),
+                bytes: vec![]
+            }
+        )
+        .err(),
+        Some(Error::Invalid)
+    );
+    done(&kv);
+    assert!(other.transport.steps.is_empty());
+}
+
+#[test]
+fn observation_debug_hides_values() {
+    let o = Observation {
+        predecessor: 3,
+        version: ver(3, 5),
+        bytes: b"secret".to_vec(),
+    };
+    let debug = format!("{o:?}");
+    let s = format!("{debug} {:?}", Wake::Changed(o));
+    assert!(!s.contains("secret") && !s.contains('5'), "{s}");
+}
+
 #[test]
 fn rejects_bad_runs() {
     for run in [
