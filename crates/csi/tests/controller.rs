@@ -2294,6 +2294,13 @@ fn full_rel(name: &str, generation: u64) -> String {
     format!("snap 1 1 {name} 1 {generation} none\n")
 }
 
+/// Projected record of one further create with a maximum-length (128 byte)
+/// name next to the existing volume; tuple order does not change length.
+fn full_create(name: &str, generation: u64, node: &str) -> String {
+    let dummy = "0".repeat(128);
+    format!("snap 2 2 {name} 1 {generation} {node} {dummy} 2 0 none\n")
+}
+
 /// Canonical v1 history of one volume alternating legal lab-a publishes and
 /// releases, ending unclaimed at generation `G`, such that exactly one more
 /// publish (generation `G + 1`) fits within the cap and its release does
@@ -2349,7 +2356,13 @@ async fn full_journal_during_paused_publish_handoff_fails_closed_across_reopen()
     let mut a = Server::start(&dir, "full-a.sock", runtime.clone()).await;
     let mut b = Server::start(&dir, "full-b.sock", runtime.clone()).await;
     tokio::time::timeout(BOUND, async {
-        assert_eq!(free(&mut a.client).await, VOLUME_BYTES);
+        // Capacity mirrors the fixture's conservative maximum-name create.
+        let before = if seed.len() + full_create(&name, g, "none").len() <= JOURNAL_MAX_BYTES {
+            VOLUME_BYTES
+        } else {
+            0
+        };
+        assert_eq!(free(&mut a.client).await, before);
         let pause = runtime.arm_publish().expect("arm publish");
         let mut c = a.client.clone();
         let call = tokio::spawn(async move { publish(&mut c, preq(id, "lab-a")).await });
@@ -2365,7 +2378,17 @@ async fn full_journal_during_paused_publish_handoff_fails_closed_across_reopen()
         let claim = evidence(id, "lab-a", next);
         assert_eq!(runtime.claim(id).expect("claim"), Some(claim.clone()));
         let o = &mut b.client;
-        assert_eq!(free(o).await, VOLUME_BYTES);
+        // No maximum-name create fits after the last publish: zero
+        // capacity, a clean nonpoisoning refusal (even for a short name)
+        // and a working compatible retry, all writing nothing.
+        assert!(committed.len() + full_create(&name, next, "lab-a").len() > JOURNAL_MAX_BYTES);
+        assert_eq!(free(o).await, 0);
+        assert_eq!(create(o, req("z")).await, Err(Code::ResourceExhausted));
+        assert_eq!(create(o, req("pvc-z")).await, Err(Code::ResourceExhausted));
+        let v = create(o, req(&name)).await.expect("compatible retry");
+        assert_eq!(v.volume_id, id);
+        assert_eq!(bytes(), committed.as_bytes());
+        assert_eq!(free(o).await, 0);
 
         // Unpoisoned refusals fail for their own reason and write nothing.
         assert_eq!(
@@ -2439,11 +2462,13 @@ async fn full_journal_during_paused_publish_handoff_fails_closed_across_reopen()
         let claim = evidence(id, "lab-a", next);
         assert_eq!(runtime.claim(id).expect("claim"), Some(claim.clone()));
         let c = &mut s.client;
-        assert_eq!(free(c).await, VOLUME_BYTES);
+        assert_eq!(free(c).await, 0, "capacity stays zero across reopen");
         let v = create(c, req(&name))
             .await
             .expect("compatible create retry");
         assert_eq!(v.volume_id, id);
+        assert_eq!(create(c, req("pvc-z")).await, Err(Code::ResourceExhausted));
+        assert_eq!(bytes(), committed.as_bytes());
         assert_eq!(publish(c, preq(id, "lab-a")).await, Ok(()));
         let o = &mut r.client;
         assert_eq!(
@@ -2465,7 +2490,7 @@ async fn full_journal_during_paused_publish_handoff_fails_closed_across_reopen()
                 .code(),
             Code::FailedPrecondition
         );
-        assert_eq!(free(o).await, VOLUME_BYTES);
+        assert_eq!(free(o).await, 0);
         assert_eq!(runtime.claim(id).expect("claim"), Some(claim));
         assert_eq!(bytes(), committed.as_bytes());
     })

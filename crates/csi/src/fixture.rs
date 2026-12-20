@@ -108,6 +108,24 @@ impl Ledger {
     fn is_current(&self, owner: (usize, u64)) -> bool {
         owner.1 == self.current_boot(owner.0)
     }
+
+    /// Number of new creates admissible now, shared by CreateVolume
+    /// admission and GetCapacity: bounded by free slots and remaining
+    /// sequential IDs and, for a journal runtime, by the cumulative
+    /// canonical snapshot lines of the next creates each charged a
+    /// maximum-length name (independent of the request's spelling). This
+    /// covers admission only; it does not reserve space for any later
+    /// publish, release, delete or reboot record, which may still fail and
+    /// poison the runtime. Call only under the ledger lock.
+    fn available_creates(&self) -> Result<usize, Status> {
+        let slots = SLOTS.saturating_sub(self.by_name.len());
+        let ids = usize::try_from(u64::MAX - self.last_id).unwrap_or(usize::MAX);
+        let limit = slots.min(ids);
+        Ok(match &self.journal {
+            None => limit,
+            Some(j) => journal::creates_that_fit(self, limit, j.remaining()),
+        })
+    }
 }
 
 /// Fixed fake nodes and their distinct simulated boot identifiers. These are
@@ -602,6 +620,13 @@ impl Controller for FakeController {
             if ledger.by_name.len() >= SLOTS {
                 return Err(Status::resource_exhausted("no free slots"));
             }
+            // Before touching IDs, hooks or the journal: refuse cleanly when
+            // the next create could not be committed.
+            if ledger.available_creates()? == 0 {
+                return Err(Status::resource_exhausted(
+                    "fixture capacity cannot admit another create",
+                ));
+            }
             let seq = ledger
                 .last_id
                 .checked_add(1)
@@ -687,7 +712,7 @@ impl Controller for FakeController {
         }
         let free = self
             .runtime
-            .with_ledger(|ledger| SLOTS.saturating_sub(ledger.by_name.len()))?;
+            .with_ledger(|ledger| ledger.available_creates())??;
         let available = if supported {
             i64::try_from(free)
                 .ok()
