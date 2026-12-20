@@ -64,8 +64,20 @@ def endpoints_ok(endpoints):
 
 
 def argv(endpoint, remote=REMOTE):
-    if remote not in (REMOTE, REMOTE_DETACHED):
+    if type(remote) is not str or remote not in (REMOTE, REMOTE_DETACHED):
         _fail()
+    return _ssh_prefix(endpoint) + (remote,)
+
+
+REMOTE_TERMINAL = "exec /root/initial-terminal"
+
+
+def terminal_argv(endpoint):
+    """Only for initial_terminal's dedicated channel; `argv` never accepts it."""
+    return _ssh_prefix(endpoint) + (REMOTE_TERMINAL,)
+
+
+def _ssh_prefix(endpoint):
     port, ident, known = endpoint
     return (SSH, "-F", "/dev/null", "-T",
             "-o", "BatchMode=yes",
@@ -81,7 +93,7 @@ def argv(endpoint, remote=REMOTE):
             "-o", "ControlPath=none",
             "-o", "ConnectionAttempts=1",
             "-o", "ConnectTimeout=3",
-            "-i", ident, "-p", str(port), "root@127.0.0.1", remote)
+            "-i", ident, "-p", str(port), "root@127.0.0.1")
 
 
 def _eof(fd, deadline, clock):

@@ -581,9 +581,49 @@ of the fixed 64 KiB thin chunk and at most the budget. Then
 mapped byte count from a separate closed-device check. Any doubt stops before the next
 dispatch. The trial is always poisoned afterwards, even on success.
 
-Still missing: real exclusive guest child channels behind `launch`,
-`observe` and `stop`, the external watchdog for hung callbacks, proof of
-uninterrupted exclusion, and acceptance evidence. No Connect, release,
+#### Fixed-purpose terminal channel (`initial_terminal.py`, disabled)
+
+`observe_terminal_channels` passes its own `Channels.launch`, `observe` and
+`stop` into `observe_terminal_ssh`. Each node gets one dedicated child,
+opened on demand on the first launch through the same pinned endpoint with
+`initial_ssh.terminal_argv` (fixed remote `exec /root/initial-terminal`).
+That channel is separate from the observer, and `initial_ssh.argv` still
+refuses it. The deadline must be strictly below 55 seconds before either
+observer starts. Before every spawn and every call, `watchdog()` and
+`custody()` must each return literal True. Frames are
+`initial_stream` length-prefixed canonical `initial_probe` JSON. Each frame
+carries the trial run, plan, boot, node, endpoint port, a per-channel token,
+a monotone per-node index and a fresh `secrets.token_hex(16)` challenge. The
+controller accepts a single matching reply. Surplus bytes stop the trial. The only wire argument is the exact Stop-v1 line, which both
+sides derive independently. Requests cannot supply argv, paths, modes or environment. The guest
+reports its observed argv for comparison. Each guest requires launch, then
+exactly five observations on node zero or four on node one, then stop.
+The observation count follows the controller schedule. Only the trusted
+controller knows whether independent observations succeeded. Launch is one-shot and stop is one-shot per node. There is no
+retry. Any exception, reentry or custody doubt poisons the channels and the
+trial, closes owned fds and reaps only owned children.
+
+Guest `serve_terminal(rfd, wfd, node, pins, ...)` checks the supplied pins against the plan,
+using pins separate from the observer pins. They include the
+`/root/guest_inventory` SHA-256 in hexadecimal. Only its format is checked so far. The guest derives the single argv and Ready line
+from those pins and requires index 0 `launch` first. It requires the durable
+one-shot `marker()` before `spawn(argv)`, then exactly one Ready line
+followed by a quiet stdout. It checks `probe_caller(pid)` against the
+original pid, ticks and argv on every request and again at the send
+boundary. On stop it writes the exact line, then EOF, and reads bounded
+stdout to EOF. After that it requires channel EOF with no surplus. It
+never replies after a refusal.
+
+The real guest entrypoint still needs a pin file loader, a verified
+executable descriptor from `_open_exe`, a fixed LVM environment and
+working directory, and a durable marker file. `ENABLED` stays False until review, a separate external
+watchdog and continuous VM custody exist. Tests
+(`test_initial_terminal.py`) use two inert local processes through the
+actual terminal observer fixture.
+
+Still missing: the real guest entrypoint behind `initial_terminal`, the
+external watchdog for hung callbacks, proof of uninterrupted exclusion, and
+acceptance evidence. No Connect, release,
 sync, approval or production authority exists here.
 
 Do not run this mode live until the dedicated guest supervisor, independent review
