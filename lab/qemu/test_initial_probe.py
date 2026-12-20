@@ -97,7 +97,7 @@ class Guest:
             return ip.run_test(fd, test, env, deadline, clock, popen=lambda a, **k: _mk(a, kw, k))
 
         try:
-            ip.serve_once(sock, exp, self.seen, 1e9, clock=self.clock,
+            ip.serve_once(sock, exp, self.seen, self.clock() + 50, clock=self.clock,
                           boot_id=lambda: self.boot or bound[i][6],
                           hostname=lambda: self.host or self.pins[1][i],
                           runner=self.runner or runner,
@@ -396,15 +396,23 @@ class GuestSide(unittest.TestCase):
         a.shutdown(socket.SHUT_WR)
         ran = []
         try:
-            ip.serve_once(b, self.exp, set() if seen is None else seen, 1e9, clock=lambda: 0.0,
+            ip.serve_once(b, self.exp, set() if seen is None else seen, 50.0, clock=lambda: 0.0,
                           boot_id=lambda: ti.BOUND[0][6], hostname=lambda: ti.HOSTS[0],
                           runner=lambda *x: ran.append(x) or True,
                           open_exe=lambda *x: os.open(os.devnull, os.O_RDONLY), **kw)
             ok = True
         except ip.ProbeError:
             ok = False
-        out = a.recv(9000)
-        a.close()
+        try:
+            out = a.recv(9000)
+        except ConnectionResetError:
+            # Linux can reset a socket closed with the entire request unread.
+            # Only the deliberate pre-read executable refusal permits this.
+            if ok or ran or kw.get("exe") != "/tmp/guest-tests":
+                raise
+            out = b""
+        finally:
+            a.close()
         return ok, out, ran
 
     def test_replay_and_foreign_requests(self):

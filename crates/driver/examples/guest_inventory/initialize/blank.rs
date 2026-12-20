@@ -315,7 +315,7 @@ fn normal_mode_never_returns_blank() {
             refusal(&calls),
         );
         assert!(r.is_err());
-        let r = init_with(VG, POOL, "csi42", true, Some(&pair), refusal(&calls));
+        let r = init_with_expected(VG, POOL, "csi42", true, Some(&pair), None, refusal(&calls));
         assert!(r.is_err());
     }
     assert_eq!(calls.get(), 0);
