@@ -306,54 +306,109 @@ pub fn check_next_with(io: &mut impl Io, vg_uuid: &str, pool_uuid: &str) -> Resu
 /// The one bounded `*-next` status read shared by [`check_next_with`] and
 /// [`check_charge_with`]: identity, status by device number, identity again.
 fn next_read(io: &mut impl Io, vg_uuid: &str, pool_uuid: &str) -> Result<(Vec<u8>, u64), String> {
-    next_read_named(io, vg_uuid, pool_uuid, None)
+    next_read_named(io, vg_uuid, pool_uuid, None, None).map(|(raw, id)| (raw, id.size))
 }
 
-/// [`next_read`] with an optional required exact name (with LF). When set,
-/// the first identity must carry it before any status is issued; the
-/// second must equal the first, so it carries it too.
+/// [`next_read`] with an optional required exact name (with LF) and an
+/// optional pinned identity. When set, the first identity must carry the
+/// name and equal the pinned identity exactly before any status is issued;
+/// the second must equal the first, so it does too. Returns the status and
+/// the verified identity.
 fn next_read_named(
     io: &mut impl Io,
     vg_uuid: &str,
     pool_uuid: &str,
     require: Option<&str>,
-) -> Result<(Vec<u8>, u64), String> {
+    pinned: Option<&NextIdentity>,
+) -> Result<(Vec<u8>, NextIdentity), String> {
     let uuid = expected_uuid(vg_uuid, pool_uuid);
     let before = next_identity(io, &uuid)?;
     if require.is_some_and(|n| n != before.name) {
         return Err("pool mapping not in active layout".into());
+    }
+    if pinned.is_some_and(|p| *p != before) {
+        return Err(ACTIVE_DRIFT.into());
     }
     let (major, minor) = before.dev.split_once(':').ok_or("missing device number")?;
     let raw = io.dmsetup(&["status", "--noflush", "-j", major, "-m", minor])?;
     if next_identity(io, &uuid).map_err(|_| String::from("pool mapping changed"))? != before {
         return Err("pool mapping changed during observation".into());
     }
-    Ok((raw, before.size))
+    Ok((raw, before))
 }
 
 /// Exact name of the hidden thin-pool target while a thin is active.
 pub const ACTIVE_NAME: &str = "csilab-pool-tpool\n";
 
-/// `monitor-active` veto: the unique exact `-tpool` UUID found by
-/// [`next_identity`] must be named `csilab-pool-tpool` on both sides of the
-/// one status read by its device number (the `csilab-pool` alias is never
-/// read or trusted), then the same full/health veto and single-charge cover
-/// as [`check_charge_with`]. No retry, no fallback to another layout.
-pub fn check_active_with(io: &mut impl Io, vg_uuid: &str, pool_uuid: &str) -> Result<(), String> {
-    let (raw, sectors) = next_read_named(io, vg_uuid, pool_uuid, Some(ACTIVE_NAME))?;
-    let s = veto(&raw, sectors)?;
-    use crate::create::{LV_BYTES, META_CHARGE, POLICY};
-    covers(
-        &s,
-        LV_BYTES,
-        POLICY.data_reserve,
-        META_CHARGE,
-        POLICY.meta_reserve,
-    )
+/// Fixed error when the active target or its geometry differs from the one
+/// pinned earlier in the same invocation.
+pub const ACTIVE_DRIFT: &str = "pool target changed during invocation";
+
+/// Target pinned by the first successful active guard of an invocation.
+#[derive(Debug, PartialEq)]
+struct Pinned {
+    id: NextIdentity,
+    meta_total: u64,
+    data_total: u64,
 }
 
-pub fn check_active(vg_uuid: &str, pool_uuid: &str) -> Result<(), String> {
-    check_active_with(&mut Real, vg_uuid, pool_uuid)
+/// Invocation-local `monitor-active` veto state. The first fully successful
+/// check pins the verified identity (name, dev, sector count) and decoded
+/// `meta_total`/`data_total`; every later check, on either side of every
+/// poll, must match exactly. Identity drift is refused before any status is
+/// issued against a different device; geometry drift (even growth) is
+/// refused after decode. Used counters may vary within the veto. Nothing
+/// is cached beyond this: every check still rescans the exact UUID, reads
+/// status once and applies the full veto and cover. Recovery from a refusal
+/// is by a fresh invocation only (a new guard). This cannot detect a swap
+/// and restoration between observations and never grants write authority.
+#[derive(Debug, Default)]
+pub struct ActiveGuard {
+    pinned: Option<Pinned>,
+}
+
+impl ActiveGuard {
+    /// `monitor-active` veto: the unique exact `-tpool` UUID found by
+    /// [`next_identity`] must be named `csilab-pool-tpool` on both sides of
+    /// the one status read by its device number (the `csilab-pool` alias is
+    /// never read or trusted), must match any pinned target, then the same
+    /// full/health veto and single-charge cover as [`check_charge_with`].
+    /// No retry, no fallback to another layout.
+    pub fn check_with(
+        &mut self,
+        io: &mut impl Io,
+        vg_uuid: &str,
+        pool_uuid: &str,
+    ) -> Result<(), String> {
+        let pinned = self.pinned.as_ref().map(|p| &p.id);
+        let (raw, id) = next_read_named(io, vg_uuid, pool_uuid, Some(ACTIVE_NAME), pinned)?;
+        let s = veto(&raw, id.size)?;
+        if let Some(p) = &self.pinned
+            && (p.meta_total != s.meta_total || p.data_total != s.data_total)
+        {
+            return Err(ACTIVE_DRIFT.into());
+        }
+        use crate::create::{LV_BYTES, META_CHARGE, POLICY};
+        covers(
+            &s,
+            LV_BYTES,
+            POLICY.data_reserve,
+            META_CHARGE,
+            POLICY.meta_reserve,
+        )?;
+        if self.pinned.is_none() {
+            self.pinned = Some(Pinned {
+                id,
+                meta_total: s.meta_total,
+                data_total: s.data_total,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn check(&mut self, vg_uuid: &str, pool_uuid: &str) -> Result<(), String> {
+        self.check_with(&mut Real, vg_uuid, pool_uuid)
+    }
 }
 
 pub fn check_next(vg_uuid: &str, pool_uuid: &str) -> Result<(), String> {
@@ -1027,7 +1082,23 @@ mod tests {
         use super::super::*;
 
         fn run(f: &mut Fake) -> Result<(), String> {
-            check_active_with(f, VU, LU)
+            ActiveGuard::default().check_with(f, VU, LU)
+        }
+
+        #[test]
+        fn pins_identity_and_geometry_only_on_success() {
+            let mut g = ActiveGuard::default();
+            let mut f = active_layout(vec![data_line(data_edge() + 1), healthy(), healthy()]);
+            assert_eq!(g.check_with(&mut f, VU, LU), Err(DATA_SHORT.into()));
+            assert!(g.pinned.is_none(), "refusal pins nothing");
+            assert_eq!(g.check_with(&mut f, VU, LU), Ok(()));
+            let p = g.pinned.as_ref().unwrap();
+            assert_eq!((p.id.dev.as_str(), p.id.size), ("253:4", SECTORS));
+            // Size growth on the same dev refuses before status.
+            f.files
+                .insert("/sys/block/dm-4/size".into(), b"1048576\n".to_vec());
+            assert_eq!(g.check_with(&mut f, VU, LU), Err(ACTIVE_DRIFT.into()));
+            assert_eq!(f.status_calls, 2);
         }
 
         #[test]

@@ -124,15 +124,22 @@ pub enum Mode {
     /// `monitor-pool`: strict `csilab-pool` name lookup ([`kernel::check`]).
     Inactive,
     /// `monitor-active`: hidden `csilab-pool-tpool` by exact UUID
-    /// ([`kernel::check_active`]); the alias is never read.
+    /// ([`kernel::ActiveGuard`]), pinned to the first verified target and
+    /// geometry for the whole invocation; the alias is never read.
     Active,
 }
 
 impl Mode {
-    pub fn kernel_check(self, vg_uuid: &str, pool_uuid: &str) -> Result<(), String> {
+    /// `active` is the invocation-local pin; only [`Mode::Active`] uses it.
+    pub fn kernel_check(
+        self,
+        active: &mut kernel::ActiveGuard,
+        vg_uuid: &str,
+        pool_uuid: &str,
+    ) -> Result<(), String> {
         match self {
             Mode::Inactive => kernel::check(vg_uuid, pool_uuid),
-            Mode::Active => kernel::check_active(vg_uuid, pool_uuid),
+            Mode::Active => active.check(vg_uuid, pool_uuid),
         }
     }
 }
@@ -181,6 +188,8 @@ fn monitor_mode(
     let poller = PoolPoller::new(id, LvsRunner, Mono(start), POLL_TIMEOUT).map_err(|_| "poller")?;
     let mut m = PoolMonitor::new(poller, POLICY, INTERVAL).map_err(|_| "monitor")?;
     let mut clock = Mono(start);
+    // One pin per invocation: never reset, so drift ends the run.
+    let mut active = kernel::ActiveGuard::default();
     run(
         &mut m,
         samples,
@@ -191,7 +200,7 @@ fn monitor_mode(
                 _ => return Err("boot changed".into()),
             }
             // Independent kernel veto on both sides of each poll.
-            mode.kernel_check(vg_uuid, pool_uuid)
+            mode.kernel_check(&mut active, vg_uuid, pool_uuid)
         },
         || clock.now(),
         |ms| std::thread::sleep(Duration::from_millis(ms)),
@@ -695,7 +704,173 @@ mod tests {
     fn active_guard(
         f: Rc<RefCell<kernel::fake::Fake>>,
     ) -> impl FnMut(u32, &Cell<Millis>) -> Result<(), String> {
-        move |_, _| kernel::check_active_with(&mut *f.borrow_mut(), VU, LU)
+        active_edit(f, 0, |_| {})
+    }
+
+    /// The real invocation-local [`kernel::ActiveGuard`] across every guard
+    /// call; `edit` mutates the kernel fake just before guard call `at`
+    /// (1-based: odd = pre-poll, even = post-poll).
+    fn active_edit(
+        f: Rc<RefCell<kernel::fake::Fake>>,
+        at: u32,
+        edit: impl Fn(&mut kernel::fake::Fake),
+    ) -> impl FnMut(u32, &Cell<Millis>) -> Result<(), String> {
+        let mut g = kernel::ActiveGuard::default();
+        move |k, _| {
+            if k == at {
+                edit(&mut f.borrow_mut());
+            }
+            g.check_with(&mut *f.borrow_mut(), VU, LU)
+        }
+    }
+
+    #[test]
+    fn active_varying_usage_with_fixed_geometry_stays_held() {
+        use kernel::fake::*;
+        let f = Rc::new(RefCell::new(active_layout(vec![
+            data_line(500),
+            data_line(600),
+            meta_line(200),
+            healthy(),
+        ])));
+        let mut r = rig(vec![fits(), fits()]);
+        let (res, lines) = go_with(&mut r, 2, active_guard(f.clone()));
+        assert_eq!(res, Ok(false));
+        assert_eq!(statuses(&lines), ["Held", "Held"]);
+        assert_eq!(f.borrow().status_calls, 4);
+    }
+
+    #[test]
+    fn active_target_or_geometry_drift_stops_before_next_sample() {
+        use kernel::fake::Fake;
+        use kernel::fake::*;
+        let grow = |g: &mut Fake| {
+            g.files.insert(
+                "/sys/block/dm-4/size".into(),
+                format!("{BIG_SECTORS}\n").into_bytes(),
+            );
+        };
+        let rebind = |g: &mut Fake| {
+            // Same UUID and exact name, other valid minor.
+            for k in ["dev", "dm/name", "dm/uuid", "size"] {
+                let v = g.files.remove(&format!("/sys/block/dm-4/{k}")).unwrap();
+                g.files.insert(format!("/sys/block/dm-5/{k}"), v);
+            }
+            g.files
+                .insert("/sys/block/dm-5/dev".into(), b"253:5\n".to_vec());
+            g.names.retain(|n| n != "dm-4");
+            g.names.push("dm-5".into());
+        };
+        let tp = format!("{}\n", kernel::expected_uuid(VU, LU)).into_bytes();
+        type Case = (
+            &'static str,
+            u32,
+            Box<dyn Fn(&mut Fake)>,
+            Option<&'static str>,
+        );
+        let cases: Vec<Case> = vec![
+            // Between ticks: pre-poll guard of sample 2.
+            (
+                "grow between ticks",
+                3,
+                Box::new(grow),
+                Some(kernel::ACTIVE_DRIFT),
+            ),
+            (
+                "rebind between ticks",
+                3,
+                Box::new(rebind),
+                Some(kernel::ACTIVE_DRIFT),
+            ),
+            (
+                "missing",
+                3,
+                Box::new(|g: &mut Fake| g.names.retain(|n| n != "dm-4")),
+                None,
+            ),
+            (
+                "duplicate",
+                3,
+                Box::new(move |g: &mut Fake| {
+                    g.files.insert("/sys/block/dm-0/dm/uuid".into(), tp.clone());
+                }),
+                None,
+            ),
+            (
+                "wrong name",
+                3,
+                Box::new(|g: &mut Fake| {
+                    g.files
+                        .insert("/sys/block/dm-4/dm/name".into(), b"csilab-pool\n".to_vec());
+                }),
+                None,
+            ),
+            // Within one poll: post-poll guard of sample 2.
+            (
+                "grow within poll",
+                4,
+                Box::new(grow),
+                Some(kernel::ACTIVE_DRIFT),
+            ),
+            (
+                "rebind within poll",
+                4,
+                Box::new(rebind),
+                Some(kernel::ACTIVE_DRIFT),
+            ),
+        ];
+        for (what, at, edit, want) in cases {
+            let f = Rc::new(RefCell::new(active_layout(vec![healthy(); 4])));
+            let mut r = rig(vec![fits(), fits(), fits()]);
+            let (res, lines) = go_with(&mut r, 3, active_edit(f.clone(), at, edit));
+            let e = res.unwrap_err();
+            if let Some(w) = want {
+                assert_eq!(e, w, "{what}");
+            }
+            assert_eq!(statuses(&lines), ["Held"], "{what}: no later sample");
+            assert_eq!(
+                f.borrow().status_calls,
+                at - 1,
+                "{what}: no status on drift"
+            );
+            let left = if at == 3 { 2 } else { 1 };
+            assert_eq!(r.script.borrow().len(), left, "{what}");
+        }
+        // Each changed target is individually healthy: a fresh invocation
+        // after verified expansion passes.
+        let f = Rc::new(RefCell::new(big_layout(vec![big_healthy(); 4])));
+        let mut r = rig(vec![fits(), fits()]);
+        let (res, lines) = go_with(&mut r, 2, active_guard(f.clone()));
+        assert_eq!(res, Ok(false));
+        assert_eq!(statuses(&lines), ["Held", "Held"]);
+        assert_eq!(f.borrow().status_calls, 4);
+    }
+
+    #[test]
+    fn active_metadata_growth_with_headroom_is_refused() {
+        use kernel::fake::*;
+        // Same dev, name and sectors; same data total; larger metadata
+        // total with full headroom, first within one poll, then between ticks.
+        let bigger = || line("7 100/4096 400/4096 - rw discard_passdown queue_if_no_space - 1024 ");
+        for (st, held, polls_left) in [
+            (vec![healthy(), bigger()], 0, 1),
+            (vec![healthy(), healthy(), bigger()], 1, 1),
+        ] {
+            let n = st.len() as u32;
+            let f = Rc::new(RefCell::new(active_layout(st)));
+            let mut r = rig(vec![fits(), fits()]);
+            let (res, lines) = go_with(&mut r, 2, active_guard(f.clone()));
+            assert_eq!(res, Err(kernel::ACTIVE_DRIFT.into()));
+            assert_eq!(lines.len(), held, "no Held on drift");
+            assert_eq!(f.borrow().status_calls, n, "no extra status");
+            assert_eq!(r.script.borrow().len(), polls_left);
+        }
+        // A fresh guard accepts the larger geometry on its own.
+        let mut f = active_layout(vec![bigger()]);
+        assert_eq!(
+            kernel::ActiveGuard::default().check_with(&mut f, VU, LU),
+            Ok(())
+        );
     }
 
     #[test]
