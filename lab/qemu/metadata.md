@@ -140,14 +140,29 @@ as root in the guest:
 
 ```sh
 DRBD_CSI_STOP_METADATA=YES VG_UUID=... POOL_UUID=... HOSTNAME=csiN \
-LV_UUID=... cargo test -p drbd-csi --example guest_inventory -- \
+DRBD_CSI_CREATE_BOOT=... LV_UUID=... \
+cargo test -p drbd-csi --example guest_inventory -- \
   --ignored --exact initialize::stop::stop_before_drbdmeta
 ```
 
+`DRBD_CSI_CREATE_BOOT` and `LV_UUID` are the create boot and LV UUID that
+the supervisor witnessed and retained outside the guest at creation, as for
+`init-metadata`; never read them back from the guest. All five single-guest
+tests in this file require both. Immediately after pinning the guest's
+create proof, and before the attempt check or any arming, each test
+requires the pinned create boot and binding to equal those two values and
+the current boot to differ from the create boot. A missing, malformed,
+current or substituted create boot, or a substituted LV, refuses without a
+spend, even when the guest's saved boot, intent and witness agree with each
+other. The same two strings are passed to the guarded path, which checks
+them again before the attempt lookup, and to the same-boot refusal. An
+identical full rollback of boot and LV is still not detected.
+
 The test refuses before dispatch on a missing or inexact opt-in, a
-malformed UUID or hostname, a paired placement, an existing attempt, a
-binding other than `LV_UUID`, a missing witness or a stale plan, then relies
-on every real `init-attach` guard and the full outer charge. At the exact
+malformed UUID, create boot or hostname, a paired placement, caller history
+that differs from the pinned proof, an existing attempt, a binding other
+than `LV_UUID`, a missing witness or a stale plan, then relies on every
+real `init-attach` guard and the full outer charge. At the exact
 utility site it calls a refusal-only closure; the real utility is never
 reachable. It requires the exact spent error after exactly one call, an
 attempt marker equal to the original plan, an unchanged binding and witness
@@ -174,14 +189,16 @@ bound LV UUID from your own read, and that
 
 ```sh
 DRBD_CSI_LOST_METADATA=YES VG_UUID=... POOL_UUID=... HOSTNAME=csiN \
-LV_UUID=... cargo test -p drbd-csi --example guest_inventory -- \
+DRBD_CSI_CREATE_BOOT=... LV_UUID=... \
+cargo test -p drbd-csi --example guest_inventory -- \
   --ignored --exact initialize::stop::lost_drbdmeta_success
 ```
 
 `DRBD_CSI_STOP_METADATA` does not enable this test, and
 `DRBD_CSI_LOST_METADATA` does not enable the others. The test refuses before
-dispatch on a missing or inexact opt-in, a malformed UUID or hostname, a
-paired placement, an existing attempt, a binding other than `LV_UUID`, a
+dispatch on a missing or inexact opt-in, a malformed UUID, create boot or
+hostname, a paired placement, caller history that differs from the pinned
+proof (see above), an existing attempt, a binding other than `LV_UUID`, a
 missing witness or a stale plan. It then runs `init-attach`'s path with
 every real guard and the full outer charge. At the utility site a closure
 runs the real `drbdmeta` exactly once. Only if that call succeeds does it
@@ -222,7 +239,8 @@ Record the same independent preconditions as above. Then, as root:
 
 ```sh
 DRBD_CSI_PARTIAL_METADATA=YES VG_UUID=... POOL_UUID=... HOSTNAME=csiN \
-LV_UUID=... cargo test -p drbd-csi --example guest_inventory -- \
+DRBD_CSI_CREATE_BOOT=... LV_UUID=... \
+cargo test -p drbd-csi --example guest_inventory -- \
   --ignored --exact initialize::stop::partial_drbdmeta_write
 ```
 
@@ -279,15 +297,18 @@ reuse a guest. Then, as root in the guest:
 
 ```sh
 DRBD_CSI_LOST_ACK=YES VG_UUID=... POOL_UUID=... HOSTNAME=csiN \
-LV_UUID=... cargo test -p drbd-csi --example guest_inventory -- \
+DRBD_CSI_CREATE_BOOT=... LV_UUID=... \
+cargo test -p drbd-csi --example guest_inventory -- \
   --ignored --exact initialize::loss::lost_final_del_resource_ack
 ```
 
 `DRBD_CSI_STOP_METADATA` does not enable this test. It refuses before
-dispatch on a missing or inexact opt-in, malformed inputs, a paired
-placement, an existing attempt, non-idle DRBD state, a binding other than
+dispatch on a missing or inexact opt-in, malformed inputs (including the
+create boot), a paired placement, caller history that differs from the
+pinned proof (checked first, as above), an existing attempt, non-idle DRBD state, a binding other than
 `LV_UUID`, a missing witness or a stale plan. It then calls `init_attach`
-once, with the real `drbdmeta` and every real guard.
+once with the caller's `DRBD_CSI_CREATE_BOOT` and `LV_UUID` (never the
+guest's own pin), the real `drbdmeta` and every real guard.
 
 A test-only, thread-local observer in `Live::send` (`attach/loss.rs`,
 compiled only under `cfg(test)`) records each send. All existing checks,
@@ -324,7 +345,8 @@ then, as root in the guest:
 
 ```sh
 DRBD_CSI_UNREAD_ACK=YES VG_UUID=... POOL_UUID=... HOSTNAME=csiN \
-LV_UUID=... cargo test -p drbd-csi --example guest_inventory -- \
+DRBD_CSI_CREATE_BOOT=... LV_UUID=... \
+cargo test -p drbd-csi --example guest_inventory -- \
   --ignored --exact initialize::loss::unread_final_del_resource_ack
 ```
 

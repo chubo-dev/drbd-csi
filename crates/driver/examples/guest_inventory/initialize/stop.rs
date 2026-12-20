@@ -24,7 +24,19 @@ struct Inputs {
     vg: String,
     pool: String,
     host: String,
+    /// Externally retained original create boot (`DRBD_CSI_CREATE_BOOT`).
+    create_boot: String,
     lv: String,
+}
+
+impl Inputs {
+    /// The caller history, borrowed from the exact input strings.
+    fn expected(&self) -> Expected<'_> {
+        Expected {
+            create_boot: &self.create_boot,
+            lv: &self.lv,
+        }
+    }
 }
 
 fn valid_host(h: &str) -> bool {
@@ -53,6 +65,7 @@ fn inputs_for(opt_in: &str, get: impl Fn(&str) -> Option<String>) -> Result<Inpu
         vg: need("VG_UUID")?,
         pool: need("POOL_UUID")?,
         host: need("HOSTNAME")?,
+        create_boot: need("DRBD_CSI_CREATE_BOOT")?,
         lv: need("LV_UUID")?,
     };
     PoolIdentity {
@@ -67,6 +80,7 @@ fn inputs_for(opt_in: &str, get: impl Fn(&str) -> Option<String>) -> Result<Inpu
         return Err("invalid hostname".into());
     }
     binding_uuid(&i.lv)?;
+    i.expected().validate()?;
     Ok(i)
 }
 
@@ -144,8 +158,98 @@ fn good() -> Vec<(&'static str, &'static str)> {
         ("VG_UUID", VG),
         ("POOL_UUID", POOL),
         ("HOSTNAME", "csi42"),
+        ("DRBD_CSI_CREATE_BOOT", BOOT),
         ("LV_UUID", LV),
     ]
+}
+
+const BOOT: &str = "0123abcd-0123-4567-89ab-0123456789ab";
+const BOOT2: &str = "1123abcd-0123-4567-89ab-0123456789ab";
+const BOOT3: &str = "2123abcd-0123-4567-89ab-0123456789ab";
+const LV2: &str = "Lv0123-4567-89ab-cdef-ghij-klmn-opqrsT";
+
+/// A coherent saved history (boot, intent, binding, witness all agree).
+fn saved(boot: &str, lv: &str) -> CreateProof {
+    let intent = intent::canonical("csi42", VG, POOL, boot).unwrap();
+    let w = intent::test_witness(&intent::observed_line(lv, &intent).unwrap(), 7);
+    let o = super::proof::Observed {
+        original: boot.into(),
+        intent,
+        binding: lv.into(),
+        witness: Some(w),
+    };
+    CreateProof::from_observed("csi42", VG, POOL, o).unwrap()
+}
+
+fn with_opt_in(opt_in: &'static str) -> Vec<(&'static str, &'static str)> {
+    good()
+        .into_iter()
+        .map(|(k, v)| (if k == OPT_IN { opt_in } else { k }, v))
+        .collect()
+}
+
+/// Every stop mode selects caller history from its own inputs and applies
+/// the same `check_expected` the trials run right after pinning.
+#[test]
+fn caller_history_selects_through_each_mode() {
+    for mode in [OPT_IN, LOST_OPT_IN, PARTIAL_OPT_IN] {
+        let env = with_opt_in(mode);
+        let i = inputs_for(mode, env_of(&env)).unwrap();
+        assert_eq!((i.create_boot.as_str(), i.lv.as_str()), (BOOT, LV));
+        // Matching control.
+        saved(BOOT, LV)
+            .check_expected(&i.expected(), BOOT3)
+            .unwrap();
+        // Current boot equal to the create boot, or malformed.
+        for cur in [BOOT, "", "x"] {
+            assert!(saved(BOOT, LV).check_expected(&i.expected(), cur).is_err());
+        }
+        // Coherent substitutions of boot, LV or both.
+        for (b, l) in [(BOOT2, LV), (BOOT, LV2), (BOOT2, LV2)] {
+            let e = saved(b, l)
+                .check_expected(&i.expected(), BOOT3)
+                .unwrap_err();
+            for s in [BOOT, BOOT2, BOOT3, LV, LV2] {
+                assert!(!e.contains(s), "{e}");
+            }
+        }
+        // Forged saved boot/intent/witness matching each other but not the
+        // caller boot.
+        let forged: Vec<_> = env
+            .iter()
+            .map(|&(k, v)| {
+                (
+                    k,
+                    if k == "DRBD_CSI_CREATE_BOOT" {
+                        BOOT2
+                    } else {
+                        v
+                    },
+                )
+            })
+            .collect();
+        let f = inputs_for(mode, env_of(&forged)).unwrap();
+        assert!(
+            saved(BOOT, LV)
+                .check_expected(&f.expected(), BOOT3)
+                .is_err()
+        );
+        // Absent, empty, malformed or swapped caller boot refuses up front.
+        let absent: Vec<_> = env
+            .iter()
+            .filter(|(k, _)| *k != "DRBD_CSI_CREATE_BOOT")
+            .copied()
+            .collect();
+        assert!(inputs_for(mode, env_of(&absent)).is_err());
+        for bad in ["", "garbage", LV, "0123ABCD-0123-4567-89ab-0123456789ab"] {
+            let e: Vec<_> = env
+                .iter()
+                .map(|&(k, v)| (k, if k == "DRBD_CSI_CREATE_BOOT" { bad } else { v }))
+                .collect();
+            let err = inputs_for(mode, env_of(&e)).unwrap_err();
+            assert!(bad.is_empty() || !err.contains(bad), "{err}");
+        }
+    }
 }
 
 #[test]
@@ -169,7 +273,14 @@ fn opt_in_and_inputs_are_exact() {
         let err = inputs(env_of(&e)).unwrap_err();
         assert!(bad.is_empty() || !err.contains(bad), "{err}");
     }
-    for k in [OPT_IN, "VG_UUID", "POOL_UUID", "HOSTNAME", "LV_UUID"] {
+    for k in [
+        OPT_IN,
+        "VG_UUID",
+        "POOL_UUID",
+        "HOSTNAME",
+        "DRBD_CSI_CREATE_BOOT",
+        "LV_UUID",
+    ] {
         let e: Vec<_> = good().into_iter().filter(|(a, _)| *a != k).collect();
         assert!(inputs(env_of(&e)).is_err(), "{k}");
     }
@@ -283,11 +394,14 @@ fn only_the_exact_lost_success_is_accepted() {
 fn stop_before_drbdmeta() {
     let i = inputs(|k| std::env::var(k).ok()).unwrap();
     let (vg, pool, host) = (i.vg.as_str(), i.pool.as_str(), i.host.as_str());
+    let expected = i.expected();
     // Independent preconditions; every real init guard still runs after.
     assert!(crate::placement::installed().is_none(), "single mode only");
-    intent::absent(ATTEMPT).unwrap();
     let boot = crate::create::check_guest(vg, pool, host).unwrap();
     let proof = CreateProof::pin(host, vg, pool, &boot).unwrap();
+    // Caller history first, before ATTEMPT is inspected.
+    proof.check_expected(&expected, &boot).unwrap();
+    intent::absent(ATTEMPT).unwrap();
     assert!(proof.witnessed(), "mandatory v2 create witness missing");
     assert_eq!(proof.binding(), i.lv, "binding differs from LV_UUID");
     assert_eq!(crate::create::saved_line(BINDING).unwrap(), i.lv);
@@ -296,7 +410,7 @@ fn stop_before_drbdmeta() {
 
     // The one spend: attach=true, pair=None for the full outer charge.
     let calls = Cell::new(0);
-    let r = init_with(vg, pool, host, true, None, refusal(&calls));
+    let r = init_with_expected(vg, pool, host, true, None, Some(&expected), refusal(&calls));
     interrupted(&r, calls.get()).unwrap();
     assert_eq!(intent::read_private(ATTEMPT).unwrap(), line);
     assert_eq!(crate::create::saved_line(BINDING).unwrap(), i.lv);
@@ -306,7 +420,7 @@ fn stop_before_drbdmeta() {
     // Same-boot refusal with the same non-dispatching closure. No deletion,
     // resume or cleanup.
     let again = Cell::new(0);
-    let r = init_with(vg, pool, host, true, None, refusal(&again));
+    let r = init_with_expected(vg, pool, host, true, None, Some(&expected), refusal(&again));
     refused_spent(&r, again.get()).unwrap();
     assert_eq!(intent::read_private(ATTEMPT).unwrap(), line);
     proof.check(host, vg, pool, &boot).unwrap();
@@ -357,11 +471,14 @@ fn post_success_requires_our_regular_single_link_utility_file() {
 fn lost_drbdmeta_success() {
     let i = inputs_for(LOST_OPT_IN, |k| std::env::var(k).ok()).unwrap();
     let (vg, pool, host) = (i.vg.as_str(), i.pool.as_str(), i.host.as_str());
+    let expected = i.expected();
     // Independent preconditions; every real init guard still runs after.
     assert!(crate::placement::installed().is_none(), "single mode only");
-    intent::absent(ATTEMPT).unwrap();
     let boot = crate::create::check_guest(vg, pool, host).unwrap();
     let proof = CreateProof::pin(host, vg, pool, &boot).unwrap();
+    // Caller history first, before ATTEMPT is inspected.
+    proof.check_expected(&expected, &boot).unwrap();
+    intent::absent(ATTEMPT).unwrap();
     assert!(proof.witnessed(), "mandatory v2 create witness missing");
     assert_eq!(proof.binding(), i.lv, "binding differs from LV_UUID");
     assert_eq!(crate::create::saved_line(BINDING).unwrap(), i.lv);
@@ -372,12 +489,13 @@ fn lost_drbdmeta_success() {
     // for the full outer charge. Success is suppressed, so no readback or
     // attach follows.
     let (calls, ok) = (Cell::new(0), Cell::new(0));
-    let r = init_with(
+    let r = init_with_expected(
         vg,
         pool,
         host,
         true,
         None,
+        Some(&expected),
         lose_success(&calls, &ok, || {
             crate::create::run_tool(DRBDMETA, &DRBDMETA_ARGS)
         }),
@@ -391,7 +509,7 @@ fn lost_drbdmeta_success() {
     // Same-boot refusal with the refusal-only closure; never a second real
     // utility call. No deletion, resume or cleanup.
     let again = Cell::new(0);
-    let r = init_with(vg, pool, host, true, None, refusal(&again));
+    let r = init_with_expected(vg, pool, host, true, None, Some(&expected), refusal(&again));
     refused_spent(&r, again.get()).unwrap();
     assert_eq!(intent::read_private(ATTEMPT).unwrap(), line);
     proof.check(host, vg, pool, &boot).unwrap();
@@ -608,11 +726,14 @@ fn partial_drbdmeta_write() {
     use std::cell::RefCell;
     let i = inputs_for(PARTIAL_OPT_IN, |k| std::env::var(k).ok()).unwrap();
     let (vg, pool, host) = (i.vg.as_str(), i.pool.as_str(), i.host.as_str());
+    let expected = i.expected();
     // Independent preconditions; every real init guard still runs after.
     assert!(crate::placement::installed().is_none(), "single mode only");
-    intent::absent(ATTEMPT).unwrap();
     let boot = crate::create::check_guest(vg, pool, host).unwrap();
     let proof = CreateProof::pin(host, vg, pool, &boot).unwrap();
+    // Caller history first, before ATTEMPT is inspected.
+    proof.check_expected(&expected, &boot).unwrap();
+    intent::absent(ATTEMPT).unwrap();
     assert!(proof.witnessed(), "mandatory v2 create witness missing");
     assert_eq!(proof.binding(), i.lv, "binding differs from LV_UUID");
     assert_eq!(crate::create::saved_line(BINDING).unwrap(), i.lv);
@@ -622,12 +743,13 @@ fn partial_drbdmeta_write() {
     // The one spend and the one traced utility call: attach=true, pair=None
     // for the full outer charge.
     let (calls, seen) = (Cell::new(0), RefCell::new(None));
-    let r = init_with(
+    let r = init_with_expected(
         vg,
         pool,
         host,
         true,
         None,
+        Some(&expected),
         inject_partial(&calls, &seen, crate::create::run_tool),
     );
     partial(&r, calls.get(), &seen.borrow()).unwrap();
@@ -639,7 +761,7 @@ fn partial_drbdmeta_write() {
     // Same-boot refusal with the refusal-only closure; never a second real
     // utility call. No deletion, resume or cleanup.
     let again = Cell::new(0);
-    let r = init_with(vg, pool, host, true, None, refusal(&again));
+    let r = init_with_expected(vg, pool, host, true, None, Some(&expected), refusal(&again));
     refused_spent(&r, again.get()).unwrap();
     assert_eq!(intent::read_private(ATTEMPT).unwrap(), line);
     assert_eq!(crate::create::saved_line(BINDING).unwrap(), i.lv);
