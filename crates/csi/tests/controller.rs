@@ -428,6 +428,210 @@ async fn retries_topology_capacity_and_restart_share_one_ledger() {
     s.shutdown().await;
 }
 
+fn topo(pairs: &[(&str, &str)]) -> Topology {
+    Topology {
+        segments: pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect(),
+    }
+}
+
+fn reqs(requisite: Vec<Topology>, preferred: Vec<Topology>) -> Option<TopologyRequirement> {
+    Some(TopologyRequirement {
+        requisite,
+        preferred,
+    })
+}
+
+async fn capacity_code(c: &mut ControllerClient<Channel>, t: Topology) -> Result<i64, Code> {
+    c.get_capacity(GetCapacityRequest {
+        accessible_topology: Some(t),
+        ..Default::default()
+    })
+    .await
+    .map(|r| r.into_inner().available_capacity)
+    .map_err(|s| {
+        assert!(!s.message().contains(SECRET), "field echoed");
+        s.code()
+    })
+}
+
+/// Malformed segments; every one must be rejected everywhere.
+fn malformed() -> Vec<Topology> {
+    let k = "drbd.csi.chubo.dev/zone";
+    let n63 = "a".repeat(63);
+    let n64_owned = "a".repeat(64);
+    let n64 = n64_owned.as_str();
+    let p64_key_owned = format!("{}.dev/zone", "a".repeat(60));
+    let p64_key = p64_key_owned.as_str();
+    let n64_key_owned = format!("drbd.csi.chubo.dev/{n64}");
+    let n64_key = n64_key_owned.as_str();
+    let secret_owned = format!("{SECRET}{n63}");
+    let secret_value = secret_owned.as_str();
+    let mut v = vec![
+        Topology::default(),
+        topo(&[("", "lab")]),
+        topo(&[(k, "")]),
+        // Prefix: uppercase, empty label, bad edges, bad chars, empty, length.
+        topo(&[("DRBD.csi.chubo.dev/zone", "lab")]),
+        topo(&[("drbd..chubo.dev/zone", "lab")]),
+        topo(&[(".drbd.csi.chubo.dev/zone", "lab")]),
+        topo(&[("drbd.csi.chubo.dev./zone", "lab")]),
+        topo(&[("-drbd.csi.chubo.dev/zone", "lab")]),
+        topo(&[("drbd-.csi.chubo.dev/zone", "lab")]),
+        topo(&[("drbd_csi.chubo.dev/zone", "lab")]),
+        topo(&[("/zone", "lab")]),
+        topo(&[(p64_key, "lab")]),
+        // Delimiter: extra slash, trailing slash.
+        topo(&[("drbd.csi.chubo.dev/zone/x", "lab")]),
+        topo(&[("drbd.csi.chubo.dev/", "lab")]),
+        // Name edges, characters, Unicode, length.
+        topo(&[("drbd.csi.chubo.dev/-zone", "lab")]),
+        topo(&[("drbd.csi.chubo.dev/zone.", "lab")]),
+        topo(&[("drbd.csi.chubo.dev/zo ne", "lab")]),
+        topo(&[("drbd.csi.chubo.dev/zöne", "lab")]),
+        topo(&[(n64_key, "lab")]),
+        // Value edges, characters, Unicode, length.
+        topo(&[(k, "-lab")]),
+        topo(&[(k, "lab_")]),
+        topo(&[(k, "la/b")]),
+        topo(&[(k, "läb")]),
+        topo(&[(k, n64)]),
+        // Distinct-case duplicate keys.
+        topo(&[(k, "lab"), ("drbd.csi.chubo.dev/Zone", "lab")]),
+        topo(&[("zone", "lab"), ("ZONE", "lab")]),
+    ];
+    // Unicode prefix.
+    v.push(topo(&[("dübd.csi.chubo.dev/zone", "lab")]));
+    // Values over the limit carrying a sentinel must not be echoed.
+    v.push(topo(&[(k, secret_value)]));
+    v
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn topology_keys_are_validated_and_compared_canonically() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let runtime = FakeRuntime::default();
+    let mut s = Server::start(&dir, "a.sock", runtime.clone()).await;
+    let k = "drbd.csi.chubo.dev/zone";
+    let upper = || topo(&[("drbd.csi.chubo.dev/ZONE", "lab")]);
+    let mixed = || topo(&[("drbd.csi.chubo.dev/Zone", "lab")]);
+    let full = 2 * VOLUME_BYTES;
+
+    let first = tokio::time::timeout(BOUND, async {
+        let c = &mut s.client;
+
+        // Well formed edge cases: 63-byte name/value/prefix, bare key.
+        let n63_owned = "a".repeat(63);
+        let n63 = n63_owned.as_str();
+        let n63_key_owned = format!("drbd.csi.chubo.dev/{n63}");
+        let n63_key = n63_key_owned.as_str();
+        let p63_key_owned = format!("{}.dev/zone", "a".repeat(59));
+        let p63_key = p63_key_owned.as_str();
+        for t in [
+            topo(&[(n63_key, "x")]),
+            topo(&[(k, n63)]),
+            topo(&[(p63_key, "lab")]),
+            topo(&[("zone", "lab")]),
+            topo(&[(k, "LAB")]),
+        ] {
+            assert_eq!(capacity_code(c, t).await, Ok(0));
+        }
+
+        // Malformed anywhere: InvalidArgument, nothing consumed.
+        for bad in malformed() {
+            for r in [
+                reqs(vec![bad.clone()], vec![]),
+                reqs(vec![], vec![bad.clone()]),
+                reqs(vec![lab(), bad.clone()], vec![]),
+                reqs(vec![lab()], vec![lab(), bad.clone()]),
+                reqs(vec![], vec![lab(), bad.clone()]),
+            ] {
+                let mut q = req("fresh");
+                q.accessibility_requirements = r;
+                assert_eq!(create(c, q).await, Err(Code::InvalidArgument));
+            }
+            assert_eq!(capacity_code(c, bad).await, Err(Code::InvalidArgument));
+        }
+        assert_eq!(free(c).await, full);
+
+        // Case-varied lab key creates; returned topology stays canonical.
+        let mut q = req("pvc-a");
+        q.accessibility_requirements = reqs(vec![upper()], vec![mixed()]);
+        let a = create(c, q).await.expect("case-varied create");
+        assert_eq!(a.accessible_topology, vec![lab()]);
+        assert_eq!(free(c).await, VOLUME_BYTES);
+        assert_eq!(capacity_code(c, upper()).await, Ok(VOLUME_BYTES));
+        assert_eq!(capacity_code(c, mixed()).await, Ok(VOLUME_BYTES));
+
+        // Preferred matches requisite case-insensitively on keys only.
+        for r in [
+            reqs(vec![lab()], vec![upper()]),
+            reqs(vec![mixed(), other()], vec![lab()]),
+            reqs(vec![], vec![upper()]),
+            reqs(vec![], vec![other()]),
+        ] {
+            let mut q = req("pvc-a");
+            q.accessibility_requirements = r;
+            assert_eq!(create(c, q).await.expect("compatible retry"), a);
+        }
+        let mut q = req("pvc-a");
+        q.accessibility_requirements = reqs(vec![lab()], vec![topo(&[(k, "LAB")])]);
+        assert_eq!(create(c, q).await, Err(Code::InvalidArgument));
+
+        // Malformed on retry of an existing name.
+        for bad in malformed() {
+            let mut q = req("pvc-a");
+            q.accessibility_requirements = reqs(vec![lab()], vec![bad]);
+            assert_eq!(create(c, q).await, Err(Code::InvalidArgument));
+        }
+
+        // Value case must not authorize placement.
+        let mut q = req("pvc-b");
+        q.accessibility_requirements = reqs(vec![topo(&[(k, "LAB")])], vec![]);
+        assert_eq!(create(c, q).await, Err(Code::ResourceExhausted));
+        let mut q = req("pvc-a");
+        q.accessibility_requirements =
+            reqs(vec![topo(&[("drbd.csi.chubo.dev/ZONE", "Lab")])], vec![]);
+        assert_eq!(create(c, q).await, Err(Code::AlreadyExists));
+        // Valid non-lab key unavailable; preferred-only stays a hint.
+        let mut q = req("pvc-b");
+        q.accessibility_requirements = reqs(vec![topo(&[("zone", "lab")])], vec![]);
+        assert_eq!(create(c, q).await, Err(Code::ResourceExhausted));
+        assert_eq!(free(c).await, VOLUME_BYTES);
+        a
+    })
+    .await
+    .expect("rpcs within bound");
+    s.shutdown().await;
+
+    // Restart over the same runtime: case-varied retries replay.
+    let mut s = Server::start(&dir, "b.sock", runtime).await;
+    tokio::time::timeout(BOUND, async {
+        let c = &mut s.client;
+        assert_eq!(free(c).await, VOLUME_BYTES);
+        let mut q = req("pvc-a");
+        q.accessibility_requirements = reqs(vec![mixed()], vec![upper()]);
+        assert_eq!(create(c, q).await.expect("replay"), first);
+        for bad in malformed() {
+            let mut q = req("pvc-a");
+            q.accessibility_requirements = reqs(vec![upper()], vec![upper(), bad]);
+            assert_eq!(create(c, q).await, Err(Code::InvalidArgument));
+        }
+        // A new create still gets the next ID: no slot or ID was consumed.
+        let mut q = req("pvc-b");
+        q.accessibility_requirements = reqs(vec![upper()], vec![]);
+        let b = create(c, q).await.expect("create b");
+        assert_eq!(b.volume_id, "fake-0000000000000002");
+        assert_eq!(b.accessible_topology, vec![lab()]);
+        assert_eq!(free(c).await, 0);
+    })
+    .await
+    .expect("rpcs within bound");
+    s.shutdown().await;
+}
+
 fn del(id: &str) -> DeleteVolumeRequest {
     DeleteVolumeRequest {
         volume_id: id.to_owned(),
@@ -576,6 +780,125 @@ async fn cancelled_committed_calls_retry_on_rebound_controller() {
     .expect("adverse phase within bound");
     s.shutdown().await;
     observer.shutdown().await;
+}
+
+/// Issue #17: a paused committed create must not report an ID that was
+/// deleted (and whose name may have been reused) before its reply, and a
+/// stale delete by immutable ID must never touch the replacement, including
+/// across journal reopen on a fresh runtime and listener.
+#[tokio::test(flavor = "current_thread")]
+async fn paused_create_rechecks_name_and_id_across_delete_and_recreate() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("journal");
+    let runtime = FakeRuntime::initialize_journal(fresh_journal(&path)).expect("init");
+    let mut observer = Server::start(&dir, "race-observer.sock", runtime.clone()).await;
+    let a = Server::start(&dir, "race-a.sock", runtime.clone()).await;
+    let full = 2 * VOLUME_BYTES;
+
+    let (id1, id2, id3, id4, c2, c4) = tokio::time::timeout(BOUND, async {
+        let o = &mut observer.client;
+
+        // Delete only: superseded commit fails, no substitute, no charge.
+        let pause = runtime.arm_create().expect("arm");
+        let mut c = a.client.clone();
+        let call = tokio::spawn(async move { create(&mut c, req("pvc-a")).await });
+        let id0 = pause.reached.await.expect("reached");
+        assert_eq!(delete(o, &id0).await, Ok(()));
+        pause.release.send(()).expect("handler waiting");
+        assert_eq!(call.await.expect("join"), Err(Code::FailedPrecondition));
+        assert_eq!(free(o).await, full);
+        assert_eq!(delete(o, &id0).await, Ok(()));
+
+        // Delete and recreate with the same name: replacement is published.
+        let pause = runtime.arm_create().expect("arm");
+        let mut c = a.client.clone();
+        let call = tokio::spawn(async move { create(&mut c, req("pvc-b")).await });
+        let id1 = pause.reached.await.expect("reached");
+        assert_eq!(delete(o, &id1).await, Ok(()));
+        let id2 = create(o, req("pvc-b"))
+            .await
+            .expect("replacement")
+            .volume_id;
+        assert_ne!(id2, id1);
+        assert_eq!(publish(o, preq(&id2, "lab-a")).await, Ok(()));
+        let c2 = runtime.claim(&id2).expect("claim").expect("claimed");
+        pause.release.send(()).expect("handler waiting");
+        assert_eq!(call.await.expect("join"), Err(Code::FailedPrecondition));
+        // Old ID cannot claim or delete the replacement.
+        assert!(publish(o, preq(&id1, "lab-b")).await.is_err());
+        assert_eq!(delete(o, &id1).await, Ok(()));
+        assert_eq!(runtime.claim(&id2).expect("claim"), Some(c2.clone()));
+        assert_eq!(free(o).await, VOLUME_BYTES);
+        assert_eq!(
+            create(o, req("pvc-b")).await.expect("by name").volume_id,
+            id2
+        );
+
+        // Unchanged ID: compatible retry and a new claim still allow success.
+        let pause = runtime.arm_create().expect("arm");
+        let mut c = a.client.clone();
+        let call = tokio::spawn(async move { create(&mut c, req("pvc-c")).await });
+        let id3 = pause.reached.await.expect("reached");
+        assert_eq!(
+            create(o, req("pvc-c")).await.expect("replay").volume_id,
+            id3
+        );
+        assert_eq!(publish(o, preq(&id3, "lab-b")).await, Ok(()));
+        pause.release.send(()).expect("handler waiting");
+        assert_eq!(call.await.expect("join").expect("success").volume_id, id3);
+        assert_eq!(free(o).await, 0);
+
+        // Reverse race: paused delete across same-name replacement succeeds
+        // by immutable ID and leaves the replacement and its claim intact.
+        let c3 = runtime.claim(&id3).expect("claim").expect("claimed");
+        runtime.simulate_release(&c3).expect("release");
+        let pause = runtime.arm_delete().expect("arm delete");
+        let mut d = a.client.clone();
+        let target = id3.clone();
+        let call = tokio::spawn(async move { delete(&mut d, &target).await });
+        assert_eq!(pause.reached.await.expect("reached"), id3);
+        let id4 = create(o, req("pvc-c"))
+            .await
+            .expect("replacement")
+            .volume_id;
+        assert_ne!(id4, id3);
+        assert_eq!(publish(o, preq(&id4, "lab-a")).await, Ok(()));
+        let c4 = runtime.claim(&id4).expect("claim").expect("claimed");
+        pause.release.send(()).expect("handler waiting");
+        assert_eq!(call.await.expect("join"), Ok(()));
+        assert_eq!(delete(o, &id3).await, Ok(()));
+        assert_eq!(runtime.claim(&id4).expect("claim"), Some(c4.clone()));
+        assert_eq!(free(o).await, 0);
+        (id1, id2, id3, id4, c2, c4)
+    })
+    .await
+    .expect("race phase within bound");
+    a.shutdown().await;
+    observer.shutdown().await;
+    drop(runtime);
+
+    // Fresh runtime and listener: no resurrection, no double charge.
+    let runtime = FakeRuntime::reopen_journal(open_rw(&path)).expect("reopen");
+    let mut s = Server::start(&dir, "race-reopen.sock", runtime.clone()).await;
+    tokio::time::timeout(BOUND, async {
+        let c = &mut s.client;
+        assert_eq!(free(c).await, 0);
+        assert_eq!(runtime.claim(&id2).expect("claim"), Some(c2.clone()));
+        assert_eq!(runtime.claim(&id4).expect("claim"), Some(c4.clone()));
+        assert_eq!(runtime.claim(&id1).expect("claim"), None);
+        assert_eq!(runtime.claim(&id3).expect("claim"), None);
+        assert_eq!(create(c, req("pvc-b")).await.expect("b").volume_id, id2);
+        assert_eq!(create(c, req("pvc-c")).await.expect("c").volume_id, id4);
+        assert_eq!(delete(c, &id1).await, Ok(()));
+        assert_eq!(delete(c, &id3).await, Ok(()));
+        assert!(publish(c, preq(&id1, "lab-b")).await.is_err());
+        assert_eq!(runtime.claim(&id2).expect("claim"), Some(c2));
+        assert_eq!(runtime.claim(&id4).expect("claim"), Some(c4));
+        assert_eq!(free(c).await, 0);
+    })
+    .await
+    .expect("reopen phase within bound");
+    s.shutdown().await;
 }
 
 fn vreq(id: &str, caps: Vec<VolumeCapability>) -> ValidateVolumeCapabilitiesRequest {
@@ -953,6 +1276,44 @@ async fn journal_restart_child() {
             let _hold = (release, server);
             std::process::exit(CRASH_EXIT);
         }
+        "delete" => {
+            let runtime =
+                FakeRuntime::initialize_journal(fresh_journal(&path)).expect("initialize");
+            let server = Server::start(&dir, "cd.sock", runtime.clone()).await;
+            let mut c = server.client.clone();
+            let (a, b) = tokio::time::timeout(BOUND, async {
+                let a = create(&mut c, req("pvc-a")).await.expect("a").volume_id;
+                let b = create(&mut c, req("pvc-b")).await.expect("b").volume_id;
+                assert_eq!(a, "fake-0000000000000001");
+                assert_eq!(b, "fake-0000000000000002");
+                assert_eq!(publish(&mut c, preq(&b, "lab-a")).await, Ok(()));
+                (a, b)
+            })
+            .await
+            .expect("setup within bound");
+            let PostcommitPause { reached, release } = runtime.arm_delete().expect("arm delete");
+            let mut d = c.clone();
+            let target = a.clone();
+            let call = tokio::spawn(async move { delete(&mut d, &target).await });
+            let reached_id = tokio::time::timeout(BOUND, reached)
+                .await
+                .expect("commit within bound")
+                .expect("reached");
+            assert_eq!(reached_id, a);
+            assert!(!call.is_finished(), "reply sent before exit");
+            assert_eq!(runtime.claim(&a).expect("claim"), None);
+            assert_eq!(
+                runtime.claim(&b).expect("claim"),
+                Some(evidence(&b, "lab-a", 1))
+            );
+            let _hold = (release, server, call);
+            std::process::exit(CRASH_EXIT);
+        }
+        "contend" => {
+            let err = FakeRuntime::reopen_journal(open_rw(&path)).expect_err("lock held");
+            assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock, "{err}");
+            std::process::exit(DONE_EXIT);
+        }
         other => panic!("unknown child mode {other}"),
     }
 }
@@ -1101,6 +1462,83 @@ async fn publish_claim_survives_process_exit_before_reply() {
     s.shutdown().await;
 }
 
+/// #17: real process exit after a delete commits and before its reply,
+/// then an independent process is refused the reopened lock. A fresh
+/// runtime keeps the other claim, reuses the name under a new ID, and
+/// concurrent stale deletes neither grow the log nor touch the replacement.
+/// Fixture only: no physical effect, durability or conformance claim.
+#[tokio::test(flavor = "current_thread")]
+async fn delete_survives_process_exit_with_competing_process_and_reused_name() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("journal");
+    assert_eq!(run_child(dir.path(), "delete", "").await, CRASH_EXIT);
+    let a = "fake-0000000000000001";
+    let b = "fake-0000000000000002";
+    let cb = evidence(b, "lab-a", 1);
+
+    let runtime = FakeRuntime::reopen_journal(open_rw(&path)).expect("reopen");
+    // Another independent process is refused while this runtime holds it.
+    assert_eq!(run_child(dir.path(), "contend", "").await, DONE_EXIT);
+    let mut s = Server::start(&dir, "dr1.sock", runtime.clone()).await;
+    let s2 = Server::start(&dir, "dr2.sock", runtime.clone()).await;
+    let (a2, ca2) = tokio::time::timeout(BOUND, async {
+        let c = &mut s.client;
+        assert_eq!(runtime.claim(b).expect("claim"), Some(cb.clone()));
+        assert_eq!(runtime.claim(a).expect("claim"), None);
+        assert_eq!(free(c).await, VOLUME_BYTES, "exactly one free slot");
+        assert_eq!(publish(c, preq(a, "lab-b")).await, Err(Code::NotFound));
+        let a2 = create(c, req("pvc-a")).await.expect("recreate").volume_id;
+        assert_eq!(a2, "fake-0000000000000003");
+        assert_eq!(publish(c, preq(&a2, "lab-b")).await, Ok(()));
+        let ca2 = evidence(&a2, "lab-b", 1);
+        assert_eq!(runtime.claim(&a2).expect("claim"), Some(ca2.clone()));
+        assert_eq!(free(c).await, 0);
+
+        let before = std::fs::read(&path).expect("read journal");
+        // Concurrent stale deletes from independent connections.
+        let mut c1 = c.clone();
+        let mut c2 = s2.client.clone();
+        let (r1, r2) = tokio::join!(delete(&mut c1, a), delete(&mut c2, a));
+        assert_eq!((r1, r2), (Ok(()), Ok(())));
+        assert_eq!(publish(c, preq(a, "lab-a")).await, Err(Code::NotFound));
+        assert_eq!(delete(c, &a2).await, Err(Code::FailedPrecondition));
+        assert_eq!(delete(c, b).await, Err(Code::FailedPrecondition));
+        assert_eq!(
+            create(c, req("pvc-c")).await,
+            Err(Code::ResourceExhausted),
+            "full capacity admits no third volume"
+        );
+        assert_eq!(std::fs::read(&path).expect("read journal"), before);
+        assert_eq!(runtime.claim(b).expect("claim"), Some(cb.clone()));
+        assert_eq!(runtime.claim(&a2).expect("claim"), Some(ca2.clone()));
+        assert_eq!(free(c).await, 0);
+        (a2, ca2)
+    })
+    .await
+    .expect("restart within bound");
+    s2.shutdown().await;
+    s.shutdown().await;
+    drop(runtime);
+
+    // Reopen once more: both claims, no double free, no resurrection.
+    let runtime = FakeRuntime::reopen_journal(open_rw(&path)).expect("reopen");
+    let mut s = Server::start(&dir, "dr3.sock", runtime.clone()).await;
+    tokio::time::timeout(BOUND, async {
+        let c = &mut s.client;
+        assert_eq!(runtime.claim(b).expect("claim"), Some(cb));
+        assert_eq!(runtime.claim(&a2).expect("claim"), Some(ca2));
+        assert_eq!(runtime.claim(a).expect("claim"), None);
+        assert_eq!(free(c).await, 0);
+        assert_eq!(create(c, req("pvc-a")).await.expect("a").volume_id, a2);
+        assert_eq!(create(c, req("pvc-b")).await.expect("b").volume_id, b);
+        assert_eq!(publish(c, preq(a, "lab-a")).await, Err(Code::NotFound));
+        assert_eq!(free(c).await, 0);
+    })
+    .await
+    .expect("final reopen within bound");
+    s.shutdown().await;
+}
+
 /// #17: publish pause exclusivity, non-consuming retries, abandoned pause
 /// and ABA (release then same-node reacquire) while a response is held.
 #[tokio::test(flavor = "current_thread")]
@@ -1206,6 +1644,101 @@ fn journal_initialize_requires_fresh_exclusive_file() {
         "nonempty"
     );
     FakeRuntime::reopen_journal(open_rw(&path)).expect("reopen after release");
+}
+
+/// An inert duplicate descriptor (as inherited by a child forked before
+/// exec) must not keep the lock after the last runtime clone drops.
+#[test]
+fn journal_release_ignores_inert_duplicate_descriptors() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("journal");
+    let would_block = |r: Result<FakeRuntime, std::io::Error>| {
+        r.expect_err("lock held").kind() == std::io::ErrorKind::WouldBlock
+    };
+
+    // Initialize path.
+    let fresh = fresh_journal(&path);
+    let dup_init = fresh.try_clone().expect("dup");
+    let runtime = FakeRuntime::initialize_journal(fresh).expect("initialize");
+    let clone = runtime.clone();
+    let before = std::fs::read(&path).expect("read");
+    drop(runtime);
+    assert!(would_block(FakeRuntime::reopen_journal(open_rw(&path))));
+    assert!(would_block(FakeRuntime::reopen_journal(open_rw(&path))));
+    assert_eq!(std::fs::read(&path).expect("read"), before);
+    drop(clone);
+    let file = open_rw(&path);
+    let dup_reopen = file.try_clone().expect("dup");
+    let runtime = FakeRuntime::reopen_journal(file).expect("reopen with dup alive");
+
+    // Reopen path.
+    let clone = runtime.clone();
+    drop(runtime);
+    assert!(would_block(FakeRuntime::reopen_journal(open_rw(&path))));
+    assert!(would_block(FakeRuntime::reopen_journal(open_rw(&path))));
+    assert_eq!(std::fs::read(&path).expect("read"), before);
+    drop(clone);
+    FakeRuntime::reopen_journal(open_rw(&path)).expect("reopen after release");
+    assert_eq!(std::fs::read(&path).expect("read"), before);
+    drop((dup_init, dup_reopen));
+}
+
+/// Failed validation releases its own successful acquisition, even with an
+/// inert duplicate alive, and leaves the bytes untouched.
+#[test]
+fn journal_failed_validation_releases_lock() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // Initialize on a nonempty file.
+    let path = dir.path().join("nonempty");
+    std::fs::write(&path, "x").expect("write");
+    let file = open_rw(&path);
+    let dup = file.try_clone().expect("dup");
+    assert_eq!(
+        FakeRuntime::initialize_journal(file)
+            .expect_err("nonempty")
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert_eq!(
+        FakeRuntime::reopen_journal(open_rw(&path))
+            .expect_err("invalid")
+            .kind(),
+        std::io::ErrorKind::InvalidData,
+        "lock released after failed initialize"
+    );
+    assert_eq!(std::fs::read(&path).expect("read"), b"x");
+    drop(dup);
+
+    // Reopen on an invalid log.
+    let path = dir.path().join("invalid");
+    let body = format!("{JOURNAL_HEADER}garbage\n");
+    std::fs::write(&path, &body).expect("write");
+    let file = open_rw(&path);
+    let dup = file.try_clone().expect("dup");
+    for _ in 0..2 {
+        assert_eq!(
+            FakeRuntime::reopen_journal(open_rw(&path))
+                .expect_err("invalid")
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
+    assert_eq!(
+        FakeRuntime::reopen_journal(file)
+            .expect_err("invalid")
+            .kind(),
+        std::io::ErrorKind::InvalidData
+    );
+    assert_eq!(
+        FakeRuntime::reopen_journal(open_rw(&path))
+            .expect_err("invalid")
+            .kind(),
+        std::io::ErrorKind::InvalidData,
+        "lock released after failed reopen"
+    );
+    assert_eq!(std::fs::read(&path).expect("read"), body.as_bytes());
+    drop(dup);
 }
 
 #[test]
@@ -1748,4 +2281,223 @@ async fn single_writer_claims_are_generation_bound() {
     .expect("rebound phase within bound");
     s.shutdown().await;
     b.shutdown().await;
+}
+
+/// Mirrors the fixture journal's private 1 MiB cap.
+const JOURNAL_MAX_BYTES: usize = 1024 * 1024;
+
+fn full_pub(name: &str, generation: u64) -> String {
+    format!("snap 1 1 {name} 1 {generation} lab-a\n")
+}
+
+fn full_rel(name: &str, generation: u64) -> String {
+    format!("snap 1 1 {name} 1 {generation} none\n")
+}
+
+/// Projected record of one further create with a maximum-length (128 byte)
+/// name next to the existing volume; tuple order does not change length.
+fn full_create(name: &str, generation: u64, node: &str) -> String {
+    let dummy = "0".repeat(128);
+    format!("snap 2 2 {name} 1 {generation} {node} {dummy} 2 0 none\n")
+}
+
+/// Canonical v1 history of one volume alternating legal lab-a publishes and
+/// releases, ending unclaimed at generation `G`, such that exactly one more
+/// publish (generation `G + 1`) fits within the cap and its release does
+/// not. Returns `(name, seed, G)`.
+fn near_full_seed() -> (String, String, u64) {
+    for pad in 0..=120 {
+        let name = format!("pvc-{}", "x".repeat(pad));
+        let mut seed = format!("{JOURNAL_HEADER}snap 0 0\nsnap 1 1 {name} 1 0 none\n");
+        let mut g = 0u64;
+        while seed.len()
+            + full_pub(&name, g + 1).len()
+            + full_rel(&name, g + 1).len()
+            + full_pub(&name, g + 2).len()
+            <= JOURNAL_MAX_BYTES
+        {
+            g += 1;
+            seed.push_str(&full_pub(&name, g));
+            seed.push_str(&full_rel(&name, g));
+        }
+        let fits = seed.len() + full_pub(&name, g + 1).len();
+        if fits <= JOURNAL_MAX_BYTES && fits + full_rel(&name, g + 1).len() > JOURNAL_MAX_BYTES {
+            return (name, seed, g);
+        }
+    }
+    panic!("no near-capacity seed");
+}
+
+/// #17: the actual bounded fixture journal fills during writer handoff with
+/// a paused publish. The release that cannot fit fails closed and poisons
+/// the runtime; the held reply never reports stale success; reopen keeps
+/// the committed claim. Fixture only: no real fencing, power loss,
+/// durability, freshness or conformance claim.
+#[tokio::test(flavor = "current_thread")]
+async fn full_journal_during_paused_publish_handoff_fails_closed_across_reopen() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("journal");
+    let (name, seed, g) = near_full_seed();
+    assert!(g > 1000, "seed spans many transitions");
+    {
+        use std::io::Write;
+        let mut f = fresh_journal(&path);
+        f.write_all(seed.as_bytes()).expect("write seed");
+        f.sync_all().expect("sync seed");
+    }
+    let id = "fake-0000000000000001";
+    let next = g + 1;
+    let committed = format!("{seed}{}", full_pub(&name, next));
+    assert!(committed.len() <= JOURNAL_MAX_BYTES);
+    assert!(committed.len() + full_rel(&name, next).len() > JOURNAL_MAX_BYTES);
+    let bytes = || std::fs::read(&path).expect("read journal");
+
+    let runtime = FakeRuntime::reopen_journal(open_rw(&path)).expect("valid seed");
+    let mut a = Server::start(&dir, "full-a.sock", runtime.clone()).await;
+    let mut b = Server::start(&dir, "full-b.sock", runtime.clone()).await;
+    tokio::time::timeout(BOUND, async {
+        // Capacity mirrors the fixture's conservative maximum-name create.
+        let before = if seed.len() + full_create(&name, g, "none").len() <= JOURNAL_MAX_BYTES {
+            VOLUME_BYTES
+        } else {
+            0
+        };
+        assert_eq!(free(&mut a.client).await, before);
+        let pause = runtime.arm_publish().expect("arm publish");
+        let mut c = a.client.clone();
+        let call = tokio::spawn(async move { publish(&mut c, preq(id, "lab-a")).await });
+        let reached = tokio::time::timeout(BOUND, pause.reached)
+            .await
+            .expect("commit within bound")
+            .expect("reached");
+        assert_eq!(reached, id);
+        assert!(!call.is_finished(), "reply before release");
+
+        // The last record that fits is committed, exactly.
+        assert_eq!(bytes(), committed.as_bytes());
+        let claim = evidence(id, "lab-a", next);
+        assert_eq!(runtime.claim(id).expect("claim"), Some(claim.clone()));
+        let o = &mut b.client;
+        // No maximum-name create fits after the last publish: zero
+        // capacity, a clean nonpoisoning refusal (even for a short name)
+        // and a working compatible retry, all writing nothing.
+        assert!(committed.len() + full_create(&name, next, "lab-a").len() > JOURNAL_MAX_BYTES);
+        assert_eq!(free(o).await, 0);
+        assert_eq!(create(o, req("z")).await, Err(Code::ResourceExhausted));
+        assert_eq!(create(o, req("pvc-z")).await, Err(Code::ResourceExhausted));
+        let v = create(o, req(&name)).await.expect("compatible retry");
+        assert_eq!(v.volume_id, id);
+        assert_eq!(bytes(), committed.as_bytes());
+        assert_eq!(free(o).await, 0);
+
+        // Unpoisoned refusals fail for their own reason and write nothing.
+        assert_eq!(
+            publish(o, preq(id, "lab-b")).await,
+            Err(Code::FailedPrecondition)
+        );
+        assert_eq!(delete(o, id).await, Err(Code::FailedPrecondition));
+        assert_eq!(
+            unpublish(o, ureq(id, "lab-a")).await,
+            Err(Code::FailedPrecondition)
+        );
+        assert_eq!(
+            runtime
+                .simulate_release(&evidence(id, "lab-a", g))
+                .expect_err("stale generation")
+                .code(),
+            Code::FailedPrecondition
+        );
+        assert_eq!(publish(o, preq(id, "lab-a")).await, Ok(()));
+        assert_eq!(bytes(), committed.as_bytes());
+
+        // The exact release does not fit: Unavailable, no tail, poisoned.
+        assert_eq!(
+            runtime
+                .simulate_release(&claim)
+                .expect_err("journal full")
+                .code(),
+            Code::Unavailable
+        );
+        assert_eq!(bytes(), committed.as_bytes(), "partial tail");
+        pause.release.send(()).expect("release pause");
+        assert_eq!(
+            call.await.expect("join"),
+            Err(Code::Unavailable),
+            "stale success"
+        );
+
+        // Poisoned: no rival, delete, capacity or claim read on either listener.
+        for s in [&mut a, &mut b] {
+            let c = &mut s.client;
+            assert_eq!(publish(c, preq(id, "lab-b")).await, Err(Code::Unavailable));
+            assert_eq!(publish(c, preq(id, "lab-a")).await, Err(Code::Unavailable));
+            assert_eq!(delete(c, id).await, Err(Code::Unavailable));
+            let read = c.get_capacity(GetCapacityRequest::default()).await;
+            assert_eq!(read.expect_err("poisoned read").code(), Code::Unavailable);
+        }
+        assert_eq!(
+            runtime.claim(id).expect_err("poisoned").code(),
+            Code::Unavailable
+        );
+        assert_eq!(
+            runtime
+                .simulate_release(&claim)
+                .expect_err("poisoned")
+                .code(),
+            Code::Unavailable
+        );
+        assert_eq!(bytes(), committed.as_bytes());
+    })
+    .await
+    .expect("full phase within bound");
+    a.shutdown().await;
+    b.shutdown().await;
+    drop(runtime);
+
+    // Reopen: original committed claim, no next generation, no rival.
+    let runtime = FakeRuntime::reopen_journal(open_rw(&path)).expect("reopen");
+    let mut s = Server::start(&dir, "full-c.sock", runtime.clone()).await;
+    let mut r = Server::start(&dir, "full-d.sock", runtime.clone()).await;
+    tokio::time::timeout(BOUND, async {
+        let claim = evidence(id, "lab-a", next);
+        assert_eq!(runtime.claim(id).expect("claim"), Some(claim.clone()));
+        let c = &mut s.client;
+        assert_eq!(free(c).await, 0, "capacity stays zero across reopen");
+        let v = create(c, req(&name))
+            .await
+            .expect("compatible create retry");
+        assert_eq!(v.volume_id, id);
+        assert_eq!(create(c, req("pvc-z")).await, Err(Code::ResourceExhausted));
+        assert_eq!(bytes(), committed.as_bytes());
+        assert_eq!(publish(c, preq(id, "lab-a")).await, Ok(()));
+        let o = &mut r.client;
+        assert_eq!(
+            publish(o, preq(id, "lab-b")).await,
+            Err(Code::FailedPrecondition)
+        );
+        assert_eq!(delete(o, id).await, Err(Code::FailedPrecondition));
+        for node in ["lab-a", ""] {
+            assert_eq!(
+                unpublish(o, ureq(id, node)).await,
+                Err(Code::FailedPrecondition),
+                "{node}"
+            );
+        }
+        assert_eq!(
+            runtime
+                .simulate_release(&evidence(id, "lab-a", g))
+                .expect_err("stale generation")
+                .code(),
+            Code::FailedPrecondition
+        );
+        assert_eq!(free(o).await, 0);
+        assert_eq!(runtime.claim(id).expect("claim"), Some(claim));
+        assert_eq!(bytes(), committed.as_bytes());
+    })
+    .await
+    .expect("reopen phase within bound");
+    s.shutdown().await;
+    r.shutdown().await;
+    drop(runtime);
+    assert_eq!(bytes(), committed.as_bytes(), "journal unchanged");
 }

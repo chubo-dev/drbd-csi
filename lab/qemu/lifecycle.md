@@ -128,7 +128,7 @@ existing `metadata-plan`, which can only follow a binding.
 Every fresh gate also requires `/root/lifecycle/create-observed` absent.
 
 `apply-create` and `apply-create-pair` also run the read-only kernel
-thin-pool veto used by `monitor-next` (`monitor::kernel::check_next`) five
+thin-pool veto through one `monitor::kernel::CreateGuard` five
 times: after the exclusion immediately before admission, before persisting
 the intent and before `final_check`, then after the post-dispatch guards
 before verification and again immediately before the witness (which still
@@ -144,10 +144,17 @@ no effect. With a healthy kernel the existing `admit` and `check_create`
 pressure messages are unchanged. A wrong pool UUID refuses at the first
 veto, before any record or LVM effect.
 
+The first three reads pin one name, device number and sector count.
+The fourth pins the mapping after creation for the final read. All five
+must agree on both data and metadata totals. The reservation owner's
+current `lvs` sample must match those totals after admission, at the end
+of the final check before dispatch and after verification. A missing
+sample or even a larger total stops the sequence. A transient change
+reversed between observations can escape detection.
+
 In `apply-create` the first call (before the reservation owner exists) is
-the plain `check_next`, so first-admission `lvs` pressure errors are
-preserved. The four later calls use `monitor::kernel::check_charge`: the
-same single status read, identity bracketing and checks, plus a veto unless
+a health check so the first `lvs` admission retains its pressure errors.
+The four later calls repeat the identity and status checks and refuse unless
 kernel-reported remaining data covers `LV_BYTES + data_reserve` (192 MiB)
 and remaining metadata (whose used count already includes the kernel
 metadata reserve) covers `META_CHARGE + meta_reserve` (4 MiB), in exact
@@ -171,14 +178,23 @@ never reset, not on an `Idle` tick, decreased usage or teardown): the
 and geometry pinned) with the strict charge plus reserve, then
 `monitor::Usage` on that same status, refusing growth above the original
 baseline by more than one data charge or `META_CHARGE` (equality passes).
-No caching and no retry. A refusal (one data chunk or one metadata block
-short or over the growth budget, missing or foreign pool, wrong alias,
-failed `dmsetup`, target or geometry drift) stops before the next send with
+Between that read and `Usage`, the kernel `data_total`/`meta_total` bytes
+must exactly equal the `lvs` totals of the one outer observation retained
+after the tick and revalidation (the same observation whose time feeds the
+freshness check, also on an `Idle` tick); a missing observation or either
+total different, even when both sides have ample room, is terminal
+`LVS_DRIFT` with usage unchanged. Used counters are not compared and no
+extra read is made. No caching and no retry. A refusal (one data chunk or
+one metadata block short or over the growth budget, missing or foreign
+pool, wrong alias, failed `dmsetup`, target or geometry drift, `lvs`/kernel
+totals mismatch, including at the final detached check) stops before the next send with
 the attempt spent and no compensating effect. The freshness check still
 follows the kernel gate. Live and fake gates share `kernel_gate`; the
 example tests drive the real `check_charge_with` against the fake kernel
 at both exact edges, and route the scripted kernel through the same
-`Lifetime` guard for late vetoes. These are point checks only: actual
+`Lifetime` guard for late vetoes, injecting fixture-matching `lvs` totals
+with a scripted mismatch at the first, a middle and the last capacity
+call. These are sampled point checks only: actual
 resync must still be exercised. Remaining gaps: the gates still observe accounting only, so
 physical exhaustion, actual resync allocation and production use are not
 covered, and guest evidence for the attach-path veto is still to be
@@ -560,7 +576,7 @@ in memory only and dies with the process. Production persistence of
 charges, admission during resync and real ENOSPC handling remain open.
 
 Both `recover-binding` and `recover-binding-pair` also run the read-only
-kernel pool veto (`monitor::kernel::check_charge`: `check_next`, described
+kernel pool veto (`monitor::kernel::check_charge`, the identity check described
 under "Kernel pool veto on the next-volume paths", plus the outstanding
 create charge coverage described under `apply-create`, at every call) so
 a substituted, unhealthy or nearly full pool
@@ -968,6 +984,14 @@ extra lines, size or device drift, a wrong UUID or a command failure
 exit nonzero without printing that sample and without retrying, even when
 `lvs` reported headroom. The output format is unchanged.
 
+For the lifetime of one `monitor-pool` invocation, the first successful
+guard pins the expected DM UUID, device number, sector count and exact
+data and metadata totals. Both guards must agree with the same LVM
+sample on both totals before admission, revalidation or output. Used
+counters can vary. A change, even an extension, stops this invocation
+without reporting the affected sample. Start a fresh monitor after an
+extension. Changes reversed between observations can escape detection.
+
 On that same decoded read (no extra status read), kernel free data must
 also cover `LV_BYTES + POLICY.data_reserve` and kernel free metadata
 `META_CHARGE + POLICY.meta_reserve`, in exact bytes. The kernel metadata
@@ -1085,7 +1109,8 @@ every sample, including the first, must report kernel `data_total` and
 A mismatch on either side (for example an ample 768 MiB `lvs` pool against
 512 MiB in the kernel, or 12 MiB against 8 MiB metadata) or a missing
 total stops before that sample with no summary and no later poll; earlier
-lines stand. Used counters are not compared. `monitor-pool` is unchanged.
+lines stand. Used counters are not compared. `monitor-pool` (inactive
+layout) applies the same geometry check to its guards.
 
 Procedure and limits: establish the baseline before the activity being
 measured and take a separate last run after it; a single run does not
@@ -1096,6 +1121,16 @@ proof of attribution, complete transfer, sparse resync, exhaustion
 behavior, continuous identity between reads or production authority.
 
 ## Next-volume admission after reboot
+
+For each invocation of `check-next`, `monitor-next`, `monitor-next-pair`
+or `monitor-pending-pair`, the first healthy two-charge kernel check
+pins the target name, device number, sector count and both pool totals.
+Either supported layout may be present initially. A switch between them
+stops that run, even under the same UUID. Both reads around each poll
+must match its LVM data and metadata totals before either charge or any
+sample output. Used counters can differ. After resizing, start a fresh
+observation. This check grants no write authority and cannot detect a
+change reversed entirely between observations.
 
 `guest_inventory check-next VG_UUID POOL_UUID HOSTNAME` is read-only and
 runs after the reboot, before `recover-binding`. It repeats the
@@ -1185,7 +1220,7 @@ takes no poll; a failure after it prints no sample line and, for
 it never relaxes `lvs`, grants admission or authorizes a create.
 
 These paths model two charges (the outstanding create and the next
-volume), so the veto (`monitor::kernel::check_two`) also requires the
+volume), so the veto (`monitor::kernel::NextGuard`) also requires the
 kernel-reported free space of a healthy, not-full pool to cover both:
 at least `2 * LV_BYTES + data_reserve` (320 MiB) data and
 `2 * META_CHARGE + meta_reserve` (5 MiB) metadata, reserves counted once,

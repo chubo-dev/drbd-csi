@@ -997,10 +997,14 @@ impl Effects for Live<'_, '_> {
             .map_err(|e| format!("capacity: {e:?}"));
         let (vg, pool) = (self.vg, self.pool);
         // Captured after tick and revalidation, checked after the
-        // independent kernel veto: the sample must still be fresh.
-        let sample = self.outer.observation().map(|o| o.observed_at);
+        // independent kernel veto: the sample must still be fresh. The
+        // time and the exact lvs totals come from this one observation.
+        let (sample, totals) = match self.outer.observation() {
+            Some(o) => (Some(o.observed_at), Some((o.data_total, o.meta_total))),
+            None => (None, None),
+        };
         let guard = &mut self.guard;
-        kernel_gate(lvm, || guard.check(vg, pool))?;
+        kernel_gate(lvm, || guard.check(vg, pool, totals))?;
         let now = drbd_csi::poll::Clock::now(&mut crate::create::Mono(self.start));
         crate::intent::require_fresh(sample, now)
     }
@@ -1247,6 +1251,10 @@ mod tests {
         /// lifetime veto as `Live::capacity`) instead of `check_charge_with`.
         lifetime: bool,
         guard: crate::monitor::Lifetime,
+        /// Lifetime only: (0-based capacity ordinal, lvs totals injected at
+        /// that call). Every other call injects [`big_totals`], the exact
+        /// geometry of the `big_layout` kernel fixtures.
+        lvs_at: Option<(usize, crate::monitor::Totals)>,
         /// Dispatch delay: (sends already recorded, ms spent between send
         /// entry and the final guard). `None` keeps the default timing.
         dispatch_ms: Option<(usize, u64)>,
@@ -1500,9 +1508,14 @@ mod tests {
         fn capacity(&mut self) -> Result<(), String> {
             use crate::monitor::kernel::{check_charge_with, fake};
             let lvm = self.hit("capacity");
+            let k = count(self, "capacity") - 1;
+            let lvs = match self.lvs_at {
+                Some((at, t)) if at == k => t,
+                _ => Some(big_totals()),
+            };
             let (kernel, guard, lifetime) = (&mut self.kernel, &mut self.guard, self.lifetime);
             kernel_gate(lvm, || match kernel {
-                Some(k) if lifetime => guard.check_with(k, fake::VU, fake::LU),
+                Some(k) if lifetime => guard.check_with(k, fake::VU, fake::LU, lvs),
                 Some(k) => check_charge_with(k, fake::VU, fake::LU),
                 None => Ok(()),
             })
@@ -3762,6 +3775,15 @@ mod tests {
         }
     }
 
+    /// Exact `(data_total, meta_total)` of the `big_layout` fixtures:
+    /// 8192 chunks of 64 KiB data, 2048 metadata blocks.
+    fn big_totals() -> (u64, u64) {
+        (
+            8192 * crate::monitor::kernel::CHUNK_BYTES,
+            2048 * drbd_csi::pool::status::META_BLOCK_BYTES,
+        )
+    }
+
     fn status_calls(f: &Fake) -> usize {
         f.kernel.as_ref().unwrap().status_calls as usize
     }
@@ -3860,6 +3882,65 @@ mod tests {
             assert_eq!(f.sent[..], SEQUENCE[..n], "{n}");
             assert_eq!(status_calls(&f), n + 1, "{n}");
         }
+    }
+
+    #[test]
+    fn lifetime_guard_refuses_lvs_geometry_mismatch_at_first_middle_last() {
+        use crate::monitor::kernel::fake::{big_healthy, big_line};
+        use crate::monitor::kernel::{CHUNK_BYTES, LVS_DRIFT};
+        use drbd_csi::pool::status::META_BLOCK_BYTES;
+        let c = charge_chunks();
+        // Varying used counters, matching totals: the full sequence passes.
+        let used = |n: usize| -> Vec<_> {
+            (0..n)
+                .map(|i| {
+                    if i % 2 == 1 {
+                        big_line(400 + c, 100)
+                    } else {
+                        big_healthy()
+                    }
+                })
+                .collect()
+        };
+        let mut ok = guarded(used(SEQUENCE.len()), None);
+        run_with(&mut ok, HOST).unwrap();
+        assert_eq!(ok.sent[..], SEQUENCE[..]);
+        let gates = capacity_vetoes(&ok);
+        assert_eq!(gates.len(), SEQUENCE.len());
+        let (d, m) = big_totals();
+        // Each alternative still has ample room on both sources.
+        let bad = [
+            Some((d - CHUNK_BYTES, m)),
+            Some((d + CHUNK_BYTES, m)),
+            Some((d, m - META_BLOCK_BYTES)),
+            Some((d, m + META_BLOCK_BYTES)),
+            Some((2 * d, 2 * m)),
+            None,
+        ];
+        // First (before any send), middle, last (final detached check).
+        let picks = [gates[0], gates[gates.len() / 2], gates[gates.len() - 1]];
+        for (k, sends) in picks {
+            for t in bad {
+                let mut f = guarded(used(SEQUENCE.len()), None);
+                f.lvs_at = Some((k, t));
+                let e = run_with(&mut f, HOST).unwrap_err();
+                assert!(e.contains(LVS_DRIFT), "{k} {t:?}: {e}");
+                assert_eq!(f.sent[..], ok.sent[..sends], "{k} {t:?}");
+                assert_eq!(f.done, sends, "{k} {t:?}");
+                assert_eq!(*f.calls.last().unwrap(), "capacity", "{k} {t:?}");
+                assert_eq!(count(&f, "capacity"), k + 1, "{k} {t:?}: never retried");
+                assert_eq!(status_calls(&f), k + 1, "{k} {t:?}: no extra read");
+                assert_eq!(f.guard.usage.reads as usize, k, "{k} {t:?}: usage kept");
+                let readies = ok.readies.len().min(f.readies.len());
+                assert_eq!(f.readies[..], ok.readies[..readies], "{k} {t:?}");
+            }
+        }
+        // First-check refusal leaves usage untouched entirely.
+        let mut f = guarded(used(1), None);
+        f.lvs_at = Some((0, None));
+        assert!(run_with(&mut f, HOST).is_err());
+        assert!(f.sent.is_empty());
+        assert_eq!(f.guard.usage, crate::monitor::Usage::default());
     }
 
     #[test]

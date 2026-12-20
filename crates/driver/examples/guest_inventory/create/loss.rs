@@ -670,6 +670,7 @@ mod tests {
                 reservations: None,
                 boot: None,
                 sample: None,
+                kguard: Default::default(),
             },
             counts: RefusedCounts::default(),
         };
@@ -710,6 +711,7 @@ mod tests {
                 reservations: None,
                 boot: None,
                 sample: None,
+                kguard: Default::default(),
             },
             counts: Counts::default(),
         };
