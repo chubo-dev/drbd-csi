@@ -157,6 +157,20 @@ pub(crate) fn exchange_with_before_recv(
     check: impl FnOnce(&[u8], &[u8], u16) -> io::Result<()>,
     before_recv: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
+    exchange_with_guards(build, check, || Ok(()), before_recv)
+}
+
+/// `exchange_with_before_recv` with a second hook run inside the send step,
+/// after the family lookup, socket setup and request build and immediately
+/// before `sendto`. A `before_send` error is returned unchanged: no
+/// datagram is sent, `before_recv` is not run and nothing is received.
+#[allow(dead_code)]
+pub(crate) fn exchange_with_guards(
+    build: impl FnOnce(u16, u32) -> Vec<u8>,
+    check: impl FnOnce(&[u8], &[u8], u16) -> io::Result<()>,
+    before_send: impl FnOnce() -> io::Result<()>,
+    before_recv: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
     use nix::sys::socket::{
         self, AddressFamily, MsgFlags, NetlinkAddr, SockFlag, SockProtocol, SockType, sockopt,
     };
@@ -180,13 +194,27 @@ pub(crate) fn exchange_with_before_recv(
         family,
         local.pid(),
         build,
-        |sent| Ok(socket::sendto(fd, sent, &kernel, MsgFlags::empty())?),
+        guarded_send(before_send, |sent| {
+            Ok(socket::sendto(fd, sent, &kernel, MsgFlags::empty())?)
+        }),
         |buf| {
             before_recv()?;
             Ok(socket::recvfrom::<NetlinkAddr>(fd, buf)?)
         },
         check,
     )
+}
+
+/// Wraps `send` so `before_send` runs immediately before it. A
+/// `before_send` error is returned unchanged and `send` is never invoked.
+fn guarded_send(
+    before_send: impl FnOnce() -> io::Result<()>,
+    send: impl FnOnce(&[u8]) -> io::Result<usize>,
+) -> impl FnOnce(&[u8]) -> io::Result<usize> {
+    move |sent| {
+        before_send()?;
+        send(sent)
+    }
 }
 
 /// The one-shot datagram portion of `exchange_with`: build, one full send,
@@ -315,5 +343,57 @@ mod marker_tests {
         let m = file.metadata().unwrap();
         assert_eq!((m.len(), m.nlink(), m.mode() & 0o7777), (0, 1, 0o600));
         fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod guarded_send_tests {
+    use super::*;
+    use nix::sys::socket::NetlinkAddr;
+    use std::cell::RefCell;
+
+    fn run(guard: io::Result<()>) -> (io::Result<()>, Vec<&'static str>) {
+        let log = RefCell::new(Vec::new());
+        let r = datagram(
+            7,
+            9,
+            |_, _| {
+                log.borrow_mut().push("build");
+                vec![1, 2, 3]
+            },
+            guarded_send(
+                || {
+                    log.borrow_mut().push("guard");
+                    guard
+                },
+                |sent| {
+                    log.borrow_mut().push("send");
+                    Ok(sent.len())
+                },
+            ),
+            |_buf| {
+                log.borrow_mut().push("recv");
+                Ok((0, Some(NetlinkAddr::new(0, 0))))
+            },
+            |_, _, _| {
+                log.borrow_mut().push("check");
+                Ok(())
+            },
+        );
+        (r, log.into_inner())
+    }
+
+    #[test]
+    fn refused_guard_sends_receives_and_checks_nothing() {
+        let (r, log) = run(Err(ErrorKind::TimedOut.into()));
+        assert_eq!(r.unwrap_err().kind(), ErrorKind::TimedOut);
+        assert_eq!(log, ["build", "guard"]);
+    }
+
+    #[test]
+    fn passing_guard_runs_immediately_before_send() {
+        let (r, log) = run(Ok(()));
+        r.unwrap();
+        assert_eq!(log, ["build", "guard", "send", "recv", "check"]);
     }
 }
