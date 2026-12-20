@@ -641,6 +641,24 @@ and the inherited `/proc/PID/fd/N` matching the original fd's dev and inode.
 `probe_caller` is unchanged. Tests use temporary directories, unprivileged
 seams and inert children only.
 
+Review corrections: `/root` is appended after the stdlib on `sys.path`.
+The `guest_inventory` identity (dev, inode, mode, links, uid, size, mtime,
+ctime) is pinned by `lstat` before `_open_exe`; the returned fd and the path
+must both match that original tuple, which is kept for all later checks.
+The original read pipe must be quiet (no byte, EOF or error) after the last
+check immediately before the marker's `O_EXCL` (in `serve_terminal` and in
+`Guest.marker`) and immediately before `Popen`; otherwise nothing is spent
+or launched respectively. The directory timestamps are pinned right after
+marker creation, before any write or sync, and compared (not repinned) after
+both syncs; the marker fd stays open until the path and both syncs are
+validated. Any mismatch is final: the marker stays, no spawn, no retry, the
+guest is poisoned and its fds closed.
+
+Limits: edit detection relies on mtime/ctime, so a change within the
+filesystem timestamp resolution, or by a writer that restores timestamps
+(root), is not detected. Trusted exclusive provisioning and no racing
+writers remain mandatory; nothing here proves exclusion of a hostile root.
+
 Still missing: the external watchdog for hung callbacks, proof of
 uninterrupted exclusion, independent review of the guest entrypoint, and
 acceptance evidence. No Connect, release,

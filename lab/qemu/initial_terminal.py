@@ -459,6 +459,8 @@ def serve_terminal(rfd, wfd, node, pins, deadline, clock, spawn, probe_caller, m
             if op == "launch" and proc is None and idx == 1 and req["arg"] is None:
                 st._window(deadline, clock)
                 check()
+                if not st.quiet(rfd):  # queued input refuses before any spend
+                    _fail()
                 if marker() is not True:  # after this, any failure is final
                     _fail()
                 st._window(deadline, clock)

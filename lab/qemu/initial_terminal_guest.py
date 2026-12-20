@@ -28,7 +28,7 @@ import sys
 import time
 
 if __name__ == "__main__":
-    sys.path.insert(0, "/root")
+    sys.path.append("/root")  # after stdlib: /root cannot shadow stdlib modules
 
 import initial  # noqa: E402
 import initial_observer as io  # noqa: E402
@@ -65,7 +65,7 @@ class Guest:
                  fsync=os.fsync):
         self.root, self.uid, self.hostname, self.boot_id = root, uid, hostname, boot_id
         self.open_exe, self.popen, self.probe_fd, self.fsync = open_exe, popen, probe, fsync
-        self.dirfd = self.exe = self.spent = self.dirt = self.proc = None
+        self.dirfd = self.exe = self.spent = self.dirt = self.proc = self.rfd = None
         self.spending = False
         self.poisoned = False
 
@@ -129,11 +129,15 @@ class Guest:
         self.node, self.pins = node, pins
         if self.hostname() != pins["host"] or self.boot_id() != pins["boot"]:
             _fail()
-        self.exe = self.open_exe(os.path.join(self.root, EXE), pins["sha256"], deadline, clock)
-        if type(self.exe) is not int or self.exe < 3:
+        # Pin the executable BEFORE verification: any edit during open_exe
+        # (even same inode, same length) changes mtime/ctime and refuses.
+        self.exe_id = _id(os.stat(EXE, dir_fd=self.dirfd, follow_symlinks=False))
+        fd = self.open_exe(os.path.join(self.root, EXE), pins["sha256"], deadline, clock)
+        if type(fd) is not int or fd < 3:
             _fail()
-        self.exe_id = _id(os.fstat(self.exe))
-        if _id(os.stat(EXE, dir_fd=self.dirfd, follow_symlinks=False)) != self.exe_id:
+        self.exe = fd  # serve's finally closes it, even on mismatch below
+        if (_id(os.fstat(fd)) != self.exe_id
+                or _id(os.stat(EXE, dir_fd=self.dirfd, follow_symlinks=False)) != self.exe_id):
             _fail()
         self.check()
         return node, pins
@@ -171,18 +175,30 @@ class Guest:
             self.poisoned = True
             raise ip.ProbeError("terminal channel refused") from None
 
+    def _quiet(self):
+        try:
+            if getattr(self, "rfd", None) is None or not st.quiet(self.rfd):
+                _fail()
+        except BaseException:
+            self.poisoned = True
+            raise ip.ProbeError("terminal channel refused") from None
+
     # ---------------------------------------------------------------- spend
     def marker(self):
         if self.spending:
             self.poisoned = True
             _fail()
         self.check()
+        self._quiet()  # queued input or EOF: refuse without spending
         self.spending = True  # final from here on, even if nothing starts
         self.dirt = None
         try:
             fd = os.open(SPENT, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                          0o600, dir_fd=self.dirfd)
             try:
+                # Pin the directory timestamps our own creation produced,
+                # before any write or sync; later moves mean another entry.
+                dirt = _id(self._dir(), _TS)
                 n = 0
                 while n < len(self.traw):
                     w = os.write(fd, self.traw[n:])
@@ -195,13 +211,15 @@ class Guest:
                 self.fsync(fd)
                 if _id(os.fstat(fd)) != created:
                     _fail()
+                self.fsync(self.dirfd)
+                # fd stays open until the path and both syncs are validated.
+                raw, spent = self._read(SPENT)
+                if (spent != created or raw != self.traw or _id(os.fstat(fd)) != created
+                        or _id(self._dir(), _TS) != dirt):
+                    _fail()
             finally:
                 os.close(fd)
-            self.fsync(self.dirfd)
-            raw, self.spent = self._read(SPENT)
-            if self.spent != created or raw != self.traw:
-                _fail()
-            self.dirt = _id(self._dir(), _TS)
+            self.spent, self.dirt = spent, dirt
         except BaseException:
             self.poisoned = True
             raise
@@ -214,6 +232,7 @@ class Guest:
         if not self.spending or argv != self.argv or getattr(self, "proc", None) is not None:
             self.poisoned = True
             _fail()
+        self._quiet()  # queued input: never launch
         self.proc = self.popen(list(argv), executable="/proc/self/fd/%d" % self.exe,
                                pass_fds=(self.exe,), shell=False, close_fds=True, cwd="/",
                                env=dict(it._LVM_ENV), bufsize=0, stdin=subprocess.PIPE,
@@ -232,6 +251,7 @@ def serve(g, rfd, wfd, deadline, clock=time.monotonic):
     """Load, then serve exactly one terminal session. True only on success."""
     st._pipe_end(rfd, os.O_RDONLY)
     st._pipe_end(wfd, os.O_WRONLY)
+    g.rfd = rfd  # original read pipe, rechecked just before spend and spawn
     try:
         node, pins = g.load(deadline, clock)
         return it.serve_terminal(rfd, wfd, node, pins, deadline, clock, g.spawn, g.probe,

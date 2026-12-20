@@ -322,7 +322,7 @@ class GuestEntry(unittest.TestCase):
                              probe=probe, fsync=fsync)
 
     def drive(self, g, pin=None):
-        r, w = os.pipe()
+        r, self.w = os.pipe()
         ro, wo = os.pipe()
         out, dl = [], time.monotonic() + 20
 
@@ -344,13 +344,14 @@ class GuestEntry(unittest.TestCase):
                 req.update(v=it.V, op=op, node=0, pin=pin or it.pin_of(0, self.tp),
                            chan="1" * 32, idx=idx, ch="%032x" % (idx + 1),
                            arg=line if op == "stop" else None)
-                st.write_frame(w, ip.canonical(req), dl, time.monotonic)
+                st.write_frame(self.w, ip.canonical(req), dl, time.monotonic)
                 ip.parse_frame(st.read_frame(ro, dl, time.monotonic))
         except Exception:
             pass
         finally:
-            if w is not None:
-                os.close(w)
+            if self.w is not None:
+                os.close(self.w)
+                self.w = None
             th.join(25)
             os.close(ro)
         return out[0]
@@ -453,6 +454,98 @@ class GuestEntry(unittest.TestCase):
 
     def test_disabled_entrypoint(self):
         self.assertEqual(self.tg.main(["initial-terminal"]), self.tg.FAIL)
+
+    def assert_closed_no_launch(self, g, spent):
+        self.assertEqual(self.kws, [])
+        self.assertEqual(os.path.exists(self.spent()), spent)
+        self.assertTrue(g.poisoned)
+        self.assertIsNone(g.exe)
+        self.assertIsNone(g.dirfd)
+
+    def inject_in_last_check(self, g, seam, act):
+        """Run `act` inside Guest.check called from Guest.<seam>, i.e. after
+        serve_terminal's own quiet check, just before O_EXCL or Popen."""
+        real_seam, real_check, armed = getattr(g, seam), g.check, []
+
+        def check():
+            real_check()
+            if armed and not armed[1:]:
+                armed.append(True)
+                act()
+
+        def wrapped(*a):
+            armed.append(True)
+            return real_seam(*a)
+
+        g.check = check
+        setattr(g, seam, wrapped)
+
+    def surplus(self):
+        os.write(self.w, b"x")
+
+    def eof(self):
+        w, self.w = self.w, None
+        os.close(w)
+
+    def test_surplus_or_eof_before_marker_does_not_spend(self):
+        for act in (self.surplus, self.eof):
+            with self.subTest(act=act.__name__):
+                g = self.make_guest()
+                self.inject_in_last_check(g, "marker", act)
+                self.assertFalse(self.drive(g))
+                self.assert_closed_no_launch(g, spent=False)
+
+    def test_surplus_before_spawn_does_not_launch(self):
+        g = self.make_guest()
+        self.inject_in_last_check(g, "spawn", self.surplus)
+        self.assertFalse(self.drive(g))
+        self.assert_closed_no_launch(g, spent=True)
+
+    def test_same_length_edit_during_executable_verification_refused(self):
+        g = self.make_guest()
+        real = g.open_exe
+        path = os.path.join(self.root, "guest_inventory")
+
+        def edit(*a):
+            s = os.stat(path)
+            fd = os.open(path, os.O_WRONLY)
+            os.write(fd, b"INERT")  # same inode, same length
+            os.close(fd)
+            os.utime(path, ns=(s.st_atime_ns, s.st_mtime_ns + 10**9))
+            return real(*a)
+
+        g.open_exe = edit
+        self.assertFalse(self.drive(g))
+        self.assert_closed_no_launch(g, spent=False)
+
+    def test_unrelated_directory_entry_during_file_sync_is_final(self):
+        g = self.make_guest()
+        sync = g.fsync
+
+        def intrude(fd):
+            sync(fd)
+            if fd != g.dirfd:
+                s = os.stat(self.root)
+                self.put("unrelated", b"x")
+                os.utime(self.root, ns=(s.st_atime_ns, s.st_mtime_ns + 10**9))
+
+        g.fsync = intrude
+        self.assertFalse(self.drive(g))
+        self.assert_closed_no_launch(g, spent=True)
+
+    def test_same_bytes_replacement_during_file_sync_is_final(self):
+        g = self.make_guest()
+        sync = g.fsync
+
+        def swap(fd):
+            sync(fd)
+            if fd != g.dirfd:
+                os.rename(self.spent(), os.path.join(self.mdir, "moved"))
+                self.put("terminal-spent", g.traw)
+
+        g.fsync = swap
+        self.assertFalse(self.drive(g))
+        self.assert_closed_no_launch(g, spent=True)
 
 
 for name in tis_ssh._HELPERS:
