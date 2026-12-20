@@ -190,10 +190,10 @@ stable key, reset tokens yield `Gap` and `node_uid` is on persistent storage.
 
 `verify-backend --backend=wonton --port=N` runs the read-only
 `wonton::bootstrap::verify_backend` check against an OpenWonton server on
-`127.0.0.1:N` (canonical decimal, 1024..=65535). No other arguments or orders
-are accepted. It never writes and does not use the scratch prefix.
+`127.0.0.1:N` (canonical decimal, 1024..=65535). Only the optional final argument
+`--checkpoint` described below is also accepted. It never writes and does not use the scratch prefix.
 
-Stdin carries three LF-terminated JSON lines from a trusted supervisor:
+Without `--checkpoint`, stdin carries three LF-terminated JSON lines from a trusted supervisor:
 
 1. Manifest, at most 36 MiB including the LF:
    `{"generation":G,"epoch_index":u64,"slots":[{"key":str,"created":u64,"modified":u64,"record":hex}]}`
@@ -226,3 +226,41 @@ generation is independently live, the manifest is the latest complete
 inventory, writers are quiescent and drained, and a new namespace and epoch
 follow any restore. A stale service and a stale authority together cannot be
 detected. Nothing is inferred about keys the manifest omits.
+
+#### Checkpoint comparison (`--checkpoint`)
+
+The generation-only check cannot reject a stale manifest together with a
+matching rollback of the service inside a still-current epoch. For example, a
+writer commits record `r2` over `r1` in epoch `E`, the service is restored to
+`r1` without provisioning a new namespace or epoch, and the supervisor still
+holds the `r1` manifest. Every GET and both generation answers match.
+
+`verify-backend --backend=wonton --port=N --checkpoint` (the exact optional
+final argument) runs `wonton::bootstrap::verify_checkpoint` instead. The old
+form and its protocol are unchanged. The new mode uses the following input.
+
+1. The comparison manifest, as above.
+2. On each flushed `checkpoint` prompt, one attestation line of at most 512
+   bytes including the LF,
+   `{"id":hex32,"hold":hex32,"clean":true,"exclusive":true,"drained":true}`,
+   followed by a separate ordinary manifest line holding the entire latest
+   clean inventory recorded by that checkpoint.
+
+There is exactly one prompt before and one after the reads. Each supplied
+inventory must equal the comparison manifest exactly, including slot order,
+before its generation is used. Otherwise the run stops, before any GET on the
+first prompt. `id` and `hold` are opaque, nonzero and from distinct domains.
+The first answer pins both and the last must repeat them, so a replaced or
+lost hold, or a new checkpoint with an identical inventory, is refused. Any
+`false`, missing, malformed, unknown or repeated field, uppercase hex, an
+array, the old generation format, or EOF is refused. There is no fallback,
+write, reopen, lock acquisition, retry or absence inference. Success prints
+`matched`.
+
+The trusted parent must supply
+them on demand from a provider that returns only the latest independently
+durable clean checkpoint under an active exclusive hold with every writer
+fenced and drained, or refuses. Writers must mark the state dirty, outside the
+restore domain, before any write, and every restore must still provision a
+fresh namespace and epoch. An untrusted or stale provider remains an external
+blocker. This mode is not a provider and enables no writes.

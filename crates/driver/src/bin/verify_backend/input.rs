@@ -5,7 +5,7 @@ use std::fmt;
 use std::io::{BufRead, Read};
 use std::marker::PhantomData;
 
-use drbd_csi::wonton::bootstrap::{Generation, Manifest, Pin, Refused};
+use drbd_csi::wonton::bootstrap::{Checkpoint, Generation, Manifest, Pin, Refused};
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 
@@ -118,6 +118,42 @@ pub fn read_manifest(input: &mut impl BufRead) -> Result<Manifest, Refused> {
         generation: generation(raw.generation.0)?,
         epoch_index: raw.epoch_index,
         slots,
+    })
+}
+
+/// Checkpoint attestation line cap, including the LF.
+pub const MAX_CHECKPOINT_LINE: usize = 512;
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCheckpoint {
+    id: String,
+    hold: String,
+    clean: bool,
+    exclusive: bool,
+    drained: bool,
+}
+
+fn id16(s: &str) -> Result<[u8; 16], Refused> {
+    let id: [u8; 16] = hex(s)?.try_into().map_err(|_| Refused)?;
+    if id == [0; 16] {
+        return Err(Refused);
+    }
+    Ok(id)
+}
+
+/// Reads one checkpoint attestation line, then its separate manifest line.
+pub fn read_checkpoint(input: &mut impl BufRead) -> Result<Checkpoint, Refused> {
+    let raw: RawCheckpoint = object(&line(input, MAX_CHECKPOINT_LINE)?)?;
+    if !(raw.clean && raw.exclusive && raw.drained) {
+        return Err(Refused);
+    }
+    let id = id16(&raw.id)?;
+    let hold = id16(&raw.hold)?;
+    Ok(Checkpoint {
+        id,
+        hold,
+        manifest: read_manifest(input)?,
     })
 }
 
