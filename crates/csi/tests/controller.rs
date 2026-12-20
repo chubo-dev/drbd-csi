@@ -1171,6 +1171,156 @@ fn fresh_journal(path: &Path) -> std::fs::File {
         .expect("fresh journal")
 }
 
+/// Request carrying a real `grpc-timeout` deadline.
+fn timed<T>(message: T) -> tonic::Request<T> {
+    let mut r = tonic::Request::new(message);
+    r.set_timeout(Duration::from_secs(1));
+    r
+}
+
+/// Drives `call` until it fails with tonic's own deadline status while the
+/// handler is held after commit. The release sender stays alive until the
+/// call has failed; the handler may be gone afterwards, so a closed release
+/// receiver is tolerated. Returns the committed ID.
+async fn time_out_at_pause<T: std::fmt::Debug>(
+    call: impl std::future::Future<Output = Result<tonic::Response<T>, tonic::Status>>,
+    pause: PostcommitPause,
+) -> String {
+    let PostcommitPause { reached, release } = pause;
+    let (result, id) = tokio::join!(call, reached);
+    let id = id.expect("reached after commit");
+    let status = result.expect_err("no success after timeout");
+    // tonic 0.14.11 status.rs: Cancelled with "Timeout expired".
+    assert_eq!(status.code(), Code::Cancelled, "{status:?}");
+    assert!(status.message().contains("Timeout expired"), "{status:?}");
+    let _ = release.send(());
+    id
+}
+
+/// Actual gRPC timeouts after create, publish and delete commits, each
+/// followed by graceful shutdown and an independent journal reopen on a
+/// fresh socket. Claims are fake; no real fencing is shown.
+#[tokio::test(flavor = "current_thread")]
+async fn timed_out_committed_calls_retry_after_journal_reopen() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("journal");
+    let full = 2 * VOLUME_BYTES;
+    let reopen = || FakeRuntime::reopen_journal(open_rw(&path)).expect("reopen");
+    let read = || std::fs::read(&path).expect("read journal");
+
+    // Phase 1: CreateVolume times out after commit.
+    let runtime = FakeRuntime::initialize_journal(fresh_journal(&path)).expect("init");
+    let s = Server::start(&dir, "t1.sock", runtime.clone()).await;
+    let id = tokio::time::timeout(BOUND, async {
+        let pause = runtime.arm_create().expect("arm create");
+        let mut c = s.client.clone();
+        time_out_at_pause(c.create_volume(timed(req("pvc-t"))), pause).await
+    })
+    .await
+    .expect("create timeout phase within bound");
+    s.shutdown().await;
+    drop(runtime);
+
+    let runtime = reopen();
+    let mut s = Server::start(&dir, "t2.sock", runtime.clone()).await;
+    tokio::time::timeout(BOUND, async {
+        let c = &mut s.client;
+        assert_eq!(free(c).await, VOLUME_BYTES, "one charge");
+        let before = read();
+        assert_eq!(create(c, req("pvc-t")).await.expect("retry").volume_id, id);
+        assert_eq!(read(), before);
+        let mut bad = req("pvc-t");
+        bad.capacity_range = range(VOLUME_BYTES + 1, 0);
+        assert_eq!(create(c, bad).await, Err(Code::AlreadyExists));
+        assert_eq!(read(), before);
+        assert_eq!(free(c).await, VOLUME_BYTES, "still one charge");
+
+        // Phase 2: ControllerPublishVolume times out after commit.
+        let pause = runtime.arm_publish().expect("arm publish");
+        let mut c2 = c.clone();
+        let got = time_out_at_pause(
+            c2.controller_publish_volume(timed(preq(&id, "lab-a"))),
+            pause,
+        )
+        .await;
+        assert_eq!(got, id);
+    })
+    .await
+    .expect("publish timeout phase within bound");
+    s.shutdown().await;
+    drop(runtime);
+
+    let runtime = reopen();
+    let mut s = Server::start(&dir, "t3.sock", runtime.clone()).await;
+    let claim = evidence(&id, "lab-a", 1);
+    tokio::time::timeout(BOUND, async {
+        let c = &mut s.client;
+        assert_eq!(runtime.claim(&id).expect("claim"), Some(claim.clone()));
+        let before = read();
+        // Same-node retry races a second-node writer on cloned clients.
+        let (mut c1, mut c2) = (c.clone(), c.clone());
+        let (same, second) = tokio::join!(
+            publish(&mut c1, preq(&id, "lab-a")),
+            publish(&mut c2, preq(&id, "lab-b")),
+        );
+        assert_eq!(same, Ok(()));
+        assert_eq!(second, Err(Code::FailedPrecondition));
+        assert_eq!(runtime.claim(&id).expect("claim"), Some(claim.clone()));
+        assert_eq!(read(), before);
+
+        assert_eq!(
+            unpublish(c, ureq(&id, "lab-a")).await,
+            Err(Code::FailedPrecondition)
+        );
+        assert_eq!(delete(c, &id).await, Err(Code::FailedPrecondition));
+        for stale in [evidence(&id, "lab-a", 0), evidence(&id, "lab-b", 1)] {
+            assert_eq!(
+                runtime.simulate_release(&stale).expect_err("stale").code(),
+                Code::FailedPrecondition
+            );
+        }
+        assert_eq!(runtime.claim(&id).expect("claim"), Some(claim.clone()));
+        assert_eq!(read(), before);
+
+        // Only the exact simulated release lets unpublish proceed.
+        runtime.simulate_release(&claim).expect("exact release");
+        assert_eq!(unpublish(c, ureq(&id, "lab-a")).await, Ok(()));
+
+        // Phase 3: DeleteVolume times out after commit.
+        let pause = runtime.arm_delete().expect("arm delete");
+        let mut c3 = c.clone();
+        let got = time_out_at_pause(c3.delete_volume(timed(del(&id))), pause).await;
+        assert_eq!(got, id);
+    })
+    .await
+    .expect("delete timeout phase within bound");
+    s.shutdown().await;
+    drop(runtime);
+
+    let runtime = reopen();
+    let mut s = Server::start(&dir, "t4.sock", runtime.clone()).await;
+    tokio::time::timeout(BOUND, async {
+        let c = &mut s.client;
+        assert_eq!(free(c).await, full, "capacity freed");
+        assert_eq!(runtime.claim(&id).expect("claim"), None);
+        let before = read();
+        assert_eq!(delete(c, &id).await, Ok(()));
+        assert_eq!(read(), before);
+        let recreated = create(c, req("pvc-t")).await.expect("recreate").volume_id;
+        assert_ne!(recreated, id);
+        assert_eq!(delete(c, &id).await, Ok(()), "old delete harmless");
+        assert_eq!(
+            create(c, req("pvc-t")).await.expect("replay").volume_id,
+            recreated
+        );
+        assert_eq!(free(c).await, VOLUME_BYTES);
+    })
+    .await
+    .expect("reopened delete retry within bound");
+    s.shutdown().await;
+    drop(runtime);
+}
+
 /// Runs `journal_restart_child` in a separate process with a bounded wait.
 async fn run_child(dir: &Path, mode: &str, id: &str) -> i32 {
     let mut child = std::process::Command::new(std::env::current_exe().expect("test exe"))
