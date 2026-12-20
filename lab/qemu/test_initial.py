@@ -1499,5 +1499,219 @@ class BlankStart(unittest.TestCase):
         self.assertEqual(self.launches(), [0, 1])
 
 
+PIDS = ((4242, 987654), (4243, 987700))
+
+
+class BlankObserved(unittest.TestCase):
+    """start_observed over the real BlankTrial with scripted callbacks."""
+
+    tearDown = Blank.tearDown
+    inspect_disk, scan, setup, inspect, create = (
+        Blank.inspect_disk, Blank.scan, Blank.setup, Blank.inspect, Blank.create)
+    go, assertPoisoned = Blank.go, Blank.assertPoisoned
+    snapshot, ib, probe = BlankPreflight.snapshot, BlankPreflight.ib, BlankPreflight.probe
+    argv, launches, refused = BlankStart.argv, BlankStart.launches, BlankStart.refused
+    observe = BlankStart.observe  # used by refused() for the relay refusal only
+
+    def setUp(self, preflight=True):
+        BlankStart.setUp(self, preflight)
+        self.pids = list(PIDS)
+        self.probes = {}  # node -> list of scripted probe results, else live
+
+    def oib(self, i, phase):
+        self.log.append(("bound", i, phase))
+        return self.bound[i]
+
+    def olaunch(self, i, argv):
+        self.log.append(("launch", i, argv))
+        self.started.append(i)
+        return self.pids[i]
+
+    def oobserve(self, i):
+        self.log.append(("observe", i))
+        q = self.probes.get(i)
+        p = q.pop(0) if q else self.pids[i] + (self.argv(i),)
+        return (MADE[i][0], INIT[i], self.plan, "Ready csi42 csi43 %d\n" % i, p)
+
+    def start(self, plan=..., ib=None, launch=None, observe=None):
+        return self.t.start_observed(self.plan if plan is ... else plan, ib or self.oib,
+                                     launch or self.olaunch, observe or self.oobserve)
+
+    def test_exact_args_order_and_journal(self):
+        self.assertIsNone(self.start())
+        self.assertEqual(self.launches(), [0, 1])
+        self.assertEqual([e[2] for e in self.log if e[0] == "launch"], [self.argv(0), self.argv(1)])
+        kinds = [e[:3] if e[0] == "bound" else e[:2] for e in self.log]
+        d, r = "detached", "ready"
+        b_dd = [("bound", 0, d), ("bound", 1, d)]
+        b_rd = [("bound", 0, r), ("bound", 1, d)]
+        b_rr = [("bound", 0, r), ("bound", 1, r)]
+        o0, o1 = ("observe", 0), ("observe", 1)
+        self.assertEqual(kinds, b_dd + b_dd + [("launch", 0)] + b_rd + [o0] + b_rd
+                         + [o0, ("launch", 1)] + b_rr + [o0, o1] + b_rr + [o0, o1])
+        want = tuple("proc-v1:%s:%s:%d:%d" % (HOSTS[i], INIT[i], *PIDS[i]) for i in range(2))
+        self.assertEqual(self.t._ready, want)
+        with self.assertRaises(RelayError):
+            self.start()
+        self.assertEqual(self.launches(), [0, 1])
+
+    def bad_probe_before_peer(self, p):
+        self.probes[0] = [p]
+        self.refused()
+        self.assertEqual(self.launches(), [0], "never start peer after mismatch")
+
+    def test_replaced_process_or_argv_drift_before_peer(self):
+        argv = self.argv(0)
+        S = type("S", (str,), {"__eq__": lambda s, o: True, "__hash__": str.__hash__})
+        I = type("I", (int,), {})
+        for p in (
+            (4242, 987655, argv),               # reused pid, new ticks
+            (4244, 987654, argv),               # other pid
+            (4242, 987654, argv[:-1]),          # truncated argv
+            (4242, 987654, argv[:2] + ("--run", "f" * 32) + argv[4:]),  # swapped run
+            (4242, 987654, list(argv)),         # not a tuple
+            (4242, 987654, argv[:1] + (S(argv[1]),) + argv[2:]),  # untrusted equality
+            (True, 987654, argv),               # bool
+            (I(4242), 987654, argv),            # int subclass
+            (4242, 987654),                     # malformed
+            None,
+        ):
+            self.tearDown()
+            self.setUp()
+            self.bad_probe_before_peer(p)
+
+    def test_late_drift_at_subsequent_ready_inspection(self):
+        good = PIDS[0] + (self.argv(0),)
+        # node 0: before peer launch, after peer launch ok; final inspection drifts.
+        self.probes[0] = [good, good, good, (4242, 987654, ("guest_inventory",))]
+        self.refused()
+        self.assertEqual(self.launches(), [0, 1])
+        self.tearDown()
+        self.setUp()
+        self.probes[1] = [PIDS[1] + (self.argv(1),), (4243, 1, self.argv(1))]
+        self.refused()
+        self.assertEqual(self.launches(), [0, 1])
+
+    def test_invalid_launch_results(self):
+        for r in ((0, 5), (4194305, 5), (5, 0), (5, 2 ** 64), (True, 5), (5, 5.0),
+                  [5, 5], (5,), "vm-a/pid-11", None):
+            self.tearDown()
+            self.setUp()
+            self.pids[0] = r
+            self.refused()
+            self.assertEqual(self.launches(), [0])
+
+    def test_lost_observation(self):
+        def observe(i):
+            raise OSError("canary")
+
+        self.refused(observe=observe)
+        self.assertEqual(self.launches(), [0])
+
+    def test_reentry_poisons(self):
+        def launch(i, argv):
+            self.log.append(("launch", i, argv))
+            try:
+                self.start()
+            except RelayError:
+                pass
+            return self.pids[i]
+
+        self.refused(launch=launch)
+        self.assertEqual(self.launches(), [0])
+
+    def test_requires_preflight(self):
+        self.tearDown()
+        self.setUp(preflight=False)
+        self.refused()
+        self.assertEqual(self.launches(), [])
+
+
+def stat_line(pid=4242, comm="guest_inventory", state="S", ticks=987654):
+    f = [state] + ["0"] * 18 + [str(ticks)] + ["0"] * 30
+    return ("%d (%s) %s\n" % (pid, comm, " ".join(f))).encode()
+
+
+ARGV = ("guest_inventory", "init-pair-agree", "--run", "a" * 32)
+
+
+class Probe(unittest.TestCase):
+    def go(self, stats=None, exe="/root/guest_inventory", cmd=None, pid=4242):
+        stats = list(stats or [stat_line(), stat_line()])
+        cmd = cmd if cmd is not None else b"\0".join(a.encode() for a in ARGV) + b"\0"
+        self.reads = []
+
+        def read(path, limit):
+            self.reads.append((path, limit))
+            if isinstance(stats, Exception):
+                raise stats
+            if path.endswith("/stat"):
+                s = stats.pop(0)
+                if isinstance(s, Exception):
+                    raise s
+                return s
+            self.assertEqual(path, "/proc/%d/cmdline" % pid)
+            return cmd
+
+        def readlink(path):
+            self.assertEqual(path, "/proc/%d/exe" % pid)
+            if isinstance(exe, Exception):
+                raise exe
+            return exe
+
+        with mock.patch.object(initial, "_proc_read", read), \
+                mock.patch.object(initial, "_proc_readlink", readlink):
+            return initial.probe_caller(pid)
+
+    def bad(self, **kw):
+        with self.assertRaises(RelayError) as cm:
+            self.go(**kw)
+        for v in ("4242", "987654", "a" * 32, "canary"):
+            self.assertNotIn(v, str(cm.exception))
+        self.assertIsNone(cm.exception.__cause__)
+
+    def test_ok(self):
+        self.assertEqual(self.go(), (4242, 987654, ARGV))
+        self.assertEqual(self.reads, [("/proc/4242/stat", 1024), ("/proc/4242/cmdline", 4096),
+                                      ("/proc/4242/stat", 1024)])
+        self.assertEqual(self.go(stats=[stat_line(state="R")] * 2)[1], 987654)
+
+    def test_failures(self):
+        for pid in (0, -1, 4194305, True, 4242.0, "4242"):
+            with self.assertRaises(RelayError):
+                initial.probe_caller(pid)
+        self.bad(stats=[FileNotFoundError("canary")])           # missing pid
+        self.bad(stats=[stat_line(), FileNotFoundError("x")])   # exited mid-read
+        self.bad(exe="/root/guest_inventory (deleted)")
+        self.bad(exe="/usr/bin/sh")
+        self.bad(exe=PermissionError("canary"))
+        self.bad(stats=[stat_line(comm="sh")] * 2)              # swapped command
+        self.bad(stats=[stat_line(comm="guest_inventor")] * 2)
+        self.bad(stats=[stat_line(state="Z")] * 2)              # zombie
+        self.bad(stats=[stat_line(state="T")] * 2)
+        self.bad(stats=[stat_line(), stat_line(ticks=987655)])  # changed mid-read
+        self.bad(stats=[stat_line(pid=4243)] * 2)               # reused/other pid
+        self.bad(stats=[stat_line(ticks=0)] * 2)
+        self.bad(stats=[stat_line()[:40]] * 2)                   # malformed
+        for invalid in (
+            stat_line().split(b"987654")[0] + b"987654\n",  # complete ticks, missing tail
+            stat_line().replace(b" 0 ", b" x ", 1),
+            stat_line().replace(b" 0 ", b"  ", 1),
+            stat_line().rstrip(b"\n"),
+            stat_line() + b"\n",
+        ):
+            self.bad(stats=[invalid] * 2)
+        self.bad(stats=[b"", b""])
+        self.bad(stats=[b"x" * 1025] * 2)
+        self.bad(stats=[stat_line().replace(b"987654", b"0987654")] * 2)
+        self.bad(stats=[stat_line().replace(b"987654", b"\xff")] * 2)
+        self.bad(cmd=b"")
+        self.bad(cmd=b"guest_inventory")                         # not NUL-terminated
+        self.bad(cmd=b"guest_inventory\0\0x\0")                  # empty field
+        self.bad(cmd=b"guest_inventory\0\xff\0")
+        self.bad(cmd=b"g" * 4096 + b"\0")
+        self.bad(cmd="guest_inventory\0")
+
+
 if __name__ == "__main__":
     unittest.main()

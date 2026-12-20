@@ -720,3 +720,160 @@ class BlankTrial(Trial):
         if len(idents) != 2:
             _fail("caller missing")
         self._ready = tuple(idents)
+
+    def start_observed(self, plan, inspect_bound, launch, observe):
+        """Opt-in `start_ready` with guest-side process identity rechecks.
+
+        Delegates exclusively to `start_ready`, which owns poisoning, order,
+        pins and tuple validation. Trusted callbacks:
+          inspect_bound(i, phase): phase is literal 'detached' until node i
+            launched successfully, then 'ready'; returns today's bound tuple.
+          launch(i, argv): from the exclusive supervisor of that actual guest
+            child, after its Ready, returns (pid, start_ticks) plain ints.
+          observe(i): returns (vm_id, init_boot, plan, ready_line,
+            probe_result); probe_result is `probe_caller(pid)` run inside
+            guest i, an exact (pid, start_ticks, argv_tuple).
+        Process identity alone proves neither continuous exclusion nor disk
+        state. Transport, executable digest and VM custody are the caller's.
+        """
+        hosts = self.hosts
+        launched = [None, None]  # (pid, ticks, argv) per node, memory only
+
+        def wrapped_bound(i):
+            return inspect_bound(i, "ready" if launched[i] is not None else "detached")
+
+        def wrapped_launch(i, argv):
+            if type(i) is not int or i not in (0, 1) or launched[i] is not None:
+                _fail("launch not witnessed")
+            r = launch(i, argv)
+            if not _proc_id_ok(r, 2):
+                _fail("launch not witnessed")
+            pid, ticks = r
+            launched[i] = (pid, ticks, tuple(argv))
+            return "proc-v1:%s:%s:%d:%d" % (hosts[i], self._bound[0][i][6], pid, ticks)
+
+        def wrapped_observe(i):
+            if type(i) is not int or i not in (0, 1) or launched[i] is None:
+                _fail("caller not ready or mismatched")
+            pid, ticks, argv = launched[i]
+            got = observe(i)
+            if type(got) is not tuple or len(got) != 5 or not all(type(x) is str for x in got[:4]):
+                _fail("caller not ready or mismatched")
+            p = got[4]
+            if (
+                not _proc_id_ok(p, 3)
+                or type(p[2]) is not tuple
+                or len(p[2]) != len(argv)
+                or not all(type(x) is str for x in p[2])
+                or p[0] != pid
+                or p[1] != ticks
+                or p[2] != argv
+            ):
+                _fail("caller not ready or mismatched")
+            ident = "proc-v1:%s:%s:%d:%d" % (hosts[i], self._bound[0][i][6], pid, ticks)
+            return (got[0], ident, got[1], got[2], got[3])
+
+        return self.start_ready(plan, wrapped_bound, wrapped_launch, wrapped_observe)
+
+
+PID_MAX = 4194304
+_COMM = "guest_inventory"
+_EXE = "/root/guest_inventory"
+_STAT_MAX = 1024
+_CMDLINE_MAX = 4096
+_TICKS = re.compile(r"(0|[1-9][0-9]{0,19})\Z")
+
+
+def _proc_id_ok(t, n):
+    """Exact plain tuple whose first two items are a Linux pid and u64 ticks."""
+    return (
+        type(t) is tuple
+        and len(t) == n
+        and type(t[0]) is int
+        and type(t[1]) is int
+        and 1 <= t[0] <= PID_MAX
+        and 1 <= t[1] < 2 ** 64
+    )
+
+
+def _proc_read(path, limit):
+    """Bounded binary read; patched by tests only."""
+    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        out = b""
+        while len(out) <= limit:
+            b = os.read(fd, limit + 1 - len(out))
+            if not b:
+                break
+            out += b
+    finally:
+        os.close(fd)
+    return out
+
+
+_proc_readlink = os.readlink  # patched by tests only
+
+
+def _stat_ticks(raw, pid, limit):
+    if type(raw) is not bytes or not 0 < len(raw) <= limit:
+        _fail("caller probe malformed")
+    try:
+        s = raw.decode("ascii")
+    except UnicodeDecodeError:
+        raise RelayError("caller probe malformed") from None
+    head = "%d (" % pid
+    end = s.rfind(")")
+    if not s.startswith(head) or end < len(head):
+        _fail("caller probe malformed")
+    if s[len(head):end] != _COMM:
+        _fail("caller probe mismatched")
+    rest = s[end + 1:]
+    if not rest.startswith(" "):
+        _fail("caller probe malformed")
+    # The pinned guest exports exactly 52 fields and one terminal LF.
+    # A truncated prefix or shifted column cannot identify the original task.
+    if not rest.endswith("\n"):
+        _fail("caller probe malformed")
+    f = rest[1:-1].split(" ")
+    if len(f) != 50 or any(not re.fullmatch(r"0|-?[1-9][0-9]{0,19}", x) for x in f[1:]):
+        _fail("caller probe malformed")
+    if f[0] not in ("R", "S"):
+        _fail("caller probe state")
+    if not _TICKS.match(f[19]):
+        _fail("caller probe malformed")
+    ticks = int(f[19])
+    if not 1 <= ticks < 2 ** 64:
+        _fail("caller probe malformed")
+    return ticks
+
+
+def probe_caller(pid):
+    """Read-only identity of a `guest_inventory` process, INSIDE a disposable
+    Linux guest only. Returns (pid, start_ticks, argv_tuple). Fixed /proc root,
+    no shell, subprocess or writes; errors are fixed and carry no values."""
+    if type(pid) is not int or not 1 <= pid <= PID_MAX:
+        _fail("caller probe pid")
+    base = "/proc/%d/" % pid
+    try:
+        s1 = _proc_read(base + "stat", _STAT_MAX)
+        exe = _proc_readlink(base + "exe")
+        cmd = _proc_read(base + "cmdline", _CMDLINE_MAX)
+        s2 = _proc_read(base + "stat", _STAT_MAX)
+    except (OSError, ValueError):
+        raise RelayError("caller probe failed") from None
+    t1 = _stat_ticks(s1, pid, _STAT_MAX)
+    if type(exe) is not str or exe != _EXE:
+        _fail("caller probe mismatched")
+    if type(cmd) is not bytes or not 0 < len(cmd) <= _CMDLINE_MAX or not cmd.endswith(b"\0"):
+        _fail("caller probe malformed")
+    try:
+        text = cmd.decode("ascii")
+    except UnicodeDecodeError:
+        raise RelayError("caller probe malformed") from None
+    argv = tuple(text[:-1].split("\0"))
+    if not all(argv):
+        _fail("caller probe malformed")
+    t2 = _stat_ticks(s2, pid, _STAT_MAX)
+    if t1 != t2:
+        _fail("caller probe changed")
+    return (pid, t1, argv)

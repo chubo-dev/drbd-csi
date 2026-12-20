@@ -207,3 +207,38 @@ openers that race the reads, and they are not continuous exclusion.
 Existing time and capacity gates still apply. A phase-aware live
 controller and timing proof are still missing, and the blank-pair sync
 trial stays disabled.
+
+### Observed caller identity (`start_observed`, #12, preparation only)
+
+`BlankTrial.start_observed(plan, inspect_bound, launch, observe)` is opt-in
+and delegates exclusively to `start_ready` through wrapped callbacks;
+`start_ready` keeps all poisoning, ordering, pins and tuple validation. It
+has no extra launcher, retry or fallback and authorizes no sync.
+
+- `inspect_bound(i, phase)` receives literal `'detached'` until node i
+  launched successfully, then `'ready'`, and returns the same bound tuple.
+- `launch(i, argv)` comes from the exclusive supervisor of that actual guest
+  child, after its Ready, and returns `(pid, start_ticks)`: exact plain ints,
+  `1 <= pid <= 4194304`, nonzero u64 ticks. The identity passed to
+  `start_ready` is `proc-v1:HOST:INIT_BOOT:PID:TICKS`.
+- `observe(i)` returns `(vm_id, init_boot, plan, ready_line, probe_result)`;
+  Ready comes from that original child's own stdout and `probe_result` is
+  `probe_caller(pid)` run inside guest i: exact `(pid, start_ticks,
+  argv_tuple)`. Shapes and values are compared, exact types first, against
+  the original launch and the exact requested argv on every observation:
+  before the peer launch and at each later Ready inspection. The first
+  mismatch poisons and no peer starts.
+
+`probe_caller(pid)` runs only inside a disposable Linux guest. It reads the
+fixed `/proc/PID/stat` before and after (bounded, binary, exactly 52 fields
+with one terminal LF on this guest), requires comm
+`guest_inventory`, state `R` or `S`, canonical field 22 start ticks that do
+not change, `/proc/PID/exe` exactly `/root/guest_inventory` (a deleted
+binary fails) and a NUL-terminated ASCII cmdline of nonempty fields up to
+4096 bytes. Errors are fixed and redacted. It has no configurable root,
+shell, subprocess or writes.
+
+Trusted boundary: the controller transport that runs the probe, executable
+digest and VM custody stay with the caller. Process identity alone cannot
+prove continuous exclusion or disk state. Readiness deadlines and a real
+transport are still required.
