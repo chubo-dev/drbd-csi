@@ -615,6 +615,236 @@ fn oversize_responses_rejected() {
     done(&kv);
 }
 
+const SID: &str = "5f2b1c3d-0a4e-4b6f-8c9d-1e2f3a4b5c6d";
+const LOCK: &str = "drbd-csi-scratch/0123456789abcdef0123456789abcdef/_owner";
+
+fn held_body(idx: u64, value: &str) -> String {
+    format!(
+        r#"[{{"KV":{{"Verb":"check-session","Key":"{LOCK}","Session":"{SID}"}}}},{}"#,
+        &put_body(idx, value)[1..]
+    )
+}
+
+fn lock_entry(
+    key: &str,
+    session: &str,
+    lock: u64,
+    flags: u64,
+    value: &str,
+    create: u64,
+    modify: u64,
+) -> String {
+    format!(
+        r#"{{"LockIndex":{lock},"Key":"{key}","Flags":{flags},"Value":{value},"Session":"{session}","CreateIndex":{create},"ModifyIndex":{modify}}}"#
+    )
+}
+
+fn good_lock() -> String {
+    lock_entry(LOCK, SID, 1, 0, "null", 4, 4)
+}
+
+fn held_txn(first: &str, cas: &str, get: &str) -> Reply {
+    reply(
+        200,
+        &format!(r#"{{"Results":[{{"KV":{first}}},{{"KV":{cas}}},{{"KV":{get}}}],"Errors":null}}"#),
+    )
+}
+
+fn run_held(r: Reply) -> Result<Version, Error> {
+    let v = enc(b"y");
+    let mut kv = kv(Script::default().expect("PUT", "/v1/txn", &held_body(5, &v), r));
+    let out = kv.update_held(KEY, b"y", &ver(3, 5), SID);
+    done(&kv);
+    out
+}
+
+#[test]
+fn update_held_success_single_dispatch() {
+    let v = enc(b"y");
+    let got = run_held(held_txn(
+        &good_lock(),
+        &entry(5, None, 3, 9),
+        &entry(5, Some(&v), 3, 9),
+    ));
+    assert_eq!(got, Ok(ver(3, 9)));
+}
+
+#[test]
+fn update_held_rejects_before_io() {
+    let mut kv = kv(Script::default());
+    for bad in [
+        "",
+        "00000000-0000-0000-0000-000000000000",
+        "5F2B1C3D-0A4E-4B6F-8C9D-1E2F3A4B5C6D",
+        "5f2b1c3d0a4e4b6f8c9d1e2f3a4b5c6d",
+        "{5f2b1c3d-0a4e-4b6f-8c9d-1e2f3a4b5c6d}",
+        "5f2b1c3d-0a4e-4b6f-8c9d-1e2f3a4b5c6",
+        "5f2b1c3d-0a4e-4b6f-8c9d-1e2f3a4b5c6g",
+        "5f2b1c3d-0a4e-4b6f-8c9d-1e2f3a4b5c6d0",
+        "5f2b1c3d\"0a4e-4b6f-8c9d-1e2f3a4b5c6d",
+    ] {
+        assert_eq!(
+            kv.update_held(KEY, b"y", &ver(3, 5), bad).err(),
+            Some(Error::Invalid)
+        );
+    }
+    assert_eq!(
+        kv.update_held("vol/a-2", b"y", &ver(3, 5), SID).err(),
+        Some(Error::Invalid)
+    );
+    assert_eq!(
+        kv.update_held("_owner", b"y", &ver(3, 5), SID).err(),
+        Some(Error::Invalid)
+    );
+    assert_eq!(
+        kv.update_held(KEY, &vec![0; MAX_VALUE + 1], &ver(3, 5), SID)
+            .err(),
+        Some(Error::Invalid)
+    );
+    assert_eq!(
+        kv.update_held(KEY, b"y", &ver(0, 5), SID).err(),
+        Some(Error::Invalid)
+    );
+    done(&kv);
+}
+
+#[test]
+fn update_held_failures_are_opaque() {
+    let v = enc(b"y");
+    let cas = entry(5, None, 3, 9);
+    let get = entry(5, Some(&v), 3, 9);
+    let other = "drbd-csi-scratch/0123456789abcdef0123456789abcdef/_other";
+    let sub = "6f2b1c3d-0a4e-4b6f-8c9d-1e2f3a4b5c6d";
+    let with_session =
+        |e: &str, s: &str| e.replacen("\"CreateIndex\"", &format!("{s},\"CreateIndex\""), 1);
+    let stale_session = format!(
+        r#"{{"Results":null,"Errors":[{{"OpIndex":0,"What":"session {SID} secret-detail"}}]}}"#
+    );
+    let cases: Vec<Reply> = vec![
+        // Stale or expired session, and the record CAS conflict, are not Conflict.
+        reply(409, &stale_session),
+        reply(409, &stale()),
+        reply(500, "raw"),
+        Err(Unavailable),
+        reply(200, ""),
+        reply(200, "{}"),
+        // Wrong lock key, substituted session, bad lock metadata.
+        held_txn(&lock_entry(other, SID, 1, 0, "null", 4, 4), &cas, &get),
+        held_txn(&lock_entry(FULL, SID, 1, 0, "null", 4, 4), &cas, &get),
+        held_txn(&lock_entry(LOCK, sub, 1, 0, "null", 4, 4), &cas, &get),
+        held_txn(&lock_entry(LOCK, SID, 0, 0, "null", 4, 4), &cas, &get),
+        held_txn(&lock_entry(LOCK, SID, 1, 7, "null", 4, 4), &cas, &get),
+        held_txn(&lock_entry(LOCK, SID, 1, 0, "\"AQ==\"", 4, 4), &cas, &get),
+        held_txn(&lock_entry(LOCK, SID, 1, 0, "null", 0, 4), &cas, &get),
+        held_txn(&lock_entry(LOCK, SID, 1, 0, "null", 5, 4), &cas, &get),
+        // Lock modified at or after the new record revision.
+        held_txn(&lock_entry(LOCK, SID, 1, 0, "null", 4, 9), &cas, &get),
+        // Null session on the lock entry.
+        held_txn(
+            &good_lock().replace(&format!("\"{SID}\""), "null"),
+            &cas,
+            &get,
+        ),
+        // Wrong order and missing or extra entries.
+        held_txn(&cas, &good_lock(), &get),
+        held_txn(&cas, &get, &good_lock()),
+        reply(
+            200,
+            &format!(
+                r#"{{"Results":[{{"KV":{}}},{{"KV":{cas}}}],"Errors":null}}"#,
+                good_lock()
+            ),
+        ),
+        reply(
+            200,
+            &format!(r#"{{"Results":[{{"KV":{cas}}},{{"KV":{get}}}],"Errors":null}}"#),
+        ),
+        reply(
+            200,
+            &format!(
+                r#"{{"Results":[{{"KV":{l}}},{{"KV":{cas}}},{{"KV":{get}}},{{"KV":{get}}}],"Errors":null}}"#,
+                l = good_lock()
+            ),
+        ),
+        // Session on record entries, even null.
+        held_txn(
+            &good_lock(),
+            &with_session(&cas, &format!("\"Session\":\"{SID}\"")),
+            &get,
+        ),
+        held_txn(
+            &good_lock(),
+            &cas,
+            &with_session(&get, &format!("\"Session\":\"{SID}\"")),
+        ),
+        held_txn(&good_lock(), &cas, &with_session(&get, "\"Session\":null")),
+        // Unknown and duplicate fields, contradictory record metadata.
+        held_txn(&with_session(&good_lock(), "\"Extra\":1"), &cas, &get),
+        held_txn(
+            &with_session(&good_lock(), &format!("\"Session\":\"{SID}\"")),
+            &cas,
+            &get,
+        ),
+        held_txn(&good_lock(), &cas, &entry(5, Some(&v), 3, 10)),
+        held_txn(
+            &good_lock(),
+            &entry(5, None, 2, 9),
+            &entry(5, Some(&v), 2, 9),
+        ),
+        held_txn(&good_lock(), &cas, &entry(5, Some(&enc(b"z")), 3, 9)),
+        reply(
+            200,
+            &format!(
+                r#"{{"Results":[{{"KV":{l}}},{{"KV":{cas}}},{{"KV":{get}}}],"Errors":[]}}"#,
+                l = good_lock()
+            ),
+        ),
+    ];
+    for r in cases {
+        let err = run_held(r).unwrap_err();
+        assert_eq!(err, Error::Ambiguous);
+        let text = format!("{err:?}");
+        assert!(
+            !text.contains(SID) && !text.contains("secret") && !text.contains(&v),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn ordinary_apis_reject_sessions() {
+    let v = enc(b"x");
+    let rec = entry(0, Some(&v), 3, 3);
+    let sess = rec.replacen(
+        "\"CreateIndex\"",
+        &format!("\"Session\":\"{SID}\",\"CreateIndex\""),
+        1,
+    );
+    let null = rec.replacen("\"CreateIndex\"", "\"Session\":null,\"CreateIndex\"", 1);
+    let cas = entry(0, None, 3, 3).replacen(
+        "\"CreateIndex\"",
+        &format!("\"Session\":\"{SID}\",\"CreateIndex\""),
+        1,
+    );
+    let script = Script::default()
+        .expect("GET", GET, "", reply(200, &format!("[{sess}]")))
+        .expect("GET", GET, "", reply(200, &format!("[{null}]")))
+        .expect(
+            "PUT",
+            "/v1/txn",
+            &put_body(0, &v),
+            reply(
+                200,
+                &format!(r#"{{"Results":[{{"KV":{cas}}},{{"KV":{rec}}}],"Errors":null}}"#),
+            ),
+        );
+    let mut kv = kv(script);
+    assert_eq!(kv.get(KEY).err(), Some(Error::Failed));
+    assert_eq!(kv.get(KEY).err(), Some(Error::Failed));
+    assert_eq!(kv.create(KEY, b"x").err(), Some(Error::Ambiguous));
+    done(&kv);
+}
+
 #[test]
 fn debug_is_redacted() {
     let secret = b"top-secret-payload";

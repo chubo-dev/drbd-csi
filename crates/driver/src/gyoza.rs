@@ -181,7 +181,85 @@ impl<T: Transport> Kv<T> {
         self.write(key, bytes, Some(version))
     }
 
-    fn write(&mut self, key: &str, bytes: &[u8], prev: Option<&Version>) -> Result<Version, Error> {
+    /// Replaces a key pinned at `version`, atomically guarded by OpenGyoza
+    /// session ownership of the dedicated lock `drbd-csi-scratch/<run>/_owner`.
+    ///
+    /// Scratch-only proof. This is not a lease-based storage fence and grants
+    /// no authorization. Trust assumptions: a trusted fixture separately
+    /// provisioned the lock via `acquire` (flags 0, release behavior) with a
+    /// fresh session that is never reacquired or reused. "Expired" means the
+    /// backend has committed the session invalidation, not that local time
+    /// elapsed. The `_owner` segment is unreachable as a record key.
+    ///
+    /// Sends exactly one `PUT /v1/txn` with `check-session` on the lock, then
+    /// the same `cas` and `get` as [`Kv::update`]. Preconditions are those of
+    /// [`Kv::update`] plus `session` being a nonzero lowercase hex UUID
+    /// (8-4-4-4-12); violations return [`Error::Invalid`] before any I/O.
+    /// Every other non-success, including 409 (for example a stale session),
+    /// returns [`Error::Ambiguous`] without retry or backend detail.
+    pub fn update_held(
+        &mut self,
+        key: &str,
+        bytes: &[u8],
+        version: &Version,
+        session: &str,
+    ) -> Result<Version, Error> {
+        if !is_session(session) {
+            return Err(Error::Invalid);
+        }
+        let (full, idx, enc, body) = self.prepare(key, bytes, Some(version))?;
+        let lock = format!("{ROOT}/{}/_owner", self.run);
+        // `lock` holds only [a-z0-9/_-] and `session` only [0-9a-f-].
+        let body = format!(
+            r#"[{{"KV":{{"Verb":"check-session","Key":"{lock}","Session":"{session}"}}}},{}"#,
+            &body[1..]
+        );
+        if body.len() > MAX_BODY {
+            return Err(Error::Invalid);
+        }
+        let (status, resp) = self
+            .transport
+            .send("PUT", "/v1/txn", body.as_bytes())
+            .map_err(|_| Error::Ambiguous)?;
+        if status != 200 || resp.len() > MAX_BODY {
+            return Err(Error::Ambiguous);
+        }
+        let parsed: TxnResp = serde_json::from_slice(&resp).map_err(|_| Error::Ambiguous)?;
+        if parsed.errors.is_some() {
+            return Err(Error::Ambiguous);
+        }
+        let mut results = parsed.results.ok_or(Error::Ambiguous)?;
+        if results.len() != 3 {
+            return Err(Error::Ambiguous);
+        }
+        let held = results.remove(0);
+        let lock_ok = held.key == lock
+            && held.session.as_deref() == Some(session)
+            && held.lock > 0
+            && held.create > 0
+            && held.modify >= held.create
+            && held.flags == 0
+            && held.value.is_none();
+        if !lock_ok {
+            return Err(Error::Ambiguous);
+        }
+        let rest = TxnResp {
+            results: Some(results),
+            errors: None,
+        };
+        match applied(rest, &full, idx, &enc, Some(version)) {
+            Some(v) if v.modify > held.modify => Ok(v),
+            _ => Err(Error::Ambiguous),
+        }
+    }
+
+    /// Validates a write and builds its unguarded cas/get transaction body.
+    fn prepare(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        prev: Option<&Version>,
+    ) -> Result<(String, u64, String, String), Error> {
         let full = self.full(key)?;
         if bytes.len() > MAX_VALUE {
             return Err(Error::Invalid);
@@ -200,6 +278,11 @@ impl<T: Transport> Kv<T> {
         if body.len() > MAX_BODY {
             return Err(Error::Invalid);
         }
+        Ok((full, idx, enc, body))
+    }
+
+    fn write(&mut self, key: &str, bytes: &[u8], prev: Option<&Version>) -> Result<Version, Error> {
+        let (full, idx, enc, body) = self.prepare(key, bytes, prev)?;
         let (status, resp) = self
             .transport
             .send("PUT", "/v1/txn", body.as_bytes())
@@ -278,7 +361,13 @@ fn decode_entry(full: &str, body: &[u8]) -> Option<Observation> {
     } else {
         e.create <= e.flags && e.flags < e.modify
     };
-    if e.key != full || e.lock != 0 || e.create == 0 || e.modify < e.create || !flags_ok {
+    if e.key != full
+        || e.lock != 0
+        || e.session.is_some()
+        || e.create == 0
+        || e.modify < e.create
+        || !flags_ok
+    {
         return None;
     }
     let enc = e.value?;
@@ -324,6 +413,7 @@ fn applied(r: TxnResp, full: &str, idx: u64, enc: &str, prev: Option<&Version>) 
         };
         e.key == full
             && e.lock == 0
+            && e.session.is_none()
             && e.flags == idx
             && e.modify > idx
             && e.create > 0
@@ -336,6 +426,16 @@ fn applied(r: TxnResp, full: &str, idx: u64, enc: &str, prev: Option<&Version>) 
         create: get.create,
         modify: get.modify,
     })
+}
+
+/// Canonical nonzero lowercase hex UUID, 8-4-4-4-12.
+fn is_session(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => matches!(b, b'0'..=b'9' | b'a'..=b'f'),
+        })
+        && s.bytes().any(|b| matches!(b, b'1'..=b'9' | b'a'..=b'f'))
 }
 
 fn is_stale(r: &TxnResp, full: &str) -> bool {
@@ -365,6 +465,9 @@ struct Entry {
     value: Option<String>,
     create: u64,
     modify: u64,
+    /// Present only if a non-null `Session` was sent. Record entries must
+    /// never carry one; only the `check-session` lock entry may.
+    session: Option<String>,
 }
 
 impl<'de> Deserialize<'de> for Entry {
@@ -378,6 +481,7 @@ impl<'de> Deserialize<'de> for Entry {
             fn visit_map<A: MapAccess<'de>>(self, mut m: A) -> Result<Entry, A::Error> {
                 let (mut lock, mut key, mut flags, mut value, mut create, mut modify) =
                     (None, None, None, None, None, None);
+                let mut session = None;
                 while let Some(k) = m.next_key::<String>()? {
                     match k.as_str() {
                         "LockIndex" => put(&mut lock, m.next_value::<u64>()?)?,
@@ -386,11 +490,13 @@ impl<'de> Deserialize<'de> for Entry {
                         "Value" => put(&mut value, m.next_value::<Option<String>>()?)?,
                         "CreateIndex" => put(&mut create, m.next_value::<u64>()?)?,
                         "ModifyIndex" => put(&mut modify, m.next_value::<u64>()?)?,
-                        // Includes "Session": it must be absent.
+                        // Null is rejected; callers reject any record session.
+                        "Session" => put(&mut session, m.next_value::<String>()?)?,
                         _ => return Err(de::Error::custom("unexpected field")),
                     }
                 }
                 Ok(Entry {
+                    session,
                     lock: need(lock)?,
                     key: need(key)?,
                     flags: need(flags)?,
