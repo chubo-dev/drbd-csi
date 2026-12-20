@@ -184,6 +184,11 @@ struct Ctx<'a> {
     line: &'a str,
     proof: &'a CreateProof,
     markers: &'a MarkerPin,
+    /// First validated device identity; exact equality across stages.
+    pin: scan::IdentityPin,
+    /// Admission sample of the last fully successful stage. Cleared at the
+    /// start of every stage, so a failed stage leaves none.
+    age: std::cell::Cell<Option<scan::Age>>,
 }
 
 impl Ctx<'_> {
@@ -193,7 +198,20 @@ impl Ctx<'_> {
         }
         self.proof.check(self.host, self.vg, self.pool, self.boot)
     }
+
+    /// Immediately before every final decision (terminal success, attempt
+    /// creation, tool): kernel charge and proof (blocking), then the age of
+    /// the current stage sample last. Never renews the sample.
+    fn final_gate(&self) -> Result<(), String> {
+        crate::monitor::kernel::check_charge(self.vg, self.pool)?;
+        self.check_proof()?;
+        self.markers.check_stage(self.line)?;
+        scan::fresh(self.age.get())
+    }
 }
+
+#[path = "initialize/scan.rs"]
+mod scan;
 
 /// Every persisted and kernel guard shared by both stages.
 fn check_fixture(c: &Ctx<'_>) -> Result<(), String> {
@@ -222,6 +240,7 @@ fn stage<T>(
     request: &Intent<'_>,
     f: impl FnOnce(&preflight::Evidence<'_>) -> T,
 ) -> Result<T, String> {
+    c.age.set(None);
     check_fixture(c)?;
     let id = PoolIdentity {
         vg_name: "csilab",
@@ -246,8 +265,11 @@ fn stage<T>(
     reservations
         .admit(&unbound, &size, META_CHARGE)
         .map_err(|e| format!("admit: {e:?}"))?;
+    let admitted = reservations.observation().map(|o| o.observed_at);
+    crate::monitor::kernel::check_charge(c.vg, c.pool)?;
     let observe = || {
         let ev = crate::users::collect().map_err(|e| format!("user evidence: {e}"))?;
+        c.pin.check(ev.rdev, &ev.dm_uuid, &ev.size)?;
         let obs = Observation {
             key: unbound.key,
             settled: true,
@@ -284,8 +306,11 @@ fn stage<T>(
     }
     lv::mapping::check(request, request, &obs, &ev.dm_uuid, &ev.size)
         .map_err(|e| format!("mapping evidence: {e:?}"))?;
+    let pinned = c.pin.rdev()?;
     let dev = File::open(DEVICE).map_err(|_| "cannot open device")?;
+    scan::check_descriptor(&dev, pinned)?;
     check_zero(&dev, LV_BYTES)?;
+    scan::check_descriptor(&dev, pinned)?;
     drop(dev);
     let (obs, ev) = observe()?;
     lv::mapping::check(request, request, &obs, &ev.dm_uuid, &ev.size)
@@ -293,6 +318,11 @@ fn stage<T>(
     if reservations.check_record(&unbound, &unbound, &obs, &size, META_CHARGE) != Ok(c.uuid) {
         return Err("stale admission".into());
     }
+    let age = scan::sample(
+        start,
+        admitted,
+        reservations.observation().map(|o| o.observed_at),
+    )?;
     let evidence = preflight::Evidence {
         intent: request,
         request,
@@ -302,6 +332,9 @@ fn stage<T>(
     };
     // After every blocking observation, immediately before `f`.
     c.check_proof()?;
+    crate::monitor::kernel::check_charge(c.vg, c.pool)?;
+    scan::fresh(Some(age))?;
+    c.age.set(Some(age));
     let out = f(&evidence);
     drop(reservations);
     Ok(out)
@@ -426,7 +459,8 @@ fn continue_attach(
         start,
         outer,
         size: crate::create::fixed_size()?,
-        held: None,
+        // The original stage pin; missing identity is refused.
+        held: Some(c.pin.held()?),
         watch: None,
     };
     match pair {
@@ -617,6 +651,54 @@ fn init_with(
     pair: Option<&crate::attach::Pair>,
     tool: impl FnOnce() -> Result<(), String>,
 ) -> Result<FreshStructure, String> {
+    match init_inner(vg, pool, host, attach, pair, Mode::Normal, tool)? {
+        Outcome::Fresh(f) => Ok(f),
+        // Unreachable in normal mode; never treated as success.
+        #[cfg(all(test, target_os = "linux"))]
+        Outcome::Blank => Err("unexpected terminal mode".into()),
+    }
+}
+
+/// Typed caller mode. Only `Normal` exists outside Linux unit tests.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Normal,
+    /// Observation-only: one full pre-CAS stage, terminal rechecks, then a
+    /// distinct success. Never reaches the CAS, the tool or persistence.
+    #[cfg(all(test, target_os = "linux"))]
+    Blank([u8; 32]),
+}
+
+enum Outcome {
+    Fresh(FreshStructure),
+    #[cfg(all(test, target_os = "linux"))]
+    Blank,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "initialize/blank.rs"]
+mod blank;
+
+/// Terminal rechecks of the blank mode after its one stage. No fallthrough.
+#[cfg(all(test, target_os = "linux"))]
+fn blank_terminal(c: &Ctx<'_>) -> Result<(), String> {
+    check_fixture(c)?;
+    intent::absent(ATTEMPT)?;
+    for m in blank::PAIR_MARKERS {
+        intent::absent(m)?;
+    }
+    c.final_gate()
+}
+
+fn init_inner(
+    vg: &str,
+    pool: &str,
+    host: &str,
+    attach: bool,
+    pair: Option<&crate::attach::Pair>,
+    mode: Mode,
+    tool: impl FnOnce() -> Result<(), String>,
+) -> Result<Outcome, String> {
     // Before any IO: a pair must equal the installed placement in the same
     // mode, and a single run must not happen in a paired process.
     pair_matches(crate::placement::installed(), host, pair)?;
@@ -693,6 +775,8 @@ fn init_with(
         line: &line,
         proof: &proof,
         markers: &markers,
+        pin: scan::IdentityPin::default(),
+        age: std::cell::Cell::new(None),
     };
     let mut request = crate::create::fixed_intent(vg, pool);
     request.key.boot = BootId(2);
@@ -719,6 +803,29 @@ fn init_with(
         outer = Some(r);
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    if let Mode::Blank(expected) = mode {
+        // Outer admission is mandatory here; the tool is never reachable.
+        drop(tool);
+        let r = (|| {
+            if outer.is_none()
+                || !pair.is_some_and(|p| p.agrees())
+                || crate::placement::installed()
+                    .and_then(|p| p.run())
+                    .is_none()
+                || !proof.witnessed()
+                || b.lv_uuid != expected
+            {
+                return Err("blank mode requires a witnessed run-bound agreement".to_owned());
+            }
+            stage(&c, &request, |_| ())?;
+            blank_terminal(&c)
+        })();
+        drop(outer);
+        return r.map(|()| Outcome::Blank);
+    }
+    let _ = mode;
+
     let mut post_err: Option<String> = None;
     let handoff = stage(&c, &request, |pre| {
         let plan = Plan {
@@ -729,7 +836,13 @@ fn init_with(
         };
         metadata::first_use_handoff(
             &plan,
-            |e: &u64, n| cas(&line, e, n, b, &markers),
+            |e: &u64, n| {
+                // Failure before the CAS never spends.
+                if c.final_gate().is_err() {
+                    return CasOutcome::Conflict;
+                }
+                cas(&line, e, n, b, &markers)
+            },
             |fresh: Fresh<'_, u64>| {
                 let r = (|| {
                     if intent::read_private(ATTEMPT)? != line {
@@ -751,6 +864,7 @@ fn init_with(
                 markers.gate(&line, || {
                     proof::gate_live(&proof, host, vg, pool, &boot, || {
                         no_relay()?;
+                        c.final_gate()?;
                         tool()
                     })
                 })
@@ -767,7 +881,7 @@ fn init_with(
                 continue_attach(pair, &c, &request, &bound, start, r)
                     .map_err(|e| format!("attach: {e}; attempt spent, discard guest"))?;
             }
-            Ok(fresh)
+            Ok(Outcome::Fresh(fresh))
         }
         Handoff::Dispatched(Err(e)) => Err(format!("{e}; attempt spent, discard guest")),
         Handoff::RevalidationFailed => Err(format!(

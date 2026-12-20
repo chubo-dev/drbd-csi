@@ -80,3 +80,35 @@ Missing proof (supplied by the trusted coordinator, not inferred here): that
 `inspect_disk` reports fresh guest state, that `scan` read the same disk that
 `setup` uses, that no write occurred between scan and setup, and any authority
 for initial sync, role or access. The source record grants none of these.
+
+## Blank paired preflight (`blank_pair_preflight`, #12, observation only)
+
+Ignored Linux test in
+`crates/driver/examples/guest_inventory/initialize/blank.rs`. Run it as root
+in one fresh isolated disposable paired guest only, after `BlankTrial`
+provisioning, bind and `prepare`, with the agree2 private plan in place and
+no attempt or pair marker. Fixed inputs (errors never echo values):
+
+- `DRBD_CSI_BLANK_PAIR=YES` (exact), `DRBD_CSI_HOSTNAME`,
+  `DRBD_CSI_VG_UUID`, `DRBD_CSI_POOL_UUID`, `DRBD_CSI_LV_UUID`,
+  `DRBD_CSI_LEFT`, `DRBD_CSI_RIGHT`, `DRBD_CSI_RUN`.
+
+It installs `placement::install_run(HOST, LEFT, RIGHT, Some(RUN))` once,
+requires the create witness and that `LV_UUID` equals the witnessed binding,
+then calls the real first-use caller (`init_inner`, attach=true,
+`Pair::new_agree`, `Mode::Blank`) with a refusal-only tool closure. The
+caller runs every normal gate (placement match, pinning, agree2 validation
+with both boots, hosts and LV geometry, outer admission), one full stage
+(fixture, admission, kernel charge, users, record, mapping, a whole 128 MiB
+read-only zero scan bracketed by descriptor rdev checks, users and mapping
+again), then rechecks the fixture, proof, plan, boot, absence of the attempt
+and all five pair markers, kernel charge and admission age.
+
+Expected outcome: the distinct terminal success, zero tool calls, no
+`metadata-attempt`, proof unchanged and DRBD idle. Any refusal fails the
+test; there is no fallthrough to the CAS.
+
+Limits: observation only, never persisted or reused as proof. It does not
+authorize synchronization, initialization, promotion or bitmap changes. The
+identity pin (rdev, dm uuid, size) is exact across observations but relies
+on continuous external exclusion; it infers nothing about transient swaps.
