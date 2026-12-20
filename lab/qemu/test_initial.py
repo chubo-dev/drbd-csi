@@ -1652,8 +1652,12 @@ class BlankChecked(unittest.TestCase):
         return q.pop(0) if q else True
 
     def start(self, plan=..., rdevs=RDEVS, ib=None, probe=None, launch=None, observe=None):
+        actual = probe or self.cprobe
+        def checked(i, env):
+            return actual(i, env)
+        checked.check_window = getattr(actual, "check_window", lambda: True)
         return self.t.start_checked(self.plan if plan is ... else plan, rdevs, ib or self.oib,
-                                    probe or self.cprobe, launch or self.olaunch,
+                                    checked, launch or self.olaunch,
                                     observe or self.oobserve)
 
     def env(self, i, phase):
@@ -1732,7 +1736,7 @@ class BlankChecked(unittest.TestCase):
 
     def test_unknown_phase_refused(self):
         # Drive the wrapper with an unknown phase via a patched delegate.
-        def bad_delegate(t, plan, ib, launch, observe):
+        def bad_delegate(t, plan, ib, launch, observe, *, _window):
             return initial.BlankTrial.start_ready(t, plan, lambda i: ib(i, "attached"),
                                                   launch, observe)
 

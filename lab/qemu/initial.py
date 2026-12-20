@@ -618,7 +618,7 @@ class BlankTrial(Trial):
                 _fail("blank preflight not witnessed")
         both()
 
-    def start_ready(self, plan, inspect_bound, launch, observe):
+    def start_ready(self, plan, inspect_bound, launch, observe, *, _window=None):
         """Start both run-bound `init-pair-agree` callers once and witness Ready.
 
         One-shot, only after a successful `preflight_lvs` in this process.
@@ -638,15 +638,24 @@ class BlankTrial(Trial):
             if not self._preflighted or self._bound is None or self._bpin is None or not self._blanked:
                 _fail("start before preflight")
             self._start_called = True
-            self._start_ready(plan, inspect_bound, launch, observe)
+            self._start_ready(plan, inspect_bound, launch, observe, _window)
             ok = True
         except Exception:
             raise RelayError("start stopped; trial poisoned, discard both guests") from None
         finally:
             self._leave(ok)
 
-    def _start_ready(self, plan, inspect_bound, launch, observe):
-        self._check()
+    def _start_ready(self, plan, inspect_bound, launch, observe, window):
+        def check():
+            self._check()
+            # Journal reads can block. Recheck the shared window afterwards,
+            # including before each launch and before accepting both callers.
+            if window is not None and window() is not True:
+                _fail("start window closed")
+            if self._poisoned:
+                _fail("trial poisoned")
+
+        check()
         if type(plan) is not str or plan != self._bound[1] or self._bpin[1] != "bound-v1 " + plan:
             _fail("plan differs")
         if not _plan_ok(plan, self.run, self.hosts, self._made):
@@ -670,17 +679,17 @@ class BlankTrial(Trial):
                     raise RelayError("binding inspection failed") from None
                 if b != bound[j] or b[:3] != self._disk[j] or b[:6] != self._made[j]:
                     _fail("binding changed")
-            self._check()
+            check()
 
         def live():
             for j in range(len(idents)):
                 want = (self._made[j][0], idents[j], bound[j][6], plan, ready[j])
-                self._check()
+                check()
                 try:
                     got = observe(j)
                 except Exception:
                     raise RelayError("observe failed") from None
-                self._check()
+                check()
                 # Exact plain types first, so no subclass __eq__ is consulted.
                 if (
                     type(got) is not tuple
@@ -698,17 +707,17 @@ class BlankTrial(Trial):
             _fail("record collision")
         _fsync(self._dfd)
         self._spin = (name, body, st)
-        self._check()
+        check()
         for i in range(2):
             both()
             live()  # node 0 rechecked before the peer launch
-            self._check()
+            check()
             try:
                 r = launch(i, argvs[i])
             except Exception:
                 raise RelayError("launch failed") from None
             # A swallowed reentry or any drift poisons; checked before the reply.
-            self._check()
+            check()
             if type(r) is not str or not _IDENT.match(r) or r in idents:
                 _fail("launch not witnessed")
             idents.append(r)
@@ -716,12 +725,12 @@ class BlankTrial(Trial):
             live()
         both()
         live()
-        self._check()
+        check()
         if len(idents) != 2:
             _fail("caller missing")
         self._ready = tuple(idents)
 
-    def start_observed(self, plan, inspect_bound, launch, observe):
+    def start_observed(self, plan, inspect_bound, launch, observe, *, _window=None):
         """Opt-in `start_ready` with guest-side process identity rechecks.
 
         Delegates exclusively to `start_ready`, which owns poisoning, order,
@@ -773,7 +782,7 @@ class BlankTrial(Trial):
             ident = "proc-v1:%s:%s:%d:%d" % (hosts[i], self._bound[0][i][6], pid, ticks)
             return (got[0], ident, got[1], got[2], got[3])
 
-        return self.start_ready(plan, wrapped_bound, wrapped_launch, wrapped_observe)
+        return self.start_ready(plan, wrapped_bound, wrapped_launch, wrapped_observe, _window=_window)
 
     def start_checked(self, plan, rdevs, inspect_bound, probe, launch, observe):
         """Opt-in `start_observed` with a guest backing check at every phase.
@@ -788,7 +797,8 @@ class BlankTrial(Trial):
         must equal the prepared binding exactly; then `probe(i, env)` must
         run ONLY `initialize::blank::blank_pair_binding` in guest i with
         exactly `env`, require exactly one passed test, and return literal
-        True. Authorizes no release, connect or sync.
+        True. The same probe must supply check_window() through Ready.
+        Authorizes no release, connect or sync.
         """
         hosts = self.hosts
 
@@ -832,7 +842,8 @@ class BlankTrial(Trial):
                 _fail("binding probe not witnessed")
             return b
 
-        return self.start_observed(plan, wrapped_bound, launch, observe)
+        return self.start_observed(plan, wrapped_bound, launch, observe,
+                                   _window=lambda: probe.check_window())
 
 
 PID_MAX = 4194304

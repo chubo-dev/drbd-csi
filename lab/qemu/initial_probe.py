@@ -197,6 +197,19 @@ class Probe:
     def done(self):
         return not self.poisoned and self._seq == len(SCHEDULE)
 
+    def check_window(self):
+        """Keep the original probe deadline through the final Ready checks."""
+        try:
+            remaining = _remaining(self._deadline, self._clock)
+            with self._lock:
+                if self.poisoned or self._busy or remaining >= 60:
+                    _fail("probe refused")
+                return True
+        except BaseException:
+            with self._lock:
+                self.poisoned = True
+            raise ProbeError("probe refused") from None
+
     def __call__(self, i, env):
         with self._lock:
             if self.poisoned or self._busy:

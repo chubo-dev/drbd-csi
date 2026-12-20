@@ -333,6 +333,13 @@ This is still missing (external custody):
 - Evidence from a real Linux guest. Only local socket pairs and fake children
   are tested.
 
+The same probe supplies `check_window()` to `start_checked`. After each
+journal check in the launch sequence, including immediately before each
+launch and before accepting Ready, it requires a live idle probe and less
+than 60 seconds remaining. A late process observation cannot trigger
+the peer launch or complete the pair. Failure poisons the trial. A wrapper
+around the probe must forward this method to the same instance.
+
 The controller must set its deadline to expire before the end of the
 native shared 60-second Ready hold. Budget from before the first launch,
 since the native timer starts before Ready is printed. A probe pass authorizes no marker,

@@ -148,13 +148,14 @@ class Coordinator(unittest.TestCase):
         self.olog = []
         FakePopen.calls = []
 
-    def mk(self, tamper=None, deadline=1e9):
+    def mk(self, tamper=None, deadline=150.0):
         return ip.Probe(*self.pins, make_opener(self.guest, self.olog, tamper), deadline, clock=self.clock)
 
     def logged(self, p):
         def probe(i, env):
             self.log.append(("probe", i, dict(env)))
             return p(i, env)
+        probe.check_window = p.check_window
         return probe
 
     def test_success_shape(self):
@@ -312,6 +313,37 @@ class Coordinator(unittest.TestCase):
             self.assertTrue(q.poisoned)
         self.assertEqual(self.olog, [])
         self.assertTrue(p(0, env))
+
+    def test_expiry_during_each_process_observation(self):
+        for stop in range(1, 7):
+            with self.subTest(stop=stop):
+                self.tearDown()
+                self.setUp()
+                p = self.mk()
+                self.t.preflight_lvs(self.plan, self.ib, p)
+                calls = []
+
+                def observe(i):
+                    calls.append(i)
+                    if len(calls) == stop:
+                        self.clock.t = 150.0
+                    return self.oobserve(i)
+
+                with self.assertRaises(RelayError):
+                    self.start(probe=p, observe=observe)
+                self.assertEqual(len(calls), stop)
+                self.assertEqual(self.launches(), [0] if stop <= 2 else [0, 1])
+                self.assertIsNone(self.t._ready)
+                self.assertTrue(p.poisoned)
+                self.assertTrue(self.t._poisoned)
+
+    def test_window_must_end_before_native_hold(self):
+        p = self.mk(deadline=self.clock.t + 60)
+        self.t.preflight_lvs(self.plan, self.ib, p)
+        with self.assertRaises(RelayError):
+            self.start(probe=p)
+        self.assertTrue(p.poisoned)
+        self.assertEqual(self.launches(), [])
 
     def test_expired_deadline_and_late_reply(self):
         p = self.mk(deadline=self.clock.t - 1)
