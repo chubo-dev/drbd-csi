@@ -1219,5 +1219,285 @@ class BlankPreflight(unittest.TestCase):
             self.t.relay(self.plan, IDS, lambda *a: None, lambda *a: None)
 
 
+PROCS = ("vm-a/pid-11", "vm-b/pid-12")
+
+
+class BlankStart(unittest.TestCase):
+    tearDown = Blank.tearDown
+    inspect_disk, scan, setup, inspect, create = (
+        Blank.inspect_disk, Blank.scan, Blank.setup, Blank.inspect, Blank.create)
+    go, assertPoisoned = Blank.go, Blank.assertPoisoned
+    snapshot, ib, probe = BlankPreflight.snapshot, BlankPreflight.ib, BlankPreflight.probe
+
+    def setUp(self, preflight=True):
+        Blank.setUp(self)
+        self.go()
+        self.plan = self.t.prepare(inspect_bound)
+        self.bound = list(BOUND)
+        self.log = []
+        if preflight:
+            self.t.preflight_lvs(self.plan, self.ib, self.probe)
+        self.log = []
+        self.procs = list(PROCS)
+        self.started = []
+        self.before = self.snapshot()
+
+    def argv(self, i):
+        b = BOUND[i]
+        return ("guest_inventory", "init-pair-agree", "--run", self.t.run,
+                b[3], b[4], b[1], HOSTS[0], HOSTS[1])
+
+    def launch(self, i, argv):
+        self.log.append(("launch", i, argv))
+        self.assertIn("starting-" + self.t.run, os.listdir(self.d), "journal before launch")
+        self.started.append(i)
+        return self.procs[i]
+
+    def observe(self, i):
+        self.log.append(("observe", i))
+        return (MADE[i][0], self.procs[i], INIT[i], self.plan, "Ready csi42 csi43 %d\n" % i)
+
+    def launches(self):
+        return [e[1] for e in self.log if e[0] == "launch"]
+
+    def start(self, plan=..., ib=None, launch=None, observe=None):
+        return self.t.start_ready(self.plan if plan is ... else plan, ib or self.ib,
+                                  launch or self.launch, observe or self.observe)
+
+    def refused(self, **kw):
+        with self.assertRaises(RelayError) as cm:
+            self.start(**kw)
+        self.assertNotIn("canary", str(cm.exception))
+        self.assertNotIn(self.t.run, str(cm.exception))
+        n = len(self.launches())
+        with self.assertRaises(RelayError):
+            self.start()
+        self.assertEqual(len(self.launches()), n, "retry must not launch")
+        self.assertPoisoned()
+        with self.assertRaises(RelayError):
+            self.t.relay(self.plan, PROCS, self.observe, lambda *a: True)
+        self.assertEqual(len(self.launches()), n)
+
+    def test_exact_args_order_and_journal(self):
+        self.assertIsNone(self.start())
+        self.assertEqual(self.launches(), [0, 1])
+        self.assertEqual([e[2] for e in self.log if e[0] == "launch"], [self.argv(0), self.argv(1)])
+        kinds = [e[:2] for e in self.log]
+        b = [("bound", 0), ("bound", 1)]
+        o0, o1 = ("observe", 0), ("observe", 1)
+        self.assertEqual(kinds, b + b + [("launch", 0)] + b + [o0] + b + [o0, ("launch", 1)]
+                         + b + [o0, o1] + b + [o0, o1])
+        after = self.snapshot()
+        name = "starting-" + self.t.run
+        self.assertEqual(set(after) - set(self.before), {name})
+        self.assertEqual(after[name][2], "starting-v1 %s %s" % (self.t.run, self.plan))
+        self.assertEqual(self.t._ready, PROCS)
+        self.assertNotIn(self.t.run, repr(self.t._ready))
+        # Once only; relay remains refused even after success.
+        with self.assertRaises(RelayError):
+            self.start()
+        with self.assertRaises(RelayError):
+            self.t.relay(self.plan, PROCS, self.observe, lambda *a: True)
+        self.assertEqual(self.launches(), [0, 1])
+
+    def test_requires_preflight(self):
+        self.tearDown()
+        self.setUp(preflight=False)
+        self.refused()
+        self.assertEqual(self.launches(), [])
+        self.assertNotIn("starting-" + self.t.run, os.listdir(self.d))
+
+    def test_failed_preflight_never_enables_start(self):
+        self.tearDown()
+        self.setUp(preflight=False)
+        with self.assertRaises(RelayError):
+            self.t.preflight_lvs(self.plan, self.ib, lambda i, env: False)
+        self.refused()
+        self.assertEqual(self.launches(), [])
+
+    def test_alternate_plans(self):
+        for alter in (
+            lambda p: p.replace(lid("f"), lid("g")),
+            lambda p: p.rstrip("\n"),
+            lambda p: plan_for(self.t.run, hosts=(HOSTS[1], HOSTS[0])),
+            str.encode,
+            lambda p: None,
+            type("S", (str,), {}),
+        ):
+            self.tearDown()
+            self.setUp()
+            self.refused(plan=alter(self.plan))
+            self.assertEqual(self.launches(), [])
+            self.assertEqual(self.snapshot(), self.before)
+
+    def test_starting_record_collision_and_fsync_failure(self):
+        Path(self.d, "starting-" + self.t.run).write_text("x")
+        os.chmod(os.path.join(self.d, "starting-" + self.t.run), 0o600)
+        self.refused()
+        self.assertEqual(self.launches(), [])
+        self.tearDown()
+        self.setUp()
+        with mock.patch.object(initial, "_fsync", side_effect=OSError("canary")):
+            with self.assertRaises(RelayError):
+                self.start()
+        self.refused()
+        self.assertEqual(self.launches(), [])
+
+    def test_binding_drift_each_node_and_point(self):
+        for who in range(2):
+            for after in range(6):  # 6 inspections per node; 1st is pre-journal
+                self.tearDown()
+                self.setUp()
+                count = [0]
+
+                def ib(i, who=who, after=after):
+                    self.log.append(("bound", i))
+                    if i == who:
+                        count[0] += 1
+                    if i == who and count[0] > after:
+                        b = list(BOUND[i])
+                        b[6] = B[0] if i else B[2]  # stale boot
+                        return tuple(b)
+                    return BOUND[i]
+
+                self.refused(ib=ib)
+                self.assertEqual(self.launches(), list(range(after // 2)))
+
+    def test_launch_failures_stop(self):
+        for at in range(2):
+            for reply in (None, 1, "", "bad ident", "x" * 257, PROCS[0] if at else None,
+                          type("S", (str,), {})("vm/pid"), Exception("canary"),
+                          RelayError("canary"), KeyboardInterrupt):
+                self.tearDown()
+                self.setUp()
+
+                def launch(i, argv, at=at, reply=reply):
+                    self.log.append(("launch", i, argv))
+                    if i < at:
+                        return self.procs[i]
+                    if isinstance(reply, type) or isinstance(reply, BaseException):
+                        raise reply
+                    return reply
+
+                if reply is KeyboardInterrupt:
+                    with self.assertRaises(KeyboardInterrupt):
+                        self.start(launch=launch)
+                    self.assertPoisoned()
+                    with self.assertRaises(RelayError):
+                        self.start()
+                else:
+                    self.refused(launch=launch)
+                self.assertEqual(self.launches(), list(range(at + 1)))
+                self.assertIsNone(self.t._ready)
+
+    def test_observe_mismatches(self):
+        class Eq(str):
+            def __eq__(self, o):
+                return True
+            __hash__ = str.__hash__
+
+        def variants(i):
+            good = list(self.observe.__func__(self, i))
+            out = []
+            for k, v in ((0, "vm-z"), (1, "vm-a/pid-99"), (2, B[0] if i else B[2]),
+                         (3, plan_for(self.t.run).replace(lid("f"), lid("g"))),
+                         (4, "Ready csi42 csi43 %d\n" % (1 - i)), (4, "Joined csi42 csi43 %d\n" % i),
+                         (4, Eq("x")), (1, Eq(good[1]))):
+                g = list(good)
+                g[k] = v
+                out.append(tuple(g))
+            out += [tuple(good) + ("extra",), tuple(good[:4]), list(good), None, Exception("canary")]
+            return out
+
+        for who in range(2):
+            for idx in range(len(variants(who))):
+                for after in range(4 - 2 * who):  # node 0 observed 4 times, node 1 twice
+                    self.tearDown()
+                    self.setUp()
+                    count = [0]
+
+                    def observe(i, who=who, idx=idx, after=after):
+                        self.log.append(("observe", i))
+                        if i == who:
+                            count[0] += 1
+                            if count[0] > after:
+                                bad = variants(i)[idx]
+                                if isinstance(bad, BaseException):
+                                    raise bad
+                                return bad
+                        return self.observe.__func__(self, i)
+
+                    self.refused(observe=observe)
+                    n = self.launches()
+                    self.assertEqual(n, list(range(len(n))))
+                    if who == 0:
+                        # node 0 rechecked before any peer launch
+                        self.assertLessEqual(len(n), 1 if after < 2 else 2)
+                    self.assertIsNone(self.t._ready)
+
+    def test_journal_drift_during_launch(self):
+        for victim in ("bound-", "source-", "starting-"):
+            self.tearDown()
+            self.setUp()
+
+            def launch(i, argv, victim=victim):
+                self.log.append(("launch", i, argv))
+                p = os.path.join(self.d, victim + self.t.run)
+                body = Path(p).read_text()
+                os.unlink(p)
+                with open(p, "w") as f:
+                    f.write(body)
+                os.chmod(p, 0o600)
+                return self.procs[i]
+
+            self.refused(launch=launch)
+            self.assertEqual(self.launches(), [0])
+
+    def test_process_change(self):
+        real = os.getpid()
+
+        def launch(i, argv):
+            self.log.append(("launch", i, argv))
+            return self.procs[i]
+
+        with mock.patch.object(initial.os, "getpid", side_effect=lambda: real + 1):
+            with self.assertRaises(RelayError):
+                self.start(launch=launch)
+        self.assertEqual(self.launches(), [])
+
+    def test_swallowed_reentry_poisons(self):
+        def launch(i, argv):
+            self.log.append(("launch", i, argv))
+            try:
+                self.start()
+            except RelayError:
+                pass
+            return self.procs[i]
+
+        self.refused(launch=launch)
+        self.assertEqual(self.launches(), [0])
+
+    def test_concurrent_start_refused_without_disrupting_owner(self):
+        refused = []
+
+        def concurrent():
+            try:
+                self.start()
+            except RelayError:
+                refused.append(True)
+
+        def launch(i, argv):
+            if i == 0:
+                thread = threading.Thread(target=concurrent)
+                thread.start()
+                thread.join(5)
+                self.assertFalse(thread.is_alive())
+            return self.launch(i, argv)
+
+        self.start(launch=launch)
+        self.assertEqual(refused, [True])
+        self.assertEqual(self.launches(), [0, 1])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -125,3 +125,53 @@ caller is refused while the owner continues. Do not retry. The guest test
 stops before the attempt and never calls the metadata tool. Device identity
 checks cannot exclude transient swaps. These observations grant no later
 authority to initialize, synchronize, change roles or clear bitmaps.
+
+## Starting both callers to Ready (#12, lab preparation only)
+
+Opt-in `BlankTrial.start_ready(plan, inspect_bound, launch, observe)`.
+Call it once, from the original process and journal, only after
+`preflight_lvs` succeeded. It holds the trial exclusively and any failure
+poisons permanently with a fixed message. There is no retry, resume or replay.
+It stops at Ready. It never releases, connects, relays or syncs, and it adds
+no power to `relay` or diagnostics. `relay` still refuses and poisons.
+
+Order:
+
+1. Check the prepared plan, source, disk, create and bound pins, then
+   re-inspect both exact bound tuples.
+2. Exclusively write, fsync and pin `starting-RUN` (`starting-v1 RUN PLAN`).
+   Every later check verifies it with all other pins.
+3. For node 0 then node 1: re-inspect both bindings and observe every
+   already-started caller (node 0 is rechecked before the peer launch).
+   Then call `launch(i, argv)` once with exactly
+   `("guest_inventory", "init-pair-agree", "--run", RUN, VG, POOL, HOST,
+   LEFT, RIGHT)`, built only from witnessed values for node `i`. Pins are
+   checked immediately after, so a swallowed reentry is caught. Both bindings
+   are re-inspected and every started caller is observed again.
+4. Finally, re-inspect both bindings and observe both callers.
+
+`launch` must return a plain `str` matching `[\x21-\x7e]{1,256}` that
+identifies the original live process and is distinct from the other node.
+`observe(i)` must return a plain tuple of exactly five plain `str`:
+`(vm_id, process_identity, live_init_boot, plan, "Ready LEFT RIGHT NODE\n")`.
+Subclasses are refused before comparison, so no foreign `__eq__` is used.
+The validated identities are kept in memory only, for a future guarded
+continuation. Nothing on disk or in the return value grants authority.
+
+The trusted `launch` and `observe` callbacks must prove the following. The
+coordinator cannot establish these facts itself:
+
+- Both VMs and both disks are the pinned ones. There has been no writer, remap
+  or other attach since provisioning.
+- The exclusive control channels have no in-flight commands.
+- The exact guest command was started under continuous exclusion with normal
+  guest gates. `launch` returns only after that process printed its Ready line.
+- Every wait has a bounded deadline. On a timeout, lost reply, ambiguous start
+  or any other uncertainty, raise. The coordinator then halts and both guests
+  are discarded.
+
+Missing live evidence: this module has no executable guest transport. Deadline
+values, the process-identity format and proof that Ready came from the
+launched process all belong to the callback. Ready shows only that each
+caller reached its pre-release state at the time of observation. It does not
+prove that any future guard will still hold.

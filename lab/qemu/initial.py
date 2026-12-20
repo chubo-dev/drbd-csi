@@ -403,6 +403,10 @@ class BlankTrial(Trial):
         self._blank_started = False
         self._blanked = False
         self._preflight_called = False
+        self._preflighted = False
+        self._start_called = False
+        self._spin = None  # (name, body, stat) of the starting-RUN record
+        self._ready = None  # validated caller identities, memory only
         try:
             name = "source-" + self.run
             body = "source-v1 %s 0 %s %s\n" % (self.run, self.hosts[0], self.hosts[1])
@@ -435,6 +439,10 @@ class BlankTrial(Trial):
             if w is None or p[1] != "disk-v1 %s %d %s %d\n" % (self.run, i, " ".join(w), BLANK_SIZE):
                 _fail("disk record changed")
             self._record(*p)
+        if self._spin is not None:
+            if self._bound is None or self._spin[1] != "starting-v1 %s %s" % (self.run, self._bound[1]):
+                _fail("starting record changed")
+            self._record(*self._spin)
 
     def provision_blank(self, inspect_disk, scan, setup, inspect, create):
         """Witness both disks blank, then set up and create node 0 then node 1."""
@@ -561,6 +569,7 @@ class BlankTrial(Trial):
                 _fail("blank preflight before prepare")
             self._preflight_called = True
             self._preflight_lvs(plan, inspect_bound, probe)
+            self._preflighted = True
             ok = True
         except Exception:
             raise RelayError("blank preflight stopped; trial poisoned, discard both guests") from None
@@ -608,3 +617,106 @@ class BlankTrial(Trial):
             if r is not True:
                 _fail("blank preflight not witnessed")
         both()
+
+    def start_ready(self, plan, inspect_bound, launch, observe):
+        """Start both run-bound `init-pair-agree` callers once and witness Ready.
+
+        One-shot, only after a successful `preflight_lvs` in this process.
+        Writes `starting-RUN` before the first launch. `launch(i, argv)` is
+        trusted to start exactly that guest command under continuous
+        exclusion, wait for its Ready line and return a unique identity str of
+        the live original process. `observe(i)` must return the exact plain
+        tuple (vm_id, identity, init_boot, plan, ready_line). Returns None.
+        Stops before any release, connect, relay or sync; authorizes nothing.
+        See initial-binding.md for the callback contract.
+        """
+        self._enter()
+        ok = False
+        try:
+            if self._start_called:
+                _fail("start repeated")
+            if not self._preflighted or self._bound is None or self._bpin is None or not self._blanked:
+                _fail("start before preflight")
+            self._start_called = True
+            self._start_ready(plan, inspect_bound, launch, observe)
+            ok = True
+        except Exception:
+            raise RelayError("start stopped; trial poisoned, discard both guests") from None
+        finally:
+            self._leave(ok)
+
+    def _start_ready(self, plan, inspect_bound, launch, observe):
+        self._check()
+        if type(plan) is not str or plan != self._bound[1] or self._bpin[1] != "bound-v1 " + plan:
+            _fail("plan differs")
+        if not _plan_ok(plan, self.run, self.hosts, self._made):
+            _fail("invalid plan")
+        if len(self._dpins) != 2 or len(self._pins) != 4 or None in self._disk or self._spin is not None:
+            _fail("witness missing")
+        bound = self._bound[0]
+        ready = ["Ready %s %s %d\n" % (self.hosts[0], self.hosts[1], i) for i in range(2)]
+        argvs = [
+            ("guest_inventory", "init-pair-agree", "--run", self.run,
+             bound[i][3], bound[i][4], bound[i][1], self.hosts[0], self.hosts[1])
+            for i in range(2)
+        ]
+        idents = []
+
+        def both():
+            for j in range(2):
+                try:
+                    b = self._inspect_bound(inspect_bound, j)
+                except Exception:
+                    raise RelayError("binding inspection failed") from None
+                if b != bound[j] or b[:3] != self._disk[j] or b[:6] != self._made[j]:
+                    _fail("binding changed")
+            self._check()
+
+        def live():
+            for j in range(len(idents)):
+                want = (self._made[j][0], idents[j], bound[j][6], plan, ready[j])
+                self._check()
+                try:
+                    got = observe(j)
+                except Exception:
+                    raise RelayError("observe failed") from None
+                self._check()
+                # Exact plain types first, so no subclass __eq__ is consulted.
+                if (
+                    type(got) is not tuple
+                    or len(got) != 5
+                    or not all(type(x) is str for x in got)
+                    or got != want
+                ):
+                    _fail("caller not ready or mismatched")
+
+        both()
+        name, body = "starting-" + self.run, "starting-v1 %s %s" % (self.run, plan)
+        try:
+            st = _write_excl(name, body, self._dfd)
+        except FileExistsError:
+            _fail("record collision")
+        _fsync(self._dfd)
+        self._spin = (name, body, st)
+        self._check()
+        for i in range(2):
+            both()
+            live()  # node 0 rechecked before the peer launch
+            self._check()
+            try:
+                r = launch(i, argvs[i])
+            except Exception:
+                raise RelayError("launch failed") from None
+            # A swallowed reentry or any drift poisons; checked before the reply.
+            self._check()
+            if type(r) is not str or not _IDENT.match(r) or r in idents:
+                _fail("launch not witnessed")
+            idents.append(r)
+            both()
+            live()
+        both()
+        live()
+        self._check()
+        if len(idents) != 2:
+            _fail("caller missing")
+        self._ready = tuple(idents)
