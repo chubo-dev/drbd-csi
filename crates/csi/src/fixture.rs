@@ -207,6 +207,9 @@ impl FakeRuntime {
 
     /// Fake API only: pauses the next CreateVolume that actually inserts a
     /// volume, after commit. Errors and compatible replays are not paused.
+    /// Before returning success the paused RPC requires the exact committed
+    /// name and ID to still map to each other and fails `FailedPrecondition`
+    /// if the volume was deleted (or its name reused); last observation only.
     /// Fails `FailedPrecondition` while any pause is armed and not yet hit.
     pub fn arm_create(&self) -> Result<PostcommitPause, Status> {
         self.arm(PauseKind::Create)
@@ -538,12 +541,25 @@ impl Controller for FakeController {
             ledger.last_id = seq;
             let volume = fake_volume(seq);
             ledger.by_id.insert(volume.volume_id.clone(), name.clone());
-            ledger.by_name.insert(name, volume.clone());
+            ledger.by_name.insert(name.clone(), volume.clone());
             Ok((volume, ledger.create_hook.take()))
         })??;
         // Lock released: the insert is committed before any pause.
         if let Some(hook) = hook {
             hook.pass(&volume.volume_id).await?;
+            // Last observation only, never authority: the committed volume
+            // must still be the one bound to this exact name and ID. A delete
+            // (and possible reuse of the name) during the pause makes this
+            // reply stale; never substitute another ID, retry or undo.
+            let current = self.runtime.with_ledger(|ledger| {
+                ledger.by_id.get(&volume.volume_id) == Some(&name)
+                    && ledger.by_name.get(&name) == Some(&volume)
+            })?;
+            if !current {
+                return Err(Status::failed_precondition(
+                    "committed volume was superseded before reply",
+                ));
+            }
         }
         Ok(Response::new(v1::CreateVolumeResponse {
             volume: Some(volume),

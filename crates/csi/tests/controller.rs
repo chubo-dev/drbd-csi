@@ -578,6 +578,125 @@ async fn cancelled_committed_calls_retry_on_rebound_controller() {
     observer.shutdown().await;
 }
 
+/// Issue #17: a paused committed create must not report an ID that was
+/// deleted (and whose name may have been reused) before its reply, and a
+/// stale delete by immutable ID must never touch the replacement, including
+/// across journal reopen on a fresh runtime and listener.
+#[tokio::test(flavor = "current_thread")]
+async fn paused_create_rechecks_name_and_id_across_delete_and_recreate() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("journal");
+    let runtime = FakeRuntime::initialize_journal(fresh_journal(&path)).expect("init");
+    let mut observer = Server::start(&dir, "race-observer.sock", runtime.clone()).await;
+    let a = Server::start(&dir, "race-a.sock", runtime.clone()).await;
+    let full = 2 * VOLUME_BYTES;
+
+    let (id1, id2, id3, id4, c2, c4) = tokio::time::timeout(BOUND, async {
+        let o = &mut observer.client;
+
+        // Delete only: superseded commit fails, no substitute, no charge.
+        let pause = runtime.arm_create().expect("arm");
+        let mut c = a.client.clone();
+        let call = tokio::spawn(async move { create(&mut c, req("pvc-a")).await });
+        let id0 = pause.reached.await.expect("reached");
+        assert_eq!(delete(o, &id0).await, Ok(()));
+        pause.release.send(()).expect("handler waiting");
+        assert_eq!(call.await.expect("join"), Err(Code::FailedPrecondition));
+        assert_eq!(free(o).await, full);
+        assert_eq!(delete(o, &id0).await, Ok(()));
+
+        // Delete and recreate with the same name: replacement is published.
+        let pause = runtime.arm_create().expect("arm");
+        let mut c = a.client.clone();
+        let call = tokio::spawn(async move { create(&mut c, req("pvc-b")).await });
+        let id1 = pause.reached.await.expect("reached");
+        assert_eq!(delete(o, &id1).await, Ok(()));
+        let id2 = create(o, req("pvc-b"))
+            .await
+            .expect("replacement")
+            .volume_id;
+        assert_ne!(id2, id1);
+        assert_eq!(publish(o, preq(&id2, "lab-a")).await, Ok(()));
+        let c2 = runtime.claim(&id2).expect("claim").expect("claimed");
+        pause.release.send(()).expect("handler waiting");
+        assert_eq!(call.await.expect("join"), Err(Code::FailedPrecondition));
+        // Old ID cannot claim or delete the replacement.
+        assert!(publish(o, preq(&id1, "lab-b")).await.is_err());
+        assert_eq!(delete(o, &id1).await, Ok(()));
+        assert_eq!(runtime.claim(&id2).expect("claim"), Some(c2.clone()));
+        assert_eq!(free(o).await, VOLUME_BYTES);
+        assert_eq!(
+            create(o, req("pvc-b")).await.expect("by name").volume_id,
+            id2
+        );
+
+        // Unchanged ID: compatible retry and a new claim still allow success.
+        let pause = runtime.arm_create().expect("arm");
+        let mut c = a.client.clone();
+        let call = tokio::spawn(async move { create(&mut c, req("pvc-c")).await });
+        let id3 = pause.reached.await.expect("reached");
+        assert_eq!(
+            create(o, req("pvc-c")).await.expect("replay").volume_id,
+            id3
+        );
+        assert_eq!(publish(o, preq(&id3, "lab-b")).await, Ok(()));
+        pause.release.send(()).expect("handler waiting");
+        assert_eq!(call.await.expect("join").expect("success").volume_id, id3);
+        assert_eq!(free(o).await, 0);
+
+        // Reverse race: paused delete across same-name replacement succeeds
+        // by immutable ID and leaves the replacement and its claim intact.
+        let c3 = runtime.claim(&id3).expect("claim").expect("claimed");
+        runtime.simulate_release(&c3).expect("release");
+        let pause = runtime.arm_delete().expect("arm delete");
+        let mut d = a.client.clone();
+        let target = id3.clone();
+        let call = tokio::spawn(async move { delete(&mut d, &target).await });
+        assert_eq!(pause.reached.await.expect("reached"), id3);
+        let id4 = create(o, req("pvc-c"))
+            .await
+            .expect("replacement")
+            .volume_id;
+        assert_ne!(id4, id3);
+        assert_eq!(publish(o, preq(&id4, "lab-a")).await, Ok(()));
+        let c4 = runtime.claim(&id4).expect("claim").expect("claimed");
+        pause.release.send(()).expect("handler waiting");
+        assert_eq!(call.await.expect("join"), Ok(()));
+        assert_eq!(delete(o, &id3).await, Ok(()));
+        assert_eq!(runtime.claim(&id4).expect("claim"), Some(c4.clone()));
+        assert_eq!(free(o).await, 0);
+        (id1, id2, id3, id4, c2, c4)
+    })
+    .await
+    .expect("race phase within bound");
+    a.shutdown().await;
+    observer.shutdown().await;
+    drop(runtime);
+
+    // Fresh runtime and listener: no resurrection, no double charge.
+    let runtime = FakeRuntime::reopen_journal(open_rw(&path)).expect("reopen");
+    let mut s = Server::start(&dir, "race-reopen.sock", runtime.clone()).await;
+    tokio::time::timeout(BOUND, async {
+        let c = &mut s.client;
+        assert_eq!(free(c).await, 0);
+        assert_eq!(runtime.claim(&id2).expect("claim"), Some(c2.clone()));
+        assert_eq!(runtime.claim(&id4).expect("claim"), Some(c4.clone()));
+        assert_eq!(runtime.claim(&id1).expect("claim"), None);
+        assert_eq!(runtime.claim(&id3).expect("claim"), None);
+        assert_eq!(create(c, req("pvc-b")).await.expect("b").volume_id, id2);
+        assert_eq!(create(c, req("pvc-c")).await.expect("c").volume_id, id4);
+        assert_eq!(delete(c, &id1).await, Ok(()));
+        assert_eq!(delete(c, &id3).await, Ok(()));
+        assert!(publish(c, preq(&id1, "lab-b")).await.is_err());
+        assert_eq!(runtime.claim(&id2).expect("claim"), Some(c2));
+        assert_eq!(runtime.claim(&id4).expect("claim"), Some(c4));
+        assert_eq!(free(c).await, 0);
+    })
+    .await
+    .expect("reopen phase within bound");
+    s.shutdown().await;
+}
+
 fn vreq(id: &str, caps: Vec<VolumeCapability>) -> ValidateVolumeCapabilitiesRequest {
     ValidateVolumeCapabilitiesRequest {
         volume_id: id.to_owned(),
