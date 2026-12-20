@@ -101,7 +101,7 @@ mod check {
 mod live {
     use drbd_csi::poll::Clock;
     use drbd_csi::pool::Millis;
-    use std::io::Read;
+    use std::path::Path;
     use std::time::Instant;
 
     pub struct Mono(pub Instant);
@@ -112,8 +112,23 @@ mod live {
         }
     }
 
+    /// Fixed module root and the real netlink check. No override exists.
+    pub fn profile() -> Result<(), ()> {
+        super::modules::profile(Path::new("/sys/module"), || {
+            drbd_csi::genl::check_drbd_934_profile().map_err(drop)
+        })
+    }
+}
+
+/// Portable module-tree profile check. The live path fixes the root.
+mod modules {
+    #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+
+    use std::io::Read;
+    use std::path::Path;
+
     /// Bounded read of a fixed path compared byte for byte.
-    fn exact(path: &str, want: &[u8]) -> bool {
+    fn exact(path: &Path, want: &[u8]) -> bool {
         let Ok(file) = std::fs::File::open(path) else {
             return false;
         };
@@ -122,16 +137,25 @@ mod live {
         file.take(limit).read_to_end(&mut got).is_ok() && got == want
     }
 
-    fn dir(path: &str) -> bool {
+    /// A real directory, not a symlink.
+    fn dir(path: &Path) -> bool {
         std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
     }
 
-    pub fn profile() -> Result<(), ()> {
-        let ok = exact("/sys/module/drbd/version", b"9.3.4\n")
-            && exact("/sys/module/drbd/parameters/usermode_helper", b"disabled\n")
-            && dir("/sys/module/drbd_transport_tcp")
-            && dir("/sys/module/dm_thin_pool")
-            && drbd_csi::genl::check_drbd_934_profile().is_ok();
+    /// Same checks and order as before; `netlink` runs only if the tree matched.
+    pub fn profile<N>(root: &Path, netlink: N) -> Result<(), ()>
+    where
+        N: FnOnce() -> Result<(), ()>,
+    {
+        let drbd = root.join("drbd");
+        let ok = exact(&drbd.join("version"), b"9.3.4\n")
+            && exact(
+                &drbd.join("parameters").join("usermode_helper"),
+                b"disabled\n",
+            )
+            && dir(&root.join("drbd_transport_tcp"))
+            && dir(&root.join("dm_thin_pool"))
+            && netlink().is_ok();
         if ok { Ok(()) } else { Err(()) }
     }
 }
@@ -139,47 +163,85 @@ mod live {
 #[path = "chubo_preflight/single.rs"]
 mod single;
 
+/// CLI dispatch shared by the live main and the portable tests.
+mod cli {
+    #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+
+    use super::{check, single};
+    use drbd_csi::poll::{Clock, Runner};
+    use std::ffi::OsString;
+
+    /// Typed refusal from either mode. Never printed.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Failure {
+        Check(check::Refusal),
+        Single(single::Refusal),
+    }
+
+    fn base(r: check::Refusal) -> u8 {
+        match r {
+            check::Refusal::Args => 2,
+            check::Refusal::Profile => 4,
+            check::Refusal::Pool => 5,
+            check::Refusal::Drift => 6,
+        }
+    }
+
+    /// Fixed stage exit code. Identifies the stage only, never a detail.
+    pub fn code(f: Failure) -> u8 {
+        match f {
+            Failure::Check(r) | Failure::Single(single::Refusal::Base(r)) => base(r),
+            Failure::Single(single::Refusal::Args) => 2,
+            Failure::Single(single::Refusal::Graph) => 3,
+            Failure::Single(single::Refusal::Drift) => 7,
+        }
+    }
+
+    /// Select the mode, parse and run. Returns the fixed success line.
+    pub fn dispatch<P, R, C>(
+        argv: Vec<OsString>,
+        roots: &single::Roots,
+        profile: P,
+        runner: R,
+        clock: C,
+    ) -> Result<&'static str, Failure>
+    where
+        P: FnMut() -> Result<(), ()>,
+        R: Runner,
+        C: Clock,
+    {
+        if single::selected(&argv) {
+            single::parse(argv)
+                .and_then(|s| single::run(&s, roots, profile, runner, clock))
+                .map(|()| single::MATCHED)
+                .map_err(Failure::Single)
+        } else {
+            check::parse(argv)
+                .and_then(|a| check::run(&a, profile, runner, clock))
+                .map(|()| check::MATCHED)
+                .map_err(Failure::Check)
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
     use drbd_csi::poll::process::LvsRunner;
     let argv: Vec<std::ffi::OsString> = std::env::args_os().skip(1).take(8).collect();
-    if single::selected(&argv) {
-        let result = single::parse(argv).and_then(|s| {
-            single::run(
-                &s,
-                &single::Roots::live(),
-                live::profile,
-                LvsRunner,
-                live::Mono(std::time::Instant::now()),
-            )
-        });
-        return match result {
-            Ok(()) => {
-                println!("{}", single::MATCHED);
-                std::process::ExitCode::SUCCESS
-            }
-            Err(_) => {
-                eprintln!("{}", check::REFUSED);
-                std::process::ExitCode::FAILURE
-            }
-        };
-    }
-    let result = check::parse(argv).and_then(|args| {
-        check::run(
-            &args,
-            live::profile,
-            LvsRunner,
-            live::Mono(std::time::Instant::now()),
-        )
-    });
-    match result {
-        Ok(()) => {
-            println!("{}", check::MATCHED);
+    match cli::dispatch(
+        argv,
+        &single::Roots::live(),
+        live::profile,
+        LvsRunner,
+        live::Mono(std::time::Instant::now()),
+    ) {
+        Ok(line) => {
+            println!("{line}");
             std::process::ExitCode::SUCCESS
         }
-        Err(_) => {
+        Err(f) => {
             eprintln!("{}", check::REFUSED);
-            std::process::ExitCode::FAILURE
+            std::process::ExitCode::from(cli::code(f))
         }
     }
 }
@@ -656,6 +718,201 @@ mod tests {
             assert_eq!(r, (Err(R2::Base(Refusal::Pool)), 1, 1));
             let r = go2(&f, &[true, false], ok_pool(), None);
             assert_eq!(r, (Err(R2::Base(Refusal::Drift)), 2, 1));
+        }
+
+        /// Healthy module tree under `module/`.
+        fn with_modules(f: &Fx) {
+            f.file("module/drbd/version", "9.3.4\n");
+            f.file("module/drbd/parameters/usermode_helper", "disabled\n");
+            f.dir("module/drbd_transport_tcp");
+            f.dir("module/dm_thin_pool");
+        }
+
+        fn e2e() -> Fx {
+            let f = healthy();
+            with_modules(&f);
+            f
+        }
+
+        /// Real dispatch and real module checks against the fixture.
+        /// Returns (line or stage code, profile calls, netlink calls, lvs calls).
+        /// `mutate` runs at the second profile check, after the poll.
+        fn drive(
+            f: &Fx,
+            argv: Vec<OsString>,
+            netlink_ok: bool,
+            out: Result<Vec<u8>, RunError>,
+            mutate: Option<fn(&Fx)>,
+        ) -> (Result<&'static str, u8>, usize, usize, usize) {
+            let runs = Cell::new(0);
+            let nl = Cell::new(0);
+            let mut checks = 0;
+            let module = f.0.join("module");
+            let r = crate::cli::dispatch(
+                argv,
+                &f.roots(),
+                || {
+                    checks += 1;
+                    if checks == 2
+                        && let Some(m) = mutate
+                    {
+                        m(f);
+                    }
+                    crate::modules::profile(&module, || {
+                        nl.set(nl.get() + 1);
+                        if netlink_ok { Ok(()) } else { Err(()) }
+                    })
+                },
+                Fake {
+                    out: Some(out),
+                    calls: &runs,
+                },
+                T(VecDeque::from(vec![1, 2])),
+            )
+            .map_err(crate::cli::code);
+            (r, checks, nl.get(), runs.get())
+        }
+
+        fn profile_breaks() -> Vec<fn(&Fx)> {
+            let v: [fn(&Fx); 10] = [
+                |f| f.rm("module/drbd/version"),
+                |f| f.file("module/drbd/version", "9.3.3\n"),
+                |f| f.file("module/drbd/version", "9.3.4"),
+                |f| f.file("module/drbd/version", "9.3.4\n\n"),
+                |f| f.file("module/drbd/parameters/usermode_helper", "/sbin/drbdadm\n"),
+                |f| f.rm("module/drbd_transport_tcp"),
+                |f| {
+                    f.rm("module/drbd_transport_tcp");
+                    f.dir("module/elsewhere");
+                    symlink(
+                        f.0.join("module/elsewhere"),
+                        f.0.join("module/drbd_transport_tcp"),
+                    )
+                    .unwrap();
+                },
+                |f| f.rm("module/dm_thin_pool"),
+                |f| {
+                    f.rm("module/dm_thin_pool");
+                    f.dir("module/elsewhere");
+                    symlink(
+                        f.0.join("module/elsewhere"),
+                        f.0.join("module/dm_thin_pool"),
+                    )
+                    .unwrap();
+                },
+                |f| {
+                    f.rm("module/dm_thin_pool");
+                    f.file("module/dm_thin_pool", "x\n");
+                },
+            ];
+            v.to_vec()
+        }
+
+        #[test]
+        fn e2e_base_stage_codes() {
+            let f = e2e();
+            let ok = drive(&f, good(), true, ok_pool(), None);
+            assert_eq!(ok, (Ok(crate::check::MATCHED), 2, 2, 1));
+            let bogus = [os(&["vg0", VU, "pool", "secret-bogus"]), os(&[])];
+            for a in bogus {
+                assert_eq!(drive(&f, a, true, ok_pool(), None), (Err(2), 0, 0, 0));
+            }
+            for (i, m) in profile_breaks().iter().enumerate() {
+                let f = e2e();
+                m(&f);
+                let r = drive(&f, good(), true, ok_pool(), None);
+                assert_eq!(r, (Err(4), 1, 0, 0), "case {i}");
+            }
+            assert_eq!(drive(&f, good(), false, ok_pool(), None), (Err(4), 1, 1, 0));
+            for out in [Ok(report(VU, OTHER, "twi-aotz--")), Ok(Vec::new())] {
+                assert_eq!(drive(&f, good(), true, out, None), (Err(5), 1, 1, 1));
+            }
+            for (i, m) in profile_breaks().iter().enumerate() {
+                let f = e2e();
+                let r = drive(&f, good(), true, ok_pool(), Some(*m));
+                assert_eq!(r, (Err(6), 2, 1, 1), "case {i}");
+            }
+        }
+
+        #[test]
+        fn e2e_single_stage_codes() {
+            let f = e2e();
+            let a = || v2args(BOOT, "8:16");
+            assert_eq!(
+                drive(&f, a(), true, ok_pool(), None),
+                (Ok(single::MATCHED), 2, 2, 1)
+            );
+            assert_eq!(
+                drive(&f, v2args("secret-bogus", "8:16"), true, ok_pool(), None),
+                (Err(2), 0, 0, 0)
+            );
+            // Broken graph and missing profile are now distinguishable.
+            let g = e2e();
+            g.file("block/sdb/partition", "1\n");
+            assert_eq!(drive(&g, a(), true, ok_pool(), None), (Err(3), 0, 0, 0));
+            for (i, m) in profile_breaks().iter().enumerate() {
+                let f = e2e();
+                m(&f);
+                let r = drive(&f, a(), true, ok_pool(), None);
+                assert_eq!(r, (Err(4), 1, 0, 0), "case {i}");
+            }
+            assert_eq!(drive(&f, a(), false, ok_pool(), None), (Err(4), 1, 1, 0));
+            let foreign = Ok(report(VU, OTHER, "twi-aotz--"));
+            assert_eq!(drive(&f, a(), true, foreign, None), (Err(5), 1, 1, 1));
+            let f6 = e2e();
+            let lose: fn(&Fx) = |f| f.rm("module/drbd/version");
+            assert_eq!(
+                drive(&f6, a(), true, ok_pool(), Some(lose)),
+                (Err(6), 2, 1, 1)
+            );
+            let f7 = e2e();
+            let shift: fn(&Fx) = |f| f.file("block/dm-1/dev", "253:9\n");
+            assert_eq!(
+                drive(&f7, a(), true, ok_pool(), Some(shift)),
+                (Err(7), 2, 2, 1)
+            );
+        }
+
+        #[test]
+        fn e2e_reboot_and_rollback() {
+            let f = e2e();
+            let pass = (Ok(single::MATCHED), 2, 2, 1);
+            assert_eq!(drive(&f, v2args(BOOT, "8:16"), true, ok_pool(), None), pass);
+            // Reboot: the stale approval refuses at the graph stage.
+            f.file("boot_id", &format!("{BOOT2}\n"));
+            assert_eq!(
+                drive(&f, v2args(BOOT, "8:16"), true, ok_pool(), None),
+                (Err(3), 0, 0, 0)
+            );
+            // A fresh approval for the new boot passes.
+            assert_eq!(
+                drive(&f, v2args(BOOT2, "8:16"), true, ok_pool(), None),
+                pass
+            );
+            // Rollback boots the previous image under a third boot ID.
+            const ROLLBACK: &str = "0123abcd-0000-4000-8000-00000000fade";
+            f.file("boot_id", &format!("{ROLLBACK}\n"));
+            for stale in [BOOT, BOOT2] {
+                assert_eq!(
+                    drive(&f, v2args(stale, "8:16"), true, ok_pool(), None),
+                    (Err(3), 0, 0, 0)
+                );
+            }
+            assert_eq!(
+                drive(&f, v2args(ROLLBACK, "8:16"), true, ok_pool(), None),
+                pass
+            );
+            // A same-named pool with a foreign UUID refuses.
+            let foreign = Ok(report(VU, OTHER, "twi-aotz--"));
+            assert_eq!(
+                drive(&f, v2args(ROLLBACK, "8:16"), true, foreign, None),
+                (Err(5), 1, 1, 1)
+            );
+            f.file("block/dm-3/dm/uuid", "LVM-foreign-tpool\n");
+            assert_eq!(
+                drive(&f, v2args(ROLLBACK, "8:16"), true, ok_pool(), None),
+                (Err(3), 0, 0, 0)
+            );
         }
     }
 }
