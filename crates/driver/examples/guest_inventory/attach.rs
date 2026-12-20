@@ -193,6 +193,12 @@ trait Effects {
     /// joined device shows exactly `expected` with first-use generation and
     /// the fixed profile's effective size. Read-only, no authority.
     fn joined_initial(&mut self, expected: &Drbd934State) -> Result<(), String>;
+    /// Plain connect only, at Connect preflight after the final capacity:
+    /// opens the read-only usage interval at the committed last sample.
+    fn begin_interval(&mut self) -> Result<(), String>;
+    /// Plain connect only, at Disconnect preflight after the final state
+    /// gate: freezes the interval. No read, no mutation.
+    fn end_interval(&mut self) -> Result<(), String>;
     /// Agreement mode only. Like `release`, for the `INITIAL` file. Never
     /// read by the legacy connect flow.
     fn initial(&mut self) -> Result<Option<Release>, String>;
@@ -923,6 +929,14 @@ impl Effects for Live<'_, '_> {
         Ok(Some((body, (after.dev(), after.ino()))))
     }
 
+    fn begin_interval(&mut self) -> Result<(), String> {
+        self.guard.begin_interval()
+    }
+
+    fn end_interval(&mut self) -> Result<(), String> {
+        self.guard.end_interval()
+    }
+
     fn capacity(&mut self) -> Result<(), String> {
         match self.outer.tick() {
             drbd_csi::poll::monitor::Tick::Idle | drbd_csi::poll::monitor::Tick::Polled(Ok(_)) => {}
@@ -1156,6 +1170,9 @@ mod tests {
         dispatch_ms: Option<(usize, u64)>,
         /// (send position, pre-delay clock ms, window) seen at each send entry.
         windows: Vec<(usize, u64, Option<timing::Window>)>,
+        /// Interval marks in order, kept apart from `calls` so existing
+        /// exact call sequences are unchanged.
+        marks: Vec<&'static str>,
     }
 
     const FAKE_BUDGET: u64 = 1 << 20;
@@ -1397,6 +1414,20 @@ mod tests {
                 Some(k) => check_charge_with(k, fake::VU, fake::LU),
                 None => Ok(()),
             })
+        }
+        fn begin_interval(&mut self) -> Result<(), String> {
+            self.marks.push("begin_interval");
+            match self.lifetime {
+                true => self.guard.begin_interval(),
+                false => Ok(()),
+            }
+        }
+        fn end_interval(&mut self) -> Result<(), String> {
+            self.marks.push("end_interval");
+            match self.lifetime {
+                true => self.guard.end_interval(),
+                false => Ok(()),
+            }
         }
         fn ready(&mut self, line: &str) -> Result<(), String> {
             self.readies.push(line.into());
@@ -3425,6 +3456,148 @@ mod tests {
 
     fn status_calls(f: &Fake) -> usize {
         f.kernel.as_ref().unwrap().status_calls as usize
+    }
+
+    /// Plain connect over the lifetime guard with scripted data chunks per
+    /// kernel read (metadata fixed at 100 blocks).
+    fn interval_run(host: &'static str, chunks: &[u64]) -> (Fake, Result<(), String>) {
+        use crate::monitor::kernel::fake::{big_layout, big_line};
+        let mut f = connect_fake(host);
+        f.lifetime = true;
+        f.kernel = Some(big_layout(
+            chunks.iter().map(|c| big_line(*c, 100)).collect(),
+        ));
+        let r = run_connect_fake(&mut f, host).map(|_| ());
+        (f, r)
+    }
+
+    /// Learns the window's lifetime read ordinals from an all-zero run.
+    fn interval_bounds(host: &'static str) -> (u32, u32, u32) {
+        let (f, r) = interval_run(host, &[0; 128]);
+        r.unwrap();
+        assert_eq!(f.marks, ["begin_interval", "end_interval"], "{host}");
+        let iv = f.guard.interval.unwrap();
+        (iv.start, iv.end.unwrap(), f.guard.usage.reads)
+    }
+
+    #[test]
+    fn connect_interval_excludes_out_of_window_peaks() {
+        use crate::monitor::kernel::CHUNK_BYTES;
+        use drbd_csi::pool::status::META_BLOCK_BYTES;
+        let c = charge_chunks();
+        for host in [HOST, "csi43"] {
+            let (start, end, reads) = interval_bounds(host);
+            // Baseline is the committed read with ordinal `start` (index
+            // start-1). Need an early read before it, at least two fresh
+            // reads in the window and a teardown read after `end`.
+            assert!(start >= 2 && end >= start + 2 && reads > end, "{host}");
+            let (s, e) = (start as usize, end as usize);
+            let mut st = vec![0u64; 128];
+            st[s - 2] = c; // early attach peak, excluded
+            st[s - 1] = 10; // interval baseline
+            st[s] = 300; // middle high
+            for x in &mut st[s + 1..e - 1] {
+                *x = 20;
+            }
+            st[e - 1] = 5; // lower last, at Disconnect preflight
+            st[e] = c; // late teardown peak, excluded
+            let (mut f, r) = interval_run(host, &st);
+            r.unwrap();
+            let iv = f.guard.interval.unwrap();
+            assert_eq!((iv.start, iv.end), (start, Some(end)), "{host}");
+            assert_eq!(iv.count, end - start + 1, "{host}");
+            assert_eq!(f.guard.usage.data.unwrap().peak, c * CHUNK_BYTES);
+            let m = 100 * META_BLOCK_BYTES;
+            let line = format!(
+                "ConnectUsage start_read={start} end_read={end} samples={} data_first={} data_peak={} data_last={} meta_first={m} meta_peak={m} meta_last={m}\n",
+                end - start + 1,
+                10 * CHUNK_BYTES,
+                300 * CHUNK_BYTES,
+                5 * CHUNK_BYTES
+            );
+            assert_eq!(f.guard.interval_summary().unwrap(), line, "{host}");
+            let before = f.readies.len();
+            super::allocation::report_connect_usage(&mut f, |f| &f.guard).unwrap();
+            assert_eq!(f.readies[before..], [line], "{host}");
+        }
+    }
+
+    #[test]
+    fn connect_interval_gate_refusal_never_summarizes() {
+        let c = charge_chunks();
+        for host in [HOST, "csi43"] {
+            let (start, _, _) = interval_bounds(host);
+            let mut st = vec![0u64; 128];
+            st[start as usize] = c + 1; // refused growth inside the window
+            let (f, r) = interval_run(host, &st);
+            assert!(r.is_err(), "{host}");
+            assert_eq!(f.marks, ["begin_interval"], "{host}");
+            let iv = f.guard.interval.unwrap();
+            assert_eq!((iv.end, iv.count), (None, 1), "{host}");
+            assert_eq!(
+                f.guard.interval_summary().unwrap_err(),
+                crate::monitor::INTERVAL_ORDER
+            );
+        }
+    }
+
+    #[test]
+    fn connect_interval_order_and_staleness_fail_closed() {
+        use crate::monitor::{INTERVAL_MISSING, INTERVAL_ORDER, INTERVAL_STALE, Lifetime};
+        let mut l = Lifetime::default();
+        assert_eq!(l.begin_interval().unwrap_err(), INTERVAL_MISSING);
+        assert_eq!(l.end_interval().unwrap_err(), INTERVAL_ORDER);
+        assert_eq!(l.interval_summary().unwrap_err(), INTERVAL_MISSING);
+        let (f, r) = interval_run(HOST, &[0; 128]);
+        r.unwrap();
+        // Duplicate marks after a finished window.
+        let mut l = Lifetime {
+            usage: f.guard.usage.clone(),
+            interval: f.guard.interval,
+            ..Lifetime::default()
+        };
+        assert_eq!(l.begin_interval().unwrap_err(), INTERVAL_ORDER);
+        assert_eq!(l.end_interval().unwrap_err(), INTERVAL_ORDER);
+        // No fresh sample after the start.
+        let mut l = Lifetime {
+            usage: f.guard.usage.clone(),
+            ..Lifetime::default()
+        };
+        l.begin_interval().unwrap();
+        assert_eq!(l.end_interval().unwrap_err(), INTERVAL_STALE);
+        // Backwards ordinal: start beyond the committed reads.
+        let mut iv = f.guard.interval.unwrap();
+        iv.end = None;
+        iv.start = f.guard.usage.reads + 1;
+        l.interval = Some(iv);
+        assert_eq!(l.end_interval().unwrap_err(), INTERVAL_STALE);
+        // Missing sample: count disagrees with the ordinals.
+        let mut iv = f.guard.interval.unwrap();
+        iv.end = None;
+        iv.count -= 1;
+        l.interval = Some(iv);
+        assert_eq!(l.end_interval().unwrap_err(), INTERVAL_MISSING);
+        // Frozen end beyond the committed reads is stale.
+        let mut iv = f.guard.interval.unwrap();
+        iv.end = Some(f.guard.usage.reads + 1);
+        iv.count = iv.end.unwrap() - iv.start + 1;
+        l.interval = Some(iv);
+        assert_eq!(l.interval_summary().unwrap_err(), INTERVAL_STALE);
+    }
+
+    #[test]
+    fn connect_interval_write_error_propagates() {
+        let (f, r) = interval_run(HOST, &[0; 128]);
+        r.unwrap();
+        let mut w = Fake {
+            fail_at: Some(0),
+            ..Fake::default()
+        };
+        w.guard.usage = f.guard.usage.clone();
+        w.guard.interval = f.guard.interval;
+        assert!(super::allocation::report_connect_usage(&mut w, |w| &w.guard).is_err());
+        assert_eq!(w.calls, ["ready"]);
+        assert_eq!(w.readies.len(), 1);
     }
 
     #[test]

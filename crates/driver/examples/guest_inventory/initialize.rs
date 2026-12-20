@@ -452,6 +452,10 @@ fn continue_attach(
     if pair.is_none_or(|p| p.connects() && !p.agrees()) {
         live.finish_usage()?;
     }
+    if pair.is_some_and(|p| p.connects() && !p.agrees()) {
+        // Only after a successful NativeUsage; failure stops without success.
+        live.finish_connect_usage()?;
+    }
     Ok(())
 }
 

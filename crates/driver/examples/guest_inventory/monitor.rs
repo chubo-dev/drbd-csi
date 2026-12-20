@@ -935,6 +935,26 @@ impl Usage {
 pub struct Lifetime {
     pub(crate) active: kernel::ActiveGuard,
     pub(crate) usage: Usage,
+    /// Plain init-pair-connect only: the Connect-preflight through
+    /// Disconnect-preflight window over the same committed samples.
+    pub(crate) interval: Option<Interval>,
+}
+
+pub const INTERVAL_ORDER: &str = "connect interval order invalid";
+pub const INTERVAL_MISSING: &str = "connect interval samples missing";
+pub const INTERVAL_STALE: &str = "connect interval stale";
+
+/// Read-only interval over [`Lifetime`]'s committed samples. `start` and
+/// `end` are lifetime read ordinals; `count` includes the baseline (the
+/// committed last sample at `start`). Point samples only: no continuous
+/// peak and no attribution to resync. Never governs admission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Interval {
+    pub start: u32,
+    pub end: Option<u32>,
+    pub data: Track,
+    pub meta: Track,
+    pub count: u32,
 }
 
 impl Lifetime {
@@ -958,8 +978,81 @@ impl Lifetime {
         if s.data_used > crate::create::LV_BYTES {
             return Err(USAGE_DATA_ABSOLUTE.into());
         }
+        // Interval accounting is derived from the committed sample only and
+        // never governs admission; a refused sample above never reaches it.
+        let mut interval = self.interval;
+        if let Some(iv) = interval.as_mut().filter(|iv| iv.end.is_none()) {
+            iv.data.push(s.data_used);
+            iv.meta.push(s.meta_used);
+            iv.count = iv.count.checked_add(1).ok_or("interval count overflow")?;
+        }
         self.usage = next;
+        self.interval = interval;
         Ok(())
+    }
+
+    /// Opens the one connect interval at the committed last sample. Refused
+    /// without a committed sample or when an interval already began.
+    pub fn begin_interval(&mut self) -> Result<(), String> {
+        if self.interval.is_some() {
+            return Err(INTERVAL_ORDER.into());
+        }
+        let (Some(d), Some(m)) = (self.usage.data, self.usage.meta) else {
+            return Err(INTERVAL_MISSING.into());
+        };
+        if self.usage.reads == 0 {
+            return Err(INTERVAL_MISSING.into());
+        }
+        self.interval = Some(Interval {
+            start: self.usage.reads,
+            end: None,
+            data: Track::new(d.last),
+            meta: Track::new(m.last),
+            count: 1,
+        });
+        Ok(())
+    }
+
+    /// Freezes the open interval at the committed read ordinal. Requires
+    /// at least one fresh committed sample after the start and an exact
+    /// count of `1 + (end - start)`.
+    pub fn end_interval(&mut self) -> Result<(), String> {
+        let Some(iv) = self.interval.as_mut() else {
+            return Err(INTERVAL_ORDER.into());
+        };
+        if iv.end.is_some() {
+            return Err(INTERVAL_ORDER.into());
+        }
+        let end = self.usage.reads;
+        let fresh = end.checked_sub(iv.start).ok_or(INTERVAL_STALE)?;
+        if fresh == 0 {
+            return Err(INTERVAL_STALE.into());
+        }
+        if fresh.checked_add(1) != Some(iv.count) {
+            return Err(INTERVAL_MISSING.into());
+        }
+        iv.end = Some(end);
+        Ok(())
+    }
+
+    /// The frozen interval's `ConnectUsage` line; refused unless ended.
+    pub fn interval_summary(&self) -> Result<String, String> {
+        let Some(iv) = self.interval else {
+            return Err(INTERVAL_MISSING.into());
+        };
+        let Some(end) = iv.end else {
+            return Err(INTERVAL_ORDER.into());
+        };
+        if end.checked_sub(iv.start).and_then(|f| f.checked_add(1)) != Some(iv.count)
+            || end > self.usage.reads
+        {
+            return Err(INTERVAL_STALE.into());
+        }
+        let (d, m) = (iv.data, iv.meta);
+        Ok(format!(
+            "ConnectUsage start_read={} end_read={end} samples={} data_first={} data_peak={} data_last={} meta_first={} meta_peak={} meta_last={}\n",
+            iv.start, iv.count, d.first, d.peak, d.last, m.first, m.peak, m.last
+        ))
     }
 
     pub fn check(&mut self, vg_uuid: &str, pool_uuid: &str, lvs: Totals) -> Result<(), String> {

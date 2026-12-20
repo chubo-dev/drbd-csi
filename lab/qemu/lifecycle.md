@@ -877,6 +877,27 @@ peak is the maximum of discrete guard samples, not a continuous peak; the
 growth is pool-wide and not attributed to this LV or to resync. Any
 refusal or output error stops with no success line.
 
+On plain `init-pair-connect` only (not agreement), a successful
+`NativeUsage` is followed by one more flushed line:
+`ConnectUsage start_read=S end_read=E samples=N data_first=.. data_peak=..
+data_last=.. meta_first=.. meta_peak=.. meta_last=..` (raw pool bytes).
+It is an interval over the very same committed lifetime guard samples,
+with no extra reads, mutations, threads, deadlines or gate changes. It opens
+at Connect preflight after the final capacity gate and before the final
+approvals and clock tick, from the already committed last sample (lifetime
+read ordinal `S`, included as baseline). It closes at Disconnect preflight
+after the final state gate and before its approvals and clock tick (ordinal
+`E`), so on the right side it includes the retreat. Attach samples before
+`S` and teardown samples after `E` are excluded. `N = E - S + 1` exactly;
+at least one fresh sample after `S` is required. Missing samples, duplicate
+or backwards marks, stale ordinals, a refused gate inside the interval or an
+output error stop with no success line, with no retry or fallback. The
+lifetime budget, not interval growth, governs admission. The peak is the
+maximum of discrete samples, not a continuous peak, and nothing is attributed
+to resync. This run authorizes no resync: it does not show real sync traffic
+or its pool use, and does not prove behaviour under data or metadata
+exhaustion.
+
 ### Joined allocation point (`init-pair-connect`)
 
 On each side of the disposable connect trial, `await_join` brackets one
