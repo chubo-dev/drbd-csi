@@ -1122,9 +1122,13 @@ Malformed or unhealthy status (`ro`, `needs_check`, unknown state),
 overflow, identity failure or drift, boot change, timeout, clock
 rollback or any command failure prints no line and exits nonzero.
 
-So `MetaFull` with data below its total distinguishes physical kernel
-metadata exhaustion from an ordinary `MetaShort` charge shortfall, even
-where `monitor-pool` stops before `lvs`. Resumption after an extension is
+`MetaFull` with data below its total is healthy `rw` status with zero
+reported free metadata blocks; it separates that from an ordinary
+`MetaShort` charge shortfall. It is not the kernel's metadata exhaustion
+state: Linux v6.18 (`drivers/md/dm-thin.c`) switches the pool to
+`PM_OUT_OF_METADATA_SPACE` on exhaustion and reports it as `ro`, which
+every `inspect-pressure` variant refuses with no line (see
+`inspect-read-only-full` below). Resumption after an extension is
 shown only by a fresh invocation reporting `Covered` on healthy status.
 The counters say nothing about `ENOSPC` outcomes, repair or production
 geometry, and the identity bracket cannot detect ABA changes.
@@ -1148,6 +1152,36 @@ across the read, malformed or unhealthy status, boot change, lateness or
 clock rollback all print no line and exit nonzero, with at most one
 status read and none when the first identity read fails. This reports
 injected-status behavior only; physical exhaustion is not demonstrated.
+
+`guest_inventory inspect-read-only-full VG_UUID POOL_UUID HOSTNAME` is a
+separate diagnostic for the hidden layout only, with the same identity
+validation, guest/boot bracket, 5000 ms bound and single active-layout
+read as `inspect-pressure-active` (no fallback, no extra I/O). The status
+must be strict `ro` with no held root, no `needs_check`, every geometry
+check passing, metadata used equal to its total (zero reported free
+blocks) and data used below its total. Only then does it print exactly
+
+```
+refused-v1 ro no-reported-metadata-space
+```
+
+and it always exits nonzero, whether or not it printed. `ro` with room
+(for example `511/512`), both full, `rw` full, `needs_check`, unknown
+fields, overflow, data size mismatch, identity drift on either side,
+boot change, lateness or clock rollback print nothing.
+
+The kernel subtracts its metadata reserve before reporting free blocks,
+so `512/512` means no *reported* space, not that every block is used,
+and `511/512` is reported room. Linux v6.18 reports `ro` both for
+`PM_OUT_OF_METADATA_SPACE` and for an ordinary read-only pool (for
+example after a metadata operation failure or an explicit read-only
+mode), so the line is consistent with metadata exhaustion but does not
+diagnose its cause. It is a separate snapshot from any
+`inspect-pressure` run. On `ro` the operator stops: the command never
+infers that repair, `thin_check` or an extension is appropriate, never
+admits or authorizes writes, and every guard and `decode` still refuse
+the same status. Physical exhaustion, a supported recovery procedure
+and DRBD resync remain undemonstrated.
 
 ### Active-layout probe
 

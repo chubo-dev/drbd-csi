@@ -326,6 +326,210 @@ pub fn inspect_pressure(
     Ok(pressure)
 }
 
+/// The only line `inspect-read-only-full` ever prints.
+pub const READ_ONLY_FULL_LINE: &str = "refused-v1 ro no-reported-metadata-space";
+
+/// `inspect-read-only-full` core, diagnostic only: guest check, the sole
+/// kernel read (`read`, [`kernel::read_only_meta_full_with`]), guest check
+/// again with the same boot, all within inclusive [`POLL_TIMEOUT`] by checked
+/// monotonic `now`. Returns the line only when the read confirmed strict `ro`
+/// with zero reported free metadata; `Ok(None)` otherwise. Any error, boot
+/// change, rollback or lateness is `Err`. No extra I/O, retry or admission.
+pub fn read_only_full_run<B: PartialEq, T: Copy>(
+    mut guest: impl FnMut() -> Result<B, String>,
+    read: impl FnOnce() -> Result<bool, String>,
+    mut now: impl FnMut() -> T,
+    elapsed: impl Fn(T, T) -> Option<Duration>,
+) -> Result<Option<&'static str>, String> {
+    let start = now();
+    let boot = guest()?;
+    let confirmed = read()?;
+    if guest()? != boot {
+        return Err("boot changed".into());
+    }
+    let took = elapsed(now(), start).ok_or("clock went backwards")?;
+    if took > Duration::from_millis(POLL_TIMEOUT) {
+        return Err("inspection too late".into());
+    }
+    Ok(confirmed.then_some(READ_ONLY_FULL_LINE))
+}
+
+/// `guest_inventory inspect-read-only-full VG_UUID POOL_UUID HOSTNAME`:
+/// active hidden layout only. Prints [`READ_ONLY_FULL_LINE`] only when
+/// confirmed and returns `Ok(true)`; the caller exits failure either way.
+/// It never diagnoses a cause or authorizes writes, repair or extension.
+pub fn inspect_read_only_full(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<bool, String> {
+    let id = PoolIdentity {
+        vg_name: "csilab",
+        vg_uuid,
+        lv_name: "pool",
+        lv_uuid: pool_uuid,
+    };
+    id.validate().map_err(|_| "invalid identity")?;
+    let line = read_only_full_run(
+        || {
+            id.validate().map_err(|_| "invalid identity")?;
+            check_guest(vg_uuid, pool_uuid, host)
+        },
+        || kernel::read_only_meta_full(vg_uuid, pool_uuid),
+        Instant::now,
+        |end, start| end.checked_duration_since(start),
+    )?;
+    match line {
+        Some(l) => {
+            emit(l.to_string())?;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+#[cfg(test)]
+mod read_only_full_tests {
+    use super::kernel::fake::*;
+    use super::*;
+    use std::cell::Cell;
+
+    fn go(
+        boots: &[Result<&str, &str>],
+        f: &mut Fake,
+        times: &[u64],
+    ) -> (Result<Option<&'static str>, String>, usize) {
+        let g = Cell::new(0);
+        let t = Cell::new(0);
+        let r = read_only_full_run(
+            || {
+                let i = g.get();
+                g.set(i + 1);
+                boots[i].map(String::from).map_err(String::from)
+            },
+            || kernel::read_only_meta_full_with(f, VU, LU),
+            || {
+                let i = t.get();
+                t.set(i + 1);
+                times[i]
+            },
+            |end: u64, start: u64| end.checked_sub(start).map(Duration::from_millis),
+        );
+        (r, g.get())
+    }
+
+    const OK2: [Result<&str, &str>; 2] = [Ok("b1"), Ok("b1")];
+
+    fn ro(meta: &str, data: &str) -> Result<Vec<u8>, String> {
+        line(&format!(
+            "7 {meta} {data} - ro discard_passdown queue_if_no_space - 1024 "
+        ))
+    }
+
+    #[test]
+    fn confirmed_prints_exact_line_once() {
+        for s in [
+            ro("512/512", "400/4096"),
+            ro("2048/2048", "400/4096"),
+            // dmsetup may strip the trailing space.
+            line("7 512/512 400/4096 - ro discard_passdown queue_if_no_space - 1024"),
+        ] {
+            let mut f = active_layout(vec![s]);
+            let (r, n) = go(&OK2, &mut f, &[0, POLL_TIMEOUT]);
+            assert_eq!(r, Ok(Some("refused-v1 ro no-reported-metadata-space")));
+            assert_eq!((n, f.status_calls), (2, 1));
+        }
+    }
+
+    #[test]
+    fn adverse_status_prints_nothing() {
+        for s in [
+            // One reported free block: the kernel reserve is already
+            // subtracted, so this is not reported exhaustion.
+            ro("511/512", "400/4096"),
+            ro("512/512", "4096/4096"),
+            ro("100/2048", "400/4096"),
+            meta_line(2048),
+            healthy(),
+            line("7 512/512 400/4096 - ro discard_passdown queue_if_no_space needs_check 1024 "),
+            line("7 512/512 400/4096 3 ro discard_passdown queue_if_no_space - 1024 "),
+            line("7 512/512 400/4096 - ro discard_passdown queue_if_no_space - 1024 x "),
+            line("7 512/512 400/4095 - ro discard_passdown queue_if_no_space - 1024 "),
+            line(
+                "7 512/512 400/18446744073709551616 - ro discard_passdown queue_if_no_space - 1024 ",
+            ),
+            line("Fail"),
+        ] {
+            let mut f = active_layout(vec![s.clone()]);
+            let (r, n) = go(&OK2, &mut f, &[0, 1]);
+            assert_eq!(r, Ok(None), "{s:?}");
+            assert_eq!((n, f.status_calls), (2, 1), "{s:?}");
+        }
+        // Framing or command failure: error, no second guest check.
+        for s in [
+            Ok(b"0 1 thin-pool 7 512/512 400/4096 - ro discard_passdown queue_if_no_space - 1024 \n".to_vec()),
+            Ok(format!(
+                "0 {SECTORS} thin-pool 7 512/512 400/4096 - ro discard_passdown queue_if_no_space - 1024 \n0 1 thin-pool x\n"
+            ).into_bytes()),
+            Err("dmsetup failed".into()),
+        ] {
+            let mut f = active_layout(vec![s.clone()]);
+            let (r, n) = go(&OK2, &mut f, &[0, 1]);
+            assert!(r.is_err(), "{s:?}");
+            assert_eq!((n, f.status_calls), (1, 1), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn identity_boot_and_clock_faults_print_nothing() {
+        let full = || ro("512/512", "400/4096");
+        // Guest refused before: no read.
+        let mut f = active_layout(vec![full()]);
+        let (r, n) = go(&[Err("not root")], &mut f, &[0]);
+        assert_eq!((r, n, f.status_calls), (Err("not root".into()), 1, 0));
+        // After the read: guest refused or boot changed.
+        for b in [[Ok("b1"), Err("not root")], [Ok("b1"), Ok("b2")]] {
+            let mut f = active_layout(vec![full()]);
+            let (r, n) = go(&b, &mut f, &[0, 1]);
+            assert!(r.is_err());
+            assert_eq!((n, f.status_calls), (2, 1));
+        }
+        // Late by one millisecond, or rollback.
+        for times in [[0, POLL_TIMEOUT + 1], [10, 9]] {
+            let mut f = active_layout(vec![full()]);
+            assert!(go(&OK2, &mut f, &times).0.is_err());
+            assert_eq!(f.status_calls, 1);
+        }
+        // Inactive layout: no fallback, no read.
+        let mut f = with_mapper(vec![full()]);
+        f.names = vec!["dm-4".into()];
+        f.files.extend(good_files("/sys/block/dm-4"));
+        let (r, n) = go(&OK2, &mut f, &[0, 1]);
+        assert_eq!(r, Err("pool mapping not in active layout".into()));
+        assert_eq!((n, f.status_calls), (1, 0));
+        // Drift across the read.
+        for (k, first, second) in [
+            ("dm/name", "csilab-pool-tpool\n", "csilab-pool\n"),
+            ("dev", "253:4\n", "253:5\n"),
+            ("size", "524288\n", "1048576\n"),
+        ] {
+            let mut f = active_layout(vec![full()]);
+            let q = f.drift.entry(format!("/sys/block/dm-4/{k}")).or_default();
+            q.push_back(first.as_bytes().to_vec());
+            q.push_back(second.as_bytes().to_vec());
+            let (r, n) = go(&OK2, &mut f, &[0, 1]);
+            assert!(r.is_err(), "{k}");
+            assert_eq!((n, f.status_calls), (1, 1), "{k}");
+        }
+    }
+
+    #[test]
+    fn original_guards_still_veto_read_only_full() {
+        let mut f = active_layout(vec![ro("512/512", "400/4096")]);
+        let r = kernel::inspect_layout_with(Mode::Active, &mut f, VU, LU);
+        assert_eq!(r, Err("pool status: NotWritable".into()));
+        let mut g = kernel::ActiveGuard::default();
+        let mut f = active_layout(vec![ro("512/512", "400/4096")]);
+        assert!(active_totals_with(&mut g, &mut f, None, VU, LU).is_err());
+    }
+}
+
 #[cfg(test)]
 mod inspect_tests {
     use super::kernel::fake::*;
