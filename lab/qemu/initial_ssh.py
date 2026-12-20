@@ -118,6 +118,9 @@ def observe_ssh(trial, plan, rdevs, digest, endpoints, custody, inspect_bound, l
         if (type(trial) is not initial.BlankTrial or not endpoints_ok(endpoints)
                 or not callable(custody) or not callable(clock) or not st._deadline_ok(deadline)):
             _fail()
+        if trial._pid != pid:
+            _fail()
+        trial._check()
         for ep in endpoints:
             st._window(deadline, clock)
             if (_pid() != pid or custody() is not True
@@ -150,12 +153,13 @@ def observe_ssh(trial, plan, rdevs, digest, endpoints, custody, inspect_bound, l
             _fail()
         st._window(deadline, clock)
         trial._check()
+        # Custody may be lost during the final journal check: recheck outside the lock.
+        if _pid() != pid or custody() is not True or _pid() != pid:
+            _fail()
+        st._window(deadline, clock)
         with trial._lock:
             if trial._poisoned is not False:
                 _fail()
-        st._window(deadline, clock)
-        if _pid() != pid:
-            _fail()
     except BaseException:
         if not transferred:
             for f in loose:

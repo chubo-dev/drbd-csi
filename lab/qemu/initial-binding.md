@@ -447,17 +447,51 @@ True from the external `custody()`, both original Popen handles live and the
 same under-60-second absolute window. Dup'd pipe ends are transferred once;
 the original stdout readers are kept. After closure both children must exit
 0 under the same deadline and each stdout must reach EOF with no trailing
-byte; then custody, pid, trial health and the window are rechecked. Any
+byte; then custody, pid, trial health and the window are rechecked. Before
+any spawn the trial's own pid must equal the pinned pid and `trial._check()`
+must pass. Because custody can be lost during the final journal check (seen
+after both children exited 0), after the last `trial._check()` the original
+pid, literal True custody, the pid again and the window are rechecked
+outside the lock, and only then `_poisoned` is read under the trial lock (no
+callbacks under the lock). Any
 failure closes owned fds, kills and reaps only owned local ssh children
 (bounded), poisons the trial and raises `ProbeError("ssh observation
 refused")`. No retry. Tests patch Popen to a local child; no network.
 
+#### Guest observer (`initial_observer.py`)
+
+Installed privately as `/root/initial-observer` (root-owned, not writable by
+others), with its trusted modules `initial.py`, `initial_probe.py` and
+`initial_stream.py` in `/root`, run by an isolated interpreter
+(`#!/usr/bin/python3 -I`; `/root` is added to the path only by the entry
+point). It takes no arguments; any argument refuses. A single local deadline
+of `time.monotonic() + 50` starts before setup. It reads its own independent
+pins once from `/root/initial-pins`, which the controller provisions before
+connect and holds immutable under exclusive control: opened with
+`O_NOFOLLOW|O_NONBLOCK`, regular, one link, mode 0600, owned by the current
+euid, at most 8192 bytes, `fstat` unchanged before and after the read and the
+same path identity by `lstat`. The body must be exactly
+`ip.canonical([node, run, hosts, plan, bound, rdevs, digest])`; tuples are
+reconstructed and checked with `ip._check_trusted`, `initial._RUN` (nonzero),
+distinct `initial._HOST` names, distinct VM ids, `initial._tuple_ok` on each
+`b[:6]`, `initial._plan_ok` against both `b[:6]`, and the plan's bound boot
+tokens 11 and 18 equal to `b[6]`. `ip._hostname()` and `ip._boot_id()` must
+match node's pins. Then it calls `initial_stream.serve_stream(0, 1, node,
+pins, deadline)` with real handler defaults on fd 0 (FIFO, read only) and
+fd 1 (FIFO, write only), as observed on a real disposable Alpine sshd, and
+exits 0 only for literal True; every other outcome exits with a fixed
+nonzero status and no output. Pins never come from the stream; no
+provisioning, retry, mutation or authority. Tests use trusted fixtures and
+mock `serve_stream`.
+
 Remaining prerequisites: real guest endpoints and loopback forwarding,
 authentication and host key provisioning (verified independently and
-immutable), provisioning of `/root/initial-observer` and its pins,
-compatibility of ssh's pipe fds with `StreamPair` FIFO checks, the external
-watchdog for hung calls and remote descendants, and uninterrupted VM
-exclusion between checks.
+immutable), the controller-side private installation of the observer,
+modules and pins (and trust in that controller), no reconnect on any
+failure, the external watchdog for hung calls and remote descendants,
+uninterrupted VM exclusion between checks, and actual paired end-to-end
+evidence over two guests, which is still missing. Nothing here grants,
+touches storage, promotes or syncs.
 
 The lab controller and watchdog still own VM creation, provisioning records,
 management authentication, killing and reaping descendants, bounding blocking

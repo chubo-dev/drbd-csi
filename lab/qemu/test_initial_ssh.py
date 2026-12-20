@@ -216,6 +216,35 @@ class SshTrial(unittest.TestCase):
                 self.tearDown()
                 self.setUp()
 
+    def test_custody_lost_in_final_journal_check(self):
+        real = self.t._check
+        state = {"closed": False}
+
+        def after():
+            state["closed"] = True
+
+        def check(*a, **k):
+            r = real(*a, **k)
+            if state["closed"] and [p.poll() for p in self.children] == [0, 0]:
+                self.owner = False
+            return r
+        with patch.object(self.t, "_check", check):
+            self.refused(after=after)
+        self.assertEqual(len(self.attempts), 14)
+        self.assertEqual([p.returncode for p in self.children], [0, 0])
+
+    def test_foreign_trial_pid_refused_before_spawn(self):
+        with patch.object(self.t, "_pid", self.t._pid + 1):
+            self.refused()
+        self.assertEqual(self.argvs, [])
+
+    def test_failed_trial_check_refused_before_spawn(self):
+        def check(*a, **k):
+            raise RuntimeError("journal")
+        with patch.object(self.t, "_check", check):
+            self.refused()
+        self.assertEqual(self.argvs, [])
+
     def test_wide_window_refused_before_spawn(self):
         self.refused(window=120.0)
         self.assertEqual(self.argvs, [])
