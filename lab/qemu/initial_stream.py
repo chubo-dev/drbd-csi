@@ -362,6 +362,15 @@ def observe_pair(trial, plan, rdevs, digest, pipes, custody, inspect_bound, laun
         if probe.check_window() is not True:
             _fail("observation refused")
         trial._check()  # the final custody callback may have invalidated the trial
+        # trial._check() may block on the journal past the deadline, and its
+        # custody callback may swallow a reentrant failure. Re-prove the
+        # original absolute window, then read the trial state under its lock
+        # (never held over a callback). Nothing follows but normal close.
+        if probe.check_window() is not True:
+            _fail("observation refused")
+        with trial._lock:
+            if trial._poisoned is not False:
+                _fail("observation refused")
     except BaseException:
         if sp is not None:
             sp.abort()

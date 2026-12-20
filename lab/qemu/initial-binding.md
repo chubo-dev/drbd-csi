@@ -408,7 +408,12 @@ path. It builds one `StreamPair` and one `Probe` under one clock and one
 deadline. Pins come from the prepared trial plus the explicit independent
 `rdevs` and `digest`, never from a second plan. It then runs
 `trial.preflight_lvs` and `start_checked` with that same probe, and requires
-`done`, fourteen exchanges and a final `check_window()`. Both channels are
+`done`, fourteen exchanges, a `check_window()`, the trial journal and custody
+check, then one more `check_window()` and an unpoisoned trial (read under
+the trial lock, never held over callbacks): the last journal read may block
+past the deadline and a custody callback may swallow a reentrant failure.
+Nothing but closure follows. This is observation only; it adds no dispatch
+authority and claims no atomicity between observations. Both channels are
 closed whether it succeeds or fails. `inspect_bound(i, phase)` sees phase
 `None` during preflight. Custody must hold before the first inspection. Any failure poisons the
 trial and the channel pair. The only

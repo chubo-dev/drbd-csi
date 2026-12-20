@@ -489,6 +489,39 @@ class StreamTrial(unittest.TestCase):
         self.wrapper_refused(0, [], custody=lambda: False)
         self.assertEqual(calls, [])
 
+    def test_wrapper_final_journal_check_faults(self):
+        # Each fault fires only during trial._check after Ready exists, i.e.
+        # after all fourteen replies and both launches. All must refuse.
+        for kind in ("skew", "custody", "poison"):
+            with self.subTest(kind=kind):
+                fired = []
+                real_check = self.t._check
+                t = self.t
+
+                def check(*a, **k):
+                    r = real_check(*a, **k)
+                    if getattr(t, "_ready", None) and self.sp.exchanges == 14:
+                        fired.append(kind)
+                        if kind == "skew":
+                            self.skew += 75.0  # journal read blocked past the deadline
+                        elif kind == "custody":
+                            self.owner = False
+                    return r
+                self.t._check = check
+
+                def custody():
+                    if kind == "poison" and fired:
+                        try:  # reentrant failure swallowed; trial poisoned, still True
+                            with t._lock:
+                                t._poisoned = True
+                        except Exception:
+                            pass
+                    return self.held()
+                self.wrapper_refused(14, [0, 1], custody=custody)
+                self.assertTrue(fired)
+                self.tearDown()
+                self.setUp()
+
     def test_wrapper_child_exit_mid_run(self):
         pipes = self.fresh(faults=("", "exit:2"))
         self.wrapper_refused(6, [], pipes=pipes)  # second detached round precedes launch
