@@ -74,6 +74,19 @@ class Observer(unittest.TestCase):
                 self.assertEqual(type(a[3][4]), tuple)
                 self.assertTrue(self.t0 + 49 <= a[4] <= time.monotonic() + 50)
 
+    def test_detached_is_local_only(self):
+        self.write(ip.canonical(self.obj()))
+        with patch.object(ob, "PINS", self.path), patch.object(st, "serve_stream") as full, \
+                patch.object(st, "serve_detached", return_value=True) as detached, \
+                patch.object(ip, "_hostname", lambda: self.pins[1][1]), \
+                patch.object(ip, "_boot_id", lambda: self.pins[3][1][6]):
+            self.assertEqual(ob.main(["observer", "detached"]), ob.FAIL)
+            self.assertEqual(ob.main(["observer"], _detached=1), ob.FAIL)
+            self.assertEqual(ob.main(["observer"], _detached=True), 0)
+            full.assert_not_called()
+            self.assertEqual(detached.call_count, 1)
+            self.assertEqual(detached.call_args.args[:4], (0, 1, 1, self.pins))
+
     def test_failed_serve(self):
         self.write(ip.canonical(self.obj()))
         for r in (False, 1, None):

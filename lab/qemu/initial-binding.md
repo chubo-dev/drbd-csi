@@ -498,3 +498,29 @@ management authentication, killing and reaping descendants, bounding blocking
 calls, keeping the executable immutable and quarantining guests after any
 refusal. The stream tests use separate local processes with simulated
 observations. They grant no storage authority.
+
+### Terminal detached SSH observation
+
+Use a fresh BlankTrial prepared as above. Independently install both
+private pin files and the same trusted modules, including
+`initial_observer.py`. Install `initial_detached.py` as the root-only
+executable `/root/initial-detached`. It accepts no arguments. The fixed
+local entry point selects two requests per guest and waits for EOF.
+There is no mode switch on the wire.
+
+Call `initial_ssh.observe_detached_ssh(trial, plan, rdevs, digest, endpoints,
+custody, inspect_bound, deadline)` once. It uses the same SSH supervision
+and deadline, with the fixed remote command `exec /root/initial-detached`.
+Before the preflight the stream controller consumes the start opportunity
+in memory. Otherwise a callback could start a caller after preflight and
+before the last binding check. The four requests are the two whole LV
+preflights and one detached binding check per guest. Reinspect that
+guest's binding before and after each binding probe. As in the full
+trial, require exclusive control from before provisioning, original
+boot and process identities, and an external watchdog throughout.
+
+Even success poisons the trial after the final checks. A short exchange,
+extra byte, changed binding, lost custody or attempted start stops the
+trial. Check for no starting record, metadata attempt, users or kernel
+resources, deactivate the mappings and discard both fixtures. This
+trial never reaches Ready or establishes synchronization authority.

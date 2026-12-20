@@ -22,7 +22,9 @@ def child(args):
     import initial_stream as st
     import test_initial_stream as tis
     post = args[3] if len(args) > 3 else ""
-    real = st.serve_stream
+    # The detached guest mode is fixed by the child's own argv (the stand-in
+    # for /root/initial-detached), never by the controller's frames.
+    real = st.serve_detached if args[4:5] == ["detached"] else st.serve_stream
 
     def serve(*a, **k):
         r = real(*a, **k)
@@ -139,6 +141,114 @@ class SshTrial(unittest.TestCase):
             self.assertNotIn("shell", kw)
         self.assertEqual([p.returncode for p in self.children], [0, 0])
         self.assertReaped()
+
+    # ------------------------------------------------ detached terminal trial
+
+    def run_detached(self, guest=("detached", "detached"), post=("", ""), ib=None):
+        self.children, self.argvs, self.attempts, self.phases = [], [], [], []
+        self.owner = True
+        ports = {EP[0][0]: 0, EP[1][0]: 1}
+
+        def popen(args, **kw):
+            self.argvs.append(tuple(args))
+            k = ports[int(args[args.index("-p") + 1])]
+            p = REAL_POPEN([sys.executable, "-I", "-B", os.path.abspath(__file__), "child",
+                            str(k), json.dumps(self.pins), "", post[k], guest[k]], **kw)
+            self.children.append(p)
+            return p
+
+        real_write = st.write_frame
+
+        def write(fd, payload, deadline, clock):
+            if payload.startswith(b"{"):
+                self.attempts.append(ip.parse_frame(payload)["seq"])
+            return real_write(fd, payload, deadline, clock)
+
+        def inspect(i, phase=None):
+            self.phases.append((i, phase))
+            if ib is not None:
+                return ib(i, phase)
+            return self.ib(i) if phase is None else self.oib(i, phase)
+
+        def forbidden(*a, **k):
+            raise AssertionError("launch or observe reached")
+        with patch.object(subprocess, "Popen", popen), patch.object(st, "write_frame", write), \
+                patch.object(st, "observe_pair", forbidden), \
+                patch.object(type(self.t), "start_checked", forbidden):
+            return ssh.observe_detached_ssh(self.t, self.plan, tip.ti.RDEVS, tip.DIGEST, EP,
+                                            lambda: self.owner, inspect, self.ctl() + 30.0,
+                                            self.ctl)
+
+    def detached_refused(self, **kw):
+        with self.assertRaises(ip.ProbeError) as cm:
+            self.run_detached(**kw)
+        self.assertEqual(str(cm.exception), "ssh observation refused")
+        self.assertTrue(cm.exception.__suppress_context__)
+        self.assertTrue(self.t._poisoned)
+        self.assertReaped()
+
+    def test_detached_success_is_terminal(self):
+        self.assertIsNone(self.run_detached())
+        self.assertEqual(self.attempts, [0, 1, 2, 3])
+        self.assertEqual([i for i, ph in self.phases if ph == "detached"], [0, 0, 1, 1])
+        self.assertNotIn("ready", [ph for _, ph in self.phases])
+        self.assertEqual(self.launches(), [])
+        for a in self.argvs:
+            self.assertEqual(a[-2:], ("root@127.0.0.1", "exec /root/initial-detached"))
+            self.assertEqual(a, ssh.argv(EP[self.argvs.index(a)], ssh.REMOTE_DETACHED))
+        self.assertEqual([p.returncode for p in self.children], [0, 0])  # guests saw EOF
+        self.assertTrue(self.t._poisoned)  # terminal even on success
+        self.assertReaped()
+        with self.assertRaises(ip.ProbeError):  # repeated call refused
+            self.run_detached()
+
+    def test_detached_inspection_cannot_reenter_start(self):
+        import initial
+        seen = []
+
+        def inspect(i, phase):
+            if phase is None:
+                return self.ib(i)
+            try:
+                self.t.start_ready(self.plan, self.ib, lambda j, args: seen.append(j), self.observe)
+            except initial.RelayError:
+                pass
+            return self.oib(i, phase)
+        self.detached_refused(ib=inspect)
+        self.assertEqual(seen, [])
+        self.assertIsNone(self.t._spin)
+        self.assertEqual(self.attempts, [0, 1])
+
+    def test_detached_changed_binding_after_probe(self):
+        calls = []
+
+        def ib(i, phase):
+            if phase is None:
+                return self.ib(i)
+            calls.append(i)
+            b = self.oib(i, phase)
+            return b[:6] + ("0" * 32,) if len(calls) == 2 else b
+        self.detached_refused(ib=ib)
+        self.assertEqual(self.launches(), [])
+
+    def test_detached_bool_or_list_binding_refused(self):
+        for bad in (lambda b: list(b), lambda b: b + ("x",), lambda b: (True,) + b[1:]):
+            self.fresh()
+            self.detached_refused(ib=lambda i, ph: self.ib(i) if ph is None else bad(self.oib(i, ph)))
+
+    def test_detached_trailing_or_failed_guest(self):
+        for post in (("trail", ""), ("", "fail")):
+            self.fresh()
+            self.detached_refused(post=post)
+
+    def test_detached_mode_mismatch(self):
+        for guest in (("", ""), ("detached", "")):
+            self.fresh()
+            self.detached_refused(guest=guest)
+
+    def fresh(self):
+        self.tearDown()
+        self.setUp()
 
     def test_bad_endpoints_refused_before_spawn(self):
         a, b = EP

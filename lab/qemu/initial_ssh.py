@@ -26,6 +26,7 @@ from initial_probe import ProbeError
 
 SSH = "/usr/bin/ssh"
 REMOTE = "exec /root/initial-observer"
+REMOTE_DETACHED = "exec /root/initial-detached"
 REAP = 2.0  # bounded local cleanup wait per owned child
 _PATH = re.compile(r"/[A-Za-z0-9._/-]+\Z")
 
@@ -62,7 +63,9 @@ def endpoints_ok(endpoints):
     return len(ports) == 2 and len(paths) == 4
 
 
-def argv(endpoint):
+def argv(endpoint, remote=REMOTE):
+    if remote not in (REMOTE, REMOTE_DETACHED):
+        _fail()
     port, ident, known = endpoint
     return (SSH, "-F", "/dev/null", "-T",
             "-o", "BatchMode=yes",
@@ -78,7 +81,7 @@ def argv(endpoint):
             "-o", "ControlPath=none",
             "-o", "ConnectionAttempts=1",
             "-o", "ConnectTimeout=3",
-            "-i", ident, "-p", str(port), "root@127.0.0.1", REMOTE)
+            "-i", ident, "-p", str(port), "root@127.0.0.1", remote)
 
 
 def _eof(fd, deadline, clock):
@@ -103,7 +106,31 @@ def observe_ssh(trial, plan, rdevs, digest, endpoints, custody, inspect_bound, l
     local ssh children (bounded), poisons the trial and raises only
     ProbeError("ssh observation refused"). No retry.
     """
+    _observe_ssh(trial, plan, rdevs, digest, endpoints, custody, inspect_bound, (launch, observe),
+                 deadline, clock)
+
+
+def observe_detached_ssh(trial, plan, rdevs, digest, endpoints, custody, inspect_bound, deadline,
+                         clock=time.monotonic):
+    """Terminal read-only paired trial: both preflights plus one detached binding check each.
+
+    Same supervision as `observe_ssh` over the fixed remote command
+    `exec /root/initial-detached`. Never launches, starts or reaches Ready.
+    After the ordinary final supervised checks succeed the trial is poisoned
+    anyway, so it can never start; both guests must be discarded. Returns
+    None on success; any failure raises only ProbeError("ssh observation refused").
+    """
+    _observe_ssh(trial, plan, rdevs, digest, endpoints, custody, inspect_bound, None, deadline,
+                 clock)
+    # Terminal: success still forbids any future start on this trial.
+    with trial._lock:
+        trial._poisoned = True
+
+
+def _observe_ssh(trial, plan, rdevs, digest, endpoints, custody, inspect_bound, full, deadline,
+                 clock):
     import initial
+    remote = REMOTE if full is not None else REMOTE_DETACHED
     pid = _pid()
     procs = []
     loose = []  # dup fds owned here until transferred
@@ -128,7 +155,7 @@ def observe_ssh(trial, plan, rdevs, digest, endpoints, custody, inspect_bound, l
                 _fail()
             st._window(deadline, clock)
             procs.append(subprocess.Popen(
-                list(argv(ep)), bufsize=0, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                list(argv(ep, remote)), bufsize=0, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL, close_fds=True))
         pipes = []
         for p in procs:
@@ -142,8 +169,12 @@ def observe_ssh(trial, plan, rdevs, digest, endpoints, custody, inspect_bound, l
         if not held():
             _fail()
         transferred, loose = True, []  # observe_pair owns these even on refusal
-        st.observe_pair(trial, plan, rdevs, digest, tuple(pipes), held, inspect_bound, launch,
-                        observe, deadline, clock)
+        if full is not None:
+            st.observe_pair(trial, plan, rdevs, digest, tuple(pipes), held, inspect_bound,
+                            full[0], full[1], deadline, clock)
+        else:
+            st.observe_detached_pair(trial, plan, rdevs, digest, tuple(pipes), held,
+                                     inspect_bound, deadline, clock)
         for p in procs:
             if p.wait(ip._remaining(deadline, clock)) != 0:
                 _fail()

@@ -86,9 +86,12 @@ def _parse(raw):
     return node, pins
 
 
-def main(argv=None):
+def main(argv=None, _detached=False):
+    """`_detached` is fixed by the installed entrypoint, never by argv or the wire."""
     deadline = time.monotonic() + 50
     try:
+        if type(_detached) is not bool:
+            return FAIL
         if (sys.argv if argv is None else argv)[1:]:
             return FAIL
         import initial_probe as ip
@@ -96,7 +99,8 @@ def main(argv=None):
         node, pins = _parse(_read_pins(PINS))
         if ip._hostname() != pins[1][node] or ip._boot_id() != pins[3][node][6]:
             return FAIL
-        if st.serve_stream(0, 1, node, pins, deadline) is True:
+        serve = st.serve_detached if _detached else st.serve_stream
+        if serve(0, 1, node, pins, deadline) is True:
             return 0
         return FAIL
     except BaseException:
