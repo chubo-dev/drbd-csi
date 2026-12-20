@@ -1005,5 +1005,219 @@ class Blank(unittest.TestCase):
             os.close(t._dfd)
 
 
+class BlankPreflight(unittest.TestCase):
+    # Reuse Blank's fixtures without re-running its tests.
+    tearDown = Blank.tearDown
+    inspect_disk, scan, setup, inspect, create = (
+        Blank.inspect_disk, Blank.scan, Blank.setup, Blank.inspect, Blank.create)
+    go, assertPoisoned = Blank.go, Blank.assertPoisoned
+
+    def setUp(self):
+        Blank.setUp(self)
+        self.go()
+        self.plan = self.t.prepare(inspect_bound)
+        self.bound = list(BOUND)
+        self.log = []
+        self.before = self.snapshot()
+
+    def snapshot(self):
+        out = {}
+        for n in sorted(os.listdir(self.d)):
+            p = os.path.join(self.d, n)
+            st = os.lstat(p)
+            with open(p) as f:
+                out[n] = (st.st_ino, st.st_ctime_ns, f.read())
+        return out
+
+    def ib(self, i):
+        self.log.append(("bound", i))
+        return self.bound[i]
+
+    def probe(self, i, env):
+        self.log.append(("probe", i, dict(env)))
+        return True
+
+    def env(self, i):
+        b = BOUND[i]
+        return {
+            "DRBD_CSI_BLANK_PAIR": "YES", "DRBD_CSI_HOSTNAME": b[1], "DRBD_CSI_VG_UUID": b[3],
+            "DRBD_CSI_POOL_UUID": b[4], "DRBD_CSI_LV_UUID": b[5], "DRBD_CSI_LEFT": HOSTS[0],
+            "DRBD_CSI_RIGHT": HOSTS[1], "DRBD_CSI_RUN": self.t.run, "DRBD_CSI_PLAN": self.plan,
+        }
+
+    def probes(self):
+        return [e[1] for e in self.log if e[0] == "probe"]
+
+    def refused(self, plan=None, ib=None, probe=None):
+        with self.assertRaises(RelayError):
+            self.t.preflight_lvs(self.plan if plan is None else plan, ib or self.ib, probe or self.probe)
+        n = len(self.probes())
+        with self.assertRaises(RelayError):
+            self.t.preflight_lvs(self.plan, self.ib, self.probe)
+        self.assertEqual(len(self.probes()), n, "retry must not probe")
+        self.assertEqual(self.snapshot(), self.before)
+
+    def test_exact_inputs_and_order(self):
+        self.assertIsNone(self.t.preflight_lvs(self.plan, self.ib, self.probe))
+        b = [("bound", 0), ("bound", 1)]
+        kinds = [e[:2] for e in self.log]
+        self.assertEqual(kinds, b + [("probe", 0)] + b + [("probe", 1)] + b)
+        envs = [e[2] for e in self.log if e[0] == "probe"]
+        self.assertEqual(envs, [self.env(0), self.env(1)])
+        self.assertTrue(all(len(e) == 9 for e in envs))
+        self.assertEqual(self.snapshot(), self.before)
+        self.refused()  # repeated call
+
+    def test_fresh_env_per_probe(self):
+        seen = []
+
+        def probe(i, env):
+            seen.append(env)
+            env["DRBD_CSI_PLAN"] = "tampered\n"
+            return True
+
+        self.t.preflight_lvs(self.plan, self.ib, probe)
+        self.assertIsNot(seen[0], seen[1])
+        self.assertEqual(seen[1]["DRBD_CSI_RUN"], self.t.run)
+
+    def test_plan_must_be_exact(self):
+        other = self.plan.replace(lid("f"), lid("g"))
+        self.assertNotEqual(other, self.plan)
+        self.refused(plan=other)
+        self.assertEqual(self.probes(), [])
+
+    def test_malformed_plans(self):
+        for transform in (lambda p: p.rstrip("\n"), lambda p: p + "\n", str.encode, lambda p: None):
+            self.tearDown()
+            self.setUp()
+            bad = transform(self.plan)
+            if bad is None:
+                with self.assertRaises(RelayError):
+                    self.t.preflight_lvs(None, self.ib, self.probe)
+                self.refused()
+            else:
+                self.refused(plan=bad)
+            self.assertEqual(self.probes(), [])
+
+    def test_swapped_participants(self):
+        swapped = plan_for(self.t.run, hosts=(HOSTS[1], HOSTS[0]))
+        self.refused(plan=swapped)
+        self.assertEqual(self.probes(), [])
+
+    def test_before_prepare_refuses(self):
+        self.tearDown()
+        Blank.setUp(self)
+        self.go()
+        with self.assertRaises(RelayError):
+            self.t.preflight_lvs(self.plan, inspect_bound, self.probe)
+        self.assertPoisoned()
+
+    def test_binding_drift_each_participant_and_point(self):
+        for who in range(2):
+            for after in range(3):  # before, between, after the two probes
+                self.tearDown()
+                self.setUp()
+                count = [0]
+
+                def ib(i, who=who, after=after):
+                    self.log.append(("bound", i))
+                    if i == who:
+                        count[0] += 1
+                    if i == who and count[0] > after:
+                        b = list(BOUND[i])
+                        b[6] = B[0] if i else B[2]
+                        return tuple(b)
+                    return BOUND[i]
+
+                self.refused(ib=ib)
+                self.assertEqual(self.probes(), list(range(after)))
+
+    def test_journal_drift(self):
+        def probe(i, env):
+            self.log.append(("probe", i, env))
+            p = os.path.join(self.d, "bound-" + self.t.run)
+            body = Path(p).read_text()
+            os.unlink(p)
+            with open(p, "w") as f:
+                f.write(body)
+            os.chmod(p, 0o600)
+            return True
+
+        with self.assertRaises(RelayError):
+            self.t.preflight_lvs(self.plan, self.ib, probe)
+        self.assertEqual(self.probes(), [0])
+        with self.assertRaises(RelayError):
+            self.t.preflight_lvs(self.plan, self.ib, self.probe)
+        self.assertEqual(self.probes(), [0])
+
+    def test_reply_failures(self):
+        for at in range(2):
+            for reply in (False, None, 1, "True", (True,), Exception("canary"), RelayError("canary")):
+                self.tearDown()
+                self.setUp()
+
+                def probe(i, env, at=at, reply=reply):
+                    self.log.append(("probe", i, env))
+                    if i < at:
+                        return True
+                    if isinstance(reply, BaseException):
+                        raise reply
+                    return reply
+
+                with self.assertRaises(RelayError) as cm:
+                    self.t.preflight_lvs(self.plan, self.ib, probe)
+                self.assertNotIn("canary", str(cm.exception))
+                self.assertEqual(self.probes(), list(range(at + 1)))
+                self.refused()
+                self.assertEqual(self.probes(), list(range(at + 1)))
+
+    def test_bound_callback_error(self):
+        def ib(i):
+            raise OSError("canary")
+
+        self.refused(ib=ib)
+        self.assertEqual(self.probes(), [])
+
+    def test_concurrent_probe_refused_without_disrupting_owner(self):
+        refused = []
+
+        def concurrent():
+            try:
+                self.t.preflight_lvs(self.plan, self.ib, self.probe)
+            except RelayError:
+                refused.append(True)
+
+        def probe(i, env):
+            if i == 0:
+                thread = threading.Thread(target=concurrent)
+                thread.start()
+                thread.join(5)
+                self.assertFalse(thread.is_alive())
+            return self.probe(i, env)
+
+        self.t.preflight_lvs(self.plan, self.ib, probe)
+        self.assertEqual(refused, [True])
+        self.assertEqual(self.probes(), [0, 1])
+
+    def test_swallowed_reentry_poisons(self):
+        def probe(i, env):
+            self.log.append(("probe", i, env))
+            try:
+                self.t.preflight_lvs(self.plan, self.ib, self.probe)
+            except RelayError:
+                pass
+            return True
+
+        with self.assertRaises(RelayError):
+            self.t.preflight_lvs(self.plan, self.ib, probe)
+        self.assertEqual(self.probes(), [0])
+        self.refused()
+
+    def test_relay_still_refused(self):
+        self.t.preflight_lvs(self.plan, self.ib, self.probe)
+        with self.assertRaises(RelayError):
+            self.t.relay(self.plan, IDS, lambda *a: None, lambda *a: None)
+
+
 if __name__ == "__main__":
     unittest.main()

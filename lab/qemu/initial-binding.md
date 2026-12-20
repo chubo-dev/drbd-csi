@@ -81,34 +81,47 @@ Missing proof (supplied by the trusted coordinator, not inferred here): that
 `setup` uses, that no write occurred between scan and setup, and any authority
 for initial sync, role or access. The source record grants none of these.
 
-## Blank paired preflight (`blank_pair_preflight`, #12, observation only)
+## Read-only paired LV preflight (#12)
 
-Ignored Linux test in
-`crates/driver/examples/guest_inventory/initialize/blank.rs`. Run it as root
-in one fresh isolated disposable paired guest only, after `BlankTrial`
-provisioning, bind and `prepare`, with the agree2 private plan in place and
-no attempt or pair marker. Fixed inputs (errors never echo values):
+After `BlankTrial.prepare`, install the exact returned plan in both fresh
+disposable guests using the private plan procedure. Neither guest may have
+an attempt or pair marker. Keep both guests under the original controller's
+exclusive control throughout.
 
-- `DRBD_CSI_BLANK_PAIR=YES` (exact), `DRBD_CSI_HOSTNAME`,
-  `DRBD_CSI_VG_UUID`, `DRBD_CSI_POOL_UUID`, `DRBD_CSI_LV_UUID`,
-  `DRBD_CSI_LEFT`, `DRBD_CSI_RIGHT`, `DRBD_CSI_RUN`.
+Call `trial.preflight_lvs(plan, inspect_bound, probe)` once. It checks the
+prepared plan and pinned journal, then checks both bound tuples including
+init boots before, between and after the probes. Node 0 goes first.
+Each `probe(i, env)` receives a fresh dictionary with exactly nine entries.
 
-It installs `placement::install_run(HOST, LEFT, RIGHT, Some(RUN))` once,
-requires the create witness and that `LV_UUID` equals the witnessed binding,
-then calls the real first-use caller (`init_inner`, attach=true,
-`Pair::new_agree`, `Mode::Blank`) with a refusal-only tool closure. The
-caller runs every normal gate (placement match, pinning, agree2 validation
-with both boots, hosts and LV geometry, outer admission), one full stage
-(fixture, admission, kernel charge, users, record, mapping, a whole 128 MiB
-read-only zero scan bracketed by descriptor rdev checks, users and mapping
-again), then rechecks the fixture, proof, plan, boot, absence of the attempt
+- `DRBD_CSI_BLANK_PAIR=YES` opts into this ignored Linux test.
+- `DRBD_CSI_HOSTNAME`, `DRBD_CSI_VG_UUID`, `DRBD_CSI_POOL_UUID` and
+  `DRBD_CSI_LV_UUID` identify the local witnessed binding.
+- `DRBD_CSI_LEFT`, `DRBD_CSI_RIGHT` and `DRBD_CSI_RUN` bind the ordered pair.
+- `DRBD_CSI_PLAN` holds the entire ASCII agree2 plan with its single final LF.
+  Preserve the LF when passing the environment. The line must fit
+  `agreement::LINE_MAX`.
+
+The trusted probe must run only the ignored test
+`initialize::blank::blank_pair_preflight` from the guest_inventory test
+executable as root inside the corresponding guest. Require that exactly this
+one test ran and passed. A successful process exit with zero tests is a
+failure. Return literal `True` only after verifying that result. The
+coordinator cannot establish these facts itself.
+
+The guest installs the run-bound placement once. It verifies the local
+create witness, both identities in the ordered plan, the geometry and an
+exact match to the controller's plan. Only the local tuple is compared to
+local evidence. The caller holds the outer reservation and scans the full
+128 MiB LV for zeros. It checks users and mapping on either side of the
+scan and the opened block device number before and after the read.
+The pure metadata decision must propose the same planned binding and
+`preflight::check` must accept evidence for the original request and size.
+The final checks cover the fixture, proof, plan, boot, absence of the attempt
 and all five pair markers, kernel charge and admission age.
 
-Expected outcome: the distinct terminal success, zero tool calls, no
-`metadata-attempt`, proof unchanged and DRBD idle. Any refusal fails the
-test; there is no fallthrough to the CAS.
-
-Limits: observation only, never persisted or reused as proof. It does not
-authorize synchronization, initialization, promotion or bitmap changes. The
-identity pin (rdev, dm uuid, size) is exact across observations but relies
-on continuous external exclusion; it infers nothing about transient swaps.
+Success returns `None` with the journal unchanged. A lost or invalid reply,
+drift, same-thread reentry or repeated call poisons the trial. A concurrent
+caller is refused while the owner continues. Do not retry. The guest test
+stops before the attempt and never calls the metadata tool. Device identity
+checks cannot exclude transient swaps. These observations grant no later
+authority to initialize, synchronize, change roles or clear bitmaps.

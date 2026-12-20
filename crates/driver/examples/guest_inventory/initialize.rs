@@ -660,13 +660,13 @@ fn init_with(
 }
 
 /// Typed caller mode. Only `Normal` exists outside Linux unit tests.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Normal,
     /// Observation-only: one full pre-CAS stage, terminal rechecks, then a
     /// distinct success. Never reaches the CAS, the tool or persistence.
+    /// Expected binding and the exact expected validated plan line.
     #[cfg(all(test, target_os = "linux"))]
-    Blank([u8; 32]),
+    Blank([u8; 32], String),
 }
 
 enum Outcome {
@@ -804,7 +804,7 @@ fn init_inner(
     }
 
     #[cfg(all(test, target_os = "linux"))]
-    if let Mode::Blank(expected) = mode {
+    if let Mode::Blank(expected, expected_plan) = mode {
         // Outer admission is mandatory here; the tool is never reachable.
         drop(tool);
         let r = (|| {
@@ -818,7 +818,23 @@ fn init_inner(
             {
                 return Err("blank mode requires a witnessed run-bound agreement".to_owned());
             }
-            stage(&c, &request, |_| ())?;
+            // The whole validated plan must equal the pinned one exactly.
+            if line != expected_plan {
+                return Err("blank mode plan differs from the pinned plan".to_owned());
+            }
+            // Pure first-use checks mirroring `first_use_handoff` before the
+            // CAS; never calls it, the CAS or the tool.
+            stage(&c, &request, |pre| {
+                blank::pre_cas(
+                    &Plan {
+                        snapshot: &planned,
+                        request: &request,
+                        bound: &bound,
+                        evidence: pre,
+                    },
+                    b,
+                )
+            })??;
             blank_terminal(&c)
         })();
         drop(outer);

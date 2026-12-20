@@ -402,6 +402,7 @@ class BlankTrial(Trial):
         self._disk = [None, None]
         self._blank_started = False
         self._blanked = False
+        self._preflight_called = False
         try:
             name = "source-" + self.run
             body = "source-v1 %s 0 %s %s\n" % (self.run, self.hosts[0], self.hosts[1])
@@ -540,3 +541,70 @@ class BlankTrial(Trial):
                 _fail("binding not witnessed")
         self._check()
         return plan
+
+    def preflight_lvs(self, plan, inspect_bound, probe):
+        """Run the observation-only Rust preflight once per guest, node order.
+
+        One-shot, only after a successful `prepare`. `probe(i, env)` is
+        trusted to run ONLY the ignored test
+        `initialize::blank::blank_pair_preflight` inside guest i with exactly
+        `env`, to require that exactly that one test ran and passed (zero
+        tests is failure), and to return literal True only then. Returns
+        None; nothing is persisted or reusable, and nothing is authorized.
+        """
+        self._enter()
+        ok = False
+        try:
+            if self._preflight_called:
+                _fail("blank preflight repeated")
+            if self._bound is None or self._bpin is None or not self._blanked:
+                _fail("blank preflight before prepare")
+            self._preflight_called = True
+            self._preflight_lvs(plan, inspect_bound, probe)
+            ok = True
+        except Exception:
+            raise RelayError("blank preflight stopped; trial poisoned, discard both guests") from None
+        finally:
+            self._leave(ok)
+
+    def _preflight_lvs(self, plan, inspect_bound, probe):
+        self._check()
+        if type(plan) is not str or plan != self._bound[1] or self._bpin[1] != "bound-v1 " + plan:
+            _fail("plan differs")
+        if len(self._dpins) != 2 or len(self._pins) != 4 or None in self._disk:
+            _fail("witness missing")
+        bound = self._bound[0]
+
+        def both():
+            for j in range(2):
+                try:
+                    b = self._inspect_bound(inspect_bound, j)
+                except Exception:
+                    raise RelayError("binding inspection failed") from None
+                if b != bound[j] or b[:3] != self._disk[j]:
+                    _fail("binding changed")
+            self._check()
+
+        for i in range(2):
+            both()
+            b = bound[i]
+            env = {
+                "DRBD_CSI_BLANK_PAIR": "YES",
+                "DRBD_CSI_HOSTNAME": b[1],
+                "DRBD_CSI_VG_UUID": b[3],
+                "DRBD_CSI_POOL_UUID": b[4],
+                "DRBD_CSI_LV_UUID": b[5],
+                "DRBD_CSI_LEFT": self.hosts[0],
+                "DRBD_CSI_RIGHT": self.hosts[1],
+                "DRBD_CSI_RUN": self.run,
+                "DRBD_CSI_PLAN": plan,
+            }
+            try:
+                r = probe(i, env)
+            except Exception:
+                raise RelayError("blank preflight probe failed") from None
+            # A swallowed reentry or any drift poisons; checked before the reply.
+            self._check()
+            if r is not True:
+                _fail("blank preflight not witnessed")
+        both()

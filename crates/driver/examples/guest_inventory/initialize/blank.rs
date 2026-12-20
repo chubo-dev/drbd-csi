@@ -78,6 +78,40 @@ fn inputs(get: impl Fn(&str) -> Option<String>) -> Result<Inputs, String> {
     Ok(i)
 }
 
+const PLAN_IN: &str = "DRBD_CSI_PLAN";
+
+/// Pinned expected plan: one ASCII line, exactly one trailing LF, bounded
+/// as in `agreement::validate`. Errors never echo the value.
+fn expected_plan(get: impl Fn(&str) -> Option<String>) -> Result<String, String> {
+    let p = get(PLAN_IN).ok_or("expected plan missing")?;
+    let body = p.strip_suffix('\n').ok_or("malformed expected plan")?;
+    if p.len() > agreement::LINE_MAX
+        || !p.is_ascii()
+        || body.is_empty()
+        || body.contains(['\n', '\r', '\0'])
+    {
+        return Err("malformed expected plan".into());
+    }
+    Ok(p)
+}
+
+/// Pure first-use checks of `metadata::first_use_handoff` before its CAS.
+/// Never calls the handoff, the CAS or the tool. Fixed errors only.
+pub(super) fn pre_cas(plan: &Plan<'_, u64>, b: DeviceBinding) -> Result<(), String> {
+    let o = &plan.snapshot.observation;
+    if metadata::decide(o) != metadata::Decision::ProposeAttempt(b) {
+        return Err("blank preflight: not proposed".into());
+    }
+    if o.intent != MIntent::InitPlanned(b) {
+        return Err("blank preflight: intent not planned".into());
+    }
+    if *plan.evidence.request != *plan.request {
+        return Err("blank preflight: request differs from plan".into());
+    }
+    preflight::check(plan.evidence, &b, plan.bound)
+        .map_err(|_| "blank preflight: evidence refused".to_owned())
+}
+
 fn refusal<'a>(calls: &'a Cell<u32>) -> impl FnOnce() -> Result<(), String> + 'a {
     move || {
         calls.set(calls.get() + 1);
@@ -172,6 +206,90 @@ fn only_terminal_blank_with_no_dispatch_is_accepted() {
 }
 
 #[test]
+fn expected_plan_is_exact_and_never_echoed() {
+    let ok = "agree2 a b\n";
+    assert_eq!(expected_plan(env_of(&[(PLAN_IN, ok)])).as_deref(), Ok(ok));
+    assert!(expected_plan(env_of(&[])).is_err());
+    let long = format!("{}\n", "x".repeat(agreement::LINE_MAX));
+    for bad in [
+        "agree2 a b",
+        "agree2 a b\n\n",
+        "agree2 a b\r\n",
+        "agree2\na b\n",
+        "\n",
+        "agree2 \u{e9}\n",
+        long.as_str(),
+    ] {
+        let e = expected_plan(env_of(&[(PLAN_IN, bad)])).unwrap_err();
+        assert!(!e.contains("agree2"), "{e}");
+    }
+}
+
+#[test]
+fn pre_cas_refuses_mismatches_before_evidence() {
+    let b = DeviceBinding {
+        lv_uuid: binding_uuid(LV).unwrap(),
+        incarnation: Incarnation(42),
+    };
+    let other = DeviceBinding {
+        lv_uuid: binding_uuid(LV).unwrap(),
+        incarnation: Incarnation(43),
+    };
+    let mut req = crate::create::fixed_intent(VG, POOL);
+    req.key.boot = BootId(2);
+    let req = Intent {
+        binding: Binding::Bound(LV),
+        ..req
+    };
+    let mut other_req = req;
+    other_req.key.boot = BootId(3);
+    let obs = Observation {
+        key: req.key,
+        settled: true,
+        vg_uuid: VG,
+        pool_uuid: POOL,
+        inventory: None,
+        reservation: None,
+        users: Users {
+            detached: Some(true),
+            unmounted: Some(true),
+            open: Some(0),
+        },
+    };
+    let bound = capacity_bound(Profile::Drbd934FlexInternalV09, LV_BYTES, PEER_SLOTS).unwrap();
+    let run = |snap: &Snapshot<u64>, evreq: &Intent<'_>, want: DeviceBinding| {
+        let ev = preflight::Evidence {
+            intent: &req,
+            request: evreq,
+            obs: &obs,
+            dm_uuid: b"",
+            size: b"",
+        };
+        pre_cas(
+            &Plan {
+                snapshot: snap,
+                request: &req,
+                bound: &bound,
+                evidence: &ev,
+            },
+            want,
+        )
+    };
+    let planned = snapshot(1, MIntent::InitPlanned(b), b);
+    // Wrong binding, wrong intent, swapped request: each refused, fixed text.
+    for e in [
+        run(&planned, &req, other),
+        run(&snapshot(1, MIntent::InitAttempted(b), b), &req, b),
+        run(&planned, &other_req, b),
+        // Empty device evidence never passes the real preflight.
+        run(&planned, &req, b),
+    ] {
+        let e = e.unwrap_err();
+        assert!(e.starts_with("blank preflight: ") && !e.contains(LV), "{e}");
+    }
+}
+
+#[test]
 fn markers_cover_all_five_distinct_pair_paths() {
     let mut m = PAIR_MARKERS.to_vec();
     m.sort_unstable();
@@ -193,7 +311,7 @@ fn normal_mode_never_returns_blank() {
             "csi42",
             true,
             Some(&pair),
-            Mode::Blank(binding_uuid(LV).unwrap()),
+            Mode::Blank(binding_uuid(LV).unwrap(), "agree2 x\n".into()),
             refusal(&calls),
         );
         assert!(r.is_err());
@@ -210,6 +328,7 @@ fn normal_mode_never_returns_blank() {
 #[ignore = "fresh isolated paired guest only; observation, never proof"]
 fn blank_pair_preflight() {
     let i = inputs(|k| std::env::var(k).ok()).unwrap();
+    let plan = expected_plan(|k| std::env::var(k).ok()).unwrap();
     let (vg, pool, host) = (i.vg.as_str(), i.pool.as_str(), i.host.as_str());
     crate::placement::install_run(host, &i.left, &i.right, Some(&i.run)).unwrap();
     let pl = crate::placement::installed().unwrap();
@@ -230,7 +349,7 @@ fn blank_pair_preflight() {
         host,
         true,
         Some(&pair),
-        Mode::Blank(binding_uuid(&i.lv).unwrap()),
+        Mode::Blank(binding_uuid(&i.lv).unwrap(), plan),
         refusal(&calls),
     );
     verdict(&r, calls.get()).unwrap();
