@@ -12,10 +12,12 @@ Ready, sync, storage or production authority.
 """
 
 import dataclasses
+import fcntl
 import json
 import os
 import select
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -37,9 +39,11 @@ _CODE = ("import sys; sys.path.insert(0, sys.argv[1]); import initial_guardian a
 class Guarded:
     """disposed is True only if both original children were reaped by the
     guardian's own Popen AND a later exclusive bind succeeded. procs keeps
-    (qemu, session) handles on any uncertainty. pid is informational."""
+    (qemu, session) handles on any uncertainty. pid is informational.
+    historical_handshake only records that a handshake was once reported
+    while the child was unreaped; it is never a current identity."""
 
-    identity: object
+    historical_handshake: bool
     cause: str
     exit: object
     session_exit: object
@@ -122,11 +126,101 @@ def _readable(fd):
     return bool(select.select([fd], [], [], 0)[0])
 
 
+_RO = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
+
+
+def _close_all(fds):
+    for fd in fds:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _observer(plan):
+    """A copy of plan whose four file fds are independently opened read-only
+    regular files with the same (dev, ino) as the originals. Run files are
+    opened relative to the pinned dir_fd. Never dups a writable fd. Raises
+    LaunchError and closes every temporary fd on any refusal."""
+    got = []
+    try:
+        specs = [(name, plan.dir_fd, fd) for name, fd in L._fds(plan).items()]
+        specs.append((plan.base_path, None, plan.base_fd))
+        for name, dfd, orig in specs:
+            want = os.fstat(orig)
+            fd = os.open(name, _RO, dir_fd=dfd) if dfd is not None else os.open(name, _RO)
+            got.append(fd)
+            st = os.fstat(fd)
+            if (fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE != os.O_RDONLY
+                    or not stat.S_ISREG(st.st_mode) or not stat.S_ISREG(want.st_mode)
+                    or (st.st_dev, st.st_ino) != (want.st_dev, want.st_ino)):
+                raise L.LaunchError("observer identity")
+        if len(got) != 4:
+            raise L.LaunchError("observer identity")
+        return dataclasses.replace(plan, vm_fd=got[0], data_fd=got[1], seed_fd=got[2],
+                                   base_fd=got[3])
+    except L.LaunchError:
+        _close_all(got)
+        raise
+    except Exception:
+        _close_all(got)
+        raise L.LaunchError("observer unavailable") from None
+
+
+def _wait_until(p, until):
+    try:
+        p.wait(max(0.0, until - time.monotonic()))
+    except Exception:
+        pass
+
+
+def _stop_both(procs):
+    """Stop the direct children under one monotonic REAP budget: original
+    Popen terminate, wait half, then Popen.kill only for a still unreaped
+    child (this process is the sole waiter), wait the rest. Never signals a
+    numeric pid. Returns [(returncode, reaped)] in order; None entries are
+    reported as (None, True) (never started)."""
+    reap = initial_qmp.REAP
+    end = time.monotonic() + reap
+    soft = end - reap / 2.0
+    live = [p for p in procs if p is not None]
+    for p in live:
+        try:
+            if p.poll() is None:
+                p.terminate()
+        except Exception:
+            pass
+    for p in live:
+        _wait_until(p, soft)
+    for p in live:
+        try:
+            if p.returncode is None and p.poll() is None:
+                p.kill()
+        except Exception:
+            pass
+    for p in live:
+        _wait_until(p, end)
+    out = []
+    for p in procs:
+        if p is None:
+            out.append((None, True))
+            continue
+        for f in (p.stdin, p.stdout):
+            try:
+                if f is not None:
+                    f.close()
+            except OSError:
+                pass
+        out.append((p.returncode, p.returncode is not None))
+    return out
+
+
 def run_guarded(plan, parent_fd, deadline, *, _popen=subprocess.Popen, _bind=L.bind_free,
                 _session=None):
     """Validate, spawn the fixed QEMU and one session observer, monitor
     controller, deadline, status, session and child independently of pins,
-    then stop both with one terminate and a bounded wait each. Raises
+    then stop both via _stop_both under one shared REAP budget. The
+    session only receives the read-only observer copies from _observer. Raises
     LaunchError only before spawning. `_popen`, `_bind`, `_session` (argv
     prefix of the session program) are test seams."""
     base = L._check_plan(plan)
@@ -147,6 +241,26 @@ def run_guarded(plan, parent_fd, deadline, *, _popen=subprocess.Popen, _bind=L.b
         raise L.LaunchError("SIGCHLD disposition")
     args = L.argv(plan)
     L._verify(plan, base)
+    obs = _observer(plan)
+    try:
+        return _guard(plan, obs, base, opened, args, parent_fd, deadline, _popen, _bind,
+                      _session)
+    finally:
+        _close_all((obs.vm_fd, obs.data_fd, obs.seed_fd, obs.base_fd))
+
+
+def _guard(plan, obs, base, opened, args, parent_fd, deadline, _popen, _bind, _session):
+    """Body of run_guarded. plan keeps the original pinned handles in this
+    trusted owner; only obs (read-only copies) reaches the session."""
+    L._verify(plan, base)
+    L._verify(obs, base)
+    try:
+        same = L._opened(obs) == opened
+    except OSError:
+        same = False
+    if not same:
+        raise L.LaunchError("observer identity")
+    L._verify(plan, base)
     if _readable(parent_fd):
         raise L.LaunchError("parent-lost")
     if time.monotonic() >= deadline:
@@ -156,10 +270,10 @@ def run_guarded(plan, parent_fd, deadline, *, _popen=subprocess.Popen, _bind=L.b
                       stderr=subprocess.DEVNULL, bufsize=0, close_fds=True,
                       cwd=plan.directory, env=dict(L.ENV))
     except Exception:
-        return Guarded(None, "spawn", None, None, False, False, False, None, None)
+        return Guarded(False, "spawn", None, None, False, False, False, None, None)
     if type(proc) is not subprocess.Popen:
-        return Guarded(None, "spawn", None, None, False, False, False, None, (proc, None))
-    sess, identity, cause = None, None, None
+        return Guarded(False, "spawn", None, None, False, False, False, None, (proc, None))
+    sess, handshake, cause, pre_refused = None, False, None, False
     status_r = status_w = None
     try:
         if proc.stdin is None or proc.stdout is None or proc.stderr is not None:
@@ -171,14 +285,18 @@ def run_guarded(plan, parent_fd, deadline, *, _popen=subprocess.Popen, _bind=L.b
         else:
             status_r, status_w = os.pipe()
             inp, out = proc.stdin.fileno(), proc.stdout.fileno()
-            cfg = json.dumps({"plan": dataclasses.asdict(plan), "base": list(base),
+            cfg = json.dumps({"plan": dataclasses.asdict(obs), "base": list(base),
                               "pid": proc.pid, "inp": inp, "out": out, "parent": parent_fd,
                               "status": status_w, "deadline": deadline})
-            fds = (inp, out, parent_fd, status_w, plan.dir_fd, plan.vm_fd, plan.data_fd,
-                   plan.seed_fd, plan.base_fd)
+            # Only read-only pins, the needed pipes and the directory. The
+            # writable originals stay in this trusted owner.
+            fds = (inp, out, parent_fd, status_w, obs.dir_fd, obs.vm_fd, obs.data_fd,
+                   obs.seed_fd, obs.base_fd)
             cmd = list(_session) if _session is not None else [sys.executable, "-I", "-B", "-c",
                                                                _CODE, HERE]
             try:
+                L._verify(plan, base)
+                L._verify(obs, base)
                 if _readable(parent_fd):
                     cause = "parent-lost"
                 elif time.monotonic() >= deadline:
@@ -188,8 +306,16 @@ def run_guarded(plan, parent_fd, deadline, *, _popen=subprocess.Popen, _bind=L.b
                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                             pass_fds=fds, close_fds=True, cwd="/",
                                             env=dict(L.ENV))
+            except L.LaunchError:
+                cause, pre_refused = "pins", True
             except Exception:
                 cause = "session-spawn"
+            if sess is not None and cause is None:
+                try:
+                    L._verify(plan, base)
+                    L._verify(obs, base)
+                except L.LaunchError:
+                    cause = "pins"
             os.close(status_w)
             status_w = None
             for f in (proc.stdin, proc.stdout):
@@ -219,8 +345,8 @@ def run_guarded(plan, parent_fd, deadline, *, _popen=subprocess.Popen, _bind=L.b
                 if got is None:
                     cause = "status"
                     break
-                if got[0] and identity is None and proc.poll() is None:
-                    identity = (plan.host, plan.uuid, "running")
+                if got[0] and not handshake and proc.poll() is None:
+                    handshake = True
                 if got[1] is not None:
                     cause = got[1]
                     break
@@ -233,8 +359,7 @@ def run_guarded(plan, parent_fd, deadline, *, _popen=subprocess.Popen, _bind=L.b
     except Exception:
         cause = cause or "internal"
     finally:
-        code, reaped = initial_qmp._dispose(proc)
-        scode, sreaped = (None, True) if sess is None else initial_qmp._dispose(sess)
+        (code, reaped), (scode, sreaped) = _stop_both((proc, sess))
         for fd in (status_r, status_w):
             if fd is not None:
                 try:
@@ -243,7 +368,8 @@ def run_guarded(plan, parent_fd, deadline, *, _popen=subprocess.Popen, _bind=L.b
                     pass
     # No observer was started on a pre-session abort. A failed observer
     # spawn, however, cannot provide positive evidence of its disposal.
-    if sess is None and cause not in ("parent-lost", "deadline"):
+    # A verify refusal before the session spawn likewise started nothing.
+    if sess is None and cause not in ("parent-lost", "deadline") and not pre_refused:
         sreaped = False
     reclaimed = False
     if reaped and sreaped:
@@ -252,5 +378,5 @@ def run_guarded(plan, parent_fd, deadline, *, _popen=subprocess.Popen, _bind=L.b
         except Exception:
             reclaimed = False
     disposed = reaped and sreaped and reclaimed
-    return Guarded(identity, cause, code, scode, reaped and sreaped, reclaimed, disposed,
+    return Guarded(handshake, cause, code, scode, reaped and sreaped, reclaimed, disposed,
                    proc.pid, None if disposed else (proc, sess))
