@@ -16,11 +16,12 @@ controller and the trial; owned descriptors are closed and only owned
 children are reaped. Cleanup permission is never inferred.
 
 Disabled: `ENABLED` stays False until independent review, a separate external
-watchdog and continuous VM custody exist. The real guest entrypoint (pin
-file loader, pinned-fd executable spawn and durable marker) is deferred;
-`serve_terminal` takes them as trusted injected seams.
+watchdog and continuous VM custody exist. The guest entrypoint in
+`initial_terminal_guest` provides pin loading, descriptor-based execution
+and a durable marker to `serve_terminal`.
 """
 
+import hashlib
 import os
 import re
 import secrets
@@ -36,12 +37,13 @@ import initial_stream as st
 from initial_probe import ProbeError
 
 ENABLED = False  # real channel disabled until reviewed (see module docstring)
-V = "terminal-v1"
+V = "terminal-v2"  # no v1 fallback
 WINDOW = 55.0  # strict upper bound on the single absolute deadline
 OUT_LIMIT = 256  # bounded final stdout of the guest caller
 _HEX32 = re.compile(r"[0-9a-f]{32}\Z")
-_REQ = frozenset(("v", "op", "node", "run", "plan", "boot", "port", "chan", "idx", "ch", "arg"))
-_REP = frozenset(("v", "op", "node", "run", "plan", "boot", "port", "chan", "idx", "ch", "res"))
+_SHA = re.compile(r"[0-9a-f]{64}\Z")
+_REQ = frozenset(("v", "op", "node", "run", "plan", "boot", "port", "pin", "chan", "idx", "ch", "arg"))
+_REP = frozenset(("v", "op", "node", "run", "plan", "boot", "port", "pin", "chan", "idx", "ch", "res"))
 _LVM_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C", "LVM_SYSTEM_DIR": "/run/drbd-csi/lvm"}
 
 # Bound at import so test frame recorders patched on `initial_stream` never see
@@ -52,6 +54,22 @@ _popen = subprocess.Popen
 
 def _fail():
     raise ProbeError("terminal channel refused")
+
+
+def _digest_ok(d):
+    """Exact lowercase SHA-256 hex, not all zero."""
+    return type(d) is str and _SHA.match(d) is not None and d.strip("0") != ""
+
+
+def _digests_ok(observer, inventory):
+    return _digest_ok(observer) and _digest_ok(inventory) and observer != inventory
+
+
+def pin_of(node, pins):
+    """Header pin: SHA-256 of canonical([node, pins]). Binds expectations only."""
+    if type(node) is not int or node not in (0, 1) or not pins_ok(pins):
+        _fail()
+    return hashlib.sha256(ip.canonical([node, pins])).hexdigest()
 
 
 def _close(f):
@@ -105,9 +123,13 @@ def _ops(i):
 class Channels:
     """Controller-side owner of exactly two on-demand terminal channels."""
 
-    def __init__(self, trial, plan, endpoints, held, deadline, clock):
+    def __init__(self, trial, plan, endpoints, held, deadline, clock, digest, inventory_sha256):
+        if not _digests_ok(digest, inventory_sha256):
+            _fail()
         self.trial, self.plan, self.endpoints = trial, plan, endpoints
         self.held, self.deadline, self.clock = held, deadline, clock
+        self.digest, self.inventory = digest, inventory_sha256
+        self.pin = [None, None]
         self.pid = os.getpid()
         self.chan = [None, None]  # (proc, wfd, rfd, token)
         self.idx = [0, 0]
@@ -131,6 +153,23 @@ class Channels:
 
     def _boot(self, i):
         return self.trial._bound[0][i][6]
+
+    def _pins(self, i):
+        """The exact guest pins_ok dictionary, built independently here."""
+        b, hosts = self.trial._bound[0][i], tuple(self.trial.hosts)
+        if type(b) is not tuple or len(b) != 7 or len(hosts) != 2:
+            _fail()
+        return {"run": self.trial.run, "plan": self.plan, "boot": b[6],
+                "port": self.endpoints[i][0], "vm": b[0], "vg": b[3], "pool": b[4],
+                "host": b[1], "left": hosts[0], "right": hosts[1], "sha256": self.inventory}
+
+    def _pin(self, i):
+        if not _digests_ok(self.digest, self.inventory):
+            _fail()
+        p = pin_of(i, self._pins(i))
+        if not _digest_ok(p) or (self.pin[i] is not None and p != self.pin[i]):
+            _fail()
+        return p
 
     def _enter(self, i):
         with self.lock:
@@ -178,8 +217,8 @@ class Channels:
             _fail()
         self.idx[i] = idx + 1
         head = {"v": V, "op": op, "node": i, "run": self.trial.run, "plan": self.plan,
-                "boot": self._boot(i), "port": self.endpoints[i][0], "chan": token,
-                "idx": idx, "ch": ch}
+                "boot": self._boot(i), "port": self.endpoints[i][0], "pin": self._pin(i),
+                "chan": token, "idx": idx, "ch": ch}
         self._guard()
         if p.poll() is not None or not st.quiet(r) or not self.ok():
             _fail()
@@ -216,6 +255,7 @@ class Channels:
                     or argv != expected or self.trial._terminal is not True
                     or self.trial._spin is None or self.plan != self.trial._bound[1]):
                 _fail()
+            self.pin[i] = self._pin(i)  # validated before any child
             self._open(i)
             res = self._call(i, "launch", None)
             if (type(res) is not list or not initial._proc_id_ok(tuple(res), 3)
@@ -287,17 +327,21 @@ class Channels:
             self.chan[i] = (p, None, None, c[3])
 
 
-def observe_terminal_channels(trial, plan, rdevs, digest, endpoints, custody, watchdog,
-                              inspect_bound, deadline, clock=time.monotonic):
+def observe_terminal_channels(trial, plan, rdevs, digest, inventory_sha256, endpoints, custody,
+                              watchdog, inspect_bound, deadline, clock=time.monotonic):
     """Run `observe_terminal_ssh` with this module's own fixed launch/observe/stop.
 
+    `digest` is the observer digest; `inventory_sha256` is the separate
+    expected /root/guest_inventory SHA-256 for the terminal pins. Both must be
+    exact nonzero lowercase hex and unequal before any child.
     `watchdog()` must return literal True while a separate external watchdog
     holds the VMs; `custody()` likewise for continuous exclusive custody.
     Refuses while `ENABLED` is False. Raises only ProbeError.
     """
     ch = None
     try:
-        if (ENABLED is not True or type(trial) is not initial.BlankTrial or not callable(custody)
+        if (ENABLED is not True or not _digests_ok(digest, inventory_sha256)
+                or type(trial) is not initial.BlankTrial or not callable(custody)
                 or not callable(watchdog) or not st._deadline_ok(deadline)
                 or not ssh.endpoints_ok(endpoints)):
             _fail()
@@ -310,7 +354,7 @@ def observe_terminal_channels(trial, plan, rdevs, digest, endpoints, custody, wa
             return (ch is not None and ch.ok() and custody() is True
                     and watchdog() is True and ch.ok())
 
-        ch = Channels(trial, plan, endpoints, held, deadline, clock)
+        ch = Channels(trial, plan, endpoints, held, deadline, clock, digest, inventory_sha256)
         ssh.observe_terminal_ssh(trial, plan, rdevs, digest, endpoints, held, inspect_bound,
                                  ch.launch, ch.observe, ch.stop, deadline, clock)
         if ch.poisoned or ch.stopped != [True, True]:
@@ -336,7 +380,7 @@ def pins_ok(pins):
     return (type(pins) is dict and set(pins) == set(keys)
             and all(type(pins[k]) is str and pins[k] for k in keys if k != "port")
             and type(pins["port"]) is int and 1024 <= pins["port"] <= 65535
-            and re.match(r"[0-9a-f]{64}\Z", pins["sha256"]) is not None)
+            and _digest_ok(pins["sha256"]))
 
 
 def derive(node, pins):
@@ -363,38 +407,46 @@ def derive(node, pins):
     return argv, "Ready %s %s %d\n" % (pins["left"], pins["right"], node)
 
 
-def serve_terminal(rfd, wfd, node, pins, deadline, clock, spawn, probe_caller, marker):
+def serve_terminal(rfd, wfd, node, pins, deadline, clock, spawn, probe_caller, marker,
+                   check=None):
     """Guest fixed-purpose supervisor for exactly one caller. Returns True.
 
-    Trusted seams (deferred real entrypoint): `marker()` creates the one-shot
-    durable run marker and returns literal True; `spawn(argv)` starts the
-    pinned-fd executable with argv[0] guest_inventory, no shell, close_fds,
+    Seams (real ones in `initial_terminal_guest`): `marker()` creates the
+    one-shot durable run marker and returns literal True; `spawn(argv)` starts
+    the pinned-fd executable with argv[0] guest_inventory, no shell, close_fds,
     fixed LVM env and cwd, one exclusive stdin pipe, and returns the Popen;
-    `probe_caller(pid)` is `initial.probe_caller` in this guest. Raises on any
-    doubt after killing and reaping only its own child; never replies then.
+    `probe_caller(pid)` identifies the original caller; `check()` revalidates
+    every local pin and raises on doubt (before marker, before spawn and on
+    every probe). Every header must carry this guest's own recomputed pin,
+    compared before marker or launch. Raises on any doubt after killing and
+    reaping only its own child; never replies then.
     """
     argv, ready = derive(node, pins)
     pins = pins.copy()
+    check = check if check is not None else (lambda: None)
     if not st._deadline_ok(deadline) or st._window(deadline, clock) >= WINDOW:
         _fail()
     for fd in (rfd, wfd):
         os.set_blocking(fd, False)
     head = {"v": V, "node": node, "run": pins["run"], "plan": pins["plan"],
-            "boot": pins["boot"], "port": pins["port"]}
+            "boot": pins["boot"], "port": pins["port"], "pin": pin_of(node, pins)}
     chan, idx, seen, proc, ident = None, 0, set(), None, None
     line = ("Stop-v1 %d %s" % (node, pins["plan"])).encode("ascii")
 
     def caller_ok():
         if proc is None or proc.poll() is not None or not st.quiet(proc.stdout.fileno()):
             _fail()
+        check()
         got = probe_caller(proc.pid)
         if not initial._proc_id_ok(got, 3) or got != ident:
             _fail()
+        check()
 
     try:
         while True:
             req = ip.parse_frame(_read_frame(rfd, deadline, clock))
-            if (set(req) != _REQ or ip.canonical({k: req[k] for k in head}) != ip.canonical(head)
+            if (set(req) != _REQ or pin_of(node, pins) != head["pin"]
+                    or ip.canonical({k: req[k] for k in head}) != ip.canonical(head)
                     or type(req["idx"]) is not int or req["op"] != _ops(node)[idx]
                     or not st.quiet(rfd)
                     or type(req["ch"]) is not str or not _HEX32.match(req["ch"])
@@ -406,9 +458,11 @@ def serve_terminal(rfd, wfd, node, pins, deadline, clock, spawn, probe_caller, m
             chan, idx, op = req["chan"], idx + 1, req["op"]
             if op == "launch" and proc is None and idx == 1 and req["arg"] is None:
                 st._window(deadline, clock)
-                if marker() is not True:
+                check()
+                if marker() is not True:  # after this, any failure is final
                     _fail()
                 st._window(deadline, clock)
+                check()
                 if not st.quiet(rfd):
                     _fail()
                 proc = spawn(argv)
@@ -417,6 +471,7 @@ def serve_terminal(rfd, wfd, node, pins, deadline, clock, spawn, probe_caller, m
                 got = st.read_exact(proc.stdout.fileno(), len(ready), deadline, clock)
                 if got != ready.encode("ascii") or not st.quiet(proc.stdout.fileno()):
                     _fail()
+                check()
                 p = probe_caller(proc.pid)
                 if not initial._proc_id_ok(p, 3) or p[0] != proc.pid or p[2] != argv:
                     _fail()
@@ -433,6 +488,7 @@ def serve_terminal(rfd, wfd, node, pins, deadline, clock, spawn, probe_caller, m
                 proc.stdin.close()
                 out = _read_to_eof(proc.stdout.fileno(), OUT_LIMIT, deadline, clock)
                 code = proc.wait(ip._remaining(deadline, clock))
+                check()  # guards rechecked after exit, before success
                 if initial._stopped_bytes((code, out)) is None:
                     _fail()
                 res = [code, out.hex()]

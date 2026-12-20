@@ -20,6 +20,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 
 TICKS = 4242
+INV = "cd" * 32  # terminal inventory digest, distinct from the observer digest
 STOP_OUT = b"AfterDetach mapped_bytes=65536 budget_bytes=134217728\nPairStopped\n"
 
 
@@ -80,6 +81,9 @@ if __name__ == "__main__" and sys.argv[1:2] == ["inert"]:
 if __name__ == "__main__" and sys.argv[1:2] == ["tchild"]:
     tchild(sys.argv[2:])
 
+import threading  # noqa: E402
+
+import initial as ti_mod  # noqa: E402
 import initial_probe as ip  # noqa: E402
 import initial_ssh as ssh  # noqa: E402
 import initial_stream as st  # noqa: E402
@@ -113,9 +117,11 @@ class TerminalChannel(unittest.TestCase):
         b = self.bound[i]
         d = {"run": self.t.run, "plan": self.plan, "boot": b[6], "port": EP[i][0],
              "vm": self.t._made[i][0], "vg": b[3], "pool": b[4], "host": b[1],
-             "left": tip.ti.HOSTS[0], "right": tip.ti.HOSTS[1], "sha256": "ab" * 32}
+             "left": tip.ti.HOSTS[0], "right": tip.ti.HOSTS[1], "sha256": INV}
         d.update(self.pin_over.get(i, {}))
         return d
+
+    inv = INV
 
     def popen(self, args, **kw):
         self.targvs.append(tuple(args))
@@ -128,7 +134,8 @@ class TerminalChannel(unittest.TestCase):
 
     def run_channels(self, window=30.0):
         def fn(t, plan, rdevs, digest, eps, custody, ib, _l, _o, _s, deadline, clock):
-            return it.observe_terminal_channels(t, plan, rdevs, digest, eps, custody,
+            self.obs_digest = digest
+            return it.observe_terminal_channels(t, plan, rdevs, digest, self.inv, eps, custody,
                                                 lambda: self.watch, ib, deadline, clock)
         with patch.object(it, "_popen", self.popen), patch.object(it, "ENABLED", True):
             return tis_ssh.run_terminal(self, window=window, fn=fn)
@@ -155,7 +162,7 @@ class TerminalChannel(unittest.TestCase):
 
     def test_disabled_refuses_before_any_spawn(self):
         def fn(t, plan, rdevs, digest, eps, custody, ib, _l, _o, _s, deadline, clock):
-            return it.observe_terminal_channels(t, plan, rdevs, digest, eps, custody,
+            return it.observe_terminal_channels(t, plan, rdevs, digest, INV, eps, custody,
                                                 lambda: True, ib, deadline, clock)
         with patch.object(it, "_popen", self.popen), self.assertRaises(ip.ProbeError):
             tis_ssh.run_terminal(self, fn=fn)
@@ -223,6 +230,23 @@ class TerminalChannel(unittest.TestCase):
         open(os.path.join(self.mdir, "run-%s-0" % self.t.run), "w").close()
         self.refused_ch(1)
 
+    def test_mutated_valid_inventory_digest_refused_before_marker(self):
+        self.inv = "ef" * 32  # valid, nonzero, unequal: only the header pin differs
+        self.refused_ch(1)
+        self.assertEqual(os.listdir(self.mdir), [])
+
+    def test_zero_or_equal_or_malformed_digest_refused_before_any_child(self):
+        for inv in ("0" * 64, "CD" * 32, "cd" * 31, None, tip.DIGEST):
+            with self.subTest(inv=inv):
+                self.inv = inv
+                self.refused_ch(0)
+                self.assertEqual(self.children, [])
+
+    def test_wrong_vm_pin_leaves_no_marker(self):
+        self.pin_over = {0: {"vm": "other-vm"}}
+        self.refused_ch(1)
+        self.assertEqual(os.listdir(self.mdir), [])
+
     def test_ordinary_argv_still_refuses_terminal(self):
         with self.assertRaises(ip.ProbeError):
             ssh.argv(EP[0], ssh.REMOTE_TERMINAL)
@@ -232,6 +256,237 @@ for name in tis_ssh._HELPERS:
     setattr(TerminalChannel, name, getattr(tis_ssh.TerminalSsh, name))
 
 
+class GuestEntry(unittest.TestCase):
+    """Real temporary-file loader/spend of initial_terminal_guest, inert child only."""
+    terminal_pins = TerminalChannel.terminal_pins
+
+    def setUp(self):
+        import initial_terminal_guest as tg
+        self.tg = tg
+        TerminalChannel.setUp(self)
+        self.root = os.path.join(self.mdir, "root")
+        os.mkdir(self.root, 0o700)
+        self.tp = self.terminal_pins(0)
+        self.put("terminal-pins", ip.canonical([0, self.tp]))
+        self.put("initial-pins", ip.canonical([0] + [list(x) if type(x) is tuple else x
+                                                      for x in self.pins]))
+        self.put("guest_inventory", b"inert", 0o700)
+        self.kws, self.probes, self.procs = [], [], []
+        self.fsync_fail = False
+        self.tick_shift = 0
+
+    def tearDown(self):
+        for p in self.procs:
+            if p.poll() is None:
+                p.kill()
+            p.wait()
+        TerminalChannel.tearDown(self)
+
+    def put(self, name, data, mode=0o600):
+        path = os.path.join(self.root, name)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+        os.write(fd, data)
+        os.close(fd)
+        os.chmod(path, mode)
+
+    def make_guest(self):
+        argv, ready = it.derive(0, self.tp)
+        line = ("Stop-v1 0 %s" % self.tp["plan"]).encode("ascii")
+
+        def open_exe(path, digest, dl, clock):  # unprivileged stand-in for ip._open_exe
+            if digest != INV:
+                raise ip.ProbeError("executable foreign")
+            return os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+
+        def popen(args, **kw):
+            self.kws.append((tuple(args), kw))
+            kw = dict(kw, executable=None, pass_fds=())
+            p = subprocess.Popen([sys.executable, "-I", "-B", os.path.abspath(__file__), "inert",
+                                  ready.encode().hex(), line.hex(), ""], **kw)
+            self.procs.append(p)
+            return p
+
+        def probe(pid, fd, want):
+            self.probes.append((fd, want))
+            n = len(self.probes)
+            return (pid, TICKS + (self.tick_shift if n > 2 else 0), argv)
+
+        def fsync(fd):
+            if self.fsync_fail:
+                raise OSError("sync")
+            os.fsync(fd)
+
+        b = self.bound[0]
+        return self.tg.Guest(root=self.root, uid=os.geteuid(), hostname=lambda: b[1],
+                             boot_id=lambda: b[6], open_exe=open_exe, popen=popen,
+                             probe=probe, fsync=fsync)
+
+    def drive(self, g, pin=None):
+        r, w = os.pipe()
+        ro, wo = os.pipe()
+        out, dl = [], time.monotonic() + 20
+
+        def run():
+            try:
+                out.append(self.tg.serve(g, r, wo, dl))
+            except Exception:
+                out.append(False)
+            finally:
+                os.close(wo)
+                os.close(r)
+
+        th = threading.Thread(target=run)
+        th.start()
+        line = "Stop-v1 0 %s" % self.tp["plan"]
+        try:
+            for idx, op in enumerate(it._ops(0)):
+                req = {k: self.tp[k] for k in ("run", "plan", "boot", "port")}
+                req.update(v=it.V, op=op, node=0, pin=pin or it.pin_of(0, self.tp),
+                           chan="1" * 32, idx=idx, ch="%032x" % (idx + 1),
+                           arg=line if op == "stop" else None)
+                st.write_frame(w, ip.canonical(req), dl, time.monotonic)
+                ip.parse_frame(st.read_frame(ro, dl, time.monotonic))
+        except Exception:
+            pass
+        finally:
+            if w is not None:
+                os.close(w)
+            th.join(25)
+            os.close(ro)
+        return out[0]
+
+    def spent(self):
+        return os.path.join(self.root, "terminal-spent")
+
+    def test_validated_launch_observations_and_stop(self):
+        g = self.make_guest()
+        self.assertTrue(self.drive(g))
+        with open(self.spent(), "rb") as f:
+            self.assertEqual(f.read(), ip.canonical([0, self.tp]))
+        self.assertEqual(os.stat(self.spent()).st_mode & 0o777, 0o600)
+        (args, kw), = self.kws
+        self.assertEqual(args, it.derive(0, self.tp)[0])
+        self.assertEqual(kw["executable"], "/proc/self/fd/%d" % self.probes[0][0])
+        self.assertEqual((kw["pass_fds"], kw["shell"], kw["cwd"], kw["env"]),
+                         ((self.probes[0][0],), False, "/", it._LVM_ENV))
+        self.assertTrue(all(pair == self.probes[0] for pair in self.probes))
+        self.assertFalse(self.drive(g))  # one use: no reentry
+
+    def test_mutated_header_pin_leaves_no_marker(self):
+        self.assertFalse(self.drive(self.make_guest(), pin=it.pin_of(0, dict(self.tp, sha256="ef" * 32))))
+        self.assertFalse(os.path.exists(self.spent()))
+        self.assertEqual(self.kws, [])
+
+    def test_prior_marker_refused(self):
+        self.put("terminal-spent", b"old")
+        self.assertFalse(self.drive(self.make_guest()))
+        self.assertEqual(self.kws, [])
+        with open(self.spent(), "rb") as f:
+            self.assertEqual(f.read(), b"old")
+
+    def test_failed_sync_is_final_without_spawn(self):
+        self.fsync_fail = True
+        self.assertFalse(self.drive(self.make_guest()))
+        self.assertTrue(os.path.exists(self.spent()))
+        self.assertEqual(self.kws, [])
+
+    def test_same_bytes_replacement_during_directory_sync_is_final(self):
+        g = self.make_guest()
+        sync = g.fsync
+
+        def swap(fd):
+            sync(fd)
+            if fd == g.dirfd:
+                os.rename(self.spent(), self.spent() + ".original")
+                self.put("terminal-spent", g.traw)
+
+        g.fsync = swap
+        self.assertFalse(self.drive(g))
+        self.assertTrue(os.path.exists(self.spent() + ".original"))
+        self.assertEqual(self.kws, [])
+        self.assertTrue(g.poisoned)
+        self.assertIsNone(g.exe)
+        self.assertIsNone(g.dirfd)
+
+    def test_stale_ticks_poison(self):
+        self.tick_shift = 1
+        self.assertFalse(self.drive(self.make_guest()))
+        self.assertTrue(all(p.poll() is not None for p in self.procs))
+
+    def test_wrong_executable_digest_before_marker(self):
+        os.unlink(os.path.join(self.root, "terminal-pins"))
+        self.tp = dict(self.tp, sha256="ef" * 32)
+        self.put("terminal-pins", ip.canonical([0, self.tp]))
+        self.assertFalse(self.drive(self.make_guest()))
+        self.assertFalse(os.path.exists(self.spent()))
+
+    def test_vm_mismatch_with_observer_pins(self):
+        os.unlink(os.path.join(self.root, "terminal-pins"))
+        self.tp = dict(self.tp, vm="other-vm")
+        self.put("terminal-pins", ip.canonical([0, self.tp]))
+        self.assertFalse(self.drive(self.make_guest()))
+        self.assertEqual((os.path.exists(self.spent()), self.kws), (False, []))
+
+    def test_symlink_and_hard_link_pins_refused(self):
+        p = os.path.join(self.root, "terminal-pins")
+        os.link(p, os.path.join(self.mdir, "extra"))
+        self.assertFalse(self.drive(self.make_guest()))
+        os.unlink(os.path.join(self.mdir, "extra"))
+        os.rename(p, os.path.join(self.root, "real"))
+        os.symlink("real", p)
+        self.assertFalse(self.drive(self.make_guest()))
+        self.assertEqual(self.kws, [])
+
+    def test_swapped_pin_inode_after_load_refused(self):
+        g = self.make_guest()
+        real = g.marker
+
+        def swap():
+            p = os.path.join(self.root, "terminal-pins")
+            os.rename(p, p + ".old")
+            self.put("terminal-pins", ip.canonical([0, self.tp]))
+            return real()
+
+        g.marker = swap
+        self.assertFalse(self.drive(g))
+        self.assertEqual(self.kws, [])
+
+    def test_disabled_entrypoint(self):
+        self.assertEqual(self.tg.main(["initial-terminal"]), self.tg.FAIL)
+
+
+for name in tis_ssh._HELPERS:
+    setattr(GuestEntry, name, getattr(tis_ssh.TerminalSsh, name))
+
+
+class FdProbe(unittest.TestCase):
+    def fake(self, comm, ino=7, fdino=7):
+        stat = ("1 (%s) S" % comm) + " 0" * 18 + " %d" % TICKS + " 0" * 30 + "\n"
+        reads = {"/proc/1/stat": stat.encode(), "/proc/1/cmdline": b"guest_inventory\0x\0"}
+        stats = {"/proc/1/exe": ino, "/proc/1/fd/5": fdino}
+        return (patch.object(ti_mod, "_proc_read", lambda p, n: reads[p]),
+                patch.object(ti_mod, "_proc_readlink", lambda p: ti_mod._EXE),
+                patch.object(ti_mod, "_proc_stat",
+                             lambda p: os.stat_result((0, stats[p], 9) + (0,) * 7)))
+
+    def call(self, comm, **kw):
+        a, b, c = self.fake(comm, **kw)
+        with a, b, c:
+            return ti_mod.probe_fd_caller(1, 5, (9, 7))
+
+    def test_exact_numeric_comm_and_inodes(self):
+        self.assertEqual(self.call("5"), (1, TICKS, ("guest_inventory", "x")))
+        for comm, kw in (("guest_inventory", {}), ("6", {}), ("5", {"ino": 8}),
+                         ("5", {"fdino": 8})):
+            with self.subTest(comm=comm, kw=kw), self.assertRaises(ti_mod.RelayError):
+                self.call(comm, **kw)
+
+    def test_ordinary_probe_keeps_no_numeric_allowance(self):
+        a, b, c = self.fake("5")
+        with a, b, c, self.assertRaises(ti_mod.RelayError):
+            ti_mod.probe_caller(1)
+
+
 class GuestFrames(unittest.TestCase):
     PINS = {"run": "a" * 32, "plan": tip.ti.plan_for("a" * 32), "boot": tip.ti.B[1],
             "port": 2201, "vm": "vm", "vg": tip.ti.lid("a"), "pool": tip.ti.lid("b"),
@@ -239,7 +494,8 @@ class GuestFrames(unittest.TestCase):
 
     def req(self, idx=0, ch="0" * 32, op="launch", **kw):
         d = {k: self.PINS[k] for k in ("run", "plan", "boot", "port")}
-        d.update(v=it.V, op=op, node=0, chan="1" * 32, idx=idx, ch=ch, arg=None)
+        d.update(v=it.V, op=op, node=0, chan="1" * 32, idx=idx, ch=ch, arg=None,
+                 pin=it.pin_of(0, self.PINS))
         d.update(kw)
         return ip.canonical(d)
 

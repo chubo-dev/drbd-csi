@@ -605,7 +605,7 @@ trial, closes owned fds and reaps only owned children.
 
 Guest `serve_terminal(rfd, wfd, node, pins, ...)` checks the supplied pins against the plan,
 using pins separate from the observer pins. They include the
-`/root/guest_inventory` SHA-256 in hexadecimal. Only its format is checked so far. The guest derives the single argv and Ready line
+`/root/guest_inventory` SHA-256 in hexadecimal. The guest verifies the binary on the descriptor it will execute. The guest derives the single argv and Ready line
 from those pins and requires index 0 `launch` first. It requires the durable
 one-shot `marker()` before `spawn(argv)`, then exactly one Ready line
 followed by a quiet stdout. It checks `probe_caller(pid)` against the
@@ -614,15 +614,35 @@ boundary. On stop it writes the exact line, then EOF, and reads bounded
 stdout to EOF. After that it requires channel EOF with no surplus. It
 never replies after a refusal.
 
-The real guest entrypoint still needs a pin file loader, a verified
-executable descriptor from `_open_exe`, a fixed LVM environment and
-working directory, and a durable marker file. `ENABLED` stays False until review, a separate external
-watchdog and continuous VM custody exist. Tests
-(`test_initial_terminal.py`) use two inert local processes through the
-actual terminal observer fixture.
+Protocol `terminal-v2` (no v1 fallback) adds a required header `pin`: the
+strict lowercase SHA-256 of `ip.canonical([node, pins])`. The controller
+builds the exact `pins_ok` dictionary itself from `trial.run`, the plan, the
+`_bound` tuple, the ordered hosts, the pinned endpoint port and the separate
+`inventory_sha256` argument of `observe_terminal_channels(trial, plan, rdevs,
+digest, inventory_sha256, endpoints, ...)`. Both digests must be exact,
+nonzero lowercase hex and unequal before any child. Both sides recompute the
+pin and compare it in every header before marker or launch. A digest binds
+expectations; it never grants authority.
 
-Still missing: the real guest entrypoint behind `initial_terminal`, the
-external watchdog for hung callbacks, proof of uninterrupted exclusion, and
+`initial_terminal_guest.py` is the guest entrypoint, installed as
+`/root/initial-terminal` (`python3 -I`, no args, fixed `/root` imports,
+disabled while `ENABLED` is False, one use, fixed nonzero failure). It pins a
+private root directory fd (0700), reads `terminal-pins` and `initial-pins`
+relative to it (regular, one link, 0600, exact EOF, stable identity) and
+cross-checks them through `initial_observer._parse`. It checks the hostname
+and boot. It opens `guest_inventory` once through `_open_exe` and keeps the
+fd. After the exact launch request it exclusively creates `terminal-spent`
+(the terminal-pins bytes, file then directory synced; never removed or
+retried). The marker must match the inode recorded before either sync.
+Everything is revalidated before spawn and on every probe. Spawn
+uses `executable=/proc/self/fd/N` with `pass_fds=(N,)`. The caller is
+identified by `initial.probe_fd_caller`: exact comm `str(N)`, `/proc/PID/exe`
+and the inherited `/proc/PID/fd/N` matching the original fd's dev and inode.
+`probe_caller` is unchanged. Tests use temporary directories, unprivileged
+seams and inert children only.
+
+Still missing: the external watchdog for hung callbacks, proof of
+uninterrupted exclusion, independent review of the guest entrypoint, and
 acceptance evidence. No Connect, release,
 sync, approval or production authority exists here.
 

@@ -1034,7 +1034,10 @@ def _proc_read(path, limit):
 _proc_readlink = os.readlink  # patched by tests only
 
 
-def _stat_ticks(raw, pid, limit):
+_proc_stat = os.stat  # patched by tests only
+
+
+def _stat_ticks(raw, pid, limit, comm=_COMM):
     if type(raw) is not bytes or not 0 < len(raw) <= limit:
         _fail("caller probe malformed")
     try:
@@ -1045,7 +1048,7 @@ def _stat_ticks(raw, pid, limit):
     end = s.rfind(")")
     if not s.startswith(head) or end < len(head):
         _fail("caller probe malformed")
-    if s[len(head):end] != _COMM:
+    if s[len(head):end] != comm:
         _fail("caller probe mismatched")
     rest = s[end + 1:]
     if not rest.startswith(" "):
@@ -1071,17 +1074,42 @@ def probe_caller(pid):
     """Read-only identity of a `guest_inventory` process, INSIDE a disposable
     Linux guest only. Returns (pid, start_ticks, argv_tuple). Fixed /proc root,
     no shell, subprocess or writes; errors are fixed and carry no values."""
+    return _probe(pid, _COMM, None)
+
+
+def probe_fd_caller(pid, fd, want):
+    """Internal: identity of a `guest_inventory` started through the verified
+    private descriptor `fd` (exec via /proc/self/fd/N gives comm str(N)).
+    `want` is the (st_dev, st_ino) of that original descriptor, never from the
+    wire. /proc/PID/exe and the inherited /proc/PID/fd/N must both match it.
+    There is no general comm allowance: probe_caller is unchanged."""
+    if (type(fd) is not int or not 3 <= fd <= 1 << 20 or type(want) is not tuple
+            or len(want) != 2 or not all(type(x) is int for x in want)):
+        _fail("caller probe pid")
+
+    def extra(base):
+        for name in ("exe", "fd/%d" % fd):
+            s = _proc_stat(base + name)
+            if (s.st_dev, s.st_ino) != want:
+                _fail("caller probe mismatched")
+
+    return _probe(pid, str(fd), extra)
+
+
+def _probe(pid, comm, extra):
     if type(pid) is not int or not 1 <= pid <= PID_MAX:
         _fail("caller probe pid")
     base = "/proc/%d/" % pid
     try:
         s1 = _proc_read(base + "stat", _STAT_MAX)
         exe = _proc_readlink(base + "exe")
+        if extra is not None:
+            extra(base)
         cmd = _proc_read(base + "cmdline", _CMDLINE_MAX)
         s2 = _proc_read(base + "stat", _STAT_MAX)
     except (OSError, ValueError):
         raise RelayError("caller probe failed") from None
-    t1 = _stat_ticks(s1, pid, _STAT_MAX)
+    t1 = _stat_ticks(s1, pid, _STAT_MAX, comm)
     if type(exe) is not str or exe != _EXE:
         _fail("caller probe mismatched")
     if type(cmd) is not bytes or not 0 < len(cmd) <= _CMDLINE_MAX or not cmd.endswith(b"\0"):
@@ -1093,7 +1121,7 @@ def probe_caller(pid):
     argv = tuple(text[:-1].split("\0"))
     if not all(argv):
         _fail("caller probe malformed")
-    t2 = _stat_ticks(s2, pid, _STAT_MAX)
+    t2 = _stat_ticks(s2, pid, _STAT_MAX, comm)
     if t1 != t2:
         _fail("caller probe changed")
     return (pid, t1, argv)
