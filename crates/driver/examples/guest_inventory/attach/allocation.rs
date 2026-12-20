@@ -162,6 +162,17 @@ pub(super) fn report_usage<G: Effects>(
     g.ready(&line)
 }
 
+/// Plain init-pair-connect only, after a successful `NativeUsage`: one
+/// flushed `ConnectUsage` line from the frozen interval. Pure formatting of
+/// already committed samples; refused if the interval is absent or open.
+pub(super) fn report_connect_usage<G: Effects>(
+    g: &mut G,
+    guard: impl FnOnce(&G) -> &crate::monitor::Lifetime,
+) -> Result<(), String> {
+    let line = guard(g).interval_summary()?;
+    g.ready(&line)
+}
+
 /// Read-only audit sequencing: no identity may be held on entry, the full
 /// gate must establish one, and only then does `finish` run.
 fn audit_steps<S>(
@@ -307,6 +318,11 @@ impl super::Live<'_, '_> {
     /// trials only: one `NativeUsage` line from the guard's kept samples.
     pub fn finish_usage(&mut self) -> Result<(), String> {
         report_usage(self, |live| &live.guard.usage)
+    }
+
+    /// After a successful `finish_usage` on plain init-pair-connect only.
+    pub fn finish_connect_usage(&mut self) -> Result<(), String> {
+        report_connect_usage(self, |live| &live.guard)
     }
 }
 

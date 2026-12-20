@@ -842,6 +842,10 @@ pub(super) fn connected(
     pair_check(g, host, pair, CONNECT)?;
     g.attached()?;
     g.capacity()?;
+    if ap.initial.is_none() {
+        // Plain connect only: read-only interval from this committed sample.
+        g.begin_interval()?;
+    }
     approvals(g, &ap, &m)?;
     g.side_free(pair.side)?;
     clock.tick(g)?;
@@ -890,6 +894,10 @@ pub(super) fn connected(
     })?;
     // Disconnect preflight.
     state_gate(g, host, 6, &preflight, true)?;
+    if ap.initial.is_none() {
+        // Plain connect only: freeze the interval (includes right retreat).
+        g.end_interval()?;
+    }
     approvals(g, &ap, &m)?;
     clock.tick(g)?;
     send(g, pair, CONNECT + 1, Some((clock.last, clock.deadline)))?;
