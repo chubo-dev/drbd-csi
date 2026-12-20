@@ -768,3 +768,224 @@ fn partial_drbdmeta_write() {
     proof.check(host, vg, pool, &boot).unwrap();
     check_drbd_idle().unwrap();
 }
+
+// Spent attempt across another reboot (#11). Negative only: the real caller
+// must refuse before dispatch, with zero closure calls. A spent marker is
+// never a completion receipt; nothing is recreated, cleaned or attached.
+
+const REBOOT_OPT_IN: &str = "DRBD_CSI_REBOOT_SPENT";
+const INIT_BOOT: &str = "DRBD_CSI_INIT_BOOT";
+
+/// Inputs plus the externally retained initialization boot. Errors never
+/// echo values.
+fn reboot_inputs(get: impl Fn(&str) -> Option<String>) -> Result<(Inputs, String), String> {
+    let i = inputs_for(REBOOT_OPT_IN, &get)?;
+    let init = get(INIT_BOOT).ok_or("init boot missing")?;
+    if !intent::valid_boot(&init) {
+        return Err("invalid init boot".into());
+    }
+    Ok((i, init))
+}
+
+/// Create, initialization and current boots: each well formed and all three
+/// distinct.
+fn three_boots(create: &str, init: &str, current: &str) -> Result<(), String> {
+    if ![create, init, current]
+        .iter()
+        .all(|b| intent::valid_boot(b))
+    {
+        return Err("invalid boot".into());
+    }
+    if create == init || init == current || create == current {
+        return Err("boots are not distinct".into());
+    }
+    Ok(())
+}
+
+fn reboot_good() -> Vec<(&'static str, &'static str)> {
+    let mut v = with_opt_in(REBOOT_OPT_IN);
+    v.push((INIT_BOOT, BOOT2));
+    v
+}
+
+#[test]
+fn reboot_opt_in_is_exact_and_isolated() {
+    let (i, init) = reboot_inputs(env_of(&reboot_good())).unwrap();
+    assert_eq!((i.create_boot.as_str(), init.as_str()), (BOOT, BOOT2));
+    // No other opt-in enables this test, nor this one another.
+    for other in [OPT_IN, LOST_OPT_IN, PARTIAL_OPT_IN] {
+        let mut e = with_opt_in(other);
+        e.push((INIT_BOOT, BOOT2));
+        assert!(reboot_inputs(env_of(&e)).is_err());
+        assert!(inputs_for(other, env_of(&reboot_good())).is_err());
+    }
+    for bad in ["yes", "YES\n", "1", ""] {
+        let e: Vec<_> = reboot_good()
+            .into_iter()
+            .map(|(a, v)| (a, if a == REBOOT_OPT_IN { bad } else { v }))
+            .collect();
+        assert!(reboot_inputs(env_of(&e)).is_err(), "{bad:?}");
+    }
+    // Absent or malformed init boot, without echoing it.
+    let absent: Vec<_> = reboot_good()
+        .into_iter()
+        .filter(|(k, _)| *k != INIT_BOOT)
+        .collect();
+    assert!(reboot_inputs(env_of(&absent)).is_err());
+    for bad in ["", "garbage", LV, "1123ABCD-0123-4567-89ab-0123456789ab"] {
+        let e: Vec<_> = reboot_good()
+            .into_iter()
+            .map(|(a, v)| (a, if a == INIT_BOOT { bad } else { v }))
+            .collect();
+        let err = reboot_inputs(env_of(&e)).unwrap_err();
+        assert!(bad.is_empty() || !err.contains(bad), "{err}");
+    }
+}
+
+#[test]
+fn three_boots_must_be_valid_and_distinct() {
+    assert!(three_boots(BOOT, BOOT2, BOOT3).is_ok());
+    for (c, i, n) in [
+        (BOOT, BOOT, BOOT3),
+        (BOOT, BOOT2, BOOT2),
+        (BOOT, BOOT2, BOOT),
+        (BOOT, BOOT, BOOT),
+        ("", BOOT2, BOOT3),
+        (BOOT, "x", BOOT3),
+        (BOOT, BOOT2, "0123ABCD-0123-4567-89ab-0123456789ab"),
+    ] {
+        let e = three_boots(c, i, n).unwrap_err();
+        for s in [BOOT, BOOT2, BOOT3] {
+            assert!(!e.contains(s), "{e}");
+        }
+    }
+}
+
+#[test]
+fn reboot_plan_is_canonical_for_the_init_boot() {
+    let line = plan_line("csi42", VG, POOL, LV, BOOT2);
+    assert_eq!(
+        line,
+        format!("v1 csi42 {VG} {POOL} {LV} {BOOT2} {LV_BYTES} {PEER_SLOTS}\n")
+    );
+    // Conflicting histories: create or current boot, or another LV, in place
+    // of the init boot never yield the same line.
+    for other in [
+        plan_line("csi42", VG, POOL, LV, BOOT),
+        plan_line("csi42", VG, POOL, LV, BOOT3),
+        plan_line("csi42", VG, POOL, LV2, BOOT2),
+    ] {
+        assert_ne!(line, other);
+    }
+    // Marker pins accept only the exact line and refuse a delete attempt.
+    let read = |l: String| {
+        move |_: &str| -> Result<Option<intent::Witness>, String> {
+            Ok(Some(intent::test_witness(&l, 7)))
+        }
+    };
+    let none = |_: &str| -> Result<(), String> { Ok(()) };
+    let m = MarkerPin::default();
+    m.pin_plan_with(&line, &read(line.clone())).unwrap();
+    m.pin_attempt_with(&line, &read(line.clone())).unwrap();
+    m.check_both_with(&line, &read(line.clone()), &none)
+        .unwrap();
+    let deleting = |p: &str| -> Result<(), String> {
+        if p == DELETE_ATTEMPT {
+            Err(format!("{p} already exists"))
+        } else {
+            Ok(())
+        }
+    };
+    assert!(
+        m.check_both_with(&line, &read(line.clone()), &deleting)
+            .is_err()
+    );
+    let wrong = plan_line("csi42", VG, POOL, LV, BOOT);
+    assert!(
+        MarkerPin::default()
+            .pin_plan_with(&line, &read(wrong.clone()))
+            .is_err()
+    );
+    assert!(
+        MarkerPin::default()
+            .pin_attempt_with(&line, &read(wrong))
+            .is_err()
+    );
+    assert!(
+        MarkerPin::default()
+            .pin_attempt_with(
+                &line,
+                &|_: &str| -> Result<Option<intent::Witness>, String> { Ok(None) }
+            )
+            .is_err()
+    );
+}
+
+#[test]
+fn reboot_verdict_is_exact_including_count() {
+    let refused = Err(format!("{ATTEMPT} already exists"));
+    assert_eq!(refused_spent(&refused, 0), Ok(()));
+    for n in [1, 2] {
+        assert!(refused_spent(&refused, n).is_err());
+    }
+    for e in [
+        format!("{STOP}; attempt spent, discard guest"),
+        format!("{ATTEMPT} already exists "),
+        format!("{DELETE_ATTEMPT} already exists"),
+        "attempt marker uncertain; discard guest".into(),
+        STOP.into(),
+    ] {
+        assert!(refused_spent(&Err(e), 0).is_err());
+    }
+}
+
+/// Real guest check after another reboot of the guest that already spent
+/// its attempt. Disposable guest only, markers retained, fixture held
+/// exclusively by the supervisor throughout. Never reinitializes, attaches,
+/// recreates or deletes anything; the real utility is unreachable.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "disposable guest only; after a reboot with a spent attempt retained"]
+fn reboot_spent_attempt() {
+    let (i, init_boot) = reboot_inputs(|k| std::env::var(k).ok()).unwrap();
+    let (vg, pool, host) = (i.vg.as_str(), i.pool.as_str(), i.host.as_str());
+    let expected = i.expected();
+    assert!(crate::placement::installed().is_none(), "single mode only");
+    let boot = crate::create::check_guest(vg, pool, host).unwrap();
+    three_boots(&i.create_boot, &init_boot, &boot).unwrap();
+    let proof = CreateProof::pin(host, vg, pool, &boot).unwrap();
+    proof.check_expected(&expected, &boot).unwrap();
+    assert!(proof.witnessed(), "mandatory v2 create witness missing");
+    assert_eq!(proof.binding(), i.lv, "binding differs from LV_UUID");
+    assert_eq!(crate::create::saved_line(BINDING).unwrap(), i.lv);
+    let line = plan_line(host, vg, pool, &i.lv, &init_boot);
+    let markers = MarkerPin::default();
+    markers.pin_plan(&line).unwrap();
+    markers.pin_attempt(&line).unwrap();
+    markers.check_both(&line).unwrap();
+
+    // The one call: attach=false, pair=None, refusal-only closure.
+    let calls = Cell::new(0);
+    let r = init_with_expected(
+        vg,
+        pool,
+        host,
+        false,
+        None,
+        Some(&expected),
+        refusal(&calls),
+    );
+    refused_spent(&r, calls.get()).unwrap();
+
+    // Same guards after: same live boot, original proof and marker pins.
+    assert_eq!(
+        crate::create::check_guest(vg, pool, host).unwrap(),
+        boot,
+        "boot changed"
+    );
+    three_boots(&i.create_boot, &init_boot, &boot).unwrap();
+    proof.check(host, vg, pool, &boot).unwrap();
+    proof.check_expected(&expected, &boot).unwrap();
+    assert_eq!(crate::create::saved_line(BINDING).unwrap(), i.lv);
+    markers.check_both(&line).unwrap();
+}
