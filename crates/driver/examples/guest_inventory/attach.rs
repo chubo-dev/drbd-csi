@@ -608,6 +608,8 @@ fn held(g: &mut impl Effects, host: &str, pair: &Pair, line: &str) -> Result<(),
 /// Live effects bound to the original `init-attach` context.
 pub struct Live<'a, 'r> {
     pub vg: &'a str,
+    /// Lifetime kernel veto (pin + usage); `Default` at entry, never reset.
+    pub guard: crate::monitor::Lifetime,
     pub pool: &'a str,
     pub host: &'a str,
     pub boot: &'a str,
@@ -914,7 +916,8 @@ impl Effects for Live<'_, '_> {
         // Captured after tick and revalidation, checked after the
         // independent kernel veto: the sample must still be fresh.
         let sample = self.outer.observation().map(|o| o.observed_at);
-        kernel_gate(lvm, || crate::monitor::kernel::check_charge(vg, pool))?;
+        let guard = &mut self.guard;
+        kernel_gate(lvm, || guard.check(vg, pool))?;
         let now = drbd_csi::poll::Clock::now(&mut crate::create::Mono(self.start));
         crate::intent::require_fresh(sample, now)
     }
@@ -1115,6 +1118,10 @@ mod tests {
         /// Kernel veto: when set, every passing LVM capacity gate runs the
         /// real `check_charge_with` against this scripted kernel once.
         kernel: Option<crate::monitor::kernel::fake::Fake>,
+        /// When set, `kernel` is routed through `guard` (the same composite
+        /// lifetime veto as `Live::capacity`) instead of `check_charge_with`.
+        lifetime: bool,
+        guard: crate::monitor::Lifetime,
         /// Dispatch delay: (sends already recorded, ms spent between send
         /// entry and the final guard). `None` keeps the default timing.
         dispatch_ms: Option<(usize, u64)>,
@@ -1347,8 +1354,9 @@ mod tests {
         fn capacity(&mut self) -> Result<(), String> {
             use crate::monitor::kernel::{check_charge_with, fake};
             let lvm = self.hit("capacity");
-            let kernel = &mut self.kernel;
+            let (kernel, guard, lifetime) = (&mut self.kernel, &mut self.guard, self.lifetime);
             kernel_gate(lvm, || match kernel {
+                Some(k) if lifetime => guard.check_with(k, fake::VU, fake::LU),
                 Some(k) => check_charge_with(k, fake::VU, fake::LU),
                 None => Ok(()),
             })
@@ -3323,6 +3331,194 @@ mod tests {
             (meta_line(meta_edge() + 1), "metadata"),
             (Err("dmsetup failed".into()), "dmsetup"),
         ]
+    }
+
+    /// Data chunks in one full lab charge.
+    fn charge_chunks() -> u64 {
+        use crate::monitor::kernel::CHUNK_BYTES;
+        assert_eq!(crate::create::LV_BYTES % CHUNK_BYTES, 0);
+        crate::create::LV_BYTES / CHUNK_BYTES
+    }
+
+    /// Native caller with the lifetime guard over a scripted big pool.
+    fn guarded(st: Vec<Result<Vec<u8>, String>>, side: Option<plan::Side>) -> Fake {
+        Fake {
+            side,
+            kernel: Some(crate::monitor::kernel::fake::big_layout(st)),
+            lifetime: true,
+            ..Fake::default()
+        }
+    }
+
+    fn status_calls(f: &Fake) -> usize {
+        f.kernel.as_ref().unwrap().status_calls as usize
+    }
+
+    #[test]
+    fn lifetime_guard_success_holds_baseline() {
+        use crate::monitor::kernel::fake::{big_healthy, big_line};
+        let c = charge_chunks();
+        // Exact growth, a decrease, exact growth again: all pass.
+        let mut st = vec![big_healthy()];
+        for i in 1..SEQUENCE.len() {
+            st.push(if i % 2 == 1 {
+                big_line(400 + c, 100)
+            } else {
+                big_line(300, 100)
+            });
+        }
+        let mut f = guarded(st, None);
+        run_with(&mut f, HOST).unwrap();
+        assert_eq!(f.sent[..], SEQUENCE[..]);
+        assert_eq!(status_calls(&f), SEQUENCE.len());
+        let u = &f.guard.usage;
+        assert_eq!(u.reads as usize, SEQUENCE.len());
+        assert_eq!(
+            u.data.unwrap().first,
+            400 * crate::monitor::kernel::CHUNK_BYTES
+        );
+        assert_eq!(
+            u.data.unwrap().peak,
+            (400 + c) * crate::monitor::kernel::CHUNK_BYTES
+        );
+        assert_eq!(
+            u.meta.unwrap().first,
+            100 * drbd_csi::pool::status::META_BLOCK_BYTES
+        );
+    }
+
+    #[test]
+    fn lifetime_guard_late_growth_stops_before_next_send() {
+        use crate::monitor::USAGE_DATA_GROWTH;
+        use crate::monitor::kernel::fake::{big_healthy, big_line};
+        let c = charge_chunks();
+        for n in 1..SEQUENCE.len() {
+            // Baseline, a decrease (no reset), then one chunk over budget.
+            let mut st = vec![big_healthy(); n];
+            if n > 1 {
+                st[n - 1] = big_line(10, 100);
+            }
+            st.push(big_line(400 + c + 1, 100));
+            let mut f = guarded(st, None);
+            let e = run_with(&mut f, HOST).unwrap_err();
+            assert!(e.contains(USAGE_DATA_GROWTH), "{n}: {e}");
+            assert_eq!(f.sent[..], SEQUENCE[..n], "{n}");
+            assert_eq!(f.done, n, "{n}");
+            assert_eq!(*f.calls.last().unwrap(), "capacity", "{n}");
+            assert_eq!(status_calls(&f), n + 1, "{n}");
+            assert_eq!(f.guard.usage.reads as usize, n, "{n}");
+            assert_eq!(
+                f.guard.usage.data.unwrap().first,
+                400 * crate::monitor::kernel::CHUNK_BYTES,
+                "{n}"
+            );
+        }
+    }
+
+    #[test]
+    fn lifetime_guard_metadata_growth_is_one_block_strict() {
+        use crate::monitor::USAGE_META_GROWTH;
+        use crate::monitor::kernel::fake::{big_healthy, big_line};
+        use drbd_csi::pool::status::META_BLOCK_BYTES;
+        let over = 100 + crate::create::META_CHARGE / META_BLOCK_BYTES + 1;
+        for n in 1..SEQUENCE.len() {
+            let mut st = vec![big_line(400, over - 1); n];
+            st[0] = big_healthy();
+            st.push(big_line(400, over));
+            let mut f = guarded(st, None);
+            let e = run_with(&mut f, HOST).unwrap_err();
+            assert!(e.contains(USAGE_META_GROWTH), "{n}: {e}");
+            assert_eq!(f.sent[..], SEQUENCE[..n], "{n}");
+            assert_eq!(status_calls(&f), n + 1, "{n}");
+        }
+    }
+
+    #[test]
+    fn lifetime_guard_geometry_drift_between_good_samples() {
+        use crate::monitor::kernel::ACTIVE_DRIFT;
+        use crate::monitor::kernel::fake::{big_healthy, big_raw};
+        // Metadata device enlarged between otherwise healthy samples.
+        let grown = big_raw("7 100/4096 400/8192 - rw discard_passdown queue_if_no_space - 1024 ");
+        for n in 1..SEQUENCE.len() {
+            let mut st = vec![big_healthy(); n];
+            st.push(grown.clone());
+            let mut f = guarded(st, None);
+            let e = run_with(&mut f, HOST).unwrap_err();
+            assert!(e.contains(ACTIVE_DRIFT), "{n}: {e}");
+            assert_eq!(f.sent[..], SEQUENCE[..n], "{n}");
+            assert_eq!(status_calls(&f), n + 1, "{n}");
+        }
+    }
+
+    #[test]
+    fn lifetime_guard_refuses_wrong_alias_before_any_send() {
+        use crate::monitor::kernel::fake::big_healthy;
+        let mut f = guarded(vec![big_healthy()], None);
+        let k = f.kernel.as_mut().unwrap();
+        k.files
+            .insert("/sys/block/dm-4/dm/name".into(), b"csilab-pool\n".to_vec());
+        assert!(run_with(&mut f, HOST).is_err());
+        assert!(f.sent.is_empty());
+        assert_eq!(*f.calls.last().unwrap(), "capacity");
+        assert_eq!(f.guard.usage.reads, 0);
+    }
+
+    #[test]
+    fn lifetime_guard_stops_at_every_connected_capacity_gate() {
+        use crate::monitor::kernel::fake::{big_healthy, big_layout, big_line};
+        for host in [HOST, "csi43"] {
+            for agree in [false, true] {
+                let build = if agree { agree_fake } else { connect_fake };
+                let run = if agree {
+                    run_agree_fake
+                } else {
+                    run_connect_fake
+                };
+                let mut ok = build(host);
+                run(&mut ok, host).unwrap();
+                for (n, sends) in capacity_vetoes(&ok).into_iter().skip(1) {
+                    let mut st = vec![big_healthy(); n];
+                    st.push(big_line(400 + charge_chunks() + 1, 100));
+                    let mut f = build(host);
+                    f.kernel = Some(big_layout(st));
+                    f.lifetime = true;
+                    let e = run(&mut f, host).unwrap_err();
+                    assert!(
+                        e.contains(crate::monitor::USAGE_DATA_GROWTH),
+                        "{host} {agree} {n}: {e}"
+                    );
+                    assert_eq!(f.sent, ok.sent[..sends]);
+                    assert_eq!(*f.calls.last().unwrap(), "capacity");
+                    assert_eq!(status_calls(&f), n + 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lifetime_guard_veto_in_disconnected_pair() {
+        use crate::monitor::USAGE_DATA_GROWTH;
+        use crate::monitor::kernel::fake::{big_healthy, big_line};
+        let c = charge_chunks();
+        let stages = [0, 1, 2, 3, 4, 7, 8, 9, 10, 11];
+        for host in ["csi42", "csi43"] {
+            let p = Pair::new(host, "csi42", "csi43").unwrap();
+            let mut ok = guarded(vec![big_healthy(); stages.len()], Some(p.side));
+            paired(&mut ok, host, &p).unwrap();
+            assert_eq!(status_calls(&ok), stages.len(), "{host}");
+            assert_eq!(ok.guard.usage.reads as usize, stages.len(), "{host}");
+            for n in 1..stages.len() {
+                let mut st = vec![big_healthy(); n];
+                st.push(big_line(400 + c + 1, 100));
+                let mut f = guarded(st, Some(p.side));
+                let e = paired(&mut f, host, &p).unwrap_err();
+                assert!(e.contains(USAGE_DATA_GROWTH), "{host} {n}: {e}");
+                let want: Vec<_> = stages[..n].iter().map(|&i| SEQUENCE[i]).collect();
+                assert_eq!(f.sent, want, "{host} {n}");
+                assert_eq!(*f.calls.last().unwrap(), "capacity", "{host} {n}");
+                assert_eq!(status_calls(&f), n + 1, "{host} {n}");
+            }
+        }
     }
 
     #[test]

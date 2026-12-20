@@ -143,13 +143,22 @@ The same veto now also runs in native DRBD attachment, join and teardown
 disconnected-pair sends including teardown, and the hold, drain and
 late joined gates) first keeps `outer.tick` and `revalidate_capacity`;
 an LVM failure stops there and is never waived by kernel status. Only then
-it runs exactly one fresh `check_charge` for the bound pool, with no
-caching (also on an `Idle` tick) and no retry. A refusal (one data chunk
-or one metadata block short, missing or foreign pool, failed `dmsetup`,
-identity drift) stops before the next send with the attempt spent and no
-compensating effect. Live and fake gates share `kernel_gate`; the example
-tests drive the real `check_charge_with` against the fake kernel at both
-exact edges. Remaining gaps: the gates still observe accounting only, so
+it runs exactly one fresh read through the invocation-owned
+`monitor::Lifetime` guard (`Live::guard`, created with the context and
+never reset, not on an `Idle` tick, decreased usage or teardown): the
+`monitor-active` pin (hidden `csilab-pool-tpool` name mandatory, target
+and geometry pinned) with the strict charge plus reserve, then
+`monitor::Usage` on that same status, refusing growth above the original
+baseline by more than one data charge or `META_CHARGE` (equality passes).
+No caching and no retry. A refusal (one data chunk or one metadata block
+short or over the growth budget, missing or foreign pool, wrong alias,
+failed `dmsetup`, target or geometry drift) stops before the next send with
+the attempt spent and no compensating effect. The freshness check still
+follows the kernel gate. Live and fake gates share `kernel_gate`; the
+example tests drive the real `check_charge_with` against the fake kernel
+at both exact edges, and route the scripted kernel through the same
+`Lifetime` guard for late vetoes. These are point checks only: actual
+resync must still be exercised. Remaining gaps: the gates still observe accounting only, so
 physical exhaustion, actual resync allocation and production use are not
 covered, and guest evidence for the attach-path veto is still to be
 collected.
