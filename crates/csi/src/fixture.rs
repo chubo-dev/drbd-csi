@@ -804,10 +804,13 @@ impl Controller for FakeController {
                         .ok_or_else(|| Status::resource_exhausted("claim generations exhausted"))?,
                 },
             };
-            // Journal runtime: admit only if this claim and its immediate
-            // exact release both fit, so a new writer cannot predictably
-            // strand itself at the limit. Refusal changes nothing, consumes
-            // no pause and never poisons. Not a reservation.
+            // Journal runtime: admit only if this claim plus the immediate
+            // exact releases of every current-boot active claim (this one
+            // and any other live writer), in either order, fit. A new
+            // writer can then strand neither itself nor another claimant
+            // at the limit. Refusal changes nothing, consumes no pause and
+            // never poisons. Not a reservation against intervening
+            // mutations.
             if let Some(j) = &ledger.journal
                 && !journal::claim_cycle_fits(
                     ledger,
