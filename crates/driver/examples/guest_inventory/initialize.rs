@@ -184,6 +184,11 @@ struct Ctx<'a> {
     line: &'a str,
     proof: &'a CreateProof,
     markers: &'a MarkerPin,
+    /// First validated device identity; exact equality across stages.
+    pin: scan::IdentityPin,
+    /// Admission sample of the last fully successful stage. Cleared at the
+    /// start of every stage, so a failed stage leaves none.
+    age: std::cell::Cell<Option<scan::Age>>,
 }
 
 impl Ctx<'_> {
@@ -193,7 +198,29 @@ impl Ctx<'_> {
         }
         self.proof.check(self.host, self.vg, self.pool, self.boot)
     }
+
+    /// Immediately before every final decision (terminal success, attempt
+    /// creation, tool): kernel charge and proof (blocking), then the age of
+    /// the current stage sample last. Never renews the sample. The last
+    /// blocking check is a users observation of the ORIGINAL pin, so the
+    /// final age includes it.
+    fn final_gate(&self) -> Result<(), String> {
+        crate::monitor::kernel::check_charge(self.vg, self.pool)?;
+        self.check_proof()?;
+        self.markers.check_stage(self.line)?;
+        self.check_users()?;
+        scan::fresh(self.age.get())
+    }
+
+    /// Point-in-time users check of the original pin (present, exact rdev,
+    /// raw dm/uuid and size, open 0, unmounted). Not continuous exclusion.
+    fn check_users(&self) -> Result<(), String> {
+        scan::check_users(&self.pin)
+    }
 }
+
+#[path = "initialize/scan.rs"]
+mod scan;
 
 /// Every persisted and kernel guard shared by both stages.
 fn check_fixture(c: &Ctx<'_>) -> Result<(), String> {
@@ -222,6 +249,7 @@ fn stage<T>(
     request: &Intent<'_>,
     f: impl FnOnce(&preflight::Evidence<'_>) -> T,
 ) -> Result<T, String> {
+    c.age.set(None);
     check_fixture(c)?;
     let id = PoolIdentity {
         vg_name: "csilab",
@@ -246,8 +274,11 @@ fn stage<T>(
     reservations
         .admit(&unbound, &size, META_CHARGE)
         .map_err(|e| format!("admit: {e:?}"))?;
+    let admitted = reservations.observation().map(|o| o.observed_at);
+    crate::monitor::kernel::check_charge(c.vg, c.pool)?;
     let observe = || {
         let ev = crate::users::collect().map_err(|e| format!("user evidence: {e}"))?;
+        c.pin.check(ev.rdev, &ev.dm_uuid, &ev.size)?;
         let obs = Observation {
             key: unbound.key,
             settled: true,
@@ -284,8 +315,11 @@ fn stage<T>(
     }
     lv::mapping::check(request, request, &obs, &ev.dm_uuid, &ev.size)
         .map_err(|e| format!("mapping evidence: {e:?}"))?;
+    let pinned = c.pin.rdev()?;
     let dev = File::open(DEVICE).map_err(|_| "cannot open device")?;
+    scan::check_descriptor(&dev, pinned)?;
     check_zero(&dev, LV_BYTES)?;
+    scan::check_descriptor(&dev, pinned)?;
     drop(dev);
     let (obs, ev) = observe()?;
     lv::mapping::check(request, request, &obs, &ev.dm_uuid, &ev.size)
@@ -293,6 +327,11 @@ fn stage<T>(
     if reservations.check_record(&unbound, &unbound, &obs, &size, META_CHARGE) != Ok(c.uuid) {
         return Err("stale admission".into());
     }
+    let age = scan::sample(
+        start,
+        admitted,
+        reservations.observation().map(|o| o.observed_at),
+    )?;
     let evidence = preflight::Evidence {
         intent: request,
         request,
@@ -302,6 +341,9 @@ fn stage<T>(
     };
     // After every blocking observation, immediately before `f`.
     c.check_proof()?;
+    crate::monitor::kernel::check_charge(c.vg, c.pool)?;
+    scan::fresh(Some(age))?;
+    c.age.set(Some(age));
     let out = f(&evidence);
     drop(reservations);
     Ok(out)
@@ -342,13 +384,45 @@ fn cas(
     }
 }
 
-pub fn readback(bound: &CapacityBound) -> Result<FreshStructure, String> {
-    let dev = File::open(DEVICE).map_err(|_| "cannot reopen device")?;
+/// Superblock readback of the fixed LV on one opened descriptor that must
+/// be a block device with the `pinned` rdev. Never learns a pin, never
+/// reopens, never retries. Path-based `drbdmeta` still relies on the
+/// explicit external exclusion assumption.
+pub fn readback(bound: &CapacityBound, pinned: u64) -> Result<FreshStructure, String> {
+    let mut dev = File::open(DEVICE).map_err(|_| "cannot reopen device")?;
+    readback_file(&mut dev, |f| scan::check_descriptor(f, pinned), bound)
+}
+
+/// Exact end of the opened file via `SeekFrom::End(0)`.
+fn check_end(dev: &mut File) -> Result<(), String> {
+    use std::io::{Seek, SeekFrom};
+    if dev
+        .seek(SeekFrom::End(0))
+        .map_err(|_| "device seek failed")?
+        != LV_BYTES
+    {
+        return Err("device size mismatch".into());
+    }
+    Ok(())
+}
+
+/// Same file throughout: descriptor and end, sync, read, descriptor and end
+/// again, and only then the structure check. Nothing read is accepted
+/// before both checks pass.
+fn readback_file(
+    dev: &mut File,
+    descriptor: impl Fn(&File) -> Result<(), String>,
+    bound: &CapacityBound,
+) -> Result<FreshStructure, String> {
+    descriptor(dev)?;
+    check_end(dev)?;
     dev.sync_all().map_err(|_| "device sync failed")?;
     let mut block = vec![0u8; SUPERBLOCK as usize];
     let offset = LV_BYTES - SUPERBLOCK;
     dev.read_exact_at(&mut block, offset)
         .map_err(|_| "superblock read failed")?;
+    descriptor(dev)?;
+    check_end(dev)?;
     check_fresh_structure(bound, LV_BYTES, offset, &block).map_err(|e| format!("readback: {e:?}"))
 }
 
@@ -439,10 +513,12 @@ fn continue_attach(
         start,
         outer,
         size: crate::create::fixed_size()?,
-        held: None,
+        // The original stage pin; missing identity is refused.
+        held: Some(c.pin.held()?),
         watch: None,
     };
     match pair {
+        Some(p) if p.stops() => crate::attach::run_stop(&mut live, c.host, p),
         Some(p) if p.connects() => crate::attach::run_connect(&mut live, c.host, p),
         Some(p) if p.holds() => crate::attach::run_hold(&mut live, c.host, p),
         Some(p) => crate::attach::run_pair(&mut live, c.host, p),
@@ -495,6 +571,22 @@ pub fn init_pair_connect(
     right: &str,
 ) -> Result<FreshStructure, String> {
     let pair = crate::attach::Pair::new_connect(host, left, right)?;
+    init(vg, pool, host, true, Some(&pair), None)
+}
+
+/// Terminal-only lab mode. Reject missing run or pipe before spending intent.
+pub fn init_pair_stop(
+    vg: &str,
+    pool: &str,
+    host: &str,
+    left: &str,
+    right: &str,
+) -> Result<FreshStructure, String> {
+    crate::placement::installed()
+        .and_then(|p| p.run())
+        .ok_or("stop requires --run")?;
+    crate::attach::require_stdin_pipe()?;
+    let pair = crate::attach::Pair::new_stop(host, left, right)?;
     init(vg, pool, host, true, Some(&pair), None)
 }
 
@@ -693,6 +785,67 @@ fn init_with_expected(
     expected: Option<&Expected<'_>>,
     tool: impl FnOnce() -> Result<(), String>,
 ) -> Result<FreshStructure, String> {
+    match init_inner(
+        vg,
+        pool,
+        host,
+        attach,
+        pair,
+        Mode::Normal(expected.copied()),
+        tool,
+    )? {
+        Outcome::Fresh(f) => Ok(f),
+        // Unreachable in normal mode; never treated as success.
+        #[cfg(all(test, target_os = "linux"))]
+        Outcome::Blank => Err("unexpected terminal mode".into()),
+    }
+}
+
+/// Typed caller mode. Only `Normal` exists outside Linux unit tests.
+enum Mode<'a> {
+    Normal(Option<Expected<'a>>),
+    /// Observation-only: one full pre-CAS stage, terminal rechecks, then a
+    /// distinct success. Never reaches the CAS, the tool or persistence.
+    /// Expected binding and the exact expected validated plan line.
+    #[cfg(all(test, target_os = "linux"))]
+    Blank([u8; 32], String),
+}
+
+enum Outcome {
+    Fresh(FreshStructure),
+    #[cfg(all(test, target_os = "linux"))]
+    Blank,
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "initialize/blank.rs"]
+mod blank;
+
+/// Terminal rechecks of the blank mode after its one stage. No fallthrough.
+#[cfg(all(test, target_os = "linux"))]
+fn blank_terminal(c: &Ctx<'_>) -> Result<(), String> {
+    check_fixture(c)?;
+    intent::absent(ATTEMPT)?;
+    for m in blank::PAIR_MARKERS {
+        intent::absent(m)?;
+    }
+    c.final_gate()
+}
+
+fn init_inner(
+    vg: &str,
+    pool: &str,
+    host: &str,
+    attach: bool,
+    pair: Option<&crate::attach::Pair>,
+    mode: Mode<'_>,
+    tool: impl FnOnce() -> Result<(), String>,
+) -> Result<Outcome, String> {
+    let expected = match &mode {
+        Mode::Normal(expected) => expected.as_ref(),
+        #[cfg(all(test, target_os = "linux"))]
+        Mode::Blank(..) => None,
+    };
     // Before any IO: the caller history shape and mode.
     expectation_matches(pair, expected)?;
     // Before any IO: a pair must equal the installed placement in the same
@@ -776,6 +929,8 @@ fn init_with_expected(
         line: &line,
         proof: &proof,
         markers: &markers,
+        pin: scan::IdentityPin::default(),
+        age: std::cell::Cell::new(None),
     };
     let mut request = crate::create::fixed_intent(vg, pool);
     request.key.boot = BootId(2);
@@ -802,6 +957,45 @@ fn init_with_expected(
         outer = Some(r);
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    if let Mode::Blank(expected, expected_plan) = mode {
+        // Outer admission is mandatory here; the tool is never reachable.
+        drop(tool);
+        let r = (|| {
+            if outer.is_none()
+                || !pair.is_some_and(|p| p.agrees())
+                || crate::placement::installed()
+                    .and_then(|p| p.run())
+                    .is_none()
+                || !proof.witnessed()
+                || b.lv_uuid != expected
+            {
+                return Err("blank mode requires a witnessed run-bound agreement".to_owned());
+            }
+            // The whole validated plan must equal the pinned one exactly.
+            if line != expected_plan {
+                return Err("blank mode plan differs from the pinned plan".to_owned());
+            }
+            // Pure first-use checks mirroring `first_use_handoff` before the
+            // CAS; never calls it, the CAS or the tool.
+            stage(&c, &request, |pre| {
+                blank::pre_cas(
+                    &Plan {
+                        snapshot: &planned,
+                        request: &request,
+                        bound: &bound,
+                        evidence: pre,
+                    },
+                    b,
+                )
+            })??;
+            blank_terminal(&c)
+        })();
+        drop(outer);
+        return r.map(|()| Outcome::Blank);
+    }
+    let _ = mode;
+
     let mut post_err: Option<String> = None;
     let handoff = stage(&c, &request, |pre| {
         let plan = Plan {
@@ -812,7 +1006,13 @@ fn init_with_expected(
         };
         metadata::first_use_handoff(
             &plan,
-            |e: &u64, n| cas(&line, e, n, b, &markers),
+            |e: &u64, n| {
+                // Failure before the CAS never spends.
+                if c.final_gate().is_err() {
+                    return CasOutcome::Conflict;
+                }
+                cas(&line, e, n, b, &markers)
+            },
             |fresh: Fresh<'_, u64>| {
                 let r = (|| {
                     if intent::read_private(ATTEMPT)? != line {
@@ -834,6 +1034,7 @@ fn init_with_expected(
                 markers.gate(&line, || {
                     proof::gate_live(&proof, host, vg, pool, &boot, || {
                         no_relay()?;
+                        c.final_gate()?;
                         tool()
                     })
                 })
@@ -843,14 +1044,26 @@ fn init_with_expected(
     match handoff {
         Handoff::Dispatched(Ok(())) => {
             let spent = |e: String| format!("{e}; attempt spent, discard guest");
-            c.check_proof().map_err(spent)?;
-            let fresh = readback(&bound).map_err(spent)?;
-            c.check_proof().map_err(spent)?;
+            // Point-in-time checks of the original pin around the first
+            // readback; the descriptor is closed inside `readback` before
+            // the second users check. Never retried; all failures spent.
+            let gate = || {
+                if intent::read_private(ATTEMPT)? != line {
+                    return Err("attempt marker mismatch".to_owned());
+                }
+                markers.check_both(&line)?;
+                c.check_proof()?;
+                c.check_users()
+            };
+            gate().map_err(spent)?;
+            let pinned = c.pin.rdev().map_err(spent)?;
+            let fresh = readback(&bound, pinned).map_err(spent)?;
+            gate().map_err(spent)?;
             if let Some(r) = outer.as_mut() {
                 continue_attach(pair, &c, &request, &bound, start, r)
                     .map_err(|e| format!("attach: {e}; attempt spent, discard guest"))?;
             }
-            Ok(fresh)
+            Ok(Outcome::Fresh(fresh))
         }
         Handoff::Dispatched(Err(e)) => Err(format!("{e}; attempt spent, discard guest")),
         Handoff::RevalidationFailed => Err(format!(
@@ -968,6 +1181,85 @@ mod tests {
             assert_eq!(e, "device is not blank");
         }
         assert!(check_zero(src(vec![0; n], CHUNK, Some(CHUNK)), n as u64).is_err());
+    }
+
+    /// A sparse regular scratch file of `len` bytes, removed on drop.
+    struct Scratch(std::path::PathBuf, File);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    fn scratch(tag: &str, len: u64) -> Scratch {
+        let p = std::env::temp_dir().join(format!(
+            "gi-readback-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&p)
+            .unwrap();
+        f.set_len(len).unwrap();
+        Scratch(p, f)
+    }
+    fn bound() -> CapacityBound {
+        capacity_bound(Profile::Drbd934FlexInternalV09, LV_BYTES, PEER_SLOTS).unwrap()
+    }
+
+    #[test]
+    fn readback_refuses_regular_file_before_any_read() {
+        let mut s = scratch("reg", LV_BYTES);
+        let e = readback_file(&mut s.1, |f| scan::check_descriptor(f, 7), &bound()).unwrap_err();
+        assert_eq!(e, "opened device identity mismatch");
+    }
+
+    #[test]
+    fn readback_refuses_wrong_length_before_any_read() {
+        for len in [LV_BYTES - 1, LV_BYTES + 1, SUPERBLOCK, 0] {
+            let mut s = scratch(&format!("len{len}"), len);
+            let e = readback_file(&mut s.1, |_| Ok(()), &bound()).unwrap_err();
+            assert_eq!(e, "device size mismatch", "{len}");
+        }
+    }
+
+    #[test]
+    fn readback_rechecks_descriptor_after_read_on_the_same_file() {
+        use std::cell::Cell;
+        let mut s = scratch("re", LV_BYTES);
+        let calls = Cell::new(0);
+        let e = readback_file(
+            &mut s.1,
+            |_| {
+                calls.set(calls.get() + 1);
+                if calls.get() == 2 {
+                    Err("opened device identity mismatch".into())
+                } else {
+                    Ok(())
+                }
+            },
+            &bound(),
+        )
+        .unwrap_err();
+        // The read was never accepted: the second descriptor check refused.
+        assert_eq!(e, "opened device identity mismatch");
+        assert_eq!(calls.get(), 2);
+        // With both checks passing, a blank tail reaches the structure check
+        // (and is refused by it); exactly two descriptor checks.
+        calls.set(0);
+        let e = readback_file(
+            &mut s.1,
+            |_| {
+                calls.set(calls.get() + 1);
+                Ok(())
+            },
+            &bound(),
+        )
+        .unwrap_err();
+        assert!(e.starts_with("readback:"), "{e}");
+        assert_eq!(calls.get(), 2);
     }
 
     #[test]

@@ -50,6 +50,19 @@ Never remove or replace that marker, even if a failure leaves the LV
 blank. A repeat invocation must refuse. Stop on uncertainty and discard
 the guest. Deactivate the VG, verify no mappings and confirm shutdown.
 
+The first validated device identity (rdev, raw dm/uuid, raw size) is the
+only pin. Each final gate, including the one immediately before
+drbdmeta, ends with a users check of that original pin (present, exact
+fields, no openers, unmounted) before the age check. The same check, with
+the attempt marker, marker pins and create proof, runs immediately before
+and after the post-dispatch readback. Each superblock readback, including
+the attach trial's, opens the LV once and requires a block device with
+the pinned rdev and an end of exactly 134217728 bytes before sync and
+again after the read, before the structure is accepted. A missing pin or
+any mismatch refuses; after the CAS every failure leaves the attempt
+spent. These are point-in-time checks, not continuous exclusion, and
+drbdmeta still opens the device by path.
+
 Single-writer exclusion keeps the device stable across closes. The
 example cannot prevent concurrent remaps or prove that a restored
 guest is fresh. It does not record Initialized, recover an identity,
@@ -739,6 +752,55 @@ inode through teardown.
   Initial lines may
   the harness write `arm-v2` on the right and continue with step 2 and
   the same ordinary disconnect path.
+- Strict quiet window (agreement only, separate from the trial watch
+  above). When the join first sees an exact joined candidate, before its
+  first retained lineage sample, the member opens a fresh normal-buffer
+  socket (not starved), pins the family and `events` group, subscribes
+  once and drops a complete bracketed baseline, then reconfirms the joined
+  state gate. The same window spans both lineage reads, both allocations,
+  the Joined relay and the trial watch. It is checked before `WhileJoined`
+  and before `Joined`, and consumed immediately before `Initial`, each
+  bracketed by the hold clock. A check verifies the same group and does one
+  nonblocking receive; only EAGAIN passes. Any datagram (event, ACK, empty
+  or truncated), overflow, interruption, group drift, reuse or missing
+  window stops the spent trial with no further send or line, even when
+  every snapshot is identical. Failure latches; there is no filtering,
+  wait, retry or resubscription. Ordinary starved-watch `Overflow` remains
+  an accepted wake reason and is distinct from strict-window loss. The
+  window is an invalidation veto only: it is not proof that nothing
+  happened before subscription and authorizes nothing. Pre-join
+  continuity, initial flags, fresh paired evidence and independent
+  first-copy authorization remain outstanding.
+- Virgin-lineage samples (both the check before Joined and the one before
+  Initial) also refuse prior-role and pending I/O state. The two samples
+  must keep identical device flags. In each sample the flags must be 0 or
+  only `MDF_AL_CLEAN` (bit 7). Any other bit is refused, including primary,
+  crashed primary, lost quorum, consistent, was up to date, AL disabled,
+  have quorum and unknown bits. The device read and write sectors, upper
+  and lower pending, and the peer received and sent sectors, pending and
+  unacked counts must all be zero in both samples. A nonzero value in
+  either sample stops the sequence without replay. The gate is never
+  relaxed to accept counts seen on a real guest. AL and bitmap writes are
+  excluded from these counters. Zero counters do not prove continuous
+  inactivity, because a reconnect resets them, and a clean sample says
+  nothing about history. Lost event coverage, prior-role history, exclusive
+  ownership, open users and in-flight connection statistics still need
+  separate proof.
+- The same virgin-lineage samples also require the raw peer flags (u32)
+  to be exactly `0x80000013` (`MDF_PEER_CONNECTED`, `MDF_PEER_OUTDATED`,
+  which is also set for an Inconsistent peer, `MDF_PEER_DEVICE_SEEN` and
+  `MDF_HAVE_BITMAP`) and the UUID flags (u64) to be exactly `0x24`
+  (`UUID_FLAG_INCONSISTENT`, `UUID_FLAG_STABLE`) in both samples. These are
+  separate from the device flags. Any missing or extra bit is refused with
+  `InvalidData`, including discard, crashed primary, skip initial sync,
+  reconnect, sync target, has-unalloc, node-exists, divergence,
+  authoritative, UUID-flags bit 31 and any high UUID index. A word that
+  changes between samples is refused earlier as a lineage change. The
+  values come from LINBIT/drbd `e59b287b` (`update_peer_md_flags`,
+  `allocate_bitmap_index`, `drbd_collect_local_uuid_flags`) and drbd-headers
+  `778d527b` (`drbd.h:365`, `drbd_protocol.h:491`). They are a hypothesis
+  derived from source, not a guest observation, and need an isolated paired
+  run to confirm. Neither value is printed. A match authorizes nothing.
 
 This is sequential evidence on an exclusive disposable fixture, not an
 atomic or remote-liveness proof. It issues only additional reads,

@@ -6,7 +6,11 @@
 //! DEVICE_STATS (20) and PEER_DEVICE_STATS (22) strictly: native TLVs in the
 //! generated order, every field present at its exact width, no NLA flags,
 //! no pad (type 0) TLV and zero alignment bytes. Pinned x86_64 emits no u64
-//! pad, so a pad TLV is rejected like any other unknown kind.
+//! pad, so a pad TLV is rejected like any other unknown kind. The same
+//! connection dump's CONNECTION_STATS (21) is decoded with the same rules
+//! (congested, application and resync in-flight) and, like the I/O
+//! counters, kept out of the generic equality and checked only by the
+//! first-use gate.
 //!
 //! Two complete samples must be equal, including the raw exposed, current
 //! and history UUIDs, device, peer and UUID flags, the bitmap UUID, the out-of-sync
@@ -170,13 +174,157 @@ struct PeerRaw {
     uuid_flags: u64,
 }
 
+/// Device data I/O counters (fields 2,3 u64; 6,7 u32). Volatile on an active
+/// resource, so excluded from the generic two-sample equality; the first-use
+/// gate requires every one to be zero on both samples. AL/bitmap writes
+/// (fields 4,5) are distinct from data I/O and not included. A reconnect can
+/// reset these, so zeros never prove continuous inactivity.
+#[derive(Clone, Default, Eq, PartialEq)]
+struct DeviceActivity {
+    read_sectors: u64,
+    write_sectors: u64,
+    upper_pending: u32,
+    lower_pending: u32,
+}
+
+/// Peer I/O counters (fields 1,2 u64; 3,4 u32). Same treatment as
+/// [`DeviceActivity`].
+#[derive(Clone, Default, Eq, PartialEq)]
+struct PeerActivity {
+    received_sectors: u64,
+    sent_sectors: u64,
+    pending: u32,
+    unacked: u32,
+}
+
+/// connection_statistics (CONNECTION_STATS, 21 nested), generated order:
+/// 1 congested u8 bool, 2 ap_in_flight u64, 3 rs_in_flight u64. Native
+/// endian, no pad TLV.
+const CONNECTION_LAYOUT: [(u16, usize); 3] = [(1, 1), (2, 8), (3, 8)];
+
+/// Connection traffic. Volatile like [`DeviceActivity`]: excluded from the
+/// generic equality; the first-use gate requires not congested and zero
+/// application and resync in-flight on both samples. Zeros never prove
+/// exclusion or rule out a reconnect.
+#[derive(Clone, Default, Eq, PartialEq)]
+struct ConnectionActivity {
+    congested: bool,
+    ap_in_flight: u64,
+    rs_in_flight: u64,
+}
+
+impl ConnectionActivity {
+    fn idle(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+fn connection_stats(stats: &[u8]) -> io::Result<ConnectionActivity> {
+    let v = strict(stats, &CONNECTION_LAYOUT)?;
+    Ok(ConnectionActivity {
+        congested: flag(v[0])?,
+        ap_in_flight: u64_of(v[1])?,
+        rs_in_flight: u64_of(v[2])?,
+    })
+}
+
+type ConnectionRow = (PeerConnection, ConnectionActivity);
+
+/// All existing validation via [`peers::connection_row`], plus a strict
+/// decode of the same row's CONNECTION_STATS.
+fn connection_lineage(payload: &[u8]) -> io::Result<ConnectionRow> {
+    let state = peers::connection_row(payload)?;
+    let (_, attrs) = header(payload, peers::GET_CONNECTIONS)?;
+    let [_, _, _, _, stats] = fields(
+        attrs,
+        [
+            CFG_CONTEXT,
+            peers::PATHS,
+            peers::NET_CONF,
+            peers::CONNECTION_INFO,
+            peers::CONNECTION_STATS,
+        ],
+    )?;
+    Ok((state, connection_stats(req(stats)?)?))
+}
+
+impl DeviceActivity {
+    fn idle(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl PeerActivity {
+    fn idle(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// MDF_AL_CLEAN (bit 7): the only device flag the first-use gate permits.
+/// Everything else, including MDF_CONSISTENT (0), MDF_PRIMARY_IND (1),
+/// MDF_WAS_UP_TO_DATE (4), MDF_CRASHED_PRIMARY (6), MDF_AL_DISABLED (8),
+/// MDF_PRIMARY_LOST_QUORUM (9), MDF_HAVE_QUORUM (10) and unknown bits, is
+/// refused.
+const MDF_AL_CLEAN: u32 = 1 << 7;
+
+/// Raw peer-device metadata flags (PEER_DEVICE_STATS field 9, u32). Kept
+/// separate from device flags and UUID flags. Source-derived hypothesis for
+/// a blank, never-synced, all-secondary joined pair (LINBIT/drbd
+/// e59b287b199f7224468af85b68a10e83c68213f5; drbd-headers
+/// 778d527bdb01eb2d4fe86aea143b73c3294f119b drbd.h:365), not yet confirmed
+/// by an isolated guest observation:
+/// - bit 0 MDF_PEER_CONNECTED, bit 1 MDF_PEER_OUTDATED (also set for an
+///   Inconsistent peer) and bit 4 MDF_PEER_DEVICE_SEEN: drbd_state.c
+///   update_peer_md_flags;
+/// - bit 31 MDF_HAVE_BITMAP: drbd_nl.c allocate_bitmap_index.
+///
+/// Missing bits and all other bits veto this profile, including FENCING,
+/// FULL_SYNC, DIVERGENCE_BITMAP, BITMAP_AUTHORITATIVE and NODE_EXISTS.
+const MDF_PEER_CONNECTED: u32 = 1 << 0;
+const MDF_PEER_OUTDATED: u32 = 1 << 1;
+const MDF_PEER_DEVICE_SEEN: u32 = 1 << 4;
+const MDF_HAVE_BITMAP: u32 = 1 << 31;
+const PEER_FLAGS_FIRST_USE: u32 =
+    MDF_HAVE_BITMAP | MDF_PEER_DEVICE_SEEN | MDF_PEER_OUTDATED | MDF_PEER_CONNECTED;
+
+/// Raw UUID flags (PEER_DEVICE_STATS field 24, u64), drbd_protocol.h:491.
+/// Expected exactly bit 2 UUID_FLAG_INCONSISTENT and bit 5 UUID_FLAG_STABLE
+/// (drbd_main.c drbd_collect_local_uuid_flags, all secondary). Refused, among
+/// all others: bit 0 DISCARD_MY_DATA, 1 CRASHED_PRIMARY, 3 SKIP_INITIAL_SYNC,
+/// 4 NEW_DATAGEN, 6 GOT_STABLE, 7 RESYNC, 8 RECONNECT, 9 DISKLESS_PRIMARY,
+/// 10 PRIMARY_LOST_QUORUM, 11 SYNC_TARGET, 12 HAS_UNALLOC (drbd_main.c
+/// :1518-1530, a zero day0 UUID is not advertised) and bit 13
+/// BITMAP_AUTHORITATIVE. In drbd_actlog.c:979-1015 a fresh slot with
+/// no authority bit, other assigned slots or recorded placeholder source
+/// does not decide a reconcile. Reject any high UUID index as well.
+const UUID_FLAG_INCONSISTENT: u64 = 1 << 2;
+const UUID_FLAG_STABLE: u64 = 1 << 5;
+const UUID_FLAGS_FIRST_USE: u64 = UUID_FLAG_STABLE | UUID_FLAG_INCONSISTENT;
+
+/// Exact peer-flag profile for the narrow read-only first-use trial.
+fn peer_flags_first_use(p: &PeerRaw) -> bool {
+    p.flags == PEER_FLAGS_FIRST_USE && p.uuid_flags == UUID_FLAGS_FIRST_USE
+}
+
 /// One complete sample. Deliberately not Debug.
-#[derive(Clone, Eq, PartialEq)]
+#[derive(Clone)]
 struct Sample {
     state: Drbd934State,
     device: DeviceRaw,
     peer: PeerRaw,
+    device_activity: DeviceActivity,
+    peer_activity: PeerActivity,
+    connection_activity: ConnectionActivity,
 }
+
+/// Stable equality: volatile activity counters are excluded so the generic
+/// summary still works on an active resource.
+impl PartialEq for Sample {
+    fn eq(&self, other: &Self) -> bool {
+        self.state == other.state && self.device == other.device && self.peer == other.peer
+    }
+}
+impl Eq for Sample {}
 
 /// Exactly `layout`, in order: kind (no flags), exact width, zero padding,
 /// nothing else. Rejects duplicates, missing, unknown and pad TLVs.
@@ -209,32 +357,51 @@ fn u64_of(value: &[u8]) -> io::Result<u64> {
     Ok(u64::from_ne_bytes(bytes))
 }
 
-fn device_stats(stats: &[u8]) -> io::Result<DeviceRaw> {
+fn device_stats(stats: &[u8]) -> io::Result<(DeviceRaw, DeviceActivity)> {
     let v = strict(stats, &DEVICE_LAYOUT)?;
     for b in &v[7..10] {
         flag(b)?;
     }
-    Ok(DeviceRaw {
-        dev_size: u64_of(v[0])?,
-        exposed: u64_of(v[10])?,
-        current: u64_of(v[11])?,
-        flags: u32_field(v[12])?,
-        history: v[13].try_into().map_err(|_| invalid())?,
-    })
+    Ok((
+        DeviceRaw {
+            dev_size: u64_of(v[0])?,
+            exposed: u64_of(v[10])?,
+            current: u64_of(v[11])?,
+            flags: u32_field(v[12])?,
+            history: v[13].try_into().map_err(|_| invalid())?,
+        },
+        DeviceActivity {
+            read_sectors: u64_of(v[1])?,
+            write_sectors: u64_of(v[2])?,
+            upper_pending: u32_field(v[5])?,
+            lower_pending: u32_field(v[6])?,
+        },
+    ))
 }
 
-fn peer_stats(stats: &[u8]) -> io::Result<PeerRaw> {
+fn peer_stats(stats: &[u8]) -> io::Result<(PeerRaw, PeerActivity)> {
     let v = strict(stats, &PEER_LAYOUT)?;
-    Ok(PeerRaw {
-        out_of_sync: u64_of(v[4])?,
-        failed: u64_of(v[5])?,
-        bitmap: u64_of(v[6])?,
-        flags: u32_field(v[7])?,
-        uuid_flags: u64_of(v[22])?,
-    })
+    Ok((
+        PeerRaw {
+            out_of_sync: u64_of(v[4])?,
+            failed: u64_of(v[5])?,
+            bitmap: u64_of(v[6])?,
+            flags: u32_field(v[7])?,
+            uuid_flags: u64_of(v[22])?,
+        },
+        PeerActivity {
+            received_sectors: u64_of(v[0])?,
+            sent_sectors: u64_of(v[1])?,
+            pending: u32_field(v[2])?,
+            unacked: u32_field(v[3])?,
+        },
+    ))
 }
 
-fn device_lineage(payload: &[u8]) -> io::Result<(DeviceState, DeviceRaw)> {
+type DeviceRow = (DeviceState, (DeviceRaw, DeviceActivity));
+type PeerRow = (PeerDevice, (PeerRaw, PeerActivity));
+
+fn device_lineage(payload: &[u8]) -> io::Result<DeviceRow> {
     let state = device_row(payload)?;
     let (_, attrs) = header(payload, GET_DEVICES)?;
     let [_, _, _, stats, _] = fields(
@@ -250,7 +417,7 @@ fn device_lineage(payload: &[u8]) -> io::Result<(DeviceState, DeviceRaw)> {
     Ok((state, device_stats(req(stats)?)?))
 }
 
-fn peer_lineage(payload: &[u8]) -> io::Result<(PeerDevice, PeerRaw)> {
+fn peer_lineage(payload: &[u8]) -> io::Result<PeerRow> {
     let state = peers::peer_device_row(payload)?;
     let (_, attrs) = header(payload, peers::GET_PEER_DEVICES)?;
     let [_, _, _, stats] = fields(
@@ -344,20 +511,25 @@ fn joined(s: &Drbd934State) -> io::Result<u32> {
 
 fn assemble(
     resources: Vec<ResourceState>,
-    devices: Vec<(DeviceState, DeviceRaw)>,
-    connections: Vec<PeerConnection>,
-    peer_devices: Vec<(PeerDevice, PeerRaw)>,
+    devices: Vec<DeviceRow>,
+    connections: Vec<ConnectionRow>,
+    peer_devices: Vec<PeerRow>,
 ) -> io::Result<Sample> {
+    let (connections, connection_raw): (Vec<_>, Vec<_>) = connections.into_iter().unzip();
     let (devices, device_raw): (Vec<_>, Vec<_>) = devices.into_iter().unzip();
     let (peer_devices, peer_raw): (Vec<_>, Vec<_>) = peer_devices.into_iter().unzip();
     let state = peers::join_peers(join(resources, devices)?, connections, peer_devices)?;
     joined(&state)?;
-    let [device] = <[DeviceRaw; 1]>::try_from(device_raw).map_err(|_| invalid())?;
-    let [peer] = <[PeerRaw; 1]>::try_from(peer_raw).map_err(|_| invalid())?;
+    let [(device, device_activity)] = <[_; 1]>::try_from(device_raw).map_err(|_| invalid())?;
+    let [(peer, peer_activity)] = <[_; 1]>::try_from(peer_raw).map_err(|_| invalid())?;
+    let [connection_activity] = <[_; 1]>::try_from(connection_raw).map_err(|_| invalid())?;
     Ok(Sample {
         state,
         device,
         peer,
+        device_activity,
+        peer_activity,
+        connection_activity,
     })
 }
 
@@ -389,11 +561,21 @@ fn summary(a: &Sample, b: &Sample) -> io::Result<Lineage934> {
 /// First-use gate: two equal samples, the exact expected joined state, a
 /// nonzero effective size equal to `sectors` and to the peer out-of-sync
 /// count, no failed resync, current UUID exactly UUID_JUST_CREATED and
-/// exposed, history and bitmap UUID all zero. Authorizes nothing.
+/// exposed, history and bitmap UUID all zero, device flags exactly 0 or
+/// MDF_AL_CLEAN, peer flags and UUID flags exactly the first-use profile
+/// on both samples, and every device/peer I/O counter zero on both samples.
+/// Zero counters never prove continuous inactivity (a reconnect resets
+/// them), nor exclude prior-role history. Authorizes nothing.
 fn check_initial(a: &Sample, b: &Sample, expected: &Drbd934State, sectors: u64) -> io::Result<()> {
     summary(a, b)?;
     let (d, p) = (&a.device, &a.peer);
-    if a.state != *expected
+    let active = [a, b].iter().any(|s| {
+        !s.device_activity.idle() || !s.peer_activity.idle() || !s.connection_activity.idle()
+    });
+    if active
+        || [a, b].iter().any(|s| s.device.flags & !MDF_AL_CLEAN != 0)
+        || [a, b].iter().any(|s| !peer_flags_first_use(&s.peer))
+        || a.state != *expected
         || sectors == 0
         || d.dev_size != sectors
         || p.out_of_sync != sectors
@@ -416,23 +598,25 @@ fn check_initial(a: &Sample, b: &Sample, expected: &Drbd934State, sectors: u64) 
 /// complete samples, no mutation, no retry.
 #[cfg(target_os = "linux")]
 pub fn check_drbd_934_initial(expected: &Drbd934State, sectors: u64) -> io::Result<()> {
-    let id = super::super::fresh_drbd_934_id()?;
-    let first = sample(id)?;
-    let second = sample(id)?;
+    let pin = super::super::fresh_drbd_934_events()?;
+    let first = sample(pin)?;
+    let second = sample(pin)?;
     check_initial(&first, &second, expected, sectors)
 }
 
+// `pin` is (family ID, `events` group); only the family ID goes on the wire.
 #[cfg(target_os = "linux")]
-fn sample(id: u16) -> io::Result<Sample> {
+fn sample(pin: (u16, u32)) -> io::Result<Sample> {
     use super::{GET_RESOURCES, dump, same_family, state_row};
+    let id = pin.0;
     let resources = dump(id, GET_RESOURCES, state_row)?;
-    same_family(id)?;
+    same_family(pin)?;
     let devices = dump(id, GET_DEVICES, device_lineage)?;
-    same_family(id)?;
-    let connections = dump(id, peers::GET_CONNECTIONS, peers::connection_row)?;
-    same_family(id)?;
+    same_family(pin)?;
+    let connections = dump(id, peers::GET_CONNECTIONS, connection_lineage)?;
+    same_family(pin)?;
     let peer_devices = dump(id, peers::GET_PEER_DEVICES, peer_lineage)?;
-    same_family(id)?;
+    same_family(pin)?;
     assemble(resources, devices, connections, peer_devices)
 }
 
@@ -441,9 +625,9 @@ fn sample(id: u16) -> io::Result<Sample> {
 /// output, no mutation and no retry. Authorizes nothing; never cache it.
 #[cfg(target_os = "linux")]
 pub fn dump_drbd_934_lineage() -> io::Result<Lineage934> {
-    let id = super::super::fresh_drbd_934_id()?;
-    let first = sample(id)?;
-    let second = sample(id)?;
+    let pin = super::super::fresh_drbd_934_events()?;
+    let first = sample(pin)?;
+    let second = sample(pin)?;
     summary(&first, &second)
 }
 
@@ -490,6 +674,8 @@ mod tests {
                 let v = match k {
                     5 => oos.to_ne_bytes().to_vec(),
                     7 => bitmap.to_ne_bytes().to_vec(),
+                    9 => PEER_FLAGS_FIRST_USE.to_ne_bytes().to_vec(),
+                    24 => UUID_FLAGS_FIRST_USE.to_ne_bytes().to_vec(),
                     _ => vec![0; w],
                 };
                 (k, v)
@@ -591,10 +777,56 @@ mod tests {
         }
     }
 
+    fn conn_entries(congested: bool, ap: u64, rs: u64) -> E {
+        vec![
+            (1, vec![u8::from(congested)]),
+            (2, ap.to_ne_bytes().to_vec()),
+            (3, rs.to_ne_bytes().to_vec()),
+        ]
+    }
+
+    /// A real GET_CONNECTIONS row for the left pair profile.
+    fn conn_payload(stats: Vec<u8>) -> Vec<u8> {
+        let ctx = [
+            attr(RESOURCE_NAME, b"csi1\0"),
+            attr(peers::CTX_PEER_NODE, &1u32.to_ne_bytes()),
+        ]
+        .concat();
+        let net = [
+            attr(peers::NET_PROTOCOL, &3u32.to_ne_bytes()),
+            attr(peers::NET_TWO_PRIMARIES, &[0]),
+        ]
+        .concat();
+        let info = [attr(1, &9u32.to_ne_bytes()), attr(2, &2u32.to_ne_bytes())].concat();
+        let mut p = vec![peers::GET_CONNECTIONS, 2, 0, 0];
+        p.extend(crate::genl::resources::MINOR_ANY.to_ne_bytes());
+        p.extend(101i32.to_ne_bytes());
+        p.extend(
+            [
+                attr(CFG_CONTEXT, &ctx),
+                attr(peers::PATHS, &peers::pair_paths(true)),
+                attr(peers::NET_CONF, &net),
+                attr(peers::CONNECTION_INFO, &info),
+                attr(peers::CONNECTION_STATS, &stats),
+            ]
+            .concat(),
+        );
+        p
+    }
+
+    fn conn_row(e: &E) -> ConnectionRow {
+        connection_lineage(&conn_payload(enc(e))).unwrap()
+    }
+
     fn sample_with(current: u64, oos: u64) -> io::Result<Sample> {
         let d = device_lineage(&device_payload(enc(&dev_entries(0, current, 0))))?;
         let p = peer_lineage(&peer_payload(enc(&peer_entries(oos, 0))))?;
-        assemble(vec![resource()], vec![d], vec![connection()], vec![p])
+        assemble(
+            vec![resource()],
+            vec![d],
+            vec![conn_row(&conn_entries(false, 0, 0))],
+            vec![p],
+        )
     }
 
     #[test]
@@ -761,7 +993,13 @@ mod tests {
         e[0].1 = size.to_ne_bytes().to_vec();
         let d = device_lineage(&device_payload(enc(&e))).unwrap();
         let p = peer_lineage(&peer_payload(enc(&peer_entries(oos, 0)))).unwrap();
-        assemble(vec![resource()], vec![d], vec![connection()], vec![p]).unwrap()
+        assemble(
+            vec![resource()],
+            vec![d],
+            vec![conn_row(&conn_entries(false, 0, 0))],
+            vec![p],
+        )
+        .unwrap()
     }
 
     #[test]
@@ -804,6 +1042,285 @@ mod tests {
         }
     }
 
+    /// An initial sample built through strict TLVs, with one device and one
+    /// peer field overridden by wire kind.
+    fn initial_with(
+        size: u64,
+        dev: Option<(u16, Vec<u8>)>,
+        peer: Option<(u16, Vec<u8>)>,
+    ) -> Sample {
+        let mut e = dev_entries(0, UUID_JUST_CREATED, 0);
+        e[0].1 = size.to_ne_bytes().to_vec();
+        if let Some((k, v)) = dev {
+            e.iter_mut().find(|x| x.0 == k).unwrap().1 = v;
+        }
+        let mut pe = peer_entries(size, 0);
+        if let Some((k, v)) = peer {
+            pe.iter_mut().find(|x| x.0 == k).unwrap().1 = v;
+        }
+        let d = device_lineage(&device_payload(enc(&e))).unwrap();
+        let p = peer_lineage(&peer_payload(enc(&pe))).unwrap();
+        assemble(
+            vec![resource()],
+            vec![d],
+            vec![conn_row(&conn_entries(false, 0, 0))],
+            vec![p],
+        )
+        .unwrap()
+    }
+
+    fn values(width: usize) -> Vec<Vec<u8>> {
+        if width == 8 {
+            [1u64, 1 << 32, 1 << 63, u64::MAX]
+                .iter()
+                .map(|v| v.to_ne_bytes().to_vec())
+                .collect()
+        } else {
+            [1u32, 1 << 16, 1 << 31, u32::MAX]
+                .iter()
+                .map(|v| v.to_ne_bytes().to_vec())
+                .collect()
+        }
+    }
+
+    #[test]
+    fn initial_refuses_activity_on_either_sample() {
+        const N: u64 = 260_000;
+        let idle = initial_with(N, None, None);
+        let exp = idle.state.clone();
+        check_initial(&idle, &idle.clone(), &exp, N).unwrap();
+        let dev = [(2u16, 8usize), (3, 8), (6, 4), (7, 4)];
+        let peer = [(1u16, 8usize), (2, 8), (3, 4), (4, 4)];
+        let mut busy = Vec::new();
+        for (k, w) in dev {
+            for v in values(w) {
+                busy.push(initial_with(N, Some((k, v)), None));
+            }
+        }
+        for (k, w) in peer {
+            for v in values(w) {
+                busy.push(initial_with(N, None, Some((k, v))));
+            }
+        }
+        for (i, s) in busy.iter().enumerate() {
+            // Volatile counters do not break the generic summary.
+            assert!(summary(&idle, s).is_ok(), "summary {i}");
+            assert!(check_initial(s, &idle, &exp, N).is_err(), "first {i}");
+            assert!(check_initial(&idle, s, &exp, N).is_err(), "second {i}");
+            assert!(check_initial(s, s, &exp, N).is_err(), "both {i}");
+        }
+        // AL/bitmap writes (4, 5) are not data I/O and stay outside the gate.
+        let al = initial_with(N, Some((4, 1u64.to_ne_bytes().to_vec())), None);
+        check_initial(&al, &al, &exp, N).unwrap();
+    }
+
+    fn initial_conn(size: u64, e: &E) -> Sample {
+        let mut de = dev_entries(0, UUID_JUST_CREATED, 0);
+        de[0].1 = size.to_ne_bytes().to_vec();
+        let d = device_lineage(&device_payload(enc(&de))).unwrap();
+        let p = peer_lineage(&peer_payload(enc(&peer_entries(size, 0)))).unwrap();
+        assemble(vec![resource()], vec![d], vec![conn_row(e)], vec![p]).unwrap()
+    }
+
+    #[test]
+    fn connection_row_matches_shared_validation() {
+        let (c, a) = conn_row(&conn_entries(false, 0, 0));
+        assert!(c == connection() && a.idle());
+        let (_, a) = conn_row(&conn_entries(true, 1 << 40, u64::MAX));
+        assert!(a.congested && a.ap_in_flight == 1 << 40 && a.rs_in_flight == u64::MAX);
+    }
+
+    #[test]
+    fn connection_stats_adversarial() {
+        assert!(connection_stats(&enc(&conn_entries(false, 0, 0))).is_ok());
+        let cases: Vec<fn(&mut E)> = vec![
+            |e: &mut E| e[0].1 = vec![2],
+            |e: &mut E| e[0].1 = vec![0xff],
+            |e: &mut E| e[0].1 = vec![0; 4],
+            |e: &mut E| e[1].1.truncate(4),
+            |e: &mut E| e[2].1.push(0),
+            |e: &mut E| {
+                e.pop();
+            },
+            |e: &mut E| {
+                e.remove(0);
+            },
+            |e: &mut E| {
+                let d = e[1].clone();
+                e.insert(2, d);
+            },
+            |e: &mut E| e.swap(1, 2),
+            |e: &mut E| e.push((4, vec![0; 8])),
+            |e: &mut E| e.insert(1, (0, vec![])),
+            |e: &mut E| e[1].0 |= NESTED,
+            |e: &mut E| e.clear(),
+        ];
+        for (i, mutate) in cases.iter().enumerate() {
+            let mut e = conn_entries(false, 0, 0);
+            mutate(&mut e);
+            assert!(connection_stats(&enc(&e)).is_err(), "case {i}");
+            assert!(
+                connection_lineage(&conn_payload(enc(&e))).is_err(),
+                "row {i}"
+            );
+        }
+        // Nonzero alignment after the congested bool.
+        let mut b = enc(&conn_entries(false, 0, 0));
+        b[5] = 1;
+        assert!(connection_stats(&b).is_err());
+        let mut b = enc(&conn_entries(false, 0, 0));
+        b.extend([0; 4]);
+        assert!(connection_stats(&b).is_err());
+    }
+
+    #[test]
+    fn initial_refuses_connection_traffic_on_either_sample() {
+        const N: u64 = 260_000;
+        let idle = initial_conn(N, &conn_entries(false, 0, 0));
+        let exp = idle.state.clone();
+        check_initial(&idle, &idle.clone(), &exp, N).unwrap();
+        let mut busy = vec![initial_conn(N, &conn_entries(true, 0, 0))];
+        for v in [1u64, 1 << 32, 1 << 63, u64::MAX] {
+            busy.push(initial_conn(N, &conn_entries(false, v, 0)));
+            busy.push(initial_conn(N, &conn_entries(false, 0, v)));
+        }
+        for (i, s) in busy.iter().enumerate() {
+            // Diagnostic summary stays observation-only and unaffected.
+            assert!(summary(&idle, s).is_ok(), "summary {i}");
+            assert!(check_initial(s, &idle, &exp, N).is_err(), "first {i}");
+            assert!(check_initial(&idle, s, &exp, N).is_err(), "second {i}");
+            assert!(check_initial(s, s, &exp, N).is_err(), "both {i}");
+        }
+    }
+
+    #[test]
+    fn duplicate_or_missing_connection_rows_rejected() {
+        let d = device_lineage(&device_payload(enc(&dev_entries(0, 4, 0)))).unwrap();
+        let p = peer_lineage(&peer_payload(enc(&peer_entries(0, 0)))).unwrap();
+        let c = conn_row(&conn_entries(false, 0, 0));
+        assert!(
+            assemble(
+                vec![resource()],
+                vec![d.clone()],
+                vec![c.clone(), c],
+                vec![p.clone()]
+            )
+            .is_err()
+        );
+        assert!(assemble(vec![resource()], vec![d], vec![], vec![p]).is_err());
+    }
+
+    #[test]
+    fn initial_device_flags_exact() {
+        const N: u64 = 260_000;
+        let flags = |f: u32| initial_with(N, Some((13, f.to_ne_bytes().to_vec())), None);
+        let zero = flags(0);
+        let exp = zero.state.clone();
+        check_initial(&zero, &zero, &exp, N).unwrap();
+        let clean = flags(MDF_AL_CLEAN);
+        check_initial(&clean, &clean, &exp, N).unwrap();
+        // Flags are stable: a change between samples is refused.
+        assert!(check_initial(&zero, &clean, &exp, N).is_err());
+        for bit in (0..32).filter(|&b| b != 7) {
+            let s = flags(1 << bit);
+            assert!(check_initial(&s, &s, &exp, N).is_err(), "bit {bit}");
+            let s = flags(MDF_AL_CLEAN | 1 << bit);
+            assert!(check_initial(&s, &s, &exp, N).is_err(), "clean+bit {bit}");
+        }
+        let s = flags(u32::MAX);
+        assert!(check_initial(&s, &s, &exp, N).is_err());
+    }
+
+    #[test]
+    fn peer_flag_constants_match_sources() {
+        assert_eq!(PEER_FLAGS_FIRST_USE, 0x8000_0013);
+        assert_eq!(UUID_FLAGS_FIRST_USE, 0x24);
+    }
+
+    fn peer_flagged(n: u64, flags: u32, uuid_flags: u64) -> Sample {
+        let mut s = initial_with(n, None, Some((9, flags.to_ne_bytes().to_vec())));
+        let u = initial_with(n, None, Some((24, uuid_flags.to_ne_bytes().to_vec())));
+        s.peer.uuid_flags = u.peer.uuid_flags;
+        s
+    }
+
+    fn assert_vetoed(good: &Sample, bad: &Sample, exp: &Drbd934State, n: u64, what: &str) {
+        // Diagnostic summary is unaffected by a stable flag word.
+        assert!(summary(bad, &bad.clone()).is_ok(), "summary {what}");
+        for (x, y, side) in [
+            (bad, good, "first"),
+            (good, bad, "second"),
+            (bad, bad, "both"),
+        ] {
+            let e = check_initial(x, y, exp, n).unwrap_err();
+            if side == "both" {
+                assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{side} {what}");
+            }
+        }
+    }
+
+    #[test]
+    fn initial_peer_flags_exact() {
+        const N: u64 = 260_000;
+        let good = peer_flagged(N, PEER_FLAGS_FIRST_USE, UUID_FLAGS_FIRST_USE);
+        let exp = good.state.clone();
+        check_initial(&good, &good.clone(), &exp, N).unwrap();
+        // Every single-bit deviation of the peer u32 (missing or extra).
+        for bit in 0..32 {
+            let bad = peer_flagged(N, PEER_FLAGS_FIRST_USE ^ 1 << bit, UUID_FLAGS_FIRST_USE);
+            assert_vetoed(&good, &bad, &exp, N, &format!("peer bit {bit}"));
+        }
+        // Every single-bit deviation of the UUID u64, including bit 31 and
+        // the high UUID-index bits.
+        for bit in 0..64 {
+            let bad = peer_flagged(N, PEER_FLAGS_FIRST_USE, UUID_FLAGS_FIRST_USE ^ 1 << bit);
+            assert_vetoed(&good, &bad, &exp, N, &format!("uuid bit {bit}"));
+        }
+        // Incompatible combinations and zero/full words.
+        let combos: [(u32, u64); 12] = [
+            (0, 0),
+            (0, UUID_FLAGS_FIRST_USE),
+            (PEER_FLAGS_FIRST_USE, 0),
+            (u32::MAX, UUID_FLAGS_FIRST_USE),
+            (PEER_FLAGS_FIRST_USE, u64::MAX),
+            (
+                PEER_FLAGS_FIRST_USE & !MDF_HAVE_BITMAP,
+                UUID_FLAGS_FIRST_USE,
+            ),
+            (
+                PEER_FLAGS_FIRST_USE & !MDF_PEER_CONNECTED,
+                UUID_FLAGS_FIRST_USE,
+            ),
+            // Crashed primary, sync target, discard, skip initial sync, reconnect.
+            (PEER_FLAGS_FIRST_USE, UUID_FLAGS_FIRST_USE | 1 << 1),
+            (PEER_FLAGS_FIRST_USE, UUID_FLAGS_FIRST_USE | 1 << 11),
+            (PEER_FLAGS_FIRST_USE, UUID_FLAGS_FIRST_USE | 1 | 1 << 3),
+            (PEER_FLAGS_FIRST_USE, UUID_FLAGS_FIRST_USE | 1 << 8),
+            (PEER_FLAGS_FIRST_USE ^ 0x3, UUID_FLAGS_FIRST_USE ^ 0x24),
+        ];
+        for (i, (f, u)) in combos.iter().enumerate() {
+            let bad = peer_flagged(N, *f, *u);
+            assert_vetoed(&good, &bad, &exp, N, &format!("combo {i}"));
+        }
+        // Device flags stay separate: the peer profile in the device word is refused.
+        let dev = initial_with(
+            N,
+            Some((13, PEER_FLAGS_FIRST_USE.to_ne_bytes().to_vec())),
+            None,
+        );
+        assert!(check_initial(&dev, &dev, &exp, N).is_err());
+    }
+
+    #[test]
+    fn peer_flags_never_printed() {
+        let s = peer_flagged(8, PEER_FLAGS_FIRST_USE, UUID_FLAGS_FIRST_USE);
+        let l = summary(&s, &s.clone()).unwrap();
+        let text = format!("{l} {l:?}");
+        for needle in ["2147483667", "80000013", "0x24", "flags"] {
+            assert!(!text.contains(needle), "{needle}");
+        }
+    }
+
     #[test]
     fn duplicate_rows_rejected_by_assemble() {
         let d = device_lineage(&device_payload(enc(&dev_entries(0, 4, 0)))).unwrap();
@@ -812,11 +1329,19 @@ mod tests {
             assemble(
                 vec![resource()],
                 vec![d.clone()],
-                vec![connection()],
+                vec![conn_row(&conn_entries(false, 0, 0))],
                 vec![p.clone(), p]
             )
             .is_err()
         );
-        assert!(assemble(vec![resource()], vec![d], vec![connection()], vec![]).is_err());
+        assert!(
+            assemble(
+                vec![resource()],
+                vec![d],
+                vec![conn_row(&conn_entries(false, 0, 0))],
+                vec![]
+            )
+            .is_err()
+        );
     }
 }
