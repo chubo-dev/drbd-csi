@@ -2328,53 +2328,221 @@ fn near_full_seed() -> (String, String, u64) {
     panic!("no near-capacity seed");
 }
 
-/// #17: the actual bounded fixture journal fills during writer handoff with
-/// a paused publish. The release that cannot fit fails closed and poisons
-/// the runtime; the held reply never reports stale success; reopen keeps
-/// the committed claim. Fixture only: no real fencing, power loss,
-/// durability, freshness or conformance claim.
+fn write_journal(path: &Path, body: &str) {
+    use std::io::Write;
+    let mut f = fresh_journal(path);
+    f.write_all(body.as_bytes()).expect("write seed");
+    f.sync_all().expect("sync seed");
+}
+
+/// Two legal extra records make byte tuning independent of generation
+/// widths. With a 128-byte first name, 3489 complete cycles and a
+/// 116-byte temporary second name, the final release ends at the cap.
+/// The deleted second ID stays spent in all following snapshots.
+fn cycle_seed(padding: usize) -> (String, String, u64) {
+    let name = "a".repeat(128);
+    let temp = "z".repeat(padding);
+    let mut seed = format!(
+        "{JOURNAL_HEADER}snap 0 0\nsnap 1 1 {name} 1 0 none\nsnap 2 2 {name} 1 0 none {temp} 2 0 none\nsnap 2 1 {name} 1 0 none\n"
+    );
+    for g in 1..=3488 {
+        seed.push_str(&format!(
+            "snap 2 1 {name} 1 {g} lab-a\nsnap 2 1 {name} 1 {g} none\n"
+        ));
+    }
+    (name, seed, 3488)
+}
+
 #[tokio::test(flavor = "current_thread")]
-async fn full_journal_during_paused_publish_handoff_fails_closed_across_reopen() {
+async fn intervening_reboot_consumes_release_room_during_paused_publish() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("journal");
+    // 32 spare bytes let the other node reboot before release.
+    let (_, seed, g) = cycle_seed(84);
+    write_journal(&path, &seed);
+    let id = "fake-0000000000000001";
+    let runtime = FakeRuntime::reopen_journal(open_rw(&path)).expect("valid seed");
+    let s = Server::start(&dir, "intervening.sock", runtime.clone()).await;
+    tokio::time::timeout(BOUND, async {
+        let pause = runtime.arm_publish().expect("arm publish");
+        let mut c = s.client.clone();
+        let call = tokio::spawn(async move { publish(&mut c, preq(id, "lab-a")).await });
+        assert_eq!(pause.reached.await.expect("published"), id);
+        runtime
+            .simulate_reboot("lab-b", NODES[1].1)
+            .expect("other boot fits");
+        let committed = std::fs::read(&path).unwrap();
+        let claim = evidence(id, "lab-a", g + 1);
+        assert_eq!(
+            runtime.simulate_release(&claim).unwrap_err().code(),
+            Code::Unavailable
+        );
+        pause.release.send(()).expect("release pause");
+        assert_eq!(call.await.unwrap(), Err(Code::Unavailable));
+        assert_eq!(std::fs::read(&path).unwrap(), committed);
+    })
+    .await
+    .expect("bounded publish");
+    s.shutdown().await;
+    drop(runtime);
+    let reopened = FakeRuntime::reopen_journal(open_rw(&path)).unwrap();
+    assert_eq!(
+        reopened.claim(id).unwrap(),
+        Some(evidence(id, "lab-a", g + 1))
+    );
+}
+
+/// #17: a new claim whose publish alone fits but whose immediate exact
+/// release would exceed the actual fixture journal cap is refused through
+/// the generated client with `ResourceExhausted`: no claim, no bytes, no
+/// consumed pause, no poison, unchanged after reopen.
+#[tokio::test(flavor = "current_thread")]
+async fn publish_refused_when_its_release_would_not_fit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("journal");
+    let (name, seed, g) = near_full_seed();
+    let next = g + 1;
+    assert!(seed.len() + full_pub(&name, next).len() <= JOURNAL_MAX_BYTES);
+    assert!(
+        seed.len() + full_pub(&name, next).len() + full_rel(&name, next).len() > JOURNAL_MAX_BYTES
+    );
+    write_journal(&path, &seed);
+    let id = "fake-0000000000000001";
+    let bytes = || std::fs::read(&path).expect("read journal");
+    let runtime = FakeRuntime::reopen_journal(open_rw(&path)).expect("valid seed");
+    let mut a = Server::start(&dir, "near-a.sock", runtime.clone()).await;
+    tokio::time::timeout(BOUND, async {
+        let pause = runtime.arm_publish().expect("arm publish");
+        let c = &mut a.client;
+        for node in ["lab-a", "lab-a", "lab-b"] {
+            assert_eq!(
+                publish(c, preq(id, node)).await,
+                Err(Code::ResourceExhausted),
+                "{node}"
+            );
+            assert_eq!(bytes(), seed.as_bytes());
+            assert_eq!(runtime.claim(id).expect("not poisoned"), None);
+        }
+        // The pause was not consumed by any refusal.
+        assert_eq!(
+            runtime.arm_publish().expect_err("still armed").code(),
+            Code::FailedPrecondition
+        );
+        drop(pause);
+        // Stale generation evidence stays refused, unpoisoned.
+        assert_eq!(
+            runtime
+                .simulate_release(&evidence(id, "lab-a", g))
+                .expect_err("no active claim")
+                .code(),
+            Code::FailedPrecondition
+        );
+        let v = create(c, req(&name))
+            .await
+            .expect("compatible create retry");
+        assert_eq!(v.volume_id, id);
+        assert_eq!(bytes(), seed.as_bytes());
+    })
+    .await
+    .expect("refusal phase within bound");
+    a.shutdown().await;
+    drop(runtime);
+
+    let runtime = FakeRuntime::reopen_journal(open_rw(&path)).expect("reopen");
+    assert_eq!(runtime.claim(id).expect("claim"), None);
+    assert_eq!(bytes(), seed.as_bytes());
+}
+
+/// #17: with exactly publish plus release bytes left, the claim is admitted
+/// and its exact release succeeds, filling the actual cap to the byte; the
+/// compatible retry writes nothing; the next new claim is then refused
+/// without poisoning, also after reopen.
+#[tokio::test(flavor = "current_thread")]
+async fn publish_admitted_at_exact_fit_and_released_exactly() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("journal");
+    let (name, seed, g) = cycle_seed(116);
+    let next = g + 1;
+    write_journal(&path, &seed);
+    let id = "fake-0000000000000001";
+    let published = format!("{seed}snap 2 1 {name} 1 {next} lab-a\n");
+    let full = format!("{published}snap 2 1 {name} 1 {next} none\n");
+    assert_eq!(full.len(), JOURNAL_MAX_BYTES);
+    let bytes = || std::fs::read(&path).expect("read journal");
+    let runtime = FakeRuntime::reopen_journal(open_rw(&path)).expect("valid seed");
+    let mut a = Server::start(&dir, "exact-a.sock", runtime.clone()).await;
+    tokio::time::timeout(BOUND, async {
+        let c = &mut a.client;
+        assert_eq!(publish(c, preq(id, "lab-a")).await, Ok(()));
+        assert_eq!(bytes(), published.as_bytes());
+        // Duplicate passive retries write nothing; the rival is refused.
+        for _ in 0..2 {
+            assert_eq!(publish(c, preq(id, "lab-a")).await, Ok(()));
+        }
+        assert_eq!(
+            publish(c, preq(id, "lab-b")).await,
+            Err(Code::FailedPrecondition)
+        );
+        assert_eq!(bytes(), published.as_bytes());
+        runtime
+            .simulate_release(&evidence(id, "lab-a", next))
+            .expect("exact release fits");
+        assert_eq!(bytes(), full.as_bytes());
+        assert_eq!(runtime.claim(id).expect("claim"), None);
+        assert_eq!(
+            publish(c, preq(id, "lab-a")).await,
+            Err(Code::ResourceExhausted)
+        );
+        assert_eq!(bytes(), full.as_bytes());
+        assert_eq!(free(c).await, 0);
+    })
+    .await
+    .expect("exact phase within bound");
+    a.shutdown().await;
+    drop(runtime);
+
+    let runtime = FakeRuntime::reopen_journal(open_rw(&path)).expect("reopen");
+    assert_eq!(runtime.claim(id).expect("claim"), None);
+    let mut s = Server::start(&dir, "exact-b.sock", runtime.clone()).await;
+    tokio::time::timeout(BOUND, async {
+        assert_eq!(
+            publish(&mut s.client, preq(id, "lab-b")).await,
+            Err(Code::ResourceExhausted)
+        );
+        assert_eq!(runtime.claim(id).expect("not poisoned"), None);
+    })
+    .await
+    .expect("reopen phase within bound");
+    s.shutdown().await;
+    assert_eq!(bytes(), full.as_bytes());
+}
+
+/// #17 historical journal: a log written before the claim-and-release
+/// admission may already hold a claim whose release cannot fit. Reopen
+/// preserves it; compatible retry works; rivals and stale evidence are
+/// refused; the actual failed release still poisons; reopen keeps the
+/// claim. Fixture only: no real fencing, power loss, durability, freshness
+/// or conformance claim.
+#[tokio::test(flavor = "current_thread")]
+async fn historical_claim_without_release_room_fails_closed_across_reopen() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("journal");
     let (name, seed, g) = near_full_seed();
     assert!(g > 1000, "seed spans many transitions");
-    {
-        use std::io::Write;
-        let mut f = fresh_journal(&path);
-        f.write_all(seed.as_bytes()).expect("write seed");
-        f.sync_all().expect("sync seed");
-    }
     let id = "fake-0000000000000001";
     let next = g + 1;
     let committed = format!("{seed}{}", full_pub(&name, next));
     assert!(committed.len() <= JOURNAL_MAX_BYTES);
     assert!(committed.len() + full_rel(&name, next).len() > JOURNAL_MAX_BYTES);
+    write_journal(&path, &committed);
     let bytes = || std::fs::read(&path).expect("read journal");
 
-    let runtime = FakeRuntime::reopen_journal(open_rw(&path)).expect("valid seed");
+    let runtime = FakeRuntime::reopen_journal(open_rw(&path)).expect("historical claim");
     let mut a = Server::start(&dir, "full-a.sock", runtime.clone()).await;
     let mut b = Server::start(&dir, "full-b.sock", runtime.clone()).await;
     tokio::time::timeout(BOUND, async {
-        // Capacity mirrors the fixture's conservative maximum-name create.
-        let before = if seed.len() + full_create(&name, g, "none").len() <= JOURNAL_MAX_BYTES {
-            VOLUME_BYTES
-        } else {
-            0
-        };
-        assert_eq!(free(&mut a.client).await, before);
-        let pause = runtime.arm_publish().expect("arm publish");
-        let mut c = a.client.clone();
-        let call = tokio::spawn(async move { publish(&mut c, preq(id, "lab-a")).await });
-        let reached = tokio::time::timeout(BOUND, pause.reached)
-            .await
-            .expect("commit within bound")
-            .expect("reached");
-        assert_eq!(reached, id);
-        assert!(!call.is_finished(), "reply before release");
-
-        // The last record that fits is committed, exactly.
         assert_eq!(bytes(), committed.as_bytes());
+        assert_eq!(publish(&mut a.client, preq(id, "lab-a")).await, Ok(()));
         let claim = evidence(id, "lab-a", next);
         assert_eq!(runtime.claim(id).expect("claim"), Some(claim.clone()));
         let o = &mut b.client;
@@ -2419,12 +2587,6 @@ async fn full_journal_during_paused_publish_handoff_fails_closed_across_reopen()
             Code::Unavailable
         );
         assert_eq!(bytes(), committed.as_bytes(), "partial tail");
-        pause.release.send(()).expect("release pause");
-        assert_eq!(
-            call.await.expect("join"),
-            Err(Code::Unavailable),
-            "stale success"
-        );
 
         // Poisoned: no rival, delete, capacity or claim read on either listener.
         for s in [&mut a, &mut b] {
