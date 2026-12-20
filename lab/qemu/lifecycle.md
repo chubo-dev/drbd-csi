@@ -936,6 +936,21 @@ metadata use.
 
 ## Periodic capacity probe
 
+For the periodic pool, active, usage and next-volume monitors, one 5000 ms
+window starts just before the first guard of each due sample. It covers both
+guards, the LVM poll, admission or revalidation and the last check before
+reporting. The one-shot next-volume check starts that window just before
+the first kernel read. A first guard taking 5001 ms prevents the poll.
+With 3000 ms before the poll, 10 ms inside it and 1990 ms after it, the
+sample still fits. One more millisecond stops reporting. The poller's own
+timeout and observation age still apply.
+
+Clock rollback or expiry invalidates capacity. A delay after admission
+suppresses the sample and terminates the invocation with any held charge
+retained until monitor drop. The periodic next-volume probe still releases
+its hypothetical second charge. No usage summary follows a failed sample.
+These checks do not bound output latency or confer authority to mutate storage.
+
 `guest_inventory monitor-pool VG_UUID POOL_UUID HOSTNAME SAMPLES` is
 read-only and independent of create and delete. `SAMPLES` must be a
 canonical decimal from 1 to 60. Before each due poll, and again after each

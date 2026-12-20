@@ -115,7 +115,10 @@ pub fn check<R: Runner, C: Clock>(
     mut kernel: impl FnMut() -> Result<PoolStatus, String>,
 ) -> Result<(), CheckError> {
     let veto = |e: String| CheckError::Poll(format!("kernel: {e}"));
+    // One bounded sample from immediately before the first kernel read.
+    let start = m.sample_start().map_err(CheckError::Outstanding)?;
     let before = kernel().map_err(veto)?;
+    m.check_sample_age(start).map_err(CheckError::Outstanding)?;
     let o = match m.tick() {
         Tick::Polled(Ok(o)) => o,
         Tick::Polled(Err(e)) => return Err(CheckError::Poll(format!("failed: {e:?}"))),
@@ -123,7 +126,11 @@ pub fn check<R: Runner, C: Clock>(
     };
     let after = kernel().map_err(veto)?;
     agree(&before, &after, o.data_total, o.meta_total).map_err(veto)?;
-    hold_both(m, demand)
+    m.check_sample_age(start).map_err(CheckError::Outstanding)?;
+    hold_both(m, demand)?;
+    // A late result is unusable. Both charges stay held until the
+    // one-shot monitor is dropped, as on other terminal errors.
+    m.check_sample_age(start).map_err(CheckError::Outstanding)
 }
 
 pub const GEOMETRY_MISMATCH: &str = "kernel and lvs pool totals differ";
@@ -246,8 +253,20 @@ pub fn run<R: Runner, C: Clock>(
                 sleep(due - t);
             }
         }
+        // One bounded sample: clock read immediately before the first guard;
+        // guards, kernel reads, `lvs`, admission and the final check must fall
+        // within `policy.max_age` of it (inclusive).
+        let age = |m: &mut PoolMonitor<'_, R, C>, start| {
+            m.check_sample_age(start)
+                .map_err(|e| format!("outstanding create: {e:?}"))
+        };
+        let start = m
+            .sample_start()
+            .map_err(|e| format!("outstanding create: {e:?}"))?;
         guard()?;
         let before = kernel()?;
+        // A slow first guard or kernel read means no poll.
+        age(m, start)?;
         let o = match m.tick() {
             Tick::Polled(Ok(o)) => o,
             Tick::Polled(Err(e)) => return Err(format!("poll failed: {e:?}")),
@@ -256,6 +275,7 @@ pub fn run<R: Runner, C: Clock>(
         guard()?;
         let after = kernel()?;
         agree(&before, &after, o.data_total, o.meta_total)?;
+        age(m, start)?;
         let r = if held {
             m.revalidate(OUTSTANDING, demand)
         } else {
@@ -270,6 +290,9 @@ pub fn run<R: Runner, C: Clock>(
             Err(Refusal::InsufficientMeta) => "OutstandingMeta",
             Err(e) => return Err(format!("outstanding create: {e:?}")),
         };
+        // probe_next has released the hypothetical charge. The
+        // outstanding charge remains held even on a late result.
+        age(m, start)?;
         if status != "NextAdmissible" {
             pressure = true;
         }
@@ -843,6 +866,51 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert_eq!(calls, 3);
         assert_eq!(script.borrow().len(), 1);
+    }
+
+    #[test]
+    fn both_kernel_guards_share_one_budget() {
+        for (pre, post, passes) in [(5001, 0, false), (3000, 1990, true), (3000, 1991, false)] {
+            let (mut m, clk, script) = rig(vec![both()]);
+            let mut k = mirror(&script);
+            let mut delays = [pre, post].into_iter();
+            let result = check(&mut m, D, || {
+                clk.0.set(clk.0.get() + delays.next().unwrap());
+                k()
+            });
+            assert_eq!(result.is_ok(), passes);
+            assert_eq!(script.borrow().len(), usize::from(pre > POLICY.max_age));
+            assert_eq!(m.release(OUTSTANDING), passes);
+            assert_eq!(m.release(NEXT), passes);
+
+            for prior in 0..=1 {
+                let (mut m, clk, script) = rig(vec![both(), both(), both()]);
+                let mut lines = vec![];
+                let mut k = mirror(&script);
+                let mut delays = std::iter::repeat_n(0, 2 * prior).chain([pre, post]);
+                let result = run(
+                    &mut m,
+                    (prior + 1) as u32,
+                    D,
+                    || Ok(()),
+                    || {
+                        clk.0.set(clk.0.get() + delays.next().unwrap());
+                        k()
+                    },
+                    || clk.0.get(),
+                    |ms| clk.0.set(clk.0.get() + ms),
+                    |l| lines.push(l),
+                );
+                assert_eq!(result.is_ok(), passes);
+                assert_eq!(lines.len(), prior + usize::from(passes));
+                assert_eq!(
+                    script.borrow().len(),
+                    3 - prior - usize::from(pre <= POLICY.max_age)
+                );
+                assert_eq!(m.release(OUTSTANDING), prior > 0 || passes);
+                assert!(!m.release(NEXT));
+            }
+        }
     }
 
     #[test]
