@@ -201,12 +201,21 @@ impl Ctx<'_> {
 
     /// Immediately before every final decision (terminal success, attempt
     /// creation, tool): kernel charge and proof (blocking), then the age of
-    /// the current stage sample last. Never renews the sample.
+    /// the current stage sample last. Never renews the sample. The last
+    /// blocking check is a users observation of the ORIGINAL pin, so the
+    /// final age includes it.
     fn final_gate(&self) -> Result<(), String> {
         crate::monitor::kernel::check_charge(self.vg, self.pool)?;
         self.check_proof()?;
         self.markers.check_stage(self.line)?;
+        self.check_users()?;
         scan::fresh(self.age.get())
+    }
+
+    /// Point-in-time users check of the original pin (present, exact rdev,
+    /// raw dm/uuid and size, open 0, unmounted). Not continuous exclusion.
+    fn check_users(&self) -> Result<(), String> {
+        scan::check_users(&self.pin)
     }
 }
 
@@ -375,13 +384,45 @@ fn cas(
     }
 }
 
-pub fn readback(bound: &CapacityBound) -> Result<FreshStructure, String> {
-    let dev = File::open(DEVICE).map_err(|_| "cannot reopen device")?;
+/// Superblock readback of the fixed LV on one opened descriptor that must
+/// be a block device with the `pinned` rdev. Never learns a pin, never
+/// reopens, never retries. Path-based `drbdmeta` still relies on the
+/// explicit external exclusion assumption.
+pub fn readback(bound: &CapacityBound, pinned: u64) -> Result<FreshStructure, String> {
+    let mut dev = File::open(DEVICE).map_err(|_| "cannot reopen device")?;
+    readback_file(&mut dev, |f| scan::check_descriptor(f, pinned), bound)
+}
+
+/// Exact end of the opened file via `SeekFrom::End(0)`.
+fn check_end(dev: &mut File) -> Result<(), String> {
+    use std::io::{Seek, SeekFrom};
+    if dev
+        .seek(SeekFrom::End(0))
+        .map_err(|_| "device seek failed")?
+        != LV_BYTES
+    {
+        return Err("device size mismatch".into());
+    }
+    Ok(())
+}
+
+/// Same file throughout: descriptor and end, sync, read, descriptor and end
+/// again, and only then the structure check. Nothing read is accepted
+/// before both checks pass.
+fn readback_file(
+    dev: &mut File,
+    descriptor: impl Fn(&File) -> Result<(), String>,
+    bound: &CapacityBound,
+) -> Result<FreshStructure, String> {
+    descriptor(dev)?;
+    check_end(dev)?;
     dev.sync_all().map_err(|_| "device sync failed")?;
     let mut block = vec![0u8; SUPERBLOCK as usize];
     let offset = LV_BYTES - SUPERBLOCK;
     dev.read_exact_at(&mut block, offset)
         .map_err(|_| "superblock read failed")?;
+    descriptor(dev)?;
+    check_end(dev)?;
     check_fresh_structure(bound, LV_BYTES, offset, &block).map_err(|e| format!("readback: {e:?}"))
 }
 
@@ -995,9 +1036,21 @@ fn init_inner(
     match handoff {
         Handoff::Dispatched(Ok(())) => {
             let spent = |e: String| format!("{e}; attempt spent, discard guest");
-            c.check_proof().map_err(spent)?;
-            let fresh = readback(&bound).map_err(spent)?;
-            c.check_proof().map_err(spent)?;
+            // Point-in-time checks of the original pin around the first
+            // readback; the descriptor is closed inside `readback` before
+            // the second users check. Never retried; all failures spent.
+            let gate = || {
+                if intent::read_private(ATTEMPT)? != line {
+                    return Err("attempt marker mismatch".to_owned());
+                }
+                markers.check_both(&line)?;
+                c.check_proof()?;
+                c.check_users()
+            };
+            gate().map_err(spent)?;
+            let pinned = c.pin.rdev().map_err(spent)?;
+            let fresh = readback(&bound, pinned).map_err(spent)?;
+            gate().map_err(spent)?;
             if let Some(r) = outer.as_mut() {
                 continue_attach(pair, &c, &request, &bound, start, r)
                     .map_err(|e| format!("attach: {e}; attempt spent, discard guest"))?;
@@ -1120,6 +1173,85 @@ mod tests {
             assert_eq!(e, "device is not blank");
         }
         assert!(check_zero(src(vec![0; n], CHUNK, Some(CHUNK)), n as u64).is_err());
+    }
+
+    /// A sparse regular scratch file of `len` bytes, removed on drop.
+    struct Scratch(std::path::PathBuf, File);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    fn scratch(tag: &str, len: u64) -> Scratch {
+        let p = std::env::temp_dir().join(format!(
+            "gi-readback-{tag}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&p)
+            .unwrap();
+        f.set_len(len).unwrap();
+        Scratch(p, f)
+    }
+    fn bound() -> CapacityBound {
+        capacity_bound(Profile::Drbd934FlexInternalV09, LV_BYTES, PEER_SLOTS).unwrap()
+    }
+
+    #[test]
+    fn readback_refuses_regular_file_before_any_read() {
+        let mut s = scratch("reg", LV_BYTES);
+        let e = readback_file(&mut s.1, |f| scan::check_descriptor(f, 7), &bound()).unwrap_err();
+        assert_eq!(e, "opened device identity mismatch");
+    }
+
+    #[test]
+    fn readback_refuses_wrong_length_before_any_read() {
+        for len in [LV_BYTES - 1, LV_BYTES + 1, SUPERBLOCK, 0] {
+            let mut s = scratch(&format!("len{len}"), len);
+            let e = readback_file(&mut s.1, |_| Ok(()), &bound()).unwrap_err();
+            assert_eq!(e, "device size mismatch", "{len}");
+        }
+    }
+
+    #[test]
+    fn readback_rechecks_descriptor_after_read_on_the_same_file() {
+        use std::cell::Cell;
+        let mut s = scratch("re", LV_BYTES);
+        let calls = Cell::new(0);
+        let e = readback_file(
+            &mut s.1,
+            |_| {
+                calls.set(calls.get() + 1);
+                if calls.get() == 2 {
+                    Err("opened device identity mismatch".into())
+                } else {
+                    Ok(())
+                }
+            },
+            &bound(),
+        )
+        .unwrap_err();
+        // The read was never accepted: the second descriptor check refused.
+        assert_eq!(e, "opened device identity mismatch");
+        assert_eq!(calls.get(), 2);
+        // With both checks passing, a blank tail reaches the structure check
+        // (and is refused by it); exactly two descriptor checks.
+        calls.set(0);
+        let e = readback_file(
+            &mut s.1,
+            |_| {
+                calls.set(calls.get() + 1);
+                Ok(())
+            },
+            &bound(),
+        )
+        .unwrap_err();
+        assert!(e.starts_with("readback:"), "{e}");
+        assert_eq!(calls.get(), 2);
     }
 
     #[test]

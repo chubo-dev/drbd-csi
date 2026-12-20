@@ -39,6 +39,45 @@ impl IdentityPin {
             .cloned()
             .ok_or_else(|| "device identity not pinned".into())
     }
+
+    /// Exact equality with the ORIGINAL pin, which must already be present.
+    /// Never pins: a missing pin is refused and the pin stays absent.
+    pub(super) fn check_held(&self, rdev: u64, dm_uuid: &[u8], size: &[u8]) -> Result<(), String> {
+        let held = self
+            .0
+            .get()
+            .ok_or_else(|| String::from("device identity not pinned"))?;
+        if held.0 != rdev || held.1 != dm_uuid || held.2 != size {
+            return Err("device identity drifted".into());
+        }
+        Ok(())
+    }
+}
+
+/// One users observation against the original pin: present pin, exact rdev,
+/// raw dm/uuid and raw size, no openers and unmounted. Point-in-time only;
+/// not continuous exclusion.
+pub(super) fn check_quiet(
+    pin: &IdentityPin,
+    rdev: u64,
+    dm_uuid: &[u8],
+    size: &[u8],
+    open: u32,
+    unmounted: bool,
+) -> Result<(), String> {
+    pin.check_held(rdev, dm_uuid, size)?;
+    if open != 0 || !unmounted {
+        return Err("device is in use".into());
+    }
+    Ok(())
+}
+
+/// A blocking `users::collect()` checked by `check_quiet`.
+pub(super) fn check_users(pin: &IdentityPin) -> Result<(), String> {
+    // Refuse an absent pin before any observation.
+    pin.rdev()?;
+    let ev = crate::users::collect().map_err(|e| format!("user evidence: {e}"))?;
+    check_quiet(pin, ev.rdev, &ev.dm_uuid, &ev.size, ev.open, ev.unmounted)
 }
 
 /// Opened-descriptor identity: a block device with exactly the pinned rdev.
@@ -117,6 +156,36 @@ mod tests {
             (7, b"LVM-x".to_vec(), b"262144\n".to_vec())
         );
         assert_eq!(p.rdev(), Ok(7));
+    }
+
+    #[test]
+    fn quiet_check_requires_original_pin_and_never_learns() {
+        let p = IdentityPin::default();
+        // Absent pin: refused, and still absent afterwards.
+        assert!(check_quiet(&p, 7, b"LVM-x", b"262144\n", 0, true).is_err());
+        assert!(p.check_held(7, b"LVM-x", b"262144\n").is_err());
+        assert!(p.held().is_err());
+        assert!(check_users(&p).is_err());
+        assert!(p.held().is_err());
+        p.check(7, b"LVM-x", b"262144\n").unwrap();
+        assert_eq!(check_quiet(&p, 7, b"LVM-x", b"262144\n", 0, true), Ok(()));
+        for (rdev, uuid, size, open, unmounted) in [
+            (8u64, &b"LVM-x"[..], &b"262144\n"[..], 0u32, true),
+            (7, b"LVM-y", b"262144\n", 0, true),
+            (7, b"LVM-x\n", b"262144\n", 0, true),
+            (7, b"LVM-x", b"262143\n", 0, true),
+            (7, b"LVM-x", b"262144", 0, true),
+            (7, b"LVM-x", b"262144\n", 1, true),
+            (7, b"LVM-x", b"262144\n", 0, false),
+        ] {
+            let e = check_quiet(&p, rdev, uuid, size, open, unmounted).unwrap_err();
+            assert!(!e.contains("262144") && !e.contains("LVM"), "{e}");
+        }
+        // The original pin is retained after every refusal.
+        assert_eq!(
+            p.held().unwrap(),
+            (7, b"LVM-x".to_vec(), b"262144\n".to_vec())
+        );
     }
 
     #[test]

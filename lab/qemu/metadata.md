@@ -50,6 +50,19 @@ Never remove or replace that marker, even if a failure leaves the LV
 blank. A repeat invocation must refuse. Stop on uncertainty and discard
 the guest. Deactivate the VG, verify no mappings and confirm shutdown.
 
+The first validated device identity (rdev, raw dm/uuid, raw size) is the
+only pin. Each final gate, including the one immediately before
+drbdmeta, ends with a users check of that original pin (present, exact
+fields, no openers, unmounted) before the age check. The same check, with
+the attempt marker, marker pins and create proof, runs immediately before
+and after the post-dispatch readback. Each superblock readback, including
+the attach trial's, opens the LV once and requires a block device with
+the pinned rdev and an end of exactly 134217728 bytes before sync and
+again after the read, before the structure is accepted. A missing pin or
+any mismatch refuses; after the CAS every failure leaves the attempt
+spent. These are point-in-time checks, not continuous exclusion, and
+drbdmeta still opens the device by path.
+
 Single-writer exclusion keeps the device stable across closes. The
 example cannot prevent concurrent remaps or prove that a restored
 guest is fresh. It does not record Initialized, recover an identity,

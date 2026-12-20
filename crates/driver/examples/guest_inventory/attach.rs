@@ -850,7 +850,9 @@ impl Effects for Live<'_, '_> {
         }
         self.evidence(&rows)?;
         if before_attach {
-            crate::initialize::readback(self.bound)?;
+            // The original held rdev; never learned from the readback.
+            let pinned = self.held.as_ref().ok_or("no held identity")?.0;
+            crate::initialize::readback(self.bound, pinned)?;
             match self.outer.tick() {
                 drbd_csi::poll::monitor::Tick::Idle
                 | drbd_csi::poll::monitor::Tick::Polled(Ok(_)) => {}
