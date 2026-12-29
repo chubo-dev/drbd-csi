@@ -309,3 +309,99 @@ fn failed_watch_consumes_the_position_and_requires_a_new_snapshot() {
     assert_eq!(scope.watch(&token), Err(WatchError::Gap));
     assert_eq!(mem.0.lock().unwrap().snapshots, 2);
 }
+
+/// Runs `probe_reversal` with an optional tamper; returns result, snapshot
+/// count and write count (the mock index).
+fn reversal_with(t: Option<(usize, Tamper)>) -> (Result<(), SlotProbeFailed>, usize, u64) {
+    let mem = Mem::default();
+    mem.0.lock().unwrap().tamper = t;
+    let r = probe_reversal(RUN, || mem.clone());
+    let s = mem.0.lock().unwrap();
+    (r, s.snapshots, s.index)
+}
+
+#[test]
+fn reversal_is_detected_then_resnapshotted() {
+    let mem = Mem::default();
+    assert_eq!(probe_reversal(RUN, || mem.clone()), Ok(()));
+    let s = mem.0.lock().unwrap();
+    // reversal/key at 1, control/key at 2; no writes after the floor.
+    assert_eq!(s.index, 2);
+    let base = format!("/v1/kv/drbd-csi-scratch/{RUN}/reversal/?consistent&recurse");
+    // List, one blocking GET at the injected floor, one fresh unindexed base.
+    assert_eq!(
+        s.paths,
+        vec![base.clone(), format!("{base}&index=2&wait=1s"), base]
+    );
+}
+
+#[test]
+fn reversal_rejects_adverse_replies() {
+    let cases: [(usize, Tamper); 12] = [
+        // Blocking reply: same, higher or zero index, missing, hidden,
+        // corrupt, altered flags, session, lock, lost or foreign items.
+        (2, |s| s.index = 2),
+        (2, |s| s.index = 3),
+        (2, |s| s.index = 0),
+        (2, |s| s.status = 404),
+        (2, |s| s.entries[0]["Value"] = Value::Null),
+        (2, |s| s.entries[0]["Value"] = json!("!!")),
+        (2, |s| s.entries[0]["Flags"] = json!(7)),
+        (2, |s| s.entries[0]["Session"] = json!("x")),
+        (2, |s| s.entries[0]["LockIndex"] = json!(1)),
+        (2, |s| s.entries.clear()),
+        // Resnapshot: lost item or header disagreement.
+        (3, |s| s.entries.clear()),
+        (3, |s| s.index = 2),
+    ];
+    for (n, f) in cases {
+        let (r, calls, writes) = reversal_with(Some((n, f)));
+        assert_eq!(r, Err(SlotProbeFailed), "case at snapshot {n}");
+        assert_eq!(calls, n, "no retry after snapshot {n}");
+        assert_eq!(writes, 2);
+    }
+}
+
+#[test]
+fn spent_token_is_refused_without_io_and_never_revives() {
+    let mem = Mem::default();
+    let connect = || mem.clone();
+    let shared = Run {
+        run: RUN,
+        connect: &connect,
+        table: RefCell::new(Table::default()),
+    };
+    let scope = Scope::new(&shared, "reversal/");
+    scope.create("reversal/key", b"r").unwrap();
+    let old = scope.list(None).unwrap().token.unwrap();
+    // A resnapshot is refused while the position is still live.
+    assert!(scope.resnapshot().is_none());
+    assert_eq!(scope.inject_floor(1), None);
+    scope.inject_floor(5).unwrap();
+    assert_eq!(scope.watch_detailed(&old).err(), Some(WatchFail::Reversal));
+    assert_eq!(scope.watch(&old), Err(WatchError::Gap));
+    assert_eq!(mem.0.lock().unwrap().snapshots, 2);
+    let fresh = scope.resnapshot().unwrap().token.unwrap();
+    assert_ne!(fresh.as_bytes(), old.as_bytes());
+    assert_eq!(scope.watch(&old), Err(WatchError::Gap));
+    assert_eq!(mem.0.lock().unwrap().snapshots, 3);
+    // A second resnapshot needs the fresh position spent first.
+    assert!(scope.resnapshot().is_none());
+    assert_eq!(mem.0.lock().unwrap().snapshots, 3);
+}
+
+#[test]
+fn shared_watch_reports_reversal_as_gap() {
+    let mem = Mem::default();
+    let connect = || mem.clone();
+    let shared = Run {
+        run: RUN,
+        connect: &connect,
+        table: RefCell::new(Table::default()),
+    };
+    let scope = Scope::new(&shared, "reversal/");
+    scope.create("reversal/key", b"r").unwrap();
+    let old = scope.list(None).unwrap().token.unwrap();
+    scope.inject_floor(9).unwrap();
+    assert_eq!(scope.watch(&old), Err(WatchError::Gap));
+}

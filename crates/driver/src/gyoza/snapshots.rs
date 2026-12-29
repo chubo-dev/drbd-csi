@@ -104,6 +104,24 @@ struct Watch {
     seen: Vec<(String, u64)>,
 }
 
+/// A validated snapshot: index and in-prefix items with `ModifyIndex`.
+type Snapshot = (u64, Vec<(Item, u64)>);
+
+/// Private read detail. Only a fully validated reply can be `Lower`.
+enum ReadFail {
+    /// Positive index strictly below the floor, on an otherwise valid reply.
+    Lower(u64, Vec<(Item, u64)>),
+    Other,
+}
+
+/// Private watch detail; shared callers only ever see [`WatchError::Gap`].
+#[derive(Debug, PartialEq, Eq)]
+enum WatchFail {
+    /// Strictly lower positive index on a validated, unchanged snapshot.
+    Reversal,
+    Other,
+}
+
 #[derive(Default)]
 struct State {
     /// One snapshot sequence per scope per run.
@@ -174,8 +192,24 @@ impl<T: SnapshotTransport, F: Fn() -> T> Scope<'_, F> {
     /// One snapshot GET, validated against the acknowledged table. Returns
     /// the index and the in-prefix items with their `ModifyIndex`.
     fn read(&self, path: &str, floor: u64) -> Option<(u64, Vec<(Item, u64)>)> {
+        self.read_detailed(path, floor).ok()
+    }
+
+    /// [`Self::read`] with one detail kept: a reply that passes every check
+    /// except that its positive index is strictly below `floor` is
+    /// [`ReadFail::Lower`]. Any other failure is [`ReadFail::Other`].
+    fn read_detailed(&self, path: &str, floor: u64) -> Result<Snapshot, ReadFail> {
+        let (index, items) = self.read_validated(path).ok_or(ReadFail::Other)?;
+        if index < floor {
+            return Err(ReadFail::Lower(index, items));
+        }
+        Ok((index, items))
+    }
+
+    /// One snapshot GET fully validated against the table, ignoring floors.
+    fn read_validated(&self, path: &str) -> Option<Snapshot> {
         let (status, index, body) = (self.run.connect)().snapshot(path).ok()?;
-        if status != 200 || index == 0 || index < floor || body.len() > MAX_SNAPSHOT_BODY {
+        if status != 200 || index == 0 || body.len() > MAX_SNAPSHOT_BODY {
             return None;
         }
         let entries: Vec<Entry> = serde_json::from_slice(&body).ok()?;
@@ -281,29 +315,162 @@ impl<T: SnapshotTransport, F: Fn() -> T> Scope<'_, F> {
     }
 
     fn watch(&self, token: &WatchToken) -> Result<Changes, WatchError> {
+        self.watch_detailed(token).map_err(|_| WatchError::Gap)
+    }
+
+    /// [`Self::watch`] keeping whether the failure was a validated reversal.
+    fn watch_detailed(&self, token: &WatchToken) -> Result<Changes, WatchFail> {
         let mut st = self.state.borrow_mut();
         let cur = match st.token.take() {
             Some(w) if w.bytes == token.as_bytes() => w,
             other => {
                 st.token = other;
-                return Err(WatchError::Gap);
+                return Err(WatchFail::Other);
             }
         };
         // The token is consumed: a failure below leaves no valid position.
         let path = format!("{}&index={}&wait=1s", self.base(), cur.index);
-        let (index, items) = self.read(&path, cur.index).ok_or(WatchError::Gap)?;
+        let (index, items) = match self.read_detailed(&path, cur.index) {
+            Ok(s) => s,
+            Err(ReadFail::Lower(index, items)) => {
+                let unchanged = items.len() == cur.seen.len()
+                    && items
+                        .iter()
+                        .zip(&cur.seen)
+                        .all(|((i, m), (k, s))| i.key == *k && m == s);
+                return Err(if index > 0 && index < cur.index && unchanged {
+                    WatchFail::Reversal
+                } else {
+                    WatchFail::Other
+                });
+            }
+            Err(ReadFail::Other) => return Err(WatchFail::Other),
+        };
         let dirty: Vec<String> = items
             .iter()
             .filter(|(i, m)| !cur.seen.iter().any(|(k, s)| *k == i.key && s == m))
             .map(|(i, _)| i.key.clone())
             .collect();
         if index == cur.index && !dirty.is_empty() {
-            return Err(WatchError::Gap);
+            return Err(WatchFail::Other);
         }
         let seen = items.into_iter().map(|(i, m)| (i.key, m)).collect();
         let token = self.issue_token(&mut st, index, seen);
         Ok(Changes { dirty, token })
     }
+
+    /// Probe only: raises the current position's resume index to `floor`,
+    /// simulating a checkpoint from ahead. No response is invented.
+    fn inject_floor(&self, floor: u64) -> Option<()> {
+        let mut st = self.state.borrow_mut();
+        let w = st.token.as_mut()?;
+        (floor > w.index).then(|| w.index = floor)
+    }
+
+    /// Probe only: after a spent position, discards all cursor, page and
+    /// position state and takes exactly one fresh consistent unindexed
+    /// snapshot. The generation keeps rising so an old token never revives.
+    fn resnapshot(&self) -> Option<Page> {
+        let mut st = self.state.borrow_mut();
+        if !st.issued || st.token.is_some() {
+            return None;
+        }
+        st.rest.clear();
+        st.cursor = None;
+        st.offset = 0;
+        st.index = 0;
+        let (index, items) = self.read(&self.base(), 0)?;
+        let seen = items.iter().map(|(i, m)| (i.key.clone(), *m)).collect();
+        st.index = index;
+        st.rest = items.into_iter().map(|(i, _)| i).collect();
+        let token = self.issue_token(&mut st, index, seen);
+        Some(self.page(&mut st, Some(token)))
+    }
+}
+
+/// Lab-only index reversal probe on scratch run `run`, same preconditions as
+/// [`probe_snapshots`] (fresh, exclusive, empty; see module docs).
+///
+/// Creates `reversal/key` and lists `reversal/`. A strictly higher index is
+/// obtained from the acknowledged write of `control/key` in a separate
+/// `control/` scope. That known higher index is injected as the resume floor
+/// of the existing `reversal/` position, simulating a stale checkpoint from
+/// ahead; no server is restored and no reply is invented. The real blocking
+/// GET must then return a validated, unchanged, strictly lower snapshot,
+/// which must be recognized as a reversal and spend the old token. Exactly
+/// one fresh consistent unindexed snapshot must then equal the original
+/// item with a new token, and the old token must be refused without I/O.
+/// No writes follow the injected floor. No retry; this grants no authority.
+pub fn probe_reversal<T: SnapshotTransport>(
+    run: &str,
+    connect: impl Fn() -> T,
+) -> Result<(), SlotProbeFailed> {
+    if Kv::new(run, connect()).is_err() {
+        return Err(SlotProbeFailed);
+    }
+    let shared = Run {
+        run,
+        connect: &connect,
+        table: RefCell::new(Table::default()),
+    };
+    let fail = || SlotProbeFailed;
+    let reversal = Scope::new(&shared, "reversal/");
+    let rev = reversal.create("reversal/key", b"r").ok_or_else(fail)?;
+    let first = reversal.list(None).map_err(|_| fail())?;
+    let expect = |p: &Page| {
+        p.next.is_none()
+            && p.items.len() == 1
+            && p.items[0].key == "reversal/key"
+            && p.items[0].record == b"r"
+            && p.items[0].revision.as_bytes() == rev.as_bytes()
+    };
+    if !expect(&first) {
+        return Err(fail());
+    }
+    let old = first.token.ok_or_else(fail)?;
+    let low = reversal
+        .state
+        .borrow()
+        .token
+        .as_ref()
+        .ok_or_else(fail)?
+        .index;
+
+    let control = Scope::new(&shared, "control/");
+    control.create("control/key", b"c").ok_or_else(fail)?;
+    let high = shared
+        .table
+        .borrow()
+        .rows
+        .iter()
+        .find(|r| r.key == "control/key")
+        .ok_or_else(fail)?
+        .version
+        .modify;
+    if high <= low {
+        return Err(fail());
+    }
+    reversal.inject_floor(high).ok_or_else(fail)?;
+
+    if reversal.watch_detailed(&old).err() != Some(WatchFail::Reversal) {
+        return Err(fail());
+    }
+    // Spent: refused before any I/O.
+    if reversal.watch_detailed(&old).err() != Some(WatchFail::Other) {
+        return Err(fail());
+    }
+    let fresh = reversal.resnapshot().ok_or_else(fail)?;
+    if !expect(&fresh) {
+        return Err(fail());
+    }
+    let token = fresh.token.ok_or_else(fail)?;
+    if token.as_bytes() == old.as_bytes() {
+        return Err(fail());
+    }
+    if reversal.watch_detailed(&old).err() != Some(WatchFail::Other) {
+        return Err(fail());
+    }
+    Ok(())
 }
 
 /// Runs the shared `pages_probe`, `handoff_probe` and `positions_probe` on
