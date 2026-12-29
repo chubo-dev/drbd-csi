@@ -7,6 +7,7 @@ historical marker `blank.result`; it is never authority or usable until a
 separate proof of cleanup. Python 3.9 stdlib only.
 """
 
+import json
 import os
 import re
 import select
@@ -68,14 +69,100 @@ def _fresh(s):
         raise _Stop("event")
 
 
+def _preboot(plan, s, until):
+    """The existing bounded boot delay, plus at most one exact
+    NIC_RX_FILTER_CHANGED (seen on real QEMU 9.1.0 for this fixed argv).
+
+    The event is treated only as invalidation: it proves neither endpoint
+    nor MAC and grants no SSH. It is followed by a fresh exact UUID, name
+    and running-status query sequence (ids 5..7) on the same stdio. This
+    relies on the original QEMU with its single immutable NIC, the trusted
+    seed, pinned host key and fixed plan, with no external QMP control.
+    The delay is never extended; the absolute deadline, custody, parent and
+    pins stay enforced by s._wait/s.check. Any other byte, a second event,
+    a partial frame at expiry or any leftover refuses before SSH."""
+    if s.rbuf:
+        raise _Stop("unsolicited")
+    seen = False
+    buf = b""
+    while time.monotonic() < until:
+        rl, _ = s._wait([s.out], [])
+        if s.out not in rl:
+            continue
+        if seen or time.monotonic() >= until:
+            raise _Stop("event")
+        chunk = s._read()
+        if chunk is None:
+            continue
+        buf += chunk
+        i = buf.find(b"\r\n")
+        if i < 0:
+            if (len(buf) >= initial_qmp.MAX_FRAME or b"\n" in buf
+                    or b"\r" in buf[:-1]):
+                raise _Stop("event")
+            continue
+        line, rest = buf[:i], buf[i + 2:]
+        if rest or i + 2 > initial_qmp.MAX_FRAME or b"\r" in line or b"\n" in line:
+            raise _Stop("event")
+        buf = b""
+        _nic_event(line)
+        s.check()
+        _revalidate(plan, s, until)
+        seen = True
+    if buf or s.rbuf:
+        raise _Stop("event")
+
+
+_NIC_PATH = "/machine/peripheral-anon/device[3]/virtio-backend"
+
+
+def _nic_event(line):
+    try:
+        obj = json.loads(line.decode("utf-8"), object_pairs_hook=initial_qmp._pairs,
+                         parse_constant=initial_qmp._const, parse_float=initial_qmp._float)
+    except (ValueError, RecursionError):
+        raise _Stop("event") from None
+    try:
+        d, t = obj["data"], obj["timestamp"]
+        ok = (type(obj) is dict and obj.keys() == {"event", "data", "timestamp"}
+              and type(obj["event"]) is str and obj["event"] == "NIC_RX_FILTER_CHANGED"
+              and type(d) is dict and d.keys() == {"path"}
+              and type(d["path"]) is str and d["path"] == _NIC_PATH
+              and type(t) is dict and t.keys() == {"seconds", "microseconds"}
+              and type(t["seconds"]) is int and t["seconds"] >= 0
+              and type(t["microseconds"]) is int and 0 <= t["microseconds"] <= 999999)
+    except (KeyError, TypeError):
+        ok = False
+    if not ok:
+        raise _Stop("event")
+
+
+def _revalidate(plan, s, until):
+    steps = ((5, "query-uuid", {"UUID": plan.uuid}),
+             (6, "query-name", {"name": plan.host}),
+             (7, "query-status", {"running": True, "status": "running"}))
+    for n, cmd, expect in steps:
+        _fresh(s)
+        if time.monotonic() >= until:
+            raise _Stop("event")
+        s.send({"execute": cmd, "id": n})
+        r = s.frame()
+        if r.keys() != {"return", "id"} or type(r["id"]) is not int or r["id"] != n:
+            raise _Stop("protocol")
+        if not initial_qmp._same(r["return"], expect):
+            raise _Stop("mismatch")
+        _fresh(s)
+        if time.monotonic() >= until:
+            raise _Stop("event")
+
+
 def inspect(plan, s, custody, ident, known, delay):
     if not config_ok(ident, known, delay) or type(plan.port) is not int:
         raise _Stop("blank-config")
     host, uuid = plan.host.encode("ascii"), plan.uuid.encode("ascii")
     argv = initial_ssh._ssh_prefix((plan.port, ident, known)) + (REMOTE_BLANK,)
     until = time.monotonic() + delay
-    while time.monotonic() < until:
-        _tick(s)
+    _preboot(plan, s, until)
     _fresh(s)
     if custody.sealed or custody.poisoned:
         raise _Stop("blank-custody")
