@@ -334,6 +334,93 @@ async fn grpcurl_advertised_capabilities_match_controller_replies() {
     s.shutdown().await;
 }
 
+const CAPACITY_MIXED_LAB: &str = r#"{"volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}],"accessibleTopology":{"segments":{"drbd.csi.chubo.dev/ZoNe":"lab"}}}"#;
+const CAPACITY_UPPER_VALUE: &str = r#"{"volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}],"accessibleTopology":{"segments":{"drbd.csi.chubo.dev/zone":"LAB"}}}"#;
+const CAPACITY_COLLISION: &str = r#"{"volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}],"accessibleTopology":{"segments":{"drbd.csi.chubo.dev/zone":"lab","drbd.csi.chubo.dev/Zone":"lab"}}}"#;
+const CAPACITY_TWO: &str = r#"{"availableCapacity":"268435456","maximumVolumeSize":"134217728","minimumVolumeSize":"134217728"}"#;
+const CAPACITY_ONE: &str = r#"{"availableCapacity":"134217728","maximumVolumeSize":"134217728","minimumVolumeSize":"134217728"}"#;
+/// Preferred `elsewhere`, requisite `elsewhere` or `lab`; one key mixed case.
+const CREATE_PREFER_ELSEWHERE: &str = r#"{"name":"ext-vol","volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}],"accessibilityRequirements":{"requisite":[{"segments":{"drbd.csi.chubo.dev/zone":"elsewhere"}},{"segments":{"drbd.csi.chubo.dev/Zone":"lab"}}],"preferred":[{"segments":{"drbd.csi.chubo.dev/zone":"elsewhere"}}]}}"#;
+const CREATE_PREFERRED_ONLY: &str = r#"{"name":"ext-vol","volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}],"accessibilityRequirements":{"preferred":[{"segments":{"drbd.csi.chubo.dev/zone":"elsewhere"}}]}}"#;
+const CREATE_REORDERED: &str = r#"{"name":"ext-vol","volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}],"accessibilityRequirements":{"requisite":[{"segments":{"drbd.csi.chubo.dev/zone":"lab"}},{"segments":{"drbd.csi.chubo.dev/ZONE":"elsewhere"}}],"preferred":[{"segments":{"drbd.csi.chubo.dev/zone":"elsewhere"}}]}}"#;
+const CREATE_SAME_UPPER: &str = r#"{"name":"ext-vol","volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}],"accessibilityRequirements":{"requisite":[{"segments":{"drbd.csi.chubo.dev/zone":"LAB"}}]}}"#;
+const CREATE_NEW_UPPER: &str = r#"{"name":"ext-new","volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}],"accessibilityRequirements":{"requisite":[{"segments":{"drbd.csi.chubo.dev/zone":"LAB"}}]}}"#;
+const CREATE_PREFERRED_OUTSIDE: &str = r#"{"name":"ext-vol","volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}],"accessibilityRequirements":{"requisite":[{"segments":{"drbd.csi.chubo.dev/zone":"lab"}}],"preferred":[{"segments":{"drbd.csi.chubo.dev/zone":"elsewhere"}}]}}"#;
+const CREATE_LATE_MALFORMED: &str = r#"{"name":"ext-vol","volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}],"accessibilityRequirements":{"requisite":[{"segments":{"drbd.csi.chubo.dev/zone":"lab"}}],"preferred":[{"segments":{"drbd.csi.chubo.dev/zone":"lab"}},{"segments":{"drbd.csi.chubo.dev/zone":"-bad-"}}]}}"#;
+/// Canonical reply: fixed ID, fixed size, only the exact lab segment.
+const CREATED_LAB: &str = r#"{"volume":{"capacityBytes":"134217728","volumeId":"fake-0000000000000001","accessibleTopology":[{"segments":{"drbd.csi.chubo.dev/zone":"lab"}}]}}"#;
+
+/// Topology predictions an external client can make from GetCapacity and
+/// CreateVolume when preferred and requisite differ, across a journal
+/// reopen. Simulated protocol evidence only: no live release, freshness,
+/// fencing or full CSI conformance claim.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires external grpcurl"]
+async fn grpcurl_topology_predictions_and_retries_across_journal_reopen() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("journal");
+    let read = || std::fs::read(&path).expect("read journal");
+
+    let runtime = FakeRuntime::initialize_journal(journal(&path, true)).expect("init");
+    let s = Server::start(dir.path(), "a.sock", runtime.clone());
+    // Key names fold case; values are exact.
+    assert_json(
+        "GetCapacity",
+        &s.call("GetCapacity", CAPACITY_MIXED_LAB).await,
+        CAPACITY_TWO,
+    );
+    assert_json(
+        "GetCapacity",
+        &s.call("GetCapacity", CAPACITY_UPPER_VALUE).await,
+        EMPTY,
+    );
+    let out = s.call("GetCapacity", CAPACITY_COLLISION).await;
+    assert_error("GetCapacity", &out, INVALID_ARGUMENT, "InvalidArgument");
+
+    assert_json(
+        "CreateVolume",
+        &s.call("CreateVolume", CREATE_PREFER_ELSEWHERE).await,
+        CREATED_LAB,
+    );
+    s.shutdown().await;
+    drop(runtime);
+
+    let runtime = FakeRuntime::reopen_journal(journal(&path, false)).expect("reopen");
+    let s = Server::start(dir.path(), "b.sock", runtime.clone());
+    let before = read();
+    for retry in [
+        CREATE_PREFERRED_ONLY,
+        CREATE_REORDERED,
+        CREATE_PREFER_ELSEWHERE,
+    ] {
+        assert_json(
+            "CreateVolume",
+            &s.call("CreateVolume", retry).await,
+            CREATED_LAB,
+        );
+    }
+    let out = s.call("CreateVolume", CREATE_SAME_UPPER).await;
+    assert_error("CreateVolume", &out, ALREADY_EXISTS, "AlreadyExists");
+    let out = s.call("CreateVolume", CREATE_NEW_UPPER).await;
+    assert_error(
+        "CreateVolume",
+        &out,
+        RESOURCE_EXHAUSTED,
+        "ResourceExhausted",
+    );
+    for bad in [CREATE_PREFERRED_OUTSIDE, CREATE_LATE_MALFORMED] {
+        let out = s.call("CreateVolume", bad).await;
+        assert_error("CreateVolume", &out, INVALID_ARGUMENT, "InvalidArgument");
+    }
+    assert_json(
+        "GetCapacity",
+        &s.call("GetCapacity", CAPACITY_LAB).await,
+        CAPACITY_ONE,
+    );
+    assert_eq!(read(), before, "rejections and retries must not write");
+    s.shutdown().await;
+}
+
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "requires external grpcurl"]
 async fn grpcurl_observes_claim_semantics_across_journal_reopen() {
