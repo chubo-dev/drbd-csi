@@ -135,6 +135,13 @@ class _Fx:
                 return f.read()
         return None
 
+    def refused(self):
+        p = os.path.join(self.tmp.name, R.REFUSED)
+        if not os.path.islink(p) and os.path.isfile(p):
+            with open(p, "rb") as f:
+                return f.read()
+        return None
+
     def run(self):
         return R.inspect(self.plan, self.s, self.custody, IDENT, KNOWN)
 
@@ -152,12 +159,21 @@ GOOD = [("f", RESET, 0.4)] + REVAL
 @patch.object(R, "PREBOOT", 1)
 @patch.object(R, "QUIET", 1)
 class RebootTest(unittest.TestCase):
-    def refuse(self, fx, cause, spawns):
+    def refuse(self, fx, cause, spawns, diag=None, check=True):
         with self.assertRaises(initial_qmp._Stop) as cm:
             fx.run()
         self.assertEqual(cm.exception.cause, cause)
         self.assertEqual(len(fx.argvs), spawns)
         self.assertIsNone(fx.marker())
+        got = fx.refused()
+        if check:
+            self.assertTrue(got is not None and len(got) <= 64
+                            and got.startswith(b"refused-v1 ") and got.endswith(b"\n"))
+        if diag is not None:
+            self.assertEqual(got, diag)
+            st = os.stat(os.path.join(fx.tmp.name, R.REFUSED))
+            self.assertEqual(st.st_mode & 0o777, 0o600)
+        return got
 
     def test_full_path_exact_argv_frames_and_marker(self):
         fx = _Fx(self, GOOD, [FIRST, SECOND])
@@ -173,6 +189,8 @@ class RebootTest(unittest.TestCase):
         self.assertEqual(fx.marker(), b"reboot-v1\n")
         st = os.stat(os.path.join(fx.tmp.name, R.MARKER))
         self.assertEqual(st.st_mode & 0o777, 0o600)
+        self.assertIsNone(fx.refused())
+        self.assertFalse(os.path.lexists(os.path.join(fx.tmp.name, R.REFUSED)))
         self.assertTrue(fx.custody.seal())
 
     def test_nic_event_in_preboot_then_full_path(self):
@@ -191,28 +209,71 @@ class RebootTest(unittest.TestCase):
 
     def test_reset_before_arming_no_spawn(self):
         fx = _Fx(self, [("w", RESET, 0.2)], [FIRST, SECOND])
-        self.refuse(fx, "event", 0)
+        self.refuse(fx, "event", 0, b"refused-v1 preboot unavailable\n")
 
     def test_foreign_or_false_reset_no_second_spawn(self):
-        for bad in (RESET.replace(b"guest-reset", b"host-qmp-system-reset"),
-                    RESET.replace(b"true", b"false"),
-                    RESET.replace(b'"RESET"', b'"SHUTDOWN"'),
-                    RESET.replace(b'"seconds": 1', b'"seconds": 1.0'),
-                    RESET[:-2] + b"x\r\n",
-                    RESET + EV):
+        cases = ((RESET.replace(b"guest-reset", b"host-qmp-system-reset"), b"reset-host"),
+                 (RESET.replace(b"true", b"false"), b"reset-guest"),
+                 (RESET.replace(b', "reason": "guest-reset"', b""), b"reset-no-reason"),
+                 (RESET.replace(b"guest-reset", b"watchdog"), b"reset-other"),
+                 (RESET.replace(b'"RESET"', b'"SHUTDOWN"'), b"shutdown"),
+                 (RESET.replace(b'"RESET"', b'"STOP"'), b"stop"),
+                 (RESET.replace(b'"seconds": 1', b'"seconds": 1.0'), b"reset-other"),
+                 (RESET[:-2] + b"x\r\n", b"malformed"),
+                 (RESET + EV, b"reset+nic"),
+                 (RESET + RESET, b"reset+reset"),
+                 (RESET + EV + b'{"x', b"reset+nic+tail"),
+                 (RESET + b"\n", b"reset+partial"))
+        for bad, kind in cases:
             with self.subTest(bad=bad):
                 fx = _Fx(self, [("f", bad, 0.4)], [FIRST, SECOND])
-                self.refuse(fx, "event", 1)
+                self.refuse(fx, "event", 1, b"refused-v1 reset " + kind + b"\n")
+                self.assertIsNone(fx.log(1))
+
+    def test_private_canary_redacted(self):
+        bad = RESET.replace(b"guest-reset", b"host-CANARY-7f3a")
+        fx = _Fx(self, [("f", bad, 0.4)], [FIRST, SECOND])
+        got = self.refuse(fx, "event", 1, b"refused-v1 reset reset-host\n")
+        self.assertNotIn(b"CANARY", got)
 
     def test_partial_reset_then_deadline(self):
         fx = _Fx(self, [("f", RESET[:30], 0.4)], [FIRST, SECOND], deadline=4.0)
-        self.refuse(fx, "deadline", 1)
+        self.refuse(fx, "deadline", 1, b"refused-v1 reset other\n")
 
     def test_second_event_in_quiet_window(self):
-        for extra in (RESET, EV):
+        for extra, kind in ((RESET, b"reset"), (EV, b"nic")):
             with self.subTest(extra=extra):
                 fx = _Fx(self, GOOD + [("w", extra, 0.3)], [FIRST, SECOND])
-                self.refuse(fx, "event", 1)
+                self.refuse(fx, "event", 1, b"refused-v1 quiet " + kind + b"\n")
+                self.assertIsNone(fx.log(1))
+
+    def test_refused_never_overwritten_and_failure_keeps_cause(self):
+        def symlink(fx):
+            os.symlink(os.path.join(fx.tmp.name, "target"),
+                       os.path.join(fx.tmp.name, R.REFUSED))
+
+        def existing(fx):
+            with open(os.path.join(fx.tmp.name, R.REFUSED), "wb") as f:
+                f.write(b"keep\n")
+
+        def directory(fx):
+            os.mkdir(os.path.join(fx.tmp.name, R.REFUSED))
+
+        for setup in (symlink, existing, directory):
+            with self.subTest(setup=setup.__name__):
+                fx = _Fx(self, [("f", RESET + RESET, 0.4)], [FIRST, SECOND])
+                setup(fx)
+                self.refuse(fx, "event", 1, check=False)
+                self.assertFalse(os.path.lexists(os.path.join(fx.tmp.name, "target")))
+                if setup is directory:
+                    self.assertTrue(os.path.isdir(os.path.join(fx.tmp.name, R.REFUSED)))
+                if setup is existing:
+                    self.assertEqual(fx.refused(), b"keep\n")
+        fx = _Fx(self, [("f", RESET.replace(b"true", b"false"), 0.4)], [FIRST, SECOND])
+        with patch.object(R, "_classify", side_effect=RuntimeError("diag")):
+            self.refuse(fx, "event", 1, check=False)
+        self.assertIsNone(fx.refused())
+        self.assertIsNone(fx.log(1))
 
     def test_no_reset_deadline_fatal(self):
         fx = _Fx(self, [], [FIRST, SECOND], deadline=4.0)
@@ -234,7 +295,7 @@ class RebootTest(unittest.TestCase):
             return FIRST(fx).replace("sys.exit(0)", "import time; time.sleep(10)")
 
         fx = _Fx(self, GOOD, [pending, SECOND])
-        self.refuse(fx, "event", 1)
+        self.refuse(fx, "event", 1, b"refused-v1 arm reset\n")
         self.assertTrue(fx.custody.seal())
 
     def test_bad_armed_reply_or_exit(self):
@@ -246,7 +307,7 @@ class RebootTest(unittest.TestCase):
         for body, cause in zip(cases, causes):
             with self.subTest(cause=cause):
                 fx = _Fx(self, GOOD, [body, SECOND])
-                self.refuse(fx, cause, 1)
+                self.refuse(fx, cause, 1, b"refused-v1 arm other\n")
         fx = _Fx(self, GOOD, [ssh(0, ready(BOOT), b"reboot\n", reply("armed-v1", BOOT),
                                   code=1, flag=True), SECOND])
         self.refuse(fx, "reboot-exit", 1)
@@ -263,6 +324,7 @@ class RebootTest(unittest.TestCase):
             fx.run()
         self.assertEqual(cm.exception.cause, "reboot-marker")
         self.assertEqual(len(fx.argvs), 2)
+        self.assertEqual(fx.refused(), b"refused-v1 marker other\n")
 
     def test_bad_config_no_spawn(self):
         fx = _Fx(self, [], [FIRST, SECOND])
@@ -270,6 +332,7 @@ class RebootTest(unittest.TestCase):
             R.inspect(fx.plan, fx.s, fx.custody, IDENT, IDENT)
         self.assertEqual(cm.exception.cause, "reboot-config")
         self.assertEqual(fx.argvs, [])
+        self.assertEqual(fx.refused(), b"refused-v1 preboot other\n")
 
 
 class SessionMainTest(unittest.TestCase):

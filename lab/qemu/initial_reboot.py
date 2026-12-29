@@ -25,7 +25,10 @@ REMOTE_REBOOT = "exec /root/initial-reboot"
 REMOTE_POSTBOOT = "exec /root/initial-postboot"
 MARKER = "reboot.result"
 MARKER_DATA = b"reboot-v1\n"
-PREBOOT = 24     # existing verified boot profile delay (s)
+REFUSED = "reboot.refused"   # diagnostic only; never read, never authority
+DIAG_MAX = 4096
+_READ_PHASES = ("arm", "revalidate", "quiet", "identify")
+PREBOOT = 24    # existing verified boot profile delay (s)
 QUIET = 16       # fixed quiet window measured from RESET (s)
 _Stop = initial_qmp._Stop
 
@@ -44,23 +47,39 @@ def session_main(cfg, ident, known):
 
 
 def inspect(plan, s, custody, ident, known):
+    # Private, in-memory only; written solely after an irrevocable refusal.
+    diag = {"phase": "preboot", "seen": None}
+    try:
+        return _inspect(plan, s, custody, ident, known, diag)
+    except _Stop as exc:
+        _refused(plan, s, diag, exc)
+        raise
+
+
+def _inspect(plan, s, custody, ident, known, diag):
     if not B.config_ok(ident, known, PREBOOT) or type(plan.port) is not int:
         raise _Stop("reboot-config")
     host, uuid = plan.host.encode("ascii"), plan.uuid.encode("ascii")
     prefix = initial_ssh._ssh_prefix((plan.port, ident, known))
     B._preboot(plan, s, time.monotonic() + PREBOOT)
     B._fresh(s)
+    diag["phase"] = "arm"
     boot1 = _once(s, custody, prefix + (REMOTE_REBOOT,), host, uuid,
                   b"reboot\n", b"armed-v1", None)
     B._fresh(s)
-    quiet = _reset(s) + QUIET
+    diag["phase"] = "reset"
+    quiet = _reset(s, diag) + QUIET
+    diag["phase"] = "revalidate"
     _revalidate(plan, s, quiet)
+    diag["phase"] = "quiet"
     while time.monotonic() < quiet:
         B._tick(s)  # any QMP byte (second RESET/NIC event) refuses
     B._fresh(s)
+    diag["phase"] = "identify"
     boot2 = _once(s, custody, prefix + (REMOTE_POSTBOOT,), host, uuid,
                   b"identify\n", b"observed-v1", boot1)
     B._fresh(s)
+    diag["phase"] = "marker"
     try:
         fd = os.open(MARKER, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                      0o600, dir_fd=plan.dir_fd)
@@ -171,9 +190,10 @@ def _converse(p, s, host, uuid, request, tag, prev):
     return boot, code
 
 
-def _reset(s):
+def _reset(s, diag=None):
     """Exactly one strict RESET frame within the original deadline; returns
-    the monotonic time it completed. s._wait enforces deadline/parent/pins."""
+    the monotonic time it completed. s._wait enforces deadline/parent/pins.
+    `diag` only retains (never interprets) up to DIAG_MAX already read bytes."""
     if s.rbuf:
         raise _Stop("unsolicited")
     buf = b""
@@ -185,6 +205,8 @@ def _reset(s):
         if chunk is None:
             continue
         buf += chunk
+        if diag is not None:
+            diag["seen"] = buf[:DIAG_MAX]
         i = buf.find(b"\r\n")
         if i < 0:
             if (len(buf) >= initial_qmp.MAX_FRAME or b"\n" in buf
@@ -197,6 +219,8 @@ def _reset(s):
         t0 = time.monotonic()
         _reset_event(line)
         s.check()
+        if diag is not None:
+            diag["seen"] = None
         return t0
 
 
@@ -220,6 +244,80 @@ def _reset_event(line):
         ok = False
     if not ok:
         raise _Stop("event")
+
+
+def _refused(plan, s, diag, exc):
+    """Best effort, after irrevocable refusal only: one fixed-label line to a
+    new private file. Never read back, never authority, never raises."""
+    try:
+        if exc.cause != "event":
+            kind = "other"
+        elif diag["seen"] is not None:
+            kind = _classify(diag["seen"])
+        elif diag["phase"] in _READ_PHASES and not os.get_blocking(s.out):
+            try:
+                kind = _classify(os.read(s.out, DIAG_MAX)[:DIAG_MAX]) or "eof"
+            except OSError:
+                kind = "unavailable"
+        else:
+            kind = "unavailable"
+        data = ("refused-v1 %s %s\n" % (diag["phase"], kind)).encode("ascii")
+        fd = os.open(REFUSED, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o600, dir_fd=plan.dir_fd)
+        try:
+            os.write(fd, data)
+        finally:
+            os.close(fd)
+    except Exception:
+        pass
+
+
+def _classify(buf):
+    """At most two CRLF frames to fixed labels, plus 'partial'/'tail'."""
+    out = []
+    for _ in range(2):
+        i = buf.find(b"\r\n")
+        if i < 0:
+            break
+        out.append(_label(buf[:i]))
+        buf = buf[i + 2:]
+    if buf:
+        out.append("tail" if len(out) == 2 else "partial")
+    return "+".join(out)
+
+
+def _label(line):
+    try:
+        _reset_event(line)
+        return "reset"
+    except Exception:
+        pass
+    try:
+        B._nic_event(line)
+        return "nic"
+    except Exception:
+        pass
+    try:
+        obj = json.loads(line.decode("utf-8"), object_pairs_hook=initial_qmp._pairs,
+                         parse_constant=initial_qmp._const, parse_float=initial_qmp._float)
+    except Exception:
+        return "malformed"
+    if type(obj) is not dict or type(obj.get("event")) is not str:
+        return "other"
+    ev, d = obj["event"], obj.get("data")
+    if ev == "RESET":
+        if type(d) is not dict:
+            return "reset-other"
+        if "reason" not in d:
+            return "reset-no-reason"
+        r = d["reason"]
+        if type(r) is str and r.startswith("host"):
+            return "reset-host"
+        if type(r) is str and r == "guest-reset" and d.get("guest") is not True:
+            return "reset-guest"
+        return "reset-other"
+    return {"SHUTDOWN": "shutdown", "STOP": "stop", "RESUME": "resume",
+            "NIC_RX_FILTER_CHANGED": "nic-other"}.get(ev, "other")
 
 
 def _revalidate(plan, s, until):
