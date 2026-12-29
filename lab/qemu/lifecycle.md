@@ -1354,6 +1354,28 @@ to a replica, or prove that the traffic was a successful full copy.
 Require separate custody, lineage, event and quiescent mapping evidence.
 No observation permits a storage operation.
 
+Bilateral offline comparison (`copy_usage.py`): after both peers'
+`monitor-copy` runs and an independently obtained detached
+`check-allocation` on each, concatenate on stdin, in this order, the source
+block (its sample lines with `peer=1`, its `usage` line, its
+`mapped_bytes=… budget_bytes=…` line) then the target block (`peer=0`), and
+run `python3 -I lab/qemu/copy_usage.py < bundle`. It takes no arguments,
+opens no paths and runs nothing. Input is at most 128 KiB of exact ASCII
+LF lines with unpadded decimals. Each side must have 3 to 60 contiguous
+`Held` samples with stable geometry and 8 MiB metadata total, used within
+totals, the `csi1` copy sequence above, and a `usage` line that matches an
+exact recomputation. Kernel readings must be 64 KiB (data) and 4 KiB
+(metadata) aligned; lifetime data peak at most 128 MiB (one thin volume),
+metadata growth at most 1 MiB and peak at most 4 MiB. The detached mapped
+bytes must be chunk aligned, within and equal to the final kernel data
+reading, with `budget_bytes` exactly 128 MiB; `AfterDetach` lines are not
+accepted. Only when both sides pass does it print one redacted line per side
+(lifetime and window peaks and growth, detached bytes); otherwise one fixed
+error and exit 1. This is a conservative comparison on an idle unchanged
+pool, not proof of no writes, continuous peaks, clock alignment between
+peers or any minimum target density. The caller owns exit status, custody,
+binding and probe order, and the result grants no authority.
+
 Geometry cross-check (`monitor-active` and `monitor-usage`): both guards of
 every sample, including the first, must report kernel `data_total` and
 `meta_total` bytes (fixed 64 KiB chunks) exactly equal to that sample's

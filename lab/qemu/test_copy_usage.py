@@ -1,0 +1,206 @@
+"""Tests for copy_usage.py through the real CLI entry point (stdlib only)."""
+
+import io
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import copy_usage as cu  # noqa: E402
+
+E = cu.EFFECTIVE
+MiB = 1024 * 1024
+DT = 1024 * MiB
+MT = 8 * MiB
+
+
+def side(peer, phases, data, meta, mapped=None, budget=cu.BUDGET):
+    """phases: list of (phase, progress); data/meta: per-sample (before, after)."""
+    lines = []
+    for i, ((ph, d), (db, da), (mb, ma)) in enumerate(zip(phases, data, meta), 1):
+        oos = E - d
+        sent, recv = (d, 0) if peer == 1 else (0, d)
+        lines.append(
+            f"sample {i} data_total={DT} data_used={da} meta_total={MT} meta_used={ma} Held"
+            f" kernel_data_before={db} kernel_meta_before={mb}"
+            f" kernel_data_after={da} kernel_meta_after={ma}"
+            f" copy csi1 peer={peer} phase={ph} quorum=true effective_sectors={E}"
+            f" sent_sectors={sent} received_sectors={recv} out_of_sync_sectors={oos}"
+        )
+    ps = [p for p, _ in phases]
+    first = max(i for i, p in enumerate(ps) if p == "Joined")
+    last = ps.index("Established")
+    reads = [x for pair in zip(data, meta) for x in ((pair[0][0], pair[1][0]), (pair[0][1], pair[1][1]))]
+    win = reads[2 * first: 2 * last + 2]
+    lines.append(
+        f"usage reads={2 * len(phases)} data_first={reads[0][0]}"
+        f" data_peak={max(r[0] for r in reads)} data_last={reads[-1][0]}"
+        f" meta_first={reads[0][1]} meta_peak={max(r[1] for r in reads)}"
+        f" meta_last={reads[-1][1]} copy_window_first={first + 1}"
+        f" copy_window_last={last + 1} window_data_first={win[0][0]}"
+        f" window_data_peak={max(r[0] for r in win)} window_data_last={win[-1][0]}"
+        f" window_meta_first={win[0][1]} window_meta_peak={max(r[1] for r in win)}"
+        f" window_meta_last={win[-1][1]}"
+    )
+    lines.append(f"mapped_bytes={reads[-1][0] if mapped is None else mapped} budget_bytes={budget}")
+    return lines
+
+
+def src_side(**kw):
+    phases = [("Joined", 0), ("Joined", 0), ("SyncSource", 1000), ("SyncSource", 9000),
+              ("Established", E), ("Established", E)]
+    data = [(64 * MiB, 64 * MiB)] * 6
+    meta = [(2 * MiB, 2 * MiB)] * 6
+    return side(1, phases, data, meta, **kw)
+
+
+def tgt_side(**kw):
+    phases = [("Joined", 0), ("SyncTarget", 500), ("Established", E), ("Established", E)]
+    data = [(0, 0), (0, 64 * 1024), (64 * 1024, 128 * MiB), (128 * MiB, 128 * MiB)]
+    meta = [(1 * MiB, 1 * MiB), (1 * MiB, 1 * MiB + 4096), (1 * MiB + 4096, 2 * MiB),
+            (2 * MiB, 2 * MiB)]
+    return side(0, phases, data, meta, **kw)
+
+
+def run(lines, raw=None):
+    data = raw if raw is not None else ("\n".join(lines) + "\n").encode()
+    out, err = io.StringIO(), io.StringIO()
+    code = cu.main(io.BytesIO(data), out, err)
+    return code, out.getvalue(), err.getvalue()
+
+
+class CopyUsage(unittest.TestCase):
+    def refused(self, lines=None, raw=None):
+        code, out, err = run(lines, raw)
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertEqual(err, cu.ERROR + "\n")
+
+    def test_asymmetric_success_full_target(self):
+        code, out, err = run(src_side() + tgt_side())
+        self.assertEqual((code, err), (0, ""))
+        s, t = out.splitlines()
+        self.assertEqual(
+            s, f"source data_peak={64 * MiB} data_growth=0 meta_peak={2 * MiB} meta_growth=0"
+            f" window_data_peak={64 * MiB} window_data_growth=0 window_meta_peak={2 * MiB}"
+            f" window_meta_growth=0 detached_mapped={64 * MiB}")
+        # Boundary equality: 128MiB data, exactly 1MiB metadata growth.
+        self.assertEqual(
+            t, f"target data_peak={128 * MiB} data_growth={128 * MiB} meta_peak={2 * MiB}"
+            f" meta_growth={MiB} window_data_peak={128 * MiB} window_data_growth={128 * MiB}"
+            f" window_meta_peak={2 * MiB} window_meta_growth={MiB} detached_mapped={128 * MiB}")
+
+    def test_distinct_lifetime_and_window_deltas(self):
+        phases = [("Joined", 0), ("Joined", 0), ("SyncTarget", 10), ("Established", E)]
+        data = [(0, 0), (64 * 1024, 64 * 1024), (64 * 1024, 4 * MiB), (4 * MiB, 4 * MiB)]
+        meta = [(MiB, MiB)] * 4
+        code, out, _ = run(src_side() + side(0, phases, data, meta))
+        self.assertEqual(code, 0)
+        t = out.splitlines()[1]
+        self.assertIn(f"data_growth={4 * MiB} ", t)
+        self.assertIn(f"window_data_growth={4 * MiB - 64 * 1024} ", t)
+
+    def test_sparse_target(self):
+        phases = [("Joined", 0), ("SyncTarget", 10), ("Established", E)]
+        z = [(0, 0)] * 3
+        code, out, _ = run(src_side() + side(0, phases, z, [(MiB, MiB)] * 3))
+        self.assertEqual(code, 0)
+        self.assertIn("detached_mapped=0", out.splitlines()[1])
+
+    def test_swapped_peers(self):
+        self.refused(tgt_side() + src_side())
+
+    def test_missing_final_tail(self):
+        self.refused(src_side() + tgt_side()[:-1])
+        self.refused(src_side())
+        raw = ("\n".join(src_side() + tgt_side())).encode()
+        self.refused(raw=raw)
+
+    def test_wrong_summary(self):
+        t = tgt_side()
+        t[-2] = t[-2].replace("copy_window_first=1", "copy_window_first=2")
+        self.refused(src_side() + t)
+
+    def test_malformed_and_trailing(self):
+        t = tgt_side()
+        t[0] += " "
+        self.refused(src_side() + t)
+        self.refused(src_side() + tgt_side() + ["extra"])
+        s = src_side()
+        s[0] = s[0].replace("data_total=", "data_total=0", 1)
+        self.refused(s + tgt_side())
+        self.refused(raw=("\n".join(src_side() + tgt_side()) + "\n\n").encode())
+        self.refused(raw=("\n".join(src_side() + tgt_side()) + "\r\n").encode())
+        self.refused(raw=b"\xff\n")
+        self.refused(raw=b"x" * (cu.MAX_INPUT + 1))
+
+    def test_changed_geometry(self):
+        s = src_side()
+        s[2] = s[2].replace(f"data_total={DT}", f"data_total={DT + 65536}")
+        self.refused(s + tgt_side())
+
+    def test_pressure(self):
+        s = src_side()
+        s[1] = s[1].replace(" Held ", " InsufficientData ")
+        self.refused(s + tgt_side())
+
+    def test_out_of_budget(self):
+        phases = [("Joined", 0), ("SyncTarget", 10), ("Established", E)]
+        over = 128 * MiB + 65536
+        data = [(0, 0), (0, over), (over, 128 * MiB)]
+        self.refused(src_side() + side(0, phases, data, [(MiB, MiB)] * 3))
+        meta = [(MiB, MiB), (MiB, 2 * MiB + 4096), (MiB, MiB)]
+        self.refused(src_side() + side(0, phases, [(0, 0)] * 3, meta))
+        meta = [(4 * MiB, 4 * MiB), (4 * MiB, 4 * MiB + 4096), (4 * MiB, 4 * MiB)]
+        self.refused(src_side() + side(0, phases, [(0, 0)] * 3, meta))
+
+    def test_post_window_excess(self):
+        phases = [("Joined", 0), ("SyncTarget", 10), ("Established", E), ("Established", E)]
+        over = 128 * MiB + 65536
+        data = [(0, 0), (0, 0), (0, 0), (0, over)]
+        self.refused(src_side() + side(0, phases, data, [(MiB, MiB)] * 4, mapped=over))
+
+    def test_mismatched_mapping(self):
+        self.refused(src_side() + tgt_side(mapped=128 * MiB - 65536))
+        self.refused(src_side(mapped=64 * MiB + 4096) + tgt_side())
+        self.refused(src_side() + tgt_side(budget=cu.BUDGET - 65536))
+
+    def test_after_detach_not_mixed(self):
+        t = tgt_side()
+        t[-1] = "AfterDetach " + t[-1]
+        self.refused(src_side() + t)
+
+    def test_misaligned_kernel_reading(self):
+        phases = [("Joined", 0), ("SyncTarget", 10), ("Established", E)]
+        data = [(0, 0), (0, 4096), (4096, 4096)]
+        self.refused(src_side() + side(0, phases, data, [(MiB, MiB)] * 3, mapped=0))
+
+    def test_copy_sequence_violations(self):
+        # Regression of progress, reverse traffic, no active phase, no quorum.
+        s = src_side()
+        s[3] = s[3].replace("sent_sectors=9000", "sent_sectors=900").replace(
+            f"out_of_sync_sectors={E - 9000}", f"out_of_sync_sectors={E - 900}")
+        self.refused(s + tgt_side())
+        s = src_side()
+        s[2] = s[2].replace("received_sectors=0", "received_sectors=8")
+        self.refused(s + tgt_side())
+        t = tgt_side()
+        t[1] = t[1].replace(f"out_of_sync_sectors={E - 500}", f"out_of_sync_sectors={E}")
+        t[0] = t[0].replace(f"out_of_sync_sectors={E}", f"out_of_sync_sectors={E - 1}")
+        self.refused(src_side() + t)
+        t = tgt_side()
+        t[2] = t[2].replace("quorum=true", "quorum=false")
+        self.refused(src_side() + t)
+        phases = [("Joined", 0), ("Established", E), ("Established", E)]
+        self.refused(src_side() + side(0, phases, [(0, 0)] * 3, [(MiB, MiB)] * 3))
+
+    def test_sample_count_bounds(self):
+        phases = [("Joined", 0), ("SyncTarget", 1)] + [("Established", E)] * 59
+        z = [(0, 0)] * 61
+        self.refused(src_side() + side(0, phases, z, [(MiB, MiB)] * 61))
+        code, _, _ = run(src_side() + side(0, phases[:60], z[:60], [(MiB, MiB)] * 60))
+        self.assertEqual(code, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
