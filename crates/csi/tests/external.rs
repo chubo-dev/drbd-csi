@@ -670,6 +670,173 @@ fn volume_id(out: &str) -> String {
     out[start..start + len].to_owned()
 }
 
+const OUT_OF_RANGE: i32 = 11;
+/// All on `ext-vol` with the exact lab requisite; only the range differs.
+const CB_LIMIT_BELOW: &str = r#"{"name":"ext-vol","capacityRange":{"limitBytes":"134217727"},"volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}],"accessibilityRequirements":{"requisite":[{"segments":{"drbd.csi.chubo.dev/zone":"lab"}}]}}"#;
+const CB_REQUIRED_ABOVE: &str = r#"{"name":"ext-vol","capacityRange":{"requiredBytes":"134217729"},"volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}],"accessibilityRequirements":{"requisite":[{"segments":{"drbd.csi.chubo.dev/zone":"lab"}}]}}"#;
+const CB_NEGATIVE: &str = r#"{"name":"ext-vol","capacityRange":{"requiredBytes":"-1"},"volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}],"accessibilityRequirements":{"requisite":[{"segments":{"drbd.csi.chubo.dev/zone":"lab"}}]}}"#;
+const CB_EMPTY: &str = r#"{"name":"ext-vol","capacityRange":{},"volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}],"accessibilityRequirements":{"requisite":[{"segments":{"drbd.csi.chubo.dev/zone":"lab"}}]}}"#;
+const CB_INVERTED: &str = r#"{"name":"ext-vol","capacityRange":{"requiredBytes":"134217729","limitBytes":"134217728"},"volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}],"accessibilityRequirements":{"requisite":[{"segments":{"drbd.csi.chubo.dev/zone":"lab"}}]}}"#;
+const CB_EXACT: &str = r#"{"name":"ext-vol","capacityRange":{"requiredBytes":"134217728","limitBytes":"134217728"},"volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}],"accessibilityRequirements":{"requisite":[{"segments":{"drbd.csi.chubo.dev/zone":"lab"}}]}}"#;
+const CB_LIMIT_EQUAL: &str = r#"{"name":"ext-vol","capacityRange":{"limitBytes":"134217728"},"volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}],"accessibilityRequirements":{"requisite":[{"segments":{"drbd.csi.chubo.dev/zone":"lab"}}]}}"#;
+const CB_REQUIRED_EQUAL: &str = r#"{"name":"ext-vol","capacityRange":{"requiredBytes":"134217728"},"volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}],"accessibilityRequirements":{"requisite":[{"segments":{"drbd.csi.chubo.dev/zone":"lab"}}]}}"#;
+const CB_WIDER: &str = r#"{"name":"ext-vol","capacityRange":{"requiredBytes":"1","limitBytes":"268435456"},"volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}],"accessibilityRequirements":{"requisite":[{"segments":{"drbd.csi.chubo.dev/zone":"lab"}}]}}"#;
+/// Second slot, then a new name that would fit and one that cannot.
+const CB_SECOND: &str = r#"{"name":"ext-two","capacityRange":{"requiredBytes":"134217728","limitBytes":"134217728"},"volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}],"accessibilityRequirements":{"requisite":[{"segments":{"drbd.csi.chubo.dev/zone":"lab"}}]}}"#;
+const CB_NEW_FITS: &str = r#"{"name":"ext-new","capacityRange":{"requiredBytes":"134217728"},"volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}],"accessibilityRequirements":{"requisite":[{"segments":{"drbd.csi.chubo.dev/zone":"lab"}}]}}"#;
+const CB_NEW_BELOW: &str = r#"{"name":"ext-new","capacityRange":{"limitBytes":"134217727"},"volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}],"accessibilityRequirements":{"requisite":[{"segments":{"drbd.csi.chubo.dev/zone":"lab"}}]}}"#;
+
+fn created_lab_as(id: &str) -> String {
+    CREATED_LAB.replace(ID, id)
+}
+
+/// CreateVolume capacity bounds and status precedence on the external
+/// socket across a lost reply and journal reopen, with DeleteVolume
+/// idempotence and GetCapacity consistency. Fixed-size simulated slots
+/// only: no physical allocation, resize or release is shown.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires external grpcurl"]
+async fn grpcurl_capacity_bounds_and_status_precedence_across_journal_reopen() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("journal");
+    let read = || std::fs::read(&path).expect("read journal");
+    let malformed = [CB_NEGATIVE, CB_EMPTY, CB_INVERTED];
+    let exclusions = [CB_LIMIT_BELOW, CB_REQUIRED_ABOVE];
+
+    let runtime = FakeRuntime::initialize_journal(journal(&path, true)).expect("init");
+    let s = Server::start(dir.path(), "a.sock", runtime.clone());
+    let empty = read();
+    // Before any create: no clamping to the fixed size, nothing charged.
+    for bad in exclusions {
+        let out = s.call("CreateVolume", bad).await;
+        assert_error("CreateVolume", &out, OUT_OF_RANGE, "OutOfRange");
+    }
+    for bad in malformed {
+        let out = s.call("CreateVolume", bad).await;
+        assert_error("CreateVolume", &out, INVALID_ARGUMENT, "InvalidArgument");
+    }
+    assert_json(
+        "GetCapacity",
+        &s.call("GetCapacity", CAPACITY_LAB).await,
+        CAPACITY_TWO,
+    );
+    assert_eq!(read(), empty, "pre-create refusals must not write");
+
+    // Exact inclusive bounds commit; the original reply is lost at the
+    // postcommit pause while an independent retry sees the committed ID.
+    let pause = runtime.arm_create().expect("arm create");
+    let (committed, during) = time_out_at_pause(&s, "CreateVolume", CB_EXACT, pause, || async {
+        (read(), s.call("CreateVolume", CB_EXACT).await)
+    })
+    .await;
+    assert_json("CreateVolume", &during, CREATED_LAB);
+    assert_ne!(committed, empty, "exact create must commit");
+    assert_eq!(read(), committed, "retry during pause must not write");
+    s.shutdown().await;
+    drop(runtime);
+
+    let runtime = FakeRuntime::reopen_journal(journal(&path, false)).expect("reopen");
+    let s = Server::start(dir.path(), "b.sock", runtime.clone());
+    assert_eq!(read(), committed, "reopen must not write");
+    for retry in [
+        CB_EXACT,
+        CB_LIMIT_EQUAL,
+        CB_REQUIRED_EQUAL,
+        CB_WIDER,
+        CREATE_LAB,
+    ] {
+        assert_json(
+            "CreateVolume",
+            &s.call("CreateVolume", retry).await,
+            CREATED_LAB,
+        );
+    }
+    // Name lookup now precedes the range check for valid exclusions.
+    for bad in exclusions {
+        let out = s.call("CreateVolume", bad).await;
+        assert_error("CreateVolume", &out, ALREADY_EXISTS, "AlreadyExists");
+    }
+    for bad in malformed {
+        let out = s.call("CreateVolume", bad).await;
+        assert_error("CreateVolume", &out, INVALID_ARGUMENT, "InvalidArgument");
+    }
+    assert_json(
+        "GetCapacity",
+        &s.call("GetCapacity", CAPACITY_LAB).await,
+        CAPACITY_ONE,
+    );
+    assert_eq!(read(), committed, "retries and refusals must not write");
+
+    // Fill the second slot.
+    let second = created_lab_as(ID2);
+    assert_json(
+        "CreateVolume",
+        &s.call("CreateVolume", CB_SECOND).await,
+        &second,
+    );
+    let full = read();
+    assert_ne!(full, committed, "second create must commit");
+    for retry in [CB_LIMIT_EQUAL, CB_WIDER] {
+        assert_json(
+            "CreateVolume",
+            &s.call("CreateVolume", retry).await,
+            CREATED_LAB,
+        );
+    }
+    for bad in exclusions {
+        let out = s.call("CreateVolume", bad).await;
+        assert_error("CreateVolume", &out, ALREADY_EXISTS, "AlreadyExists");
+    }
+    assert_exhausted(&s.call("CreateVolume", CB_NEW_FITS).await);
+    let out = s.call("CreateVolume", CB_NEW_BELOW).await;
+    assert_error("CreateVolume", &out, OUT_OF_RANGE, "OutOfRange");
+    for bad in malformed {
+        let out = s.call("CreateVolume", bad).await;
+        assert_error("CreateVolume", &out, INVALID_ARGUMENT, "InvalidArgument");
+    }
+    assert_json(
+        "GetCapacity",
+        &s.call("GetCapacity", CAPACITY_LAB).await,
+        CAPACITY_FULL,
+    );
+    assert_eq!(read(), full, "full refusals and retries must not write");
+
+    // Release one slot; a repeated delete charges and frees nothing.
+    assert_json("DeleteVolume", &s.call("DeleteVolume", DELETE).await, EMPTY);
+    let deleted = read();
+    assert_ne!(deleted, full, "delete must commit");
+    assert_json("DeleteVolume", &s.call("DeleteVolume", DELETE).await, EMPTY);
+    assert_eq!(read(), deleted, "repeated delete must not write");
+    assert_json(
+        "GetCapacity",
+        &s.call("GetCapacity", CAPACITY_LAB).await,
+        CAPACITY_ONE,
+    );
+    assert_json(
+        "CreateVolume",
+        &s.call("CreateVolume", CB_SECOND).await,
+        &second,
+    );
+    assert_eq!(read(), deleted, "remaining retry must not write");
+
+    // Replacement takes the exact next ID, never the deleted one.
+    assert_json(
+        "CreateVolume",
+        &s.call("CreateVolume", CB_NEW_FITS).await,
+        &created_lab_as(ID3),
+    );
+    let replaced = read();
+    assert_json("DeleteVolume", &s.call("DeleteVolume", DELETE).await, EMPTY);
+    assert_json(
+        "GetCapacity",
+        &s.call("GetCapacity", CAPACITY_LAB).await,
+        CAPACITY_FULL,
+    );
+    assert_exhausted(&s.call("CreateVolume", CB_EXACT).await);
+    assert_eq!(read(), replaced, "final refusals must not write");
+    s.shutdown().await;
+}
+
 /// Publish and delete replies lost to real grpcurl deadlines after commit,
 /// with competing claims and name reuse across journal reopens. Simulated
 /// claims only; no real fencing is shown.
