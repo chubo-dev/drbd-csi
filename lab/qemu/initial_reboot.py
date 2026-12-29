@@ -57,13 +57,32 @@ def _pair_ok(reset_pair):
         raise _Stop("reboot-config")
 
 
-def session_main(cfg, ident, known, *, reset_pair=False):
+POST_MARGIN = 3.5   # existing SSH ConnectTimeout 3 + 0.5 final local work (not a guarantee)
+# post_ready=True (opt-in, requires reset_pair and plan.ready_port): after the
+# full QUIET, one more strict bootready OPEN then CLOSE (no NIC exception) must
+# complete strictly before s.deadline - POST_MARGIN before the one identify.
+# Scheduling only; grants nothing and never extends or resets any deadline.
+
+
+def _post_ok(post_ready, reset_pair):
+    if type(post_ready) is not bool or (post_ready and reset_pair is not True):
+        raise _Stop("reboot-config")
+
+
+def _post_kw(post_ready):
+    # Preserve default call signatures: forward only when enabled.
+    return {"post_ready": True} if post_ready else {}
+
+
+def session_main(cfg, ident, known, *, reset_pair=False, post_ready=False):
     """Dedicated session subprocess entry; never returns."""
     _pair_ok(reset_pair)
+    _post_ok(post_ready, reset_pair)
 
     def observe(plan, s, custody):
         try:
-            inspect(plan, s, custody, ident, known, reset_pair=reset_pair)
+            inspect(plan, s, custody, ident, known, reset_pair=reset_pair,
+                    **_post_kw(post_ready))
         except _Stop as exc:
             if exc.cause.startswith("reboot-") or exc.cause.startswith("blank-"):
                 raise _Stop("protocol") from None
@@ -72,8 +91,9 @@ def session_main(cfg, ident, known, *, reset_pair=False):
     G._session_main(cfg, _inspect=observe)
 
 
-def inspect(plan, s, custody, ident, known, *, reset_pair=False):
+def inspect(plan, s, custody, ident, known, *, reset_pair=False, post_ready=False):
     _pair_ok(reset_pair)
+    _post_ok(post_ready, reset_pair)
     # Private, in-memory only; written solely after an irrevocable refusal.
     diag = {"phase": "preboot", "seen": None, "step": None, "trail": None}
     if reset_pair:
@@ -82,21 +102,25 @@ def inspect(plan, s, custody, ident, known, *, reset_pair=False):
         except Exception:
             pass
     try:
-        return _inspect(plan, s, custody, ident, known, diag, reset_pair=reset_pair)
+        return _inspect(plan, s, custody, ident, known, diag, reset_pair=reset_pair,
+                        **_post_kw(post_ready))
     except _Stop as exc:
         _refused(plan, s, diag, exc)
         _trail_refused(plan, diag, exc)
         raise
 
 
-def _inspect(plan, s, custody, ident, known, diag, *, reset_pair=False):
+def _inspect(plan, s, custody, ident, known, diag, *, reset_pair=False, post_ready=False):
     _pair_ok(reset_pair)
+    _post_ok(post_ready, reset_pair)
     marker, marker_data = (MARKER_PAIR, MARKER_PAIR_DATA) if reset_pair else (MARKER, MARKER_DATA)
     if not B.config_ok(ident, known, PREBOOT) or type(plan.port) is not int:
         raise _Stop("reboot-config")
     host, uuid = plan.host.encode("ascii"), plan.uuid.encode("ascii")
     ready = getattr(plan, "ready_port", False)
     if type(ready) is not bool or (ready and reset_pair is not True):
+        raise _Stop("reboot-config")
+    if post_ready and ready is not True:
         raise _Stop("reboot-config")
     prefix = initial_ssh._ssh_prefix((plan.port, ident, known))
     if ready:
@@ -127,6 +151,13 @@ def _inspect(plan, s, custody, ident, known, diag, *, reset_pair=False):
     while time.monotonic() < quiet:
         B._tick(s)  # any QMP byte (second RESET/NIC event) refuses
     B._fresh(s)
+    if post_ready:
+        diag["phase"] = "post-ready"
+        post_until = s.deadline - POST_MARGIN
+        if time.monotonic() >= post_until:
+            raise _Stop("event")
+        # Includes final B._fresh and the strict post_until check.
+        _ready_preboot(plan, s, post_until, diag, post=True)
     diag["phase"] = "identify"
     if not _is_ready(diag):
         _mark(diag, "identify")
@@ -416,7 +447,7 @@ _TRAIL_VOCAB = frozenset(
                                     "reset", "denied", "host-key", "warning", "other"))
     + tuple("fail-" + k for k in _TRAIL_FAIL)
     # ready_port profile only (fixed codes; contents are never inferred)
-    + ("nic", "nic-checked", "port-open", "port-close",
+    + ("nic", "nic-checked", "port-open", "port-close", "post-open", "post-close",
        "fail-partial-open", "fail-partial-close"))
 _TERMINAL = frozenset(("reaped", "uncertain"))
 
@@ -541,7 +572,7 @@ def _preboot_expired(diag, buf, opened):
         pass
 
 
-def _ready_preboot(plan, s, until, diag=None):
+def _ready_preboot(plan, s, until, diag=None, *, post=False):
     """ready_port profile only: within the ORIGINAL preboot window (never
     extended), at most one exact isolated NIC_RX_FILTER_CHANGED before the
     open (with B._revalidate ids 5..7), then exactly two strict
@@ -550,9 +581,15 @@ def _ready_preboot(plan, s, until, diag=None):
     carried locally (never s.rbuf); nothing may follow the close. s.check
     after each event; time must stay strictly before `until` through the
     final checks. Readiness is scheduling only, never identity or proof of
-    boot count; any deviation refuses before SSH with no fallback."""
+    boot count; any deviation refuses before SSH with no fallback.
+    post=True (post_ready profile, after the full QUIET only): no NIC
+    exception at all, distinct post-open/post-close trail codes; `until` is
+    the caller's fixed s.deadline - POST_MARGIN, never extended."""
+    if type(post) is not bool:
+        raise _Stop("reboot-config")
     if s.rbuf:
         raise _Stop("unsolicited")
+    codes = ("post-open", "post-close") if post else ("port-open", "port-close")
     buf = b""
     nic = False
     opened = False
@@ -589,7 +626,7 @@ def _ready_preboot(plan, s, until, diag=None):
             try:
                 _ready_event(line, True)
             except _Stop:
-                if rest or nic:
+                if rest or nic or post:
                     raise _Stop("event") from None
                 B._nic_event(line)
                 buf = b""
@@ -603,13 +640,13 @@ def _ready_preboot(plan, s, until, diag=None):
             buf = rest
             carry = bool(rest)
             s.check()
-            _mark(diag, "port-open")
+            _mark(diag, codes[0])
             continue
         if rest:
             raise _Stop("event")
         _ready_event(line, False)
         s.check()
-        _mark(diag, "port-close")
+        _mark(diag, codes[1])
         B._fresh(s)
         if s.rbuf or time.monotonic() >= until:
             raise _Stop("event")
