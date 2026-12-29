@@ -929,6 +929,7 @@ pub const TRANSFER_DUMP_FAILED: &str = "transfer dump failed";
 pub const TRANSFER_SAMPLE_INVALID: &str = "transfer sample invalid";
 
 type KernelUsage = (u64, u64);
+type Seal<'a> = Box<dyn FnMut(KernelUsage, KernelUsage) -> Result<(), String> + 'a>;
 
 struct Bracket {
     before: KernelUsage,
@@ -940,17 +941,29 @@ struct Bracket {
 /// filled by the pre guard (usage last plus one transfer dump) and the post
 /// guard (usage last), consumed once by the sample's output line.
 struct Transfer<'a> {
-    dump: Box<dyn FnMut() -> Result<String, String> + 'a>,
+    /// Dump returning only fixed static diagnostic codes on failure.
+    dump: Box<dyn FnMut() -> Result<String, &'static str> + 'a>,
     pending: Option<Bracket>,
     pub dumps: u32,
+    /// Optional typed hook (monitor-copy only) given each completed bracket
+    /// before its line is rendered. `None` leaves behavior unchanged.
+    seal: Option<Seal<'a>>,
 }
 
 impl<'a> Transfer<'a> {
-    pub fn new(dump: impl FnMut() -> Result<String, String> + 'a) -> Self {
+    /// Untyped source: every raw error (whatever its text) becomes
+    /// [`TRANSFER_DUMP_FAILED`].
+    pub fn new(mut dump: impl FnMut() -> Result<String, String> + 'a) -> Self {
+        Self::classified(move || dump().map_err(|_| TRANSFER_DUMP_FAILED))
+    }
+
+    /// Source already reporting fixed static diagnostic codes.
+    fn classified(dump: impl FnMut() -> Result<String, &'static str> + 'a) -> Self {
         Transfer {
             dump: Box::new(dump),
             pending: None,
             dumps: 0,
+            seal: None,
         }
     }
 
@@ -960,7 +973,7 @@ impl<'a> Transfer<'a> {
         match &mut self.pending {
             None => {
                 self.dumps = self.dumps.checked_add(1).ok_or(TRANSFER_SAMPLE_INVALID)?;
-                let line = (self.dump)().map_err(|_| TRANSFER_DUMP_FAILED.to_string())?;
+                let line = (self.dump)()?;
                 self.pending = Some(Bracket {
                     before: last,
                     transfer: line,
@@ -983,6 +996,9 @@ impl<'a> Transfer<'a> {
         else {
             return Err(TRANSFER_SAMPLE_INVALID.into());
         };
+        if let Some(seal) = self.seal.as_mut() {
+            seal(b, a)?;
+        }
         Ok(format!(
             "{line} kernel_data_before={} kernel_meta_before={} kernel_data_after={} kernel_meta_after={} {t}",
             b.0, b.1, a.0, a.1
@@ -1326,6 +1342,39 @@ pub fn monitor_transfer(
         Some(&x),
     );
     finish(res, &usage, n, emit)
+}
+
+#[path = "monitor/copy.rs"]
+mod copy;
+
+/// `monitor-copy VG_UUID POOL_UUID HOSTNAME SAMPLES` (Linux only, 3..=60):
+/// `monitor-transfer` from a joined first-use pair through active copy to
+/// Established, with one typed copy point per sample and one summary of the
+/// lifetime usage plus the copy-window peaks. Measurement only.
+#[cfg(target_os = "linux")]
+pub fn monitor_copy(
+    vg_uuid: &str,
+    pool_uuid: &str,
+    host: &str,
+    samples: &str,
+) -> Result<bool, String> {
+    let n = copy::parse_copy_samples(samples)?;
+    let mut usage = Usage::default();
+    let c = std::cell::RefCell::new(copy::Observation::default());
+    let x = std::cell::RefCell::new(copy::transfer(&c, || {
+        drbd_csi::genl::dump_drbd_934_copy().map_err(|_| TRANSFER_DUMP_FAILED.to_string())
+    }));
+    let res = monitor_mode_with(
+        Mode::Active,
+        vg_uuid,
+        pool_uuid,
+        host,
+        samples,
+        Some(&mut usage),
+        Some(&x),
+    );
+    drop(x);
+    copy::finish_copy(res, &usage, &c.borrow(), n, emit)
 }
 
 #[cfg(test)]
@@ -2471,6 +2520,126 @@ mod tests {
         });
         let dumps = x.into_inner().dumps;
         (res, lines.into_inner(), seen.into_inner(), dumps)
+    }
+
+    #[test]
+    fn copy_window_uses_real_guards_without_restarting_lifetime() {
+        use drbd_csi::genl::{CopyPhase934::*, CopyPoint934};
+        use kernel::fake::{big_layout, big_line};
+        let sectors = copy::COPY_EFFECTIVE;
+        for peer in [0, 1] {
+            for fault in [None, Some("pressure"), Some("late"), Some("growth")] {
+                let mut runner = rig((0..5)
+                    .map(|i| {
+                        if i == 2 && fault == Some("pressure") {
+                            big_short_data()
+                        } else {
+                            big_fits()
+                        }
+                    })
+                    .collect());
+                let mut kernel = big_layout(
+                    [400, 900, 300, 310, 400, 700, 610, 620, 800, 950]
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, chunks)| {
+                            let meta = if i == 9 && fault == Some("growth") {
+                                357
+                            } else {
+                                100 + i as u64
+                            };
+                            big_line(chunks, meta)
+                        })
+                        .collect(),
+                );
+                let mut active = kernel::ActiveGuard::default();
+                let mut usage = Usage::default();
+                let mut lines = Vec::new();
+                let observation = RefCell::new(copy::Observation::default());
+                let phase = if peer == 1 { Source } else { Target };
+                let mut schedule = [
+                    (Joined, 0),
+                    (Joined, 0),
+                    (phase, 1024),
+                    (Established, sectors),
+                    (Established, sectors),
+                ]
+                .into_iter();
+                let clock = &runner.clk.0;
+                let x = RefCell::new(copy::transfer(&observation, || {
+                    let (phase, n) = schedule.next().expect("one dump per sample");
+                    if n == 1024 && fault == Some("late") {
+                        clock.set(clock.get() + 5001);
+                    }
+                    Ok(CopyPoint934 {
+                        resource: "csi1".into(),
+                        peer,
+                        phase,
+                        quorum: phase == Established,
+                        effective: sectors,
+                        sent: if peer == 1 { n } else { 0 },
+                        received: if peer == 0 { n } else { 0 },
+                        out_of_sync: sectors - n,
+                    })
+                }));
+                let res = {
+                    let (guard, out) = hooked(
+                        Some(&x),
+                        || {
+                            let t = active_totals_with(
+                                &mut active,
+                                &mut kernel,
+                                Some(&mut usage),
+                                VU,
+                                LU,
+                            )?;
+                            Ok((t, usage.last()))
+                        },
+                        |l| {
+                            lines.push(l);
+                            Ok(())
+                        },
+                    );
+                    run_geom(
+                        &mut runner.m,
+                        5,
+                        D,
+                        true,
+                        guard,
+                        || clock.get(),
+                        |ms| clock.set(clock.get() + ms),
+                        out,
+                    )
+                };
+                let dumps = x.into_inner().dumps;
+                let res = copy::finish_copy(res, &usage, &observation.borrow(), 5, |l| {
+                    lines.push(l);
+                    Ok(())
+                });
+                match fault {
+                    None => {
+                        assert_eq!(res, Ok(false));
+                        assert_eq!((lines.len(), dumps, kernel.status_calls), (6, 5, 10));
+                        assert!(
+                            lines[5]
+                                .contains("usage reads=10 data_first=26214400 data_peak=62259200")
+                        );
+                        assert!(lines[5].contains("copy_window_first=2 copy_window_last=4 window_data_first=19660800 window_data_peak=45875200 window_data_last=40632320"));
+                        assert!(lines[5].ends_with("window_meta_first=417792 window_meta_peak=438272 window_meta_last=438272"));
+                    }
+                    Some("pressure") => assert_eq!(res, Ok(true)),
+                    Some("late") => {
+                        assert!(res.is_err());
+                        assert_eq!((lines.len(), dumps), (2, 3));
+                    }
+                    Some("growth") => assert_eq!(res, Err(USAGE_META_GROWTH.into())),
+                    _ => unreachable!(),
+                }
+                if fault.is_some() {
+                    assert!(lines.iter().all(|l| !l.contains("usage reads=")));
+                }
+            }
+        }
     }
 
     #[test]
