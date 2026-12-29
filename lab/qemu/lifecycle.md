@@ -1304,6 +1304,22 @@ without pressure and exactly `2 * SAMPLES` readings is one flushed line
 meta_peak=… meta_last=…` appended; any failure, drift, stale sample,
 output failure or pressure prints no summary.
 
+### Transfer counters between usage readings (`monitor-transfer`, Linux)
+
+`guest_inventory monitor-transfer VG_UUID POOL_UUID HOSTNAME SAMPLES` is
+`monitor-usage` (same validation, pins, schedule, pressure and summary)
+where each sample's pre guard, after its usage reading and before it
+returns, takes exactly one native DRBD 9.3.4 transfer dump. Each normal
+sample line then appends `kernel_data_before=… kernel_meta_before=…
+kernel_data_after=… kernel_meta_after=…` (the pre and post guard readings)
+and the redacted transfer line. A dump error ends the run before `lvs`
+with the fixed `transfer dump failed`; a rejected sample prints no partial
+line; nothing is retried or rebaselined. This is a read-only observer
+started mid-transfer or Established: it cannot see peaks outside the
+invocation, prove identity across DRBD and LVM, infer convergence, or
+replace continuous custody or the native attach guards. It grants no
+first-use or ownership authority.
+
 Geometry cross-check (`monitor-active` and `monitor-usage`): both guards of
 every sample, including the first, must report kernel `data_total` and
 `meta_total` bytes (fixed 64 KiB chunks) exactly equal to that sample's
