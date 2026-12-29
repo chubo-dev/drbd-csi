@@ -53,7 +53,7 @@ const DEVICE_LAYOUT: [(u16, usize); 14] = [
     (14, HISTORY),
 ];
 
-/// peer_device_statistics: 1,2 u64; 3,4 u32; 5 out-of-sync; 6 resync
+/// peer_device_statistics: 1 received, 2 sent (u64, 512-byte sectors); 3,4 u32; 5 out-of-sync; 6 resync
 /// failed; 7 bitmap UUID (u64); 8 absent; 9 flags u32; 10..22 u64; 23 u32;
 /// 24 u64.
 const PEER_LAYOUT: [(u16, usize); 23] = [
@@ -127,6 +127,17 @@ pub struct Lineage934 {
     pub out_of_sync_sectors: u64,
     /// Peer resync-failed count, equal in both samples.
     pub resync_failed: u64,
+    /// Device effective size in 512-byte sectors, equal in both samples.
+    pub effective_sectors: u64,
+    /// Peer received sectors (field 1; 9.3.4 recv_cnt), equal in both
+    /// samples. Quiescent joined baseline observation only, not traffic
+    /// proof or authority: the kernel counter is unsigned int and may reset
+    /// or wrap, and failed transfers may be counted. Never infer completion
+    /// from these counters alone.
+    pub received_sectors: u64,
+    /// Peer sent sectors (field 2; 9.3.4 send_cnt), equal in both samples.
+    /// Same limits as `received_sectors`.
+    pub sent_sectors: u64,
 }
 
 impl fmt::Display for Lineage934 {
@@ -134,7 +145,8 @@ impl fmt::Display for Lineage934 {
         write!(
             f,
             "lineage {}/{} minor={} peer={} current={:?} exposed={:?} history_zero={} \
-             bitmap_zero={} out_of_sync_sectors={} failed={}",
+             bitmap_zero={} out_of_sync_sectors={} failed={} effective_sectors={} \
+             received_sectors={} sent_sectors={}",
             self.resource,
             self.volume,
             self.minor,
@@ -144,7 +156,10 @@ impl fmt::Display for Lineage934 {
             self.history_zero,
             self.bitmap_zero,
             self.out_of_sync_sectors,
-            self.resync_failed
+            self.resync_failed,
+            self.effective_sectors,
+            self.received_sectors,
+            self.sent_sectors
         )
     }
 }
@@ -163,6 +178,10 @@ struct DeviceRaw {
 /// Raw peer lineage. Deliberately not Debug.
 #[derive(Clone, Eq, PartialEq)]
 struct PeerRaw {
+    /// Field 1: received, 512-byte sectors.
+    received: u64,
+    /// Field 2: sent, 512-byte sectors.
+    sent: u64,
     out_of_sync: u64,
     failed: u64,
     bitmap: u64,
@@ -226,6 +245,8 @@ fn device_stats(stats: &[u8]) -> io::Result<DeviceRaw> {
 fn peer_stats(stats: &[u8]) -> io::Result<PeerRaw> {
     let v = strict(stats, &PEER_LAYOUT)?;
     Ok(PeerRaw {
+        received: u64_of(v[0])?,
+        sent: u64_of(v[1])?,
         out_of_sync: u64_of(v[4])?,
         failed: u64_of(v[5])?,
         bitmap: u64_of(v[6])?,
@@ -383,6 +404,9 @@ fn summary(a: &Sample, b: &Sample) -> io::Result<Lineage934> {
         bitmap_zero: a.peer.bitmap == 0,
         out_of_sync_sectors: a.peer.out_of_sync,
         resync_failed: a.peer.failed,
+        effective_sectors: a.device.dev_size,
+        received_sectors: a.peer.received,
+        sent_sectors: a.peer.sent,
     })
 }
 
@@ -608,8 +632,70 @@ mod tests {
         assert_eq!(
             l.to_string(),
             "lineage csi1/0 minor=100 peer=1 current=JustCreated exposed=Unknown \
-             history_zero=true bitmap_zero=true out_of_sync_sectors=8 failed=0"
+             history_zero=true bitmap_zero=true out_of_sync_sectors=8 failed=0 \
+             effective_sectors=0 received_sectors=0 sent_sectors=0"
         );
+    }
+
+    fn counter_sample(size: u64, received: u64, sent: u64) -> Sample {
+        let mut e = dev_entries(0, UUID_JUST_CREATED, 0);
+        e[0].1 = size.to_ne_bytes().to_vec();
+        let d = device_lineage(&device_payload(enc(&e))).unwrap();
+        let mut pe = peer_entries(size, 0);
+        pe[0].1 = received.to_ne_bytes().to_vec();
+        pe[1].1 = sent.to_ne_bytes().to_vec();
+        let p = peer_lineage(&peer_payload(enc(&pe))).unwrap();
+        assemble(vec![resource()], vec![d], vec![connection()], vec![p]).unwrap()
+    }
+
+    #[test]
+    fn transfer_baseline_exact_line() {
+        let a = counter_sample(260_000, 1234, 5678);
+        let l = summary(&a, &a.clone()).unwrap();
+        assert_eq!(
+            (l.effective_sectors, l.received_sectors, l.sent_sectors),
+            (260_000, 1234, 5678)
+        );
+        assert_eq!(
+            l.to_string(),
+            "lineage csi1/0 minor=100 peer=1 current=JustCreated exposed=Unknown \
+             history_zero=true bitmap_zero=true out_of_sync_sectors=260000 failed=0 \
+             effective_sectors=260000 received_sectors=1234 sent_sectors=5678"
+        );
+        // Reversed fields are not masked.
+        let r = counter_sample(260_000, 5678, 1234);
+        let lr = summary(&r, &r.clone()).unwrap();
+        assert_eq!((lr.received_sectors, lr.sent_sectors), (5678, 1234));
+        assert!(summary(&a, &r).is_err());
+    }
+
+    #[test]
+    fn transfer_counter_drift_refused() {
+        let a = counter_sample(260_000, 1234, 5678);
+        // Nonzero counters are not themselves refused.
+        check_initial(&a, &a.clone(), &a.state, 260_000).unwrap();
+        for b in [
+            counter_sample(260_000, 1235, 5678),
+            counter_sample(260_000, 1233, 5678),
+            counter_sample(260_000, 1234, 5679),
+            counter_sample(260_000, 1234, 5677),
+        ] {
+            assert!(summary(&a, &b).is_err());
+            assert!(summary(&b, &a).is_err());
+            assert!(check_initial(&a, &b, &a.state, 260_000).is_err());
+            assert!(check_initial(&b, &a, &a.state, 260_000).is_err());
+        }
+    }
+
+    #[test]
+    fn transfer_counter_widths_refused() {
+        for i in [0usize, 1] {
+            for w in [0usize, 4, 7, 9, 16] {
+                let mut e = peer_entries(0, 0);
+                e[i].1 = vec![1; w];
+                assert!(peer_stats(&enc(&e)).is_err(), "field {i} width {w}");
+            }
+        }
     }
 
     #[test]
