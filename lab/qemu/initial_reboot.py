@@ -33,11 +33,29 @@ QUIET = 16       # fixed quiet window measured from RESET (s)
 _Stop = initial_qmp._Stop
 
 
-def session_main(cfg, ident, known):
+MARKER_PAIR = "reboot-pair.result"
+MARKER_PAIR_DATA = b"reboot-pair-v1\n"
+PAIR_GAP_US = 1000000   # max guest timestamp gap between the two RESETs (us)
+PAIR_GAP = 1.0          # max monotonic gap between the two frame completions (s)
+# reset_pair=True is a separate, explicit identity-only lab profile: it records
+# that exactly two strict guest RESET notifications were observed followed by
+# a different authenticated boot. It cannot distinguish two actual resets from
+# one (e.g. a possible SeaBIOS hard reset on reboot), never proves a cause, and
+# is never a reboot count, safety inference or authorization of any kind.
+
+
+def _pair_ok(reset_pair):
+    if type(reset_pair) is not bool:
+        raise _Stop("reboot-config")
+
+
+def session_main(cfg, ident, known, *, reset_pair=False):
     """Dedicated session subprocess entry; never returns."""
+    _pair_ok(reset_pair)
+
     def observe(plan, s, custody):
         try:
-            inspect(plan, s, custody, ident, known)
+            inspect(plan, s, custody, ident, known, reset_pair=reset_pair)
         except _Stop as exc:
             if exc.cause.startswith("reboot-") or exc.cause.startswith("blank-"):
                 raise _Stop("protocol") from None
@@ -46,17 +64,20 @@ def session_main(cfg, ident, known):
     G._session_main(cfg, _inspect=observe)
 
 
-def inspect(plan, s, custody, ident, known):
+def inspect(plan, s, custody, ident, known, *, reset_pair=False):
+    _pair_ok(reset_pair)
     # Private, in-memory only; written solely after an irrevocable refusal.
     diag = {"phase": "preboot", "seen": None, "step": None}
     try:
-        return _inspect(plan, s, custody, ident, known, diag)
+        return _inspect(plan, s, custody, ident, known, diag, reset_pair=reset_pair)
     except _Stop as exc:
         _refused(plan, s, diag, exc)
         raise
 
 
-def _inspect(plan, s, custody, ident, known, diag):
+def _inspect(plan, s, custody, ident, known, diag, *, reset_pair=False):
+    _pair_ok(reset_pair)
+    marker, marker_data = (MARKER_PAIR, MARKER_PAIR_DATA) if reset_pair else (MARKER, MARKER_DATA)
     if not B.config_ok(ident, known, PREBOOT) or type(plan.port) is not int:
         raise _Stop("reboot-config")
     host, uuid = plan.host.encode("ascii"), plan.uuid.encode("ascii")
@@ -68,7 +89,7 @@ def _inspect(plan, s, custody, ident, known, diag):
                   b"reboot\n", b"armed-v1", None, diag)
     B._fresh(s)
     diag["phase"] = "reset"
-    quiet = _reset(s, diag, plan) + QUIET
+    quiet = _reset(s, diag, plan, reset_pair=reset_pair) + QUIET
     diag["phase"] = "revalidate"
     _revalidate(plan, s, quiet)
     diag["phase"] = "quiet"
@@ -81,12 +102,12 @@ def _inspect(plan, s, custody, ident, known, diag):
     B._fresh(s)
     diag["phase"] = "marker"
     try:
-        fd = os.open(MARKER, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+        fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                      0o600, dir_fd=plan.dir_fd)
     except OSError:
         raise _Stop("reboot-marker") from None
     try:
-        if os.write(fd, MARKER_DATA) != len(MARKER_DATA):
+        if os.write(fd, marker_data) != len(marker_data):
             raise _Stop("reboot-marker")
     except OSError:
         raise _Stop("reboot-marker") from None
@@ -196,17 +217,27 @@ def _converse(p, s, host, uuid, request, tag, prev, diag):
     return boot, code
 
 
-def _reset(s, diag=None, plan=None):
+def _reset(s, diag=None, plan=None, *, reset_pair=False):
     """Exactly one strict RESET frame within the original deadline; returns
     the monotonic time it completed. s._wait enforces deadline/parent/pins.
     `diag` only retains (never interprets) up to DIAG_MAX already read bytes.
-    With `plan`, at most one exact RTC_CHANGE may precede it (see below)."""
+    With `plan`, at most one exact RTC_CHANGE may precede it (see below).
+    With reset_pair=True exactly two strict RESET frames are required, in
+    distinct reads, as one invalidation interval: nothing between them (no
+    RTC, no other frame, no B._fresh), guest timestamps strictly increasing
+    by at most PAIR_GAP_US and frame completions at most PAIR_GAP apart
+    (also enforced while waiting). Returns the second completion time.
+    Elapsed time bounds are a refusal gate only, never proof of anything."""
+    _pair_ok(reset_pair)
     if s.rbuf:
         raise _Stop("unsolicited")
     buf = b""
     rtc_seen = False
+    first = None    # (monotonic completion, (seconds, microseconds)) of RESET 1
     while True:
         rl, _ = s._wait([s.out], [])
+        if first is not None and time.monotonic() - first[0] > PAIR_GAP:
+            raise _Stop("event")
         if s.out not in rl:
             continue
         chunk = s._read()
@@ -226,7 +257,7 @@ def _reset(s, diag=None, plan=None):
             raise _Stop("event")
         t0 = time.monotonic()
         try:
-            _reset_event(line)
+            stamp = _reset_event(line)
         except _Stop:
             # QEMU 9.1.0 pc: the guest may rewrite the CMOS clock while
             # shutting down, emitting RTC_CHANGE (qapi/misc.json:554-576,
@@ -236,7 +267,7 @@ def _reset(s, diag=None, plan=None):
             # revalidation (ids 11..13, original deadline, no events), then
             # keep waiting for the single original RESET. The RTC value is
             # never used for time, identity or proof; no extra allowance.
-            if plan is None or rtc_seen:
+            if plan is None or rtc_seen or first is not None:
                 raise
             _rtc_event(line)
             rtc_seen = True
@@ -253,6 +284,17 @@ def _reset(s, diag=None, plan=None):
         s.check()
         if diag is not None:
             diag["seen"] = None
+        if not reset_pair:
+            return t0
+        if first is None:
+            # Second frame may already be queued: no B._fresh here.
+            first = (t0, stamp)
+            buf = b""
+            continue
+        (m1, (s1, u1)), (s2, u2) = first, stamp
+        gap = (s2 - s1) * 1000000 + (u2 - u1)
+        if not 0 < gap <= PAIR_GAP_US or not t0 - m1 <= PAIR_GAP:
+            raise _Stop("event")
         return t0
 
 
@@ -288,6 +330,7 @@ def _reset_event(line):
         ok = False
     if not ok:
         raise _Stop("event")
+    return t["seconds"], t["microseconds"]
 
 
 def _rtc_event(line):

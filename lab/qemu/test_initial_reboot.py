@@ -438,6 +438,160 @@ class RebootTest(unittest.TestCase):
         self.assertEqual(fx.refused(), b"refused-v1 preboot other\n")
 
 
+def stamped(sec, us, reason=b"guest-reset", guest=b"true"):
+    return (b'{"timestamp": {"seconds": %d, "microseconds": %d}, "event": "RESET", '
+            b'"data": {"guest": %s, "reason": "%s"}}\r\n' % (sec, us, guest, reason))
+
+
+R2 = stamped(1, 3)
+PAIR = [("f", RESET, 0.4), ("w", R2, 0.1)] + REVAL
+
+
+class _PairFx(_Fx):
+    def run(self):
+        return R.inspect(self.plan, self.s, self.custody, IDENT, KNOWN, reset_pair=True)
+
+    def pair_marker(self):
+        p = os.path.join(self.tmp.name, R.MARKER_PAIR)
+        if os.path.exists(p):
+            with open(p, "rb") as f:
+                return f.read()
+        return None
+
+
+@patch.object(R, "PREBOOT", 1)
+@patch.object(R, "QUIET", 1)
+class ResetPairTest(unittest.TestCase):
+    def ok(self, acts):
+        fx = _PairFx(self, acts, [FIRST, SECOND])
+        self.assertEqual(fx.run(), (BOOT.encode(), BOOT2.encode()))
+        pre = list(initial_ssh._ssh_prefix((2222, IDENT, KNOWN)))
+        self.assertEqual([a for a, _ in fx.argvs],
+                         [pre + ["exec /root/initial-reboot"], pre + ["exec /root/initial-postboot"]])
+        self.assertEqual(fx.log(0), b"reboot\n")
+        self.assertEqual(fx.log(1), b"identify\n")
+        self.assertEqual(fx.pair_marker(), b"reboot-pair-v1\n")
+        st = os.stat(os.path.join(fx.tmp.name, R.MARKER_PAIR))
+        self.assertEqual(st.st_mode & 0o777, 0o600)
+        self.assertIsNone(fx.marker())
+        self.assertFalse(os.path.lexists(os.path.join(fx.tmp.name, R.REFUSED)))
+        self.assertTrue(fx.custody.seal())
+
+    def refuse(self, fx, cause=None, spawns=1):
+        with self.assertRaises(initial_qmp._Stop) as cm:
+            fx.run()
+        if cause is not None:
+            self.assertEqual(cm.exception.cause, cause)
+        self.assertEqual(len(fx.argvs), spawns)
+        self.assertIsNone(fx.marker())
+        if hasattr(fx, "pair_marker"):
+            self.assertIsNone(fx.pair_marker())
+        if spawns == 1:
+            self.assertIn(fx.log(1), (None,))
+        return cm.exception
+
+    def test_two_distinct_resets_full_path(self):
+        self.ok(PAIR)
+
+    def test_guest_stamp_exactly_one_second(self):
+        self.ok([("f", RESET, 0.4), ("w", stamped(2, 2), 0.1)] + REVAL)
+
+    def test_second_frame_split_across_reads(self):
+        self.ok([("f", RESET, 0.4), ("w", R2[:20], 0.1), ("w", R2[20:], 0.1)] + REVAL)
+
+    def test_rtc_then_two_resets_exact_rechecks(self):
+        self.ok([("f", RTC, 0.4)] + REVAL11 + [("w", RESET, 0.1), ("w", R2, 0.1)] + REVAL)
+
+    def test_single_profile_still_refuses_two(self):
+        fx = _Fx(self, PAIR, [FIRST, SECOND])
+        self.refuse(fx)
+
+    def test_pair_refuses_one(self):
+        self.refuse(_PairFx(self, GOOD, [FIRST, SECOND]), "event")
+
+    def test_same_stamp(self):
+        self.refuse(_PairFx(self, [("f", RESET, 0.4), ("w", RESET, 0.1)] + REVAL,
+                            [FIRST, SECOND]), "event")
+
+    def test_reversed_stamp(self):
+        self.refuse(_PairFx(self, [("f", RESET, 0.4), ("w", stamped(1, 1), 0.1)] + REVAL,
+                            [FIRST, SECOND]), "event")
+        self.refuse(_PairFx(self, [("f", RESET, 0.4), ("w", stamped(0, 3), 0.1)] + REVAL,
+                            [FIRST, SECOND]), "event")
+
+    def test_guest_stamp_over_one_second(self):
+        self.refuse(_PairFx(self, [("f", RESET, 0.4), ("w", stamped(2, 3), 0.1)] + REVAL,
+                            [FIRST, SECOND]), "event")
+
+    def test_monotonic_over_one_second(self):
+        self.refuse(_PairFx(self, [("f", RESET, 0.4), ("w", R2, 1.4)] + REVAL,
+                            [FIRST, SECOND]), "event")
+
+    def test_partial_second_never_completes(self):
+        self.refuse(_PairFx(self, [("f", RESET, 0.4), ("w", R2[:20], 0.1)] + REVAL,
+                            [FIRST, SECOND]), "event")
+
+    def test_coalesced(self):
+        self.refuse(_PairFx(self, [("f", RESET + R2, 0.4)] + REVAL, [FIRST, SECOND]), "event")
+
+    def test_trailing_bytes(self):
+        self.refuse(_PairFx(self, [("f", RESET, 0.4), ("w", R2 + b"{", 0.1)] + REVAL,
+                            [FIRST, SECOND]), "event")
+
+    def test_third_reset(self):
+        self.refuse(_PairFx(self, PAIR[:2] + [("w", stamped(1, 4), 0.1)] + REVAL,
+                            [FIRST, SECOND]))
+
+    def test_host_reset(self):
+        host = stamped(1, 3, b"host-qmp-system-reset", b"false")
+        self.refuse(_PairFx(self, [("f", RESET, 0.4), ("w", host, 0.1)] + REVAL,
+                            [FIRST, SECOND]), "event")
+        self.refuse(_PairFx(self, [("f", host, 0.4), ("w", R2, 0.1)] + REVAL,
+                            [FIRST, SECOND]), "event")
+
+    def test_rtc_between(self):
+        self.refuse(_PairFx(self, [("f", RESET, 0.4), ("w", RTC, 0.1), ("w", R2, 0.1)]
+                            + REVAL11 + REVAL, [FIRST, SECOND]), "event")
+
+    def test_revalidation_loss(self):
+        bad = REVAL[:1] + [("q", q("query-name", 9), ret('{"name": "other"}', 9))] + REVAL[2:]
+        self.refuse(_PairFx(self, PAIR[:2] + bad, [FIRST, SECOND]), "mismatch")
+
+    def test_unchanged_boot(self):
+        same = ssh(1, ready(BOOT), b"identify\n", reply("observed-v1", BOOT))
+        fx = _PairFx(self, PAIR, [FIRST, same])
+        self.refuse(fx, "reboot-stale", 2)
+        self.assertIn(fx.log(1), (None, b""))
+
+    def test_non_bool_rejected_before_effects(self):
+        fx = _Fx(self, [], [FIRST, SECOND])
+        for bad in (1, 0, None, "yes"):
+            with self.assertRaises(initial_qmp._Stop) as cm:
+                R.inspect(fx.plan, fx.s, fx.custody, IDENT, KNOWN, reset_pair=bad)
+            self.assertEqual(cm.exception.cause, "reboot-config")
+            with self.assertRaises(initial_qmp._Stop):
+                R._reset(fx.s, None, fx.plan, reset_pair=bad)
+        self.assertEqual(fx.argvs, [])
+        self.assertIsNone(fx.refused())
+
+
+class SessionMainPairTest(unittest.TestCase):
+    def test_wires_flag_and_rejects_non_bool(self):
+        seen = {}
+
+        def fake(cfg, _inspect=None):
+            seen["obs"] = _inspect
+
+        with patch.object(G, "_session_main", fake):
+            with self.assertRaises(initial_qmp._Stop):
+                R.session_main(object(), IDENT, KNOWN, reset_pair=1)
+            self.assertNotIn("obs", seen)
+            R.session_main(object(), IDENT, KNOWN, reset_pair=True)
+        with patch.object(R, "inspect") as m:
+            seen["obs"]("p", "s", "c")
+        m.assert_called_once_with("p", "s", "c", IDENT, KNOWN, reset_pair=True)
+
+
 class SessionMainTest(unittest.TestCase):
     def test_causes_collapse_to_protocol(self):
         seen = {}
