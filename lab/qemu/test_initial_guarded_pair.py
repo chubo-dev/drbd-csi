@@ -13,7 +13,7 @@ identity, no live custody and no full copy proof.
 
 Issue 12 ordered manifest: before either launch the controller builds one
 immutable ordered two-node manifest (canonical QEMU UUID as vm_id, host, MAC,
-QMP port, directory and file paths, fstat (device, inode) of directory,
+management port, directory and file paths, fstat (device, inode) of directory,
 overlay, data, seed and base, base digest; never fd numbers or credentials),
 joined to the exact terminal pins and validated with initial_terminal.derive.
 Each session recomputes its own local part from its observer plan and fresh
@@ -58,8 +58,10 @@ def local_of(p):
     """One node's local part from a plan dict and the actual fstats of its
     descriptors. Descriptor numbers themselves are never included."""
     import initial_launch as L
+    if type(p["port"]) is not int:  # no masking through int coercion
+        raise ValueError("port type")
     st = [os.fstat(p[k]) for k in STAT_FDS]
-    return {"vm_id": p["uuid"], "host": p["host"], "mac": p["mac"], "qmp_port": int(p["port"]),
+    return {"vm_id": p["uuid"], "host": p["host"], "mac": p["mac"], "management_port": p["port"],
             "directory": p["directory"],
             "files": [os.path.join(p["directory"], n) for n in L.FILES],
             "base_path": p["base_path"], "base_sha512": p["base_sha512"],
@@ -232,6 +234,7 @@ import initial_probe as ip  # noqa: E402
 import test_initial_launch as tl  # noqa: E402
 import test_initial_pair as tip  # noqa: E402
 import test_initial_ssh as tis_ssh  # noqa: E402
+import test_initial_terminal as tterm  # noqa: E402
 import initial_terminal as it  # noqa: E402
 
 
@@ -250,12 +253,31 @@ class GuardedPair(tip.Pair):
             fx.setUp()
             self.addCleanup(fx.tearDown)
             self.fx.append(fx)
+        # Coherent identity fixture, patched for this test only: the made VM
+        # identities are the launch UUIDs and the terminal endpoint ports are
+        # the fresh fixture management listeners (QMP itself is stdio).
+        import test_initial as ti
+        vms = (tl.UUID, UUID8)
+
+        def col(rows):
+            return [(vms[i],) + tuple(r[1:]) for i, r in enumerate(rows)]
+        for name, val in (("VMS", vms), ("PRE", col(ti.PRE)), ("MADE", col(ti.MADE)),
+                          ("BOUND", col(ti.BOUND)), ("DISK", col(ti.DISK))):
+            self.enterContext(patch.object(ti, name, val))
+        ep = tuple((self.fx[i].port,) + tuple(tis_ssh.EP[i][1:]) for i in range(2))
+        self.enterContext(patch.object(tis_ssh, "EP", ep))
+        self.enterContext(patch.object(tterm, "EP", ep))
         super().setUp()
         self.stops = []
         # Coherent fixture: the launch hosts are the terminal's ordered hosts.
         self.hosts = tuple(self.terminal_pins(i)["host"] for i in range(2))
-        self.lplans = self.good_plans()
-        self.assertNotEqual(self.lplans[0].port, self.lplans[1].port)
+        good = self.good_plans()
+        self.assertNotEqual(good[0].port, good[1].port)
+        # Pin ONCE, before self.lplans is exposed: the approved ordered local
+        # rows (original fstats) and the controller evidence. Never re-pinned.
+        self.local_pin = encode([local_of(dataclasses.asdict(p)) for p in good])
+        self.ctl_pin = self._ctl()
+        self.lplans = good
 
     def good_plans(self):
         return [self.fx[0].plan(host=self.hosts[0]),
@@ -264,17 +286,32 @@ class GuardedPair(tip.Pair):
     def _ctl(self):
         """Controller-held pins: original endpoint pair, approved boots, made
         identities, terminal plan, inventory digest."""
-        return encode({"eps": [list(e) for e in tis_ssh.EP],
+        def ep(e):  # synthetic paths stay local; only their digest is pinned
+            if type(e[0]) is not int:
+                raise ValueError("endpoint port")
+            return [e[0], hashlib.sha256(encode(list(e[1:]))).hexdigest()]
+        return encode({"eps": [[ep(e) for e in tis_ssh.EP], [ep(e) for e in tterm.EP]],
                        "boot": [self.bound[i][6] for i in range(2)],
-                       "made": repr(self.t._made), "plan": self.plan, "inv": self.inv})
+                       "made": [list(m) for m in self.t._made],
+                       "tbound": self.t._bound,
+                       "bound": [list(b) for b in self.bound],
+                       "run": self.t.run, "hosts": list(self.hosts),
+                       "plan": self.plan, "inv": self.inv})
 
     def manifest(self):
-        """The ordered two-node manifest; ValueError on any incoherence."""
+        """The ordered two-node manifest; ValueError on any incoherence.
+        Requires exact equality with the setUp pins on every recompute."""
         if self._ctl() != self.ctl_pin:
             raise ValueError("controller pins")
+        if tis_ssh.EP != tterm.EP:
+            raise ValueError("endpoints")
         tps = [self.terminal_pins(i) for i in range(2)]
         locs = [local_of(dataclasses.asdict(p)) for p in self.lplans]
+        if encode(locs) != self.local_pin:
+            raise ValueError("approved local rows")
         hosts = tuple(loc["host"] for loc in locs)
+        if hosts != self.hosts:
+            raise ValueError("host order")
         nodes = []
         for i, (loc, tp) in enumerate(zip(locs, tps)):
             v = loc["vm_id"]
@@ -284,15 +321,21 @@ class GuardedPair(tip.Pair):
                 it.derive(i, tp)
             except ip.ProbeError:
                 raise ValueError("terminal pins") from None
+            port, made = loc["management_port"], self.t._made[i][0]
+            if not (v == tp["vm"] == made and type(tp["vm"]) is str):
+                raise ValueError("uuid join")
+            if not (type(port) is int and type(tp["port"]) is int
+                    and type(tis_ssh.EP[i][0]) is int
+                    and port == tp["port"] == tis_ssh.EP[i][0] == tterm.EP[i][0]):
+                raise ValueError("port join")
             if ((tp["run"], tp["plan"], tp["sha256"]) != (self.t.run, self.plan, self.inv)
                     or (tp["left"], tp["right"]) != hosts or tp["host"] != hosts[i]
-                    or tp["port"] != tis_ssh.EP[i][0] or tp["boot"] != self.bound[i][6]
-                    or tp["vm"] != self.t._made[i][0]):
+                    or tp["boot"] != self.bound[i][6]):
                 raise ValueError("terminal join")
             nodes.append({"ordinal": i, "local": loc,
                           "terminal": {k: tp[k] for k in ("vm", "host", "port", "boot")}})
-        for k in ("vm_id", "host", "mac", "qmp_port", "directory", "base_sha512"):
-            if k != "base_sha512" and locs[0][k] == locs[1][k]:
+        for k in ("vm_id", "host", "mac", "management_port", "directory"):
+            if locs[0][k] == locs[1][k]:
                 raise ValueError("duplicate " + k)
         if set(locs[0]["files"]) & set(locs[1]["files"]):
             raise ValueError("duplicate path")
@@ -335,8 +378,8 @@ class GuardedPair(tip.Pair):
             return ""
 
     def start_pair(self, modes=("", "")):
-        # Refuse before any launch on any incoherence (raises).
-        self.ctl_pin = self._ctl()
+        # Refuse before any launch on any incoherence (raises). The setUp pins
+        # are never re-taken here.
         self.man = encode(self.manifest())
         self.mdig = hashlib.sha256(self.man).hexdigest()
         self.bound_dig = [self.mdig, self.mdig]
@@ -485,6 +528,74 @@ class GuardedPair(tip.Pair):
                            "terminal-host": {0: {"host": h[1]}}}.items():
             with self.subTest(name):
                 self._refuse_before_launch(over=over)
+
+    def test_terminal_identity_is_launch_identity(self):
+        good = self.good_plans()
+        self.start_pair()
+        nodes = json.loads(self.man.decode("ascii"))["nodes"]
+        for i in range(2):
+            tp = self.terminal_pins(i)
+            self.assertEqual((tp["vm"], tp["port"]), (good[i].uuid, good[i].port))
+            self.assertIs(type(tp["port"]), int)
+            self.assertEqual(nodes[i]["terminal"]["vm"], good[i].uuid)
+            self.assertEqual(nodes[i]["terminal"]["port"], good[i].port)
+            self.assertEqual(tis_ssh.EP[i][0], good[i].port)
+            self.assertEqual(tterm.EP[i][0], good[i].port)
+        self.assertTrue(self.ready())
+        self.assertIsNone(self.run_pair())
+        self.assertEqual(self.stops, [(0, 14), (1, 14)])
+        self.assertEqual(self.finish(), [C.Disposal(True, "disposed")] * 2 + [-9, -9])
+
+    def test_swapped_single_field_refused_before_launch(self):
+        for field in ("uuid", "port", "mac", "data_fd", "directory"):
+            with self.subTest(field):
+                p0, p1 = self.good_plans()
+                a, b = getattr(p0, field), getattr(p1, field)
+                self.assertNotEqual(a, b)
+                self._refuse_before_launch([dataclasses.replace(p0, **{field: b}),
+                                            dataclasses.replace(p1, **{field: a})])
+
+    def test_port_type_change_refused_before_launch(self):
+        p0, p1 = self.good_plans()
+        self._refuse_before_launch([p0, dataclasses.replace(p1, port=float(p1.port))])
+
+    def test_changed_controller_pins_refused_before_launch(self):
+        good = self.good_plans()
+        ep = tis_ssh.EP
+        swapped = (ep[1], ep[0])
+        b0 = self.bound[0]
+        cases = {
+            "bound": lambda: self.bound.__setitem__(0, b0[:6] + (self.bound[1][6],) + b0[7:]),
+            "both-eps": lambda: (setattr(tis_ssh, "EP", swapped),
+                                 setattr(tterm, "EP", swapped)),
+            "one-ep": lambda: setattr(tis_ssh, "EP", swapped),
+            "ep-path": lambda: (setattr(tis_ssh, "EP", ((ep[0][0], "/x", ep[0][2]), ep[1])),
+                                setattr(tterm, "EP", tis_ssh.EP)),
+        }
+        for name, change in cases.items():
+            with self.subTest(name):
+                change()
+                try:
+                    self._refuse_before_launch(good)
+                finally:
+                    tis_ssh.EP = tterm.EP = ep
+                    self.bound[0] = b0
+
+    def test_changed_pin_after_first_stop_sticky(self):
+        self.start_pair()
+        self.assertTrue(self.ready())
+        b1 = self.bound[1]
+
+        def change(i):
+            if i == 0:
+                self.bound[1] = b1[:6] + (self.bound[0][6],) + b1[7:]
+        with self.assertRaises(ip.ProbeError):
+            self.run_pair(after_stop=change)
+        self.assertEqual(self.order, [0])
+        self.assertEqual([i for i, _ in self.stops], [0])
+        self.bound[1] = b1
+        self.assertFalse(self.quiet())  # sticky after restoring
+        self.refused(2)
 
     def test_substituted_plan_after_ready_refused(self):
         self.start_pair()
