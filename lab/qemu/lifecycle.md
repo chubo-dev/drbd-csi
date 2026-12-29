@@ -1359,11 +1359,17 @@ Bilateral offline comparison (`copy_usage.py`): after both peers'
 `check-allocation` on each, concatenate on stdin, in this order, the source
 block (its sample lines with `peer=1`, its `usage` line, its
 `mapped_bytes=… budget_bytes=…` line) then the target block (`peer=0`), and
-run `python3 -I lab/qemu/copy_usage.py < bundle`. It takes no arguments,
-opens no paths and runs nothing. Input is at most 128 KiB of exact ASCII
+run `python3 -I lab/qemu/copy_usage.py LEFT < bundle`. Both peers'
+`monitor-copy` and both detached `check-allocation` probes must have
+succeeded before a bundle is formed. `LEFT` is the only and required
+argument: the externally pinned left guest name (`csi` plus 1 to 16 ASCII
+digits, such as a generated `csi12345678`), checked before any input is
+read. It is never inferred from the bundle and never echoed. It opens no
+paths and runs nothing; an input read failure is the fixed refusal. Input is at most 128 KiB of exact ASCII
 LF lines with unpadded decimals. Each side must have 3 to 60 contiguous
-`Held` samples with stable geometry and 8 MiB metadata total, used within
-totals, the `csi1` copy sequence above, and a `usage` line that matches an
+`Held` samples with stable geometry, a nonzero 64 KiB aligned data total
+and 8 MiB metadata total, used within totals, every row on both peers naming
+exactly `LEFT`, the copy sequence above, and a `usage` line that matches an
 exact recomputation. Kernel readings must be 64 KiB (data) and 4 KiB
 (metadata) aligned; lifetime data peak at most 128 MiB (one thin volume),
 metadata growth at most 1 MiB and peak at most 4 MiB. The detached mapped

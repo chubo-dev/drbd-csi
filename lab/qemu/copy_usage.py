@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Offline bilateral sampled budget comparison for issue #10 (lab only).
 
+Usage: copy_usage.py LEFT < bundle, where LEFT is the externally pinned left
+guest name (csi + 1..16 ASCII digits). Every sample on both peers must name
+exactly LEFT; it is never inferred from input and never echoed.
+
 Reads bounded stdin: exactly two blocks, source (peer=1) then target
 (peer=0). Each block is 3..60 `guest_inventory monitor-copy` sample lines,
 its single `usage ...` summary line, then one independently obtained detached
@@ -21,7 +25,7 @@ MAX_INPUT = 128 * 1024
 MIN_SAMPLES = 3
 MAX_SAMPLES = 60
 EFFECTIVE = 262_056
-RESOURCE = "csi1"
+LEFT_RE = re.compile(r"csi[0-9]{1,16}", re.ASCII)
 DATA_ALIGN = 64 * 1024
 META_ALIGN = 4 * 1024
 BUDGET = 128 * 1024 * 1024
@@ -37,7 +41,7 @@ SAMPLE_RE = re.compile(
     + r" meta_total=" + N + r" meta_used=" + N + r" Held"
     r" kernel_data_before=" + N + r" kernel_meta_before=" + N
     + r" kernel_data_after=" + N + r" kernel_meta_after=" + N
-    + r" copy " + RESOURCE + r" peer=([01])"
+    + r" copy ([!-~]+) peer=([01])"
     r" phase=(Joined|SyncSource|SyncTarget|Established) quorum=(true|false)"
     r" effective_sectors=" + N + r" sent_sectors=" + N
     + r" received_sectors=" + N + r" out_of_sync_sectors=" + N
@@ -72,16 +76,22 @@ def nums(m, groups):
     return out
 
 
-def parse_sample(line):
+def valid_left(left):
+    return isinstance(left, str) and LEFT_RE.fullmatch(left) is not None
+
+
+def parse_sample(line, left):
+    need(valid_left(left))
     m = SAMPLE_RE.fullmatch(line)
     need(m is not None)
+    need(m.group(10) == left)
     v = nums(m, range(1, 10))
-    e, s, r, o = nums(m, range(13, 17))
+    e, s, r, o = nums(m, range(14, 18))
     return {
         "i": v[0], "dt": v[1], "du": v[2], "mt": v[3], "mu": v[4],
         "kb": (v[5], v[6]), "ka": (v[7], v[8]),
-        "peer": int(m.group(10)), "phase": m.group(11),
-        "quorum": m.group(12) == "true",
+        "peer": int(m.group(11)), "phase": m.group(12),
+        "quorum": m.group(13) == "true",
         "eff": e, "sent": s, "recv": r, "oos": o,
     }
 
@@ -110,12 +120,13 @@ def check_copy(prev, p, peer):
     need(p["oos"] <= prev["oos"] and d >= qd)
 
 
-def validate_side(lines, peer):
+def validate_side(lines, peer, left):
     need(MIN_SAMPLES + 2 <= len(lines) <= MAX_SAMPLES + 2)
-    samples = [parse_sample(x) for x in lines[:-2]]
+    samples = [parse_sample(x, left) for x in lines[:-2]]
     n = len(samples)
     geom = (samples[0]["dt"], samples[0]["mt"])
     need(geom[1] == META_TOTAL)
+    need(geom[0] > 0 and geom[0] % DATA_ALIGN == 0)
     prev = None
     for idx, p in enumerate(samples, 1):
         need(p["i"] == idx)
@@ -177,15 +188,17 @@ def split_blocks(text):
     return lines[:cuts[0] + 1], lines[cuts[0] + 1:]
 
 
-def compare(raw):
+def compare(raw, left):
     """Return output text or raise Refused. Nothing partial is returned."""
+    need(valid_left(left))
     need(len(raw) <= MAX_INPUT)
     try:
         text = raw.decode("ascii")
     except UnicodeDecodeError:
         raise Refused()
     src, tgt = split_blocks(text)
-    sides = [("source", validate_side(src, 1)), ("target", validate_side(tgt, 0))]
+    sides = [("source", validate_side(src, 1, left)),
+             ("target", validate_side(tgt, 0, left))]
     keys = ("data_peak", "data_growth", "meta_peak", "meta_growth",
             "window_data_peak", "window_data_growth", "window_meta_peak",
             "window_meta_growth", "detached_mapped")
@@ -195,17 +208,20 @@ def compare(raw):
     )
 
 
-def main(stdin=None, stdout=None, stderr=None):
+def main(argv=None, stdin=None, stdout=None, stderr=None):
+    argv = sys.argv[1:] if argv is None else argv
     stdin = stdin or sys.stdin.buffer
     stdout = stdout or sys.stdout
     stderr = stderr or sys.stderr
-    if len(sys.argv) > 1 and stdin is sys.stdin.buffer:
+    # LEFT is the externally pinned left guest name; validated before any read.
+    if len(argv) != 1 or not valid_left(argv[0]):
         stderr.write(ERROR + "\n")
         return 1
-    raw = stdin.read(MAX_INPUT + 1)
+    left = argv[0]
     try:
-        out = compare(raw)
-    except Refused:
+        raw = stdin.read(MAX_INPUT + 1)
+        out = compare(raw, left)
+    except (Refused, OSError):
         stderr.write(ERROR + "\n")
         return 1
     stdout.write(out)

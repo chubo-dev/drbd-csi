@@ -14,7 +14,10 @@ DT = 1024 * MiB
 MT = 8 * MiB
 
 
-def side(peer, phases, data, meta, mapped=None, budget=cu.BUDGET):
+LEFT = "csi12345678"
+
+
+def side(peer, phases, data, meta, mapped=None, budget=cu.BUDGET, name=LEFT):
     """phases: list of (phase, progress); data/meta: per-sample (before, after)."""
     lines = []
     for i, ((ph, d), (db, da), (mb, ma)) in enumerate(zip(phases, data, meta), 1):
@@ -24,7 +27,7 @@ def side(peer, phases, data, meta, mapped=None, budget=cu.BUDGET):
             f"sample {i} data_total={DT} data_used={da} meta_total={MT} meta_used={ma} Held"
             f" kernel_data_before={db} kernel_meta_before={mb}"
             f" kernel_data_after={da} kernel_meta_after={ma}"
-            f" copy csi1 peer={peer} phase={ph} quorum=true effective_sectors={E}"
+            f" copy {name} peer={peer} phase={ph} quorum=true effective_sectors={E}"
             f" sent_sectors={sent} received_sectors={recv} out_of_sync_sectors={oos}"
         )
     ps = [p for p, _ in phases]
@@ -62,19 +65,82 @@ def tgt_side(**kw):
     return side(0, phases, data, meta, **kw)
 
 
-def run(lines, raw=None):
-    data = raw if raw is not None else ("\n".join(lines) + "\n").encode()
+class NoRead(io.BytesIO):
+    def read(self, *a):
+        raise AssertionError("read before argument validation")
+
+
+class Lost(io.BytesIO):
+    def read(self, *a):
+        raise OSError("lost")
+
+
+def run(lines, raw=None, argv=(LEFT,), stdin=None):
+    if stdin is None:
+        data = raw if raw is not None else ("\n".join(lines) + "\n").encode()
+        stdin = io.BytesIO(data)
     out, err = io.StringIO(), io.StringIO()
-    code = cu.main(io.BytesIO(data), out, err)
+    code = cu.main(list(argv), stdin, out, err)
     return code, out.getvalue(), err.getvalue()
 
 
 class CopyUsage(unittest.TestCase):
-    def refused(self, lines=None, raw=None):
-        code, out, err = run(lines, raw)
+    def refused(self, lines=None, raw=None, argv=(LEFT,), stdin=None):
+        code, out, err = run(lines, raw, argv, stdin)
         self.assertEqual(code, 1)
         self.assertEqual(out, "")
         self.assertEqual(err, cu.ERROR + "\n")
+
+    def test_dynamic_names(self):
+        for name in ("csi1", "csi7", "csi10", "csi12345678", "csi" + "9" * 16,
+                     "csi0", "csi" + "0" * 16):
+            code, out, err = run(src_side(name=name) + tgt_side(name=name), argv=(name,))
+            self.assertEqual((code, err), (0, ""), name)
+            self.assertNotIn(name, out)
+
+    def test_bad_args_before_io(self):
+        good = ("\n".join(src_side() + tgt_side()) + "\n").encode()
+        for argv in ((), (LEFT, LEFT), (LEFT, "x"), ("",), ("csi",), ("CSI1",),
+                     ("csi" + "1" * 17,), ("csi1 ",), (" csi1",), ("csi1\n",),
+                     ("csi١",), ("csi１",), ("csix",), ("vm1",),
+                     ("csi-1",), ("csi1x",)):
+            self.refused(argv=argv, stdin=NoRead(good))
+
+    def test_resource_mismatch(self):
+        other = "csi12345679"
+        both = src_side() + tgt_side()
+        # Coherent substitution on both peers against the pinned name.
+        self.refused(src_side(name=other) + tgt_side(name=other))
+        self.refused(both, argv=(other,))
+        # Whole-side substitution on either side.
+        self.refused(src_side(name=other) + tgt_side())
+        self.refused(src_side() + tgt_side(name=other))
+        # One-row swap in either direction, at each row position.
+        s, t = src_side(), tgt_side()
+        for blk, peer_rows in ((0, len(s) - 2), (1, len(t) - 2)):
+            for i in range(peer_rows):
+                for a, b in ((LEFT, other), (other, LEFT)):
+                    ss, tt = src_side(name=a), tgt_side(name=a)
+                    rows = ss if blk == 0 else tt
+                    rows[i] = rows[i].replace(f" copy {a} ", f" copy {b} ")
+                    self.refused(ss + tt, argv=(LEFT,))
+        for bad in ("csi" + "1" * 17, "csié", "CSI12345678", "csi1234567",
+                    "csi123456789", "x"):
+            r = src_side()
+            r[1] = r[1].replace(f" copy {LEFT} ", f" copy {bad} ")
+            raw = ("\n".join(r + tgt_side()) + "\n").encode("utf-8")
+            self.refused(raw=raw)
+
+    def test_malformed_data_total(self):
+        phases = [("Joined", 0), ("SyncTarget", 10), ("Established", E)]
+        z = [(0, 0)] * 3
+        for dt in (0, 4096, DT + 4096):
+            t = side(0, phases, z, [(MiB, MiB)] * 3)
+            t = [x.replace(f"data_total={DT} ", f"data_total={dt} ") for x in t]
+            self.refused(src_side() + t)
+
+    def test_input_io_loss(self):
+        self.refused(stdin=Lost())
 
     def test_asymmetric_success_full_target(self):
         code, out, err = run(src_side() + tgt_side())
