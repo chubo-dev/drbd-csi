@@ -75,11 +75,17 @@ def session_main(cfg, ident, known, *, reset_pair=False):
 def inspect(plan, s, custody, ident, known, *, reset_pair=False):
     _pair_ok(reset_pair)
     # Private, in-memory only; written solely after an irrevocable refusal.
-    diag = {"phase": "preboot", "seen": None, "step": None}
+    diag = {"phase": "preboot", "seen": None, "step": None, "trail": None}
+    if reset_pair:
+        try:
+            diag["trail"] = _Trail(s.deadline)
+        except Exception:
+            pass
     try:
         return _inspect(plan, s, custody, ident, known, diag, reset_pair=reset_pair)
     except _Stop as exc:
         _refused(plan, s, diag, exc)
+        _trail_refused(plan, diag, exc)
         raise
 
 
@@ -90,6 +96,7 @@ def _inspect(plan, s, custody, ident, known, diag, *, reset_pair=False):
         raise _Stop("reboot-config")
     host, uuid = plan.host.encode("ascii"), plan.uuid.encode("ascii")
     prefix = initial_ssh._ssh_prefix((plan.port, ident, known))
+    _mark(diag, "preboot")
     B._preboot(plan, s, time.monotonic() + PREBOOT)
     B._fresh(s)
     diag["phase"] = "arm"
@@ -97,18 +104,23 @@ def _inspect(plan, s, custody, ident, known, diag, *, reset_pair=False):
                   b"reboot\n", b"armed-v1", None, diag)
     B._fresh(s)
     diag["phase"] = "reset"
+    _mark(diag, "reset-wait")
     quiet = _reset(s, diag, plan, reset_pair=reset_pair) + QUIET
     diag["phase"] = "revalidate"
+    _mark(diag, "revalidate")
     _revalidate(plan, s, quiet)
     diag["phase"] = "quiet"
+    _mark(diag, "quiet")
     while time.monotonic() < quiet:
         B._tick(s)  # any QMP byte (second RESET/NIC event) refuses
     B._fresh(s)
     diag["phase"] = "identify"
+    _mark(diag, "identify")
     boot2 = _once(s, custody, prefix + (REMOTE_POSTBOOT,), host, uuid,
                   b"identify\n", b"observed-v1", boot1, diag)
     B._fresh(s)
     diag["phase"] = "marker"
+    _mark(diag, "marker")
     try:
         fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                      0o600, dir_fd=plan.dir_fd)
@@ -140,10 +152,14 @@ def _once(s, custody, argv, host, uuid, request, tag, prev, diag):
     if not isinstance(p, subprocess.Popen):
         custody.poisoned = True
         raise _Stop("reboot-spawn")
+    _mark(diag, "%s-spawn" % diag.get("phase"))
     try:
         boot, code = _converse(p, s, host, uuid, request, tag, prev, diag)
     except BaseException as e:
+        # First failure is recorded before teardown; teardown is only noted.
+        _fail(diag, e.cause if isinstance(e, _Stop) else "reboot-internal")
         B._end(p, custody)
+        _mark(diag, "uncertain" if custody.poisoned else "reaped")
         if isinstance(e, _Stop):
             raise
         raise _Stop("reboot-internal") from None
@@ -159,13 +175,22 @@ def _converse(p, s, host, uuid, request, tag, prev, diag):
     fi, fo, fe = p.stdin.fileno(), p.stdout.fileno(), p.stderr.fileno()
     for fd in (fi, fo, fe):
         os.set_blocking(fd, False)
+    pair = diag.get("trail") is not None
+    cap = STDERR_PAIR if pair else 1   # same single read; any byte still refuses
     out = b""
     while b"\n" not in out:
         rl, _ = B._tick(s, [fo, fe])
-        if fe in rl and B._chunk(fe, 1) is not None:
-            raise _Stop("reboot-stderr")
+        if fe in rl:
+            c = _early(fe, cap, diag, "early-eof-err")
+            if c is not None:
+                if pair:
+                    _mark(diag, "stderr-" + _ssh_class(c))
+                raise _Stop("reboot-stderr")
         if fo in rl:
-            out += B._chunk(fo, B.MAX_LINE + 1 - len(out)) or b""
+            c = _early(fo, B.MAX_LINE + 1 - len(out), diag, "early-eof-out") or b""
+            if c and not out:
+                _mark(diag, "ready")
+            out += c
             if len(out) > B.MAX_LINE:
                 raise _Stop("reboot-protocol")
     line, extra = out.split(b"\n", 1)
@@ -178,6 +203,7 @@ def _converse(p, s, host, uuid, request, tag, prev, diag):
     if prev is not None and boot == prev:
         raise _Stop("reboot-stale")
     diag["step"] = "validated"
+    _mark(diag, "validated")
     B._fresh(s)
     if select.select([fo, fe], [], [], 0)[0]:
         raise _Stop("reboot-unsolicited")
@@ -187,6 +213,8 @@ def _converse(p, s, host, uuid, request, tag, prev, diag):
         if fo in rl or fe in rl:
             raise _Stop("reboot-unsolicited")
         if fi in wl:
+            if diag["step"] != "writing":
+                _mark(diag, "writing")
             diag["step"] = "writing"  # Partial delivery is possible from here.
             try:
                 data = data[os.write(fi, data):]
@@ -196,33 +224,52 @@ def _converse(p, s, host, uuid, request, tag, prev, diag):
                 raise _Stop("reboot-ssh") from None
     diag["step"] = "sent"
     p.stdin.close()
+    _mark(diag, "sent")
     want = tag + b" " + host + b" " + uuid + b" " + boot + b"\n"
     out, open_ = b"", {fo, fe}
     while open_:
         rl, _ = B._tick(s, sorted(open_))
         if fe in rl:
-            c = B._chunk(fe, 1, eof_ok=True)
+            c = B._chunk(fe, cap, eof_ok=True)
             if c:
+                if pair:
+                    _mark(diag, "stderr-" + _ssh_class(c))
                 raise _Stop("reboot-stderr")
             if c == b"":
                 open_.discard(fe)
+                _mark(diag, "eof-err")
         if fo in rl:
             c = B._chunk(fo, len(want) + 1 - len(out), eof_ok=True)
             if c == b"":
                 open_.discard(fo)
+                _mark(diag, "eof-out")
+            elif c and not out:
+                _mark(diag, "reply")
             out += c or b""
             if len(out) > len(want) or not want.startswith(out):
                 raise _Stop("reboot-protocol")
     if out != want:
         raise _Stop("reboot-protocol")
     diag["step"] = "ack"
+    _mark(diag, "ack")
     while p.poll() is None:
         B._tick(s)
     code = p.returncode
     if type(code) is not int:
         raise _Stop("reboot-wait")
     diag["step"] = "exited"
+    _mark(diag, "exited")
     return boot, code
+
+
+def _early(fd, n, diag, code):
+    """B._chunk unchanged; only names which pipe raised blank-eof."""
+    try:
+        return B._chunk(fd, n)
+    except _Stop as e:
+        if getattr(e, "cause", None) == "blank-eof":
+            _mark(diag, code)
+        raise
 
 
 def _reset(s, diag=None, plan=None, *, reset_pair=False):
@@ -295,6 +342,7 @@ def _reset(s, diag=None, plan=None, *, reset_pair=False):
                 raise
             _rtc_event(line)
             rtc_seen = True
+            _mark(diag, "rtc")
             if diag is not None:
                 diag["seen"] = None
             s.check()
@@ -313,13 +361,122 @@ def _reset(s, diag=None, plan=None, *, reset_pair=False):
         if first is None:
             # Second frame may already be queued: no B._fresh here.
             first = (t0, stamp)
+            _mark(diag, "reset1")
             buf, carry = rest, bool(rest)
             continue
         (m1, (s1, u1)), (s2, u2) = first, stamp
         gap = (s2 - s1) * 1000000 + (u2 - u1)
         if not 0 < gap <= PAIR_GAP_US or not 0 <= t0 - m1 <= PAIR_GAP:
             raise _Stop("event")
+        _mark(diag, "reset2")
         return t0
+
+
+# Pair-profile refusal trail: diagnostic only, never read, never authority.
+TRAIL = "reboot.trail"
+TRAIL_MAX = 32       # entries, including one slot reserved for the first refusal
+TRAIL_CLAMP = 660    # deciseconds
+STDERR_PAIR = 128    # pair profile: cap of the same single stderr read
+_SSH_ERR = (
+    (b"Connection timed out during banner exchange", "banner-timeout"),
+    (b"kex_exchange_identification", "kex"),
+    (b"ssh: connect to host", "connect"),
+    (b"Connection closed", "closed"),
+    (b"Connection reset", "reset"),
+    (b"Permission denied", "denied"),
+    (b"Host key verification failed", "host-key"),
+    (b"@@@@", "host-key"),
+    (b"Warning:", "warning"),
+)
+_TRAIL_FAIL = ("custody", "spawn", "internal", "exit", "stderr", "protocol",
+               "unsolicited", "mismatch", "stale", "ssh", "wait", "blank-eof",
+               "qmp-unsolicited", "deadline", "parent-lost", "child-exit",
+               "pins", "event", "other")
+_TRAIL_VOCAB = frozenset(
+    ("preboot", "arm-spawn", "identify-spawn", "ready", "validated", "writing",
+     "sent", "reply", "eof-out", "eof-err", "ack", "exited", "early-eof-out",
+     "early-eof-err", "reset-wait", "rtc", "reset1", "reset2", "revalidate",
+     "quiet", "identify", "marker", "reaped", "uncertain")
+    + tuple("stderr-" + k for k in ("banner-timeout", "kex", "connect", "closed",
+                                    "reset", "denied", "host-key", "warning", "other"))
+    + tuple("fail-" + k for k in _TRAIL_FAIL))
+
+
+def _bucket(x):
+    return int(max(0, min(TRAIL_CLAMP, x * 10)))
+
+
+class _Trail:
+    __slots__ = ("t0", "end", "rows", "failed")
+
+    def __init__(self, deadline):
+        self.end = float(deadline)
+        self.t0 = time.monotonic()
+        self.rows = []
+        self.failed = False
+
+    def _add(self, code):
+        now = time.monotonic()
+        self.rows.append((code, _bucket(now - self.t0), _bucket(self.end - now)))
+
+    def mark(self, code):
+        if len(self.rows) < TRAIL_MAX - 1:
+            self._add(code)
+
+    def fail(self, code):
+        if not self.failed:
+            self.failed = True
+            self._add(code)
+
+
+def _mark(diag, code):
+    try:
+        t = diag.get("trail")
+        if t is not None:
+            t.mark(code)
+    except Exception:
+        pass
+
+
+def _fail(diag, cause):
+    try:
+        t = diag.get("trail")
+        if t is not None:
+            k = "event" if cause == "event" else _CAUSES.get(cause, "other")
+            t.fail("fail-" + k)
+    except Exception:
+        pass
+
+
+def _ssh_class(c):
+    for head, label in _SSH_ERR:
+        if c.startswith(head):
+            return label
+    return "other"
+
+
+def _trail_refused(plan, diag, exc):
+    """After irrevocable refusal only: one bounded write to a new private
+    file. Unknown codes or buckets are dropped. Never raises."""
+    try:
+        t = diag.get("trail")
+        if t is None:
+            return
+        _fail(diag, getattr(exc, "cause", None))
+        lines = []
+        for code, e, r in t.rows[:TRAIL_MAX]:
+            if (code in _TRAIL_VOCAB and type(e) is int and type(r) is int
+                    and 0 <= e <= TRAIL_CLAMP and 0 <= r <= TRAIL_CLAMP):
+                lines.append("%s %d %d\n" % (code, e, r))
+        data = "".join(lines).encode("ascii")
+        fd = os.open(TRAIL, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o600, dir_fd=plan.dir_fd)
+        try:
+            os.write(fd, data)
+        finally:
+            os.close(fd)
+    except Exception:
+        pass
 
 
 RTC_PATH = "/machine/unattached/device[4]/rtc"   # observed literal, pc profile

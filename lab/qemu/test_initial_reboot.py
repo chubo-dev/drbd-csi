@@ -475,6 +475,7 @@ class ResetPairTest(unittest.TestCase):
         self.assertEqual(st.st_mode & 0o777, 0o600)
         self.assertIsNone(fx.marker())
         self.assertFalse(os.path.lexists(os.path.join(fx.tmp.name, R.REFUSED)))
+        self.assertFalse(os.path.lexists(os.path.join(fx.tmp.name, R.TRAIL)))
         self.assertTrue(fx.custody.seal())
 
     def refuse(self, fx, cause=None, spawns=1):
@@ -587,6 +588,133 @@ class ResetPairTest(unittest.TestCase):
                 R._reset(fx.s, None, fx.plan, reset_pair=bad)
         self.assertEqual(fx.argvs, [])
         self.assertIsNone(fx.refused())
+
+    # --- refusal trail (pair profile only) ---
+
+    def trail(self, fx):
+        p = os.path.join(fx.tmp.name, R.TRAIL)
+        self.assertFalse(os.path.islink(p))
+        self.assertEqual(os.stat(p).st_mode & 0o777, 0o600)
+        with open(p, "rb") as f:
+            data = f.read()
+        data.decode("ascii")
+        rows = []
+        for ln in data.split(b"\n")[:-1]:
+            code, e, r = ln.decode().split(" ")
+            rows.append((code, int(e), int(r)))
+        self.assertTrue(data.endswith(b"\n"))
+        self.assertLessEqual(len(rows), R.TRAIL_MAX)
+        for code, e, r in rows:
+            self.assertIn(code, R._TRAIL_VOCAB)
+            self.assertTrue(0 <= e <= 660 and 0 <= r <= 660)
+        es = [e for _, e, _ in rows]
+        rs = [r for _, _, r in rows]
+        self.assertEqual(es, sorted(es))
+        self.assertEqual(rs, sorted(rs, reverse=True))
+        self.assertLessEqual(es[-1], 150)   # fixture deadline 15 s
+        return rows
+
+    STDERR = staticmethod(lambda text: (lambda fx: (
+        "import sys, time\nsys.stderr.buffer.write(%r)\nsys.stderr.flush()\ntime.sleep(5)\n"
+        % text)))
+
+    def test_trail_early_stderr_classified_no_echo(self):
+        canary = b"kex_exchange_identification: Connection reset CANARY-SECRET-77"
+        fx = _PairFx(self, PAIR, [self.STDERR(canary), SECOND])
+        self.refuse(fx, "reboot-stderr")
+        codes = [c for c, _, _ in self.trail(fx)]
+        self.assertEqual(codes, ["preboot", "arm-spawn", "stderr-kex", "fail-stderr", "reaped"])
+        with open(os.path.join(fx.tmp.name, R.TRAIL), "rb") as f:
+            self.assertNotIn(b"CANARY", f.read())
+        self.assertEqual(fx.refused(), b"refused-v1 arm before+stderr\n")
+
+    def test_trail_stderr_vocabulary(self):
+        for text, want in ((b"Connection timed out during banner exchange", "banner-timeout"),
+                           (b"kex_exchange_identification: x", "kex"),
+                           (b"ssh: connect to host h port 1: refused", "connect"),
+                           (b"Connection closed by h", "closed"),
+                           (b"Connection reset by h", "reset"),
+                           (b"Permission denied (publickey).", "denied"),
+                           (b"Host key verification failed.", "host-key"),
+                           (b"@@@@@@@ WARNING", "host-key"),
+                           (b"Warning: Permanently added", "warning"),
+                           (b"x Connection closed", "other"), (b"\xff", "other")):
+            self.assertEqual(R._ssh_class(text), want)
+
+    def test_trail_early_stdout_eof(self):
+        body = lambda fx: "import os, time\nos.close(1)\ntime.sleep(5)\n"
+        fx = _PairFx(self, PAIR, [body, SECOND])
+        self.refuse(fx, "blank-eof")
+        codes = [c for c, _, _ in self.trail(fx)]
+        self.assertEqual(codes, ["preboot", "arm-spawn", "early-eof-out",
+                                 "fail-blank-eof", "reaped"])
+
+    def test_trail_late_postboot_failure_records_events_and_steps(self):
+        same = ssh(1, ready(BOOT), b"identify\n", reply("observed-v1", BOOT))
+        fx = _PairFx(self, PAIR, [FIRST, same])
+        self.refuse(fx, "reboot-stale", 2)
+        codes = [c for c, _, _ in self.trail(fx)]
+        head = ["preboot", "arm-spawn", "ready", "validated", "writing", "sent", "reply"]
+        self.assertEqual(codes[:7], head)
+        self.assertEqual(sorted(codes[7:9]), ["eof-err", "eof-out"])
+        self.assertEqual(codes[9:], ["ack", "exited", "reset-wait", "reset1", "reset2",
+                                     "revalidate", "quiet", "identify", "identify-spawn",
+                                     "ready", "fail-stale", "reaped"])
+
+    def test_trail_qmp_refusal_recorded_at_inspect(self):
+        fx = _PairFx(self, GOOD, [FIRST, SECOND])
+        self.refuse(fx, "event")
+        codes = [c for c, _, _ in self.trail(fx)]
+        self.assertEqual(codes[-3:], ["reset-wait", "reset1", "fail-event"])
+        self.assertNotIn("reset2", codes)
+
+    def test_trail_no_overwrite_and_cause_preserved(self):
+        fx = _PairFx(self, PAIR, [self.STDERR(b"Permission denied"), SECOND])
+        p = os.path.join(fx.tmp.name, R.TRAIL)
+        with open(p, "wb") as f:
+            f.write(b"keep")
+        self.refuse(fx, "reboot-stderr")
+        with open(p, "rb") as f:
+            self.assertEqual(f.read(), b"keep")
+
+    def test_trail_failures_do_not_change_decision(self):
+        def boom(*a, **k):
+            raise RuntimeError("telemetry")
+        fx = _PairFx(self, PAIR, [self.STDERR(b"x"), SECOND])
+        with patch.object(R._Trail, "mark", boom), patch.object(R._Trail, "fail", boom):
+            self.refuse(fx, "reboot-stderr")
+        self.assertEqual(fx.refused(), b"refused-v1 arm before+stderr\n")
+        self.assertTrue(fx.custody.seal())
+
+    def test_trail_success_with_telemetry_errors(self):
+        with patch.object(R, "_bucket", lambda x: 1 // 0):
+            self.ok(PAIR)
+
+    def test_trail_cap_and_first_failure(self):
+        t = R._Trail(time.monotonic() + 100)
+        for _ in range(40):
+            t.mark("ready")
+        t.fail("fail-stale")
+        t.fail("fail-event")
+        t.mark("reaped")
+        self.assertEqual(len(t.rows), 32)
+        self.assertEqual(t.rows[-1][0], "fail-stale")
+        self.assertEqual(t.rows[0][2], 660)   # clamped remaining
+        t2 = R._Trail(time.monotonic() - 5)
+        t2.fail("fail-stale")
+        self.assertEqual(t2.rows[0][2], 0)
+        t3 = R._Trail(time.monotonic() + 10)
+        t3.rows.append(("not-a-code", 1, 1))
+        t3.rows.append(("ready", 999, 1))
+        fx = _PairFx(self, [], [])
+        R._trail_refused(fx.plan, {"trail": t3}, initial_qmp._Stop("deadline"))
+        self.assertEqual([c for c, _, _ in self.trail(fx)], ["fail-deadline"])
+
+    def test_single_profile_writes_no_trail(self):
+        fx = _Fx(self, PAIR, [FIRST, SECOND])
+        with self.assertRaises(initial_qmp._Stop):
+            fx.run()
+        self.assertFalse(os.path.lexists(os.path.join(fx.tmp.name, R.TRAIL)))
 
 
 class _Script:
