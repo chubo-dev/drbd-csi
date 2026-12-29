@@ -741,6 +741,16 @@ fn unbound<'x>(vg: &'x str, pool: &'x str) -> drbd_csi::lv::Intent<'x> {
 #[path = "attach/allocation.rs"]
 mod allocation;
 
+/// Test-only access to the real `check-allocation-pair` formatter (Bare) for
+/// the cross-language wire conformance test; no production visibility change.
+#[cfg(test)]
+pub(crate) fn format_bare_for_test(bytes: u64, budget: u64) -> String {
+    allocation::format_measured(
+        allocation::Measured { bytes, budget },
+        allocation::Style::Bare,
+    )
+}
+
 impl Live<'_, '_> {
     fn evidence(&mut self, rows: &[drbd_csi::lv::ObservedLv<'_>]) -> Result<(), String> {
         use drbd_csi::lv::{self, Decision, Observation, Users};

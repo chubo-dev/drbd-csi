@@ -2522,13 +2522,21 @@ mod tests {
         (res, lines.into_inner(), seen.into_inner(), dumps)
     }
 
-    #[test]
-    fn copy_window_uses_real_guards_without_restarting_lifetime() {
+    /// Resource matching Python `test_copy_measure.LEFT`.
+    const WIRE_LEFT: &str = "csi12345678";
+
+    /// One production copy-window run (run_geom/hooked/finish_copy) with the
+    /// given peer and fault; returns (result, lines, dumps, status_calls).
+    fn copy_window_run(
+        source: bool,
+        fault: Option<&str>,
+    ) -> (Result<bool, String>, Vec<String>, u32, u32) {
         use drbd_csi::genl::{CopyPhase934::*, CopyPoint934};
         use kernel::fake::{big_layout, big_line};
         let sectors = copy::COPY_EFFECTIVE;
-        for peer in [0, 1] {
-            for fault in [None, Some("pressure"), Some("late"), Some("growth")] {
+        let peer = if source { 1 } else { 0 };
+        {
+            {
                 let mut runner = rig((0..5)
                     .map(|i| {
                         if i == 2 && fault == Some("pressure") {
@@ -2572,7 +2580,7 @@ mod tests {
                         clock.set(clock.get() + 5001);
                     }
                     Ok(CopyPoint934 {
-                        resource: "csi1".into(),
+                        resource: WIRE_LEFT.into(),
                         peer,
                         phase,
                         quorum: phase == Established,
@@ -2616,10 +2624,20 @@ mod tests {
                     lines.push(l);
                     Ok(())
                 });
+                (res, lines, dumps, kernel.status_calls)
+            }
+        }
+    }
+
+    #[test]
+    fn copy_window_uses_real_guards_without_restarting_lifetime() {
+        for source in [false, true] {
+            for fault in [None, Some("pressure"), Some("late"), Some("growth")] {
+                let (res, lines, dumps, status_calls) = copy_window_run(source, fault);
                 match fault {
                     None => {
                         assert_eq!(res, Ok(false));
-                        assert_eq!((lines.len(), dumps, kernel.status_calls), (6, 5, 10));
+                        assert_eq!((lines.len(), dumps, status_calls), (6, 5, 10));
                         assert!(
                             lines[5]
                                 .contains("usage reads=10 data_first=26214400 data_peak=62259200")
@@ -2640,6 +2658,49 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Opt-in cross-language conformance: the real producer lines plus the
+    /// real Bare detached formatter, fed to `Measurement.collect` via
+    /// lab/qemu/check_copy_wire.py. Simulated inputs only; no guest or device.
+    #[test]
+    #[ignore = "runs python3 -I -B on lab/qemu/check_copy_wire.py"]
+    fn copy_window_wire_conforms_to_python_measurement() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        const CHUNK: u64 = 65536;
+        const FINAL_CHUNKS: u64 = 950;
+        const BUDGET: u64 = 128 << 20;
+        let mut all = Vec::new();
+        // Node 0 is SyncSource (peer=1), node 1 is SyncTarget (peer=0).
+        for source in [true, false] {
+            let (res, mut lines, _, _) = copy_window_run(source, None);
+            assert_eq!(res, Ok(false));
+            assert_eq!(lines.len(), 6);
+            let det = crate::attach::format_bare_for_test(FINAL_CHUNKS * CHUNK, BUDGET);
+            lines.push(det.strip_suffix('\n').expect("one LF").to_string());
+            all.extend(lines);
+        }
+        assert_eq!(all.len(), 14);
+        assert!(all.iter().all(|l| !l.contains('\n')));
+        let input = all.join("\n") + "\n";
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../lab/qemu/check_copy_wire.py");
+        let mut child = Command::new("python3")
+            .arg("-I")
+            .arg("-B")
+            .arg(&script)
+            .stdin(Stdio::piped())
+            .spawn()
+            .expect("spawn python3");
+        child
+            .stdin
+            .take()
+            .expect("stdin")
+            .write_all(input.as_bytes())
+            .expect("write");
+        let status = child.wait().expect("wait");
+        assert_eq!(status.code(), Some(0), "wire conformance failed");
     }
 
     #[test]
