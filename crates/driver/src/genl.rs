@@ -17,11 +17,11 @@ pub use resources::{
     BackingEvidence, ConnectionState, DeviceState, DiskState, Drbd934State, PeerConnection,
     PeerDevice, ReplicationState, ResourceState, Role,
 };
-pub use resources::{Lineage934, UuidClass};
+pub use resources::{CopyPhase934, CopyPoint934, Lineage934, UuidClass};
 #[cfg(target_os = "linux")]
 pub use resources::{
-    check_drbd_934_initial, dump_drbd_934_lineage, dump_drbd_934_resource_names,
-    dump_drbd_934_state, dump_drbd_934_transfer,
+    check_drbd_934_initial, dump_drbd_934_copy, dump_drbd_934_lineage,
+    dump_drbd_934_resource_names, dump_drbd_934_state, dump_drbd_934_transfer,
 };
 
 use std::io::{self, ErrorKind};

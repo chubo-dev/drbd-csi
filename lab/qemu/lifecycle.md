@@ -1320,6 +1320,33 @@ invocation, prove identity across DRBD and LVM, infer convergence, or
 replace continuous custody or the native attach guards. It grants no
 first-use or ownership authority.
 
+### Joined baseline through copy (`monitor-copy`, Linux)
+
+`guest_inventory monitor-copy VG_UUID POOL_UUID HOSTNAME SAMPLES` uses the
+same guards, 1 s schedule and 5 s freshness bound for 3 to 60 samples.
+Each pre-guard takes one typed DRBD dump sequence. The first point must
+match the joined first-use shape with zero traffic. This single sample
+cannot replace the independent two-sample initialization gate. Require a
+stable resource and peer, 262056 effective sectors, one or more active
+SyncSource (node 0) or SyncTarget (node 1) points, then Established with
+quorum, zero outstanding and exactly 262056 sectors sent or received
+respectively. Reject reverse traffic, counter decrease, increasing
+out-of-sync sectors, missing phases, regressions or a failed dump.
+A copy shorter than the polling interval can be missed and must then
+remain unproven.
+
+Only a complete pressure-free run emits the final usage line. Lifetime
+fields include every pre- and post-guard reading in this invocation.
+The appended `copy_window_first` and `copy_window_last` are one-based
+sample numbers from the last Joined through the first Established,
+inclusive. Both readings at each point contribute to the window's data
+and metadata first, peak and last bytes. Later samples still count
+against the original lifetime budget. Compare both peers independently.
+These sampled peaks cannot establish a continuous maximum, bind the pool
+to a replica, or prove that the traffic was a successful full copy.
+Require separate custody, lineage, event and quiescent mapping evidence.
+No observation permits a storage operation.
+
 Geometry cross-check (`monitor-active` and `monitor-usage`): both guards of
 every sample, including the first, must report kernel `data_total` and
 `meta_total` bytes (fixed 64 KiB chunks) exactly equal to that sample's

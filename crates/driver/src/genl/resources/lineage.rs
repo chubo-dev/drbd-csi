@@ -651,6 +651,112 @@ pub fn dump_drbd_934_transfer() -> io::Result<String> {
     Ok(retrieve(id, assemble_transfer)?.to_string())
 }
 
+/// Copy phase of one point sample. Joined is the first-use joined pair (both
+/// disks Inconsistent); Source and Target are the active copy directions.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CopyPhase934 {
+    /// Both disks Inconsistent with first-use fields in this sample.
+    Joined,
+    /// Node zero is sending to node one.
+    Source,
+    /// Node one is receiving from node zero.
+    Target,
+    /// Both disks UpToDate with no outstanding sectors in this sample.
+    Established,
+}
+
+/// One typed, redacted, non-atomic copy point sample. No UUIDs. Not proof of
+/// full transfer, continuity, lineage, attribution or disk identity.
+/// Authorizes nothing; never cache it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CopyPoint934 {
+    /// Lab resource name.
+    pub resource: String,
+    /// Remote diskful node ID.
+    pub peer: u32,
+    /// Local view of the replication phase.
+    pub phase: CopyPhase934,
+    /// Observed local kernel quorum.
+    pub quorum: bool,
+    /// Effective size in 512-byte sectors.
+    pub effective: u64,
+    /// Peer send counter in sectors. Can reset or wrap.
+    pub sent: u64,
+    /// Peer receive counter in sectors. Can reset or wrap.
+    pub received: u64,
+    /// Peer out-of-sync extent in sectors.
+    pub out_of_sync: u64,
+}
+
+/// Joined: existing joined validator, then the first-use shape check of the
+/// one sample against itself and its own state (shape only), and zero
+/// directional counters. Otherwise: the existing transfer validator once.
+fn copy_point(s: &Sample) -> io::Result<CopyPoint934> {
+    let resource = s
+        .state
+        .devices
+        .first()
+        .ok_or_else(invalid)?
+        .resource
+        .clone();
+    if let Ok(peer) = joined(&s.state) {
+        check_initial(s, s, &s.state, s.device.dev_size).map_err(|_| invalid())?;
+        if s.peer.sent != 0 || s.peer.received != 0 {
+            return Err(invalid());
+        }
+        return Ok(CopyPoint934 {
+            resource,
+            peer,
+            phase: CopyPhase934::Joined,
+            quorum: s.state.devices[0].quorum,
+            effective: s.device.dev_size,
+            sent: 0,
+            received: 0,
+            out_of_sync: s.peer.out_of_sync,
+        });
+    }
+    let t = transfer(s)?;
+    let phase = match t.replication {
+        "SyncSource" => CopyPhase934::Source,
+        "SyncTarget" => CopyPhase934::Target,
+        "Established" => CopyPhase934::Established,
+        _ => return Err(invalid()),
+    };
+    Ok(CopyPoint934 {
+        resource: t.resource,
+        peer: t.peer_node_id,
+        phase,
+        quorum: t.quorum,
+        effective: t.effective_sectors,
+        sent: t.sent_sectors,
+        received: t.received_sectors,
+        out_of_sync: t.out_of_sync_sectors,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn assemble_copy(
+    resources: Vec<ResourceState>,
+    devices: Vec<(DeviceState, DeviceRaw)>,
+    connections: Vec<PeerConnection>,
+    peer_devices: Vec<(PeerDevice, PeerRaw)>,
+) -> io::Result<CopyPoint934> {
+    copy_point(&assemble_raw(
+        resources,
+        devices,
+        connections,
+        peer_devices,
+    )?)
+}
+
+/// Lab-only: one typed copy point from a fresh family and one complete,
+/// non-atomic sequence of four strict dumps. No retry or second dump.
+#[cfg(target_os = "linux")]
+pub fn dump_drbd_934_copy() -> io::Result<CopyPoint934> {
+    let id = super::super::fresh_drbd_934_id()?;
+    retrieve(id, assemble_copy)
+}
+
 /// Lab-only: redacted lineage of the joined diskful pair trial from two
 /// complete, equal samples of four non-atomic dumps each. No partial
 /// output, no mutation and no retry. Authorizes nothing; never cache it.
@@ -1146,6 +1252,40 @@ mod tests {
             DiskState::UpToDate,
             DiskState::UpToDate,
         )
+    }
+
+    #[test]
+    fn copy_point_derivation() {
+        const N: u64 = 260_000;
+        let j = copy_point(&initial_sample(N, N)).unwrap();
+        assert_eq!(j.phase, CopyPhase934::Joined);
+        assert_eq!(
+            (j.peer, j.effective, j.sent, j.received, j.out_of_sync),
+            (1, N, 0, 0, N)
+        );
+        // Joined shape violations: oos != size, nonzero counters.
+        assert!(copy_point(&initial_sample(N, N - 1)).is_err());
+        let mut c = initial_sample(N, N);
+        c.peer.sent = 1;
+        assert!(copy_point(&c).is_err());
+        let mut c = initial_sample(N, N);
+        c.peer.received = 1;
+        assert!(copy_point(&c).is_err());
+        let s = copy_point(&source()).unwrap();
+        assert_eq!(
+            (s.phase, s.peer, s.sent, s.received, s.out_of_sync),
+            (CopyPhase934::Source, 1, 5678, 1234, 4096)
+        );
+        let t = copy_point(&target()).unwrap();
+        assert_eq!((t.phase, t.peer), (CopyPhase934::Target, 0));
+        for left in [true, false] {
+            let e = copy_point(&established(left)).unwrap();
+            assert_eq!(e.phase, CopyPhase934::Established);
+        }
+        let mut bad = source();
+        bad.peer.failed = 1;
+        assert!(copy_point(&bad).is_err());
+        assert!(!format!("{s:?}").to_lowercase().contains("uuid"));
     }
 
     #[test]
