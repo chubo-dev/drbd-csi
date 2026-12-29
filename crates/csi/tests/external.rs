@@ -26,7 +26,6 @@ const UNPUBLISH_ANY: &str = r#"{"volumeId":"fake-0000000000000001"}"#;
 const DELETE: &str = r#"{"volumeId":"fake-0000000000000001"}"#;
 /// gRPC `FAILED_PRECONDITION`; grpcurl exits with 64 + code.
 const FAILED_PRECONDITION: i32 = 9;
-const DEADLINE_EXCEEDED: i32 = 4;
 const ALREADY_EXISTS: i32 = 6;
 const RESOURCE_EXHAUSTED: i32 = 8;
 const CREATE_LAB: &str = r#"{"name":"ext-vol","volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}],"accessibilityRequirements":{"requisite":[{"segments":{"drbd.csi.chubo.dev/zone":"lab"}}]}}"#;
@@ -116,6 +115,46 @@ fn assert_status(method: &str, out: &Output, code: i32, name: &str) {
         stderr.contains(&format!("Code: {name}")),
         "{method} stderr: {stderr}"
     );
+}
+
+// grpcurl and tonic race the same RPC deadline. If the server wins,
+// tonic 0.14.11 maps TimeoutExpired to Cancelled (grpcurl spells it
+// Canceled). Neither an arbitrary cancellation nor a client error counts.
+fn deadline_reply(code: Option<i32>, stderr: &[u8]) -> bool {
+    matches!(
+        (code, stderr),
+        (
+            Some(68),
+            b"ERROR:\n  Code: DeadlineExceeded\n  Message: context deadline exceeded\n"
+        ) | (
+            Some(65),
+            b"ERROR:\n  Code: Canceled\n  Message: Timeout expired\n"
+        )
+    )
+}
+
+fn assert_deadline(method: &str, out: &Output) {
+    assert!(
+        out.stdout.is_empty() && deadline_reply(out.status.code(), &out.stderr),
+        "{method} expected an RPC timeout, got {:?}: {}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn deadline_requires_matching_exit_status_and_message() {
+    let client = b"ERROR:\n  Code: DeadlineExceeded\n  Message: context deadline exceeded\n";
+    let server = b"ERROR:\n  Code: Canceled\n  Message: Timeout expired\n";
+    for code in [None, Some(0), Some(65), Some(68), Some(69)] {
+        assert_eq!(deadline_reply(code, client), code == Some(68));
+        assert_eq!(deadline_reply(code, server), code == Some(65));
+        assert!(!deadline_reply(
+            code,
+            b"ERROR:\n  Code: Canceled\n  Message: context canceled\n"
+        ));
+        assert!(!deadline_reply(code, &server[..server.len() - 2]));
+    }
 }
 
 fn journal(path: &Path, fresh: bool) -> std::fs::File {
@@ -211,7 +250,7 @@ async fn grpcurl_lost_create_reply_retries_across_journal_reopen() {
         s.ok("CreateVolume", CREATE).await
     });
     assert_created(&retried);
-    assert_status("CreateVolume", &lost, DEADLINE_EXCEEDED, "DeadlineExceeded");
+    assert_deadline("CreateVolume", &lost);
     drop(release);
     s.shutdown().await;
     drop(runtime);
@@ -231,6 +270,138 @@ async fn grpcurl_lost_create_reply_retries_across_journal_reopen() {
     // One volume charged once out of two slots.
     assert_capacity(&s.ok("GetCapacity", CAPACITY_LAB).await, "134217728");
     s.ok("DeleteVolume", DELETE).await;
+    assert_capacity(&s.ok("GetCapacity", CAPACITY_LAB).await, "268435456");
+    s.shutdown().await;
+}
+
+/// Holds a committed RPC past its 2s grpcurl deadline at the fixture's
+/// post-commit pause, running `during` once the exact committed ID is seen.
+async fn time_out_at_pause<F: std::future::Future>(
+    s: &Server,
+    method: &str,
+    json: &'static str,
+    pause: drbd_csi_rpc::fixture::PostcommitPause,
+    during: impl FnOnce() -> F,
+) -> F::Output {
+    let reached = pause.reached;
+    let release = pause.release;
+    let (lost, got) = tokio::join!(s.call_within(method, json, "2"), async {
+        let id = tokio::time::timeout(BOUND, reached)
+            .await
+            .expect("pause reached within bound")
+            .expect("committed id");
+        assert_eq!(id, ID);
+        during().await
+    });
+    assert_deadline(method, &lost);
+    drop(release);
+    got
+}
+
+fn volume_id(out: &str) -> String {
+    let key = "\"volumeId\": \"";
+    let start = out.find(key).expect("volumeId in create") + key.len();
+    let len = out[start..].find('"').expect("volumeId end");
+    out[start..start + len].to_owned()
+}
+
+/// Publish and delete replies lost to real grpcurl deadlines after commit,
+/// with competing claims and name reuse across journal reopens. Simulated
+/// claims only; no real fencing is shown.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires external grpcurl"]
+async fn grpcurl_lost_publish_and_delete_replies_across_journal_reopen() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("journal");
+    let read = || std::fs::read(&path).expect("read journal");
+
+    // Phase 1: publish to lab-a commits, its reply is held past the deadline
+    // while a compatible retry and a lab-b rival race on other clients.
+    let runtime = FakeRuntime::initialize_journal(journal(&path, true)).expect("init");
+    let s = Server::start(dir.path(), "a.sock", runtime.clone());
+    assert_created(&s.ok("CreateVolume", CREATE).await);
+    let pause = runtime.arm_publish().expect("arm publish");
+    let (same, rival) =
+        time_out_at_pause(&s, "ControllerPublishVolume", PUBLISH_A, pause, || async {
+            tokio::join!(
+                s.call("ControllerPublishVolume", PUBLISH_A),
+                s.call("ControllerPublishVolume", PUBLISH_B),
+            )
+        })
+        .await;
+    assert!(
+        same.status.success(),
+        "compatible retry: {}",
+        String::from_utf8_lossy(&same.stderr)
+    );
+    assert_status(
+        "ControllerPublishVolume",
+        &rival,
+        FAILED_PRECONDITION,
+        "FailedPrecondition",
+    );
+    let claim = runtime.claim(ID).expect("claim").expect("active");
+    assert_eq!(claim.node_id, "lab-a");
+    assert_eq!(claim.generation, 1);
+    s.shutdown().await;
+    drop(runtime);
+
+    let runtime = FakeRuntime::reopen_journal(journal(&path, false)).expect("reopen");
+    assert_eq!(runtime.claim(ID).expect("claim"), Some(claim.clone()));
+    let s = Server::start(dir.path(), "b.sock", runtime.clone());
+    let before = read();
+    s.ok("ControllerPublishVolume", PUBLISH_A).await;
+    s.refused("ControllerPublishVolume", PUBLISH_B).await;
+    s.refused("ControllerUnpublishVolume", UNPUBLISH_A).await;
+    s.refused("DeleteVolume", DELETE).await;
+    let stale_gen = FakeClaim {
+        generation: 0,
+        ..claim.clone()
+    };
+    let wrong_node = FakeClaim {
+        node_id: "lab-b".to_owned(),
+        ..claim.clone()
+    };
+    for stale in [stale_gen, wrong_node] {
+        assert_eq!(
+            runtime
+                .simulate_release(&stale)
+                .expect_err("stale release")
+                .code(),
+            tonic::Code::FailedPrecondition
+        );
+    }
+    assert_eq!(runtime.claim(ID).expect("claim"), Some(claim.clone()));
+    assert_eq!(read(), before, "refusals must not mutate the journal");
+
+    runtime.simulate_release(&claim).expect("exact release");
+    s.ok("ControllerUnpublishVolume", UNPUBLISH_A).await;
+
+    // Phase 2: delete commits, its reply is held past the deadline.
+    let pause = runtime.arm_delete().expect("arm delete");
+    time_out_at_pause(&s, "DeleteVolume", DELETE, pause, || async {}).await;
+    s.shutdown().await;
+    drop(runtime);
+
+    let runtime = FakeRuntime::reopen_journal(journal(&path, false)).expect("reopen");
+    let s = Server::start(dir.path(), "c.sock", runtime.clone());
+    assert_eq!(runtime.claim(ID).expect("claim"), None);
+    assert_capacity(&s.ok("GetCapacity", CAPACITY_LAB).await, "268435456");
+    let before = read();
+    s.ok("DeleteVolume", DELETE).await;
+    assert_eq!(read(), before, "missing delete must not mutate the journal");
+
+    // Name reuse: the old delete retry must not touch the replacement.
+    let replacement = volume_id(&s.ok("CreateVolume", CREATE).await);
+    assert_eq!(replacement, "fake-0000000000000002");
+    let before = read();
+    s.ok("DeleteVolume", DELETE).await;
+    assert_eq!(volume_id(&s.ok("CreateVolume", CREATE).await), replacement);
+    assert_eq!(read(), before, "old delete and replay must not mutate");
+    assert_capacity(&s.ok("GetCapacity", CAPACITY_LAB).await, "134217728");
+
+    s.ok("DeleteVolume", r#"{"volumeId":"fake-0000000000000002"}"#)
+        .await;
     assert_capacity(&s.ok("GetCapacity", CAPACITY_LAB).await, "268435456");
     s.shutdown().await;
 }
