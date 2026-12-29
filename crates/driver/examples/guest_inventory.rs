@@ -363,6 +363,46 @@ fn main() -> std::process::ExitCode {
             }
         };
     }
+    #[cfg(target_os = "linux")]
+    if std::env::args().nth(1).as_deref() == Some("monitor-transfer") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        let [vg, pool, host, samples] = args.as_slice() else {
+            eprintln!(
+                "guest_inventory: usage: monitor-transfer VG_UUID POOL_UUID HOSTNAME SAMPLES"
+            );
+            return std::process::ExitCode::FAILURE;
+        };
+        return match monitor::monitor_transfer(vg, pool, host, samples) {
+            Ok(false) => std::process::ExitCode::SUCCESS,
+            Ok(true) => {
+                eprintln!("guest_inventory: monitor-transfer observed capacity pressure");
+                std::process::ExitCode::FAILURE
+            }
+            Err(e) => {
+                eprintln!("guest_inventory: monitor-transfer failed: {e}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
+    #[cfg(target_os = "linux")]
+    if std::env::args().nth(1).as_deref() == Some("monitor-copy") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        let [vg, pool, host, samples] = args.as_slice() else {
+            eprintln!("guest_inventory: usage: monitor-copy VG_UUID POOL_UUID HOSTNAME SAMPLES");
+            return std::process::ExitCode::FAILURE;
+        };
+        return match monitor::monitor_copy(vg, pool, host, samples) {
+            Ok(false) => std::process::ExitCode::SUCCESS,
+            Ok(true) => {
+                eprintln!("guest_inventory: monitor-copy observed capacity pressure");
+                std::process::ExitCode::FAILURE
+            }
+            Err(e) => {
+                eprintln!("guest_inventory: monitor-copy failed: {e}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
     if std::env::args().nth(1).as_deref() == Some("monitor-active") {
         let args: Vec<String> = std::env::args().skip(2).collect();
         let [vg, pool, host, samples] = args.as_slice() else {
