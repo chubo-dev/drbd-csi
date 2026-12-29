@@ -1342,6 +1342,14 @@ sample numbers from the last Joined through the first Established,
 inclusive. Both readings at each point contribute to the window's data
 and metadata first, peak and last bytes. Later samples still count
 against the original lifetime budget. Compare both peers independently.
+Retrospectively, the window's data and metadata peaks must each stay
+within the window's first pre-guard reading plus the fixed 128 MiB data
+and 1 MiB metadata charges; decreases count as zero and exact equality
+passes. Excess refuses with a fixed window growth error and withholds
+the summary even when the lifetime check passed, because a fall during
+setup can mask window growth under the lifetime ceiling. This check is
+independent sampled evidence with no dispatch authority. Real guest
+evidence for it is still missing.
 These sampled peaks cannot establish a continuous maximum, bind the pool
 to a replica, or prove that the traffic was a successful full copy.
 Require separate custody, lineage, event and quiescent mapping evidence.
