@@ -7,6 +7,14 @@ commands only: /root/initial-reboot, then (after one exact guest RESET, a
 fresh revalidation and a fixed quiet window) /root/initial-postboot. On
 success it writes the historical marker `reboot.result`; it is never
 authority and grants no provisioning. Python 3.9 stdlib only.
+
+A separate identity-only profile (reset_pair=True) instead requires exactly
+two consecutive guest RESET frames as one invalidation interval, parsed by
+frame rather than by read, and writes only `reboot-pair.result`. QMP event
+timestamps are QEMU host-side frame metadata used solely as a refusal gate;
+they are not authenticated boot identity. Boot identity comes only from the
+two authenticated SSH exchanges. Two frames imply nothing about boot count
+or storage.
 """
 
 import json
@@ -222,28 +230,39 @@ def _reset(s, diag=None, plan=None, *, reset_pair=False):
     the monotonic time it completed. s._wait enforces deadline/parent/pins.
     `diag` only retains (never interprets) up to DIAG_MAX already read bytes.
     With `plan`, at most one exact RTC_CHANGE may precede it (see below).
-    With reset_pair=True exactly two strict RESET frames are required, in
-    distinct reads, as one invalidation interval: nothing between them (no
-    RTC, no other frame, no B._fresh), guest timestamps strictly increasing
-    by at most PAIR_GAP_US and frame completions at most PAIR_GAP apart
-    (also enforced while waiting). Returns the second completion time.
-    Elapsed time bounds are a refusal gate only, never proof of anything."""
+    With reset_pair=True exactly two consecutive strict RESET frames are
+    required as one invalidation interval, independent of how the pipe
+    splits their bytes (a read boundary is not a frame boundary): bytes
+    after the first frame are kept locally (never s.rbuf) only once it has
+    passed strict _reset_event, and are processed before any further wait.
+    Nothing between them (no RTC, no other frame, no B._fresh, no command),
+    s.check after each, no bytes after the second, guest timestamps
+    strictly increasing by at most PAIR_GAP_US and frame completions
+    0..PAIR_GAP apart (also enforced while waiting, no deadline extension).
+    Returns the second completion time. Elapsed time bounds are a refusal
+    gate only, never proof of anything."""
     _pair_ok(reset_pair)
     if s.rbuf:
         raise _Stop("unsolicited")
     buf = b""
     rtc_seen = False
     first = None    # (monotonic completion, (seconds, microseconds)) of RESET 1
+    carry = False   # buf holds bytes already read after RESET 1
     while True:
-        rl, _ = s._wait([s.out], [])
-        if first is not None and time.monotonic() - first[0] > PAIR_GAP:
-            raise _Stop("event")
-        if s.out not in rl:
-            continue
-        chunk = s._read()
-        if chunk is None:
-            continue
-        buf += chunk
+        if carry:
+            carry = False
+            if s.rbuf:
+                raise _Stop("event")
+        else:
+            rl, _ = s._wait([s.out], [])
+            if first is not None and time.monotonic() - first[0] > PAIR_GAP:
+                raise _Stop("event")
+            if s.out not in rl:
+                continue
+            chunk = s._read()
+            if chunk is None:
+                continue
+            buf += chunk
         if diag is not None:
             diag["seen"] = buf[:DIAG_MAX]
         i = buf.find(b"\r\n")
@@ -253,12 +272,17 @@ def _reset(s, diag=None, plan=None, *, reset_pair=False):
                 raise _Stop("event")
             continue
         line, rest = buf[:i], buf[i + 2:]
-        if rest or s.rbuf or i + 2 > initial_qmp.MAX_FRAME or b"\r" in line or b"\n" in line:
+        if s.rbuf or i + 2 > initial_qmp.MAX_FRAME or b"\r" in line or b"\n" in line:
+            raise _Stop("event")
+        # Only the first RESET of a pair may be followed by already-read bytes.
+        if rest and not (reset_pair and first is None):
             raise _Stop("event")
         t0 = time.monotonic()
         try:
             stamp = _reset_event(line)
         except _Stop:
+            if rest:
+                raise _Stop("event") from None   # never a tail on RTC
             # QEMU 9.1.0 pc: the guest may rewrite the CMOS clock while
             # shutting down, emitting RTC_CHANGE (qapi/misc.json:554-576,
             # hw/rtc/mc146818rtc.c:593-602). Only when a plan is supplied
@@ -289,11 +313,11 @@ def _reset(s, diag=None, plan=None, *, reset_pair=False):
         if first is None:
             # Second frame may already be queued: no B._fresh here.
             first = (t0, stamp)
-            buf = b""
+            buf, carry = rest, bool(rest)
             continue
         (m1, (s1, u1)), (s2, u2) = first, stamp
         gap = (s2 - s1) * 1000000 + (u2 - u1)
-        if not 0 < gap <= PAIR_GAP_US or not t0 - m1 <= PAIR_GAP:
+        if not 0 < gap <= PAIR_GAP_US or not 0 <= t0 - m1 <= PAIR_GAP:
             raise _Stop("event")
         return t0
 

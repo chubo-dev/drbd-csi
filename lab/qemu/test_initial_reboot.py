@@ -532,7 +532,21 @@ class ResetPairTest(unittest.TestCase):
                             [FIRST, SECOND]), "event")
 
     def test_coalesced(self):
-        self.refuse(_PairFx(self, [("f", RESET + R2, 0.4)] + REVAL, [FIRST, SECOND]), "event")
+        self.ok([("f", RESET + R2, 0.4)] + REVAL)
+
+    def test_single_profile_refuses_coalesced(self):
+        self.refuse(_Fx(self, [("f", RESET + R2, 0.4)] + REVAL, [FIRST, SECOND]), "event")
+
+    def test_coalesced_third_or_tail(self):
+        for tail in (stamped(1, 4), b"{"):
+            self.refuse(_PairFx(self, [("f", RESET + R2 + tail, 0.4)] + REVAL,
+                                [FIRST, SECOND]), "event")
+
+    def test_coalesced_rtc(self):
+        self.refuse(_PairFx(self, [("f", RTC + RESET, 0.4)] + REVAL11 + REVAL,
+                            [FIRST, SECOND]), "event")
+        self.refuse(_PairFx(self, [("f", RESET + RTC, 0.4)] + REVAL11 + REVAL,
+                            [FIRST, SECOND]), "event")
 
     def test_trailing_bytes(self):
         self.refuse(_PairFx(self, [("f", RESET, 0.4), ("w", R2 + b"{", 0.1)] + REVAL,
@@ -573,6 +587,122 @@ class ResetPairTest(unittest.TestCase):
                 R._reset(fx.s, None, fx.plan, reset_pair=bad)
         self.assertEqual(fx.argvs, [])
         self.assertIsNone(fx.refused())
+
+
+class _Script:
+    """Fake session over a scripted read sequence; None = an idle wait."""
+
+    def __init__(self, reads, pins=None):
+        self.reads, self.out, self.rbuf = list(reads), 7, b""
+        self.deadline = time.monotonic() + 60
+        self.checks = 0
+        self.pins = pins
+
+    def check(self):
+        self.checks += 1
+        if self.pins is not None and self.checks in self.pins:
+            raise initial_qmp._Stop("pins")
+
+    def _wait(self, r, w):
+        self.check()
+        if not self.reads:
+            raise initial_qmp._Stop("deadline")
+        if self.reads[0] is None:
+            self.reads.pop(0)
+            return [], []
+        return [self.out], []
+
+    def _read(self):
+        return self.reads.pop(0)
+
+
+class ResetPartitionTest(unittest.TestCase):
+    STREAM = RESET + R2
+
+    def run_ok(self, reads):
+        s = _Script(reads)
+        R._reset(s, None, None, reset_pair=True)
+        self.assertEqual(s.reads, [])
+        self.assertEqual(s.rbuf, b"")
+
+    def run_bad(self, reads, pair=True, cause="event"):
+        with self.assertRaises(initial_qmp._Stop) as cm:
+            R._reset(_Script(reads), None, None, reset_pair=pair)
+        self.assertEqual(cm.exception.cause, cause)
+
+    def test_every_two_read_split(self):
+        b = self.STREAM
+        for i in range(1, len(b)):
+            self.run_ok([b[:i], b[i:]])
+
+    def test_every_three_read_split(self):
+        b = self.STREAM
+        for i in range(1, len(b) - 1):
+            for j in range(i + 1, len(b)):
+                self.run_ok([b[:i], b[i:j], b[j:]])
+
+    def test_splits_with_idle_waits(self):
+        b = self.STREAM
+        for i in (1, len(RESET) - 1, len(RESET), len(RESET) + 1, len(RESET) + 20):
+            self.run_ok([b[:i], None, None, b[i:]])
+
+    def test_check_after_each_coalesced_reset(self):
+        s = _Script([self.STREAM])
+        R._reset(s, None, None, reset_pair=True)
+        # one _wait check plus one check per validated RESET
+        self.assertEqual(s.checks, 3)
+        for n in (2, 3):
+            with self.assertRaises(initial_qmp._Stop) as cm:
+                R._reset(_Script([self.STREAM], pins={n}), None, None, reset_pair=True)
+            self.assertEqual(cm.exception.cause, "pins")
+
+    def test_partial_second_then_timeout(self):
+        self.run_bad([RESET + R2[:20]], cause="deadline")
+        self.run_bad([RESET + R2[:20], None, None], cause="deadline")
+
+    def test_partial_validation_cuts(self):
+        self.run_bad([RESET + b"{\n"])
+        self.run_bad([RESET + b"{\r{"])
+        self.run_bad([RESET + b"{" * initial_qmp.MAX_FRAME])
+        self.run_bad([RESET + R2[:-2] + b"\n\r\n"])
+
+    def test_tail_after_second(self):
+        for tail in (b"{", b"\r\n", stamped(1, 4)):
+            self.run_bad([self.STREAM + tail])
+            self.run_bad([RESET, R2 + tail])
+
+    def test_bad_second_coalesced(self):
+        for second in (RESET, stamped(1, 1), stamped(2, 3), RTC,
+                       stamped(1, 3, b"host-qmp-system-reset", b"false")):
+            self.run_bad([RESET + second])
+
+    def test_rbuf_refused_with_carry(self):
+        s = _Script([self.STREAM])
+        real = s.check
+
+        def check():
+            real()
+            if s.checks == 2:
+                s.rbuf = b"x"
+        s.check = check
+        with self.assertRaises(initial_qmp._Stop) as cm:
+            R._reset(s, None, None, reset_pair=True)
+        self.assertEqual(cm.exception.cause, "event")
+
+    def test_single_mode_refuses_coalesced(self):
+        b = self.STREAM
+        self.run_bad([b], pair=False)
+        for i in (len(RESET) + 1, len(RESET) + 20):
+            self.run_bad([b[:i], b[i:]], pair=False)
+
+    def test_monotonic_gap_on_carry(self):
+        for later in (1.5, -0.1):
+            s = _Script([self.STREAM])
+            ticks = iter([0.0, later])
+            with patch.object(R.time, "monotonic", lambda: next(ticks)):
+                with self.assertRaises(initial_qmp._Stop) as cm:
+                    R._reset(s, None, None, reset_pair=True)
+            self.assertEqual(cm.exception.cause, "event")
 
 
 class SessionMainPairTest(unittest.TestCase):
