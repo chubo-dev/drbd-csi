@@ -70,12 +70,21 @@ impl<C: Connect> Transport for HttpTransport<C> {
     fn send(&self, request: &Request) -> Result<Reply, TransportFailure> {
         let wire = encode(request, self.port).ok_or(TransportFailure)?;
         let deadline = Instant::now() + EXCHANGE_TIMEOUT;
-        let mut stream = self
-            .connect
-            .connect(remaining(deadline)?)
-            .map_err(|_| TransportFailure)?;
-        exchange(&mut stream, &wire, deadline)
+        send_wire(&self.connect, &wire, deadline).map(|body| Reply::new(200, body))
     }
+}
+
+/// Connects within `deadline` and performs one exchange, returning the
+/// validated 200 body. Shared by every loopback transport.
+pub(crate) fn send_wire(
+    connect: &impl Connect,
+    wire: &[u8],
+    deadline: Instant,
+) -> Result<Vec<u8>, TransportFailure> {
+    let mut stream = connect
+        .connect(remaining(deadline)?)
+        .map_err(|_| TransportFailure)?;
+    exchange_body(&mut stream, wire, deadline)
 }
 
 fn remaining(deadline: Instant) -> Result<Duration, TransportFailure> {
@@ -131,11 +140,21 @@ pub fn encode(request: &Request, port: u16) -> Option<Vec<u8>> {
 }
 
 /// Writes `wire` and reads one complete reply before `deadline`.
+#[cfg(test)]
 pub fn exchange(
     stream: &mut impl Stream,
     wire: &[u8],
     deadline: Instant,
 ) -> Result<Reply, TransportFailure> {
+    exchange_body(stream, wire, deadline).map(|body| Reply::new(200, body))
+}
+
+/// [`exchange`] returning the raw validated body.
+pub(crate) fn exchange_body(
+    stream: &mut impl Stream,
+    wire: &[u8],
+    deadline: Instant,
+) -> Result<Vec<u8>, TransportFailure> {
     let mut sent = 0;
     while sent < wire.len() {
         stream
@@ -173,13 +192,19 @@ pub fn exchange(
         }
     }
     remaining(deadline)?;
-    let reply = parse(&buf)?;
+    let body = parse_body(&buf)?;
     remaining(deadline)?;
-    Ok(reply)
+    Ok(body)
 }
 
 /// Parses one complete, EOF-terminated reply.
+#[cfg(test)]
 pub fn parse(raw: &[u8]) -> Result<Reply, TransportFailure> {
+    parse_body(raw).map(|body| Reply::new(200, body))
+}
+
+/// [`parse`] returning the raw validated 200 body.
+pub(crate) fn parse_body(raw: &[u8]) -> Result<Vec<u8>, TransportFailure> {
     let head_len = raw
         .windows(4)
         .take(MAX_HEADER_BYTES - 3)
@@ -232,7 +257,7 @@ pub fn parse(raw: &[u8]) -> Result<Reply, TransportFailure> {
     {
         return Err(TransportFailure);
     }
-    Ok(Reply::new(200, body.to_vec()))
+    Ok(body.to_vec())
 }
 
 fn token(c: u8) -> bool {
