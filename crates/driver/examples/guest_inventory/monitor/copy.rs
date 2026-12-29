@@ -3,7 +3,7 @@
 //! authority, orchestration, retries or rebaseline. Not proof of full
 //! transfer, continuity, lineage, attribution or actual disk identity.
 
-use super::{KernelUsage, Transfer, Usage, parse_samples};
+use super::{KernelUsage, TRANSFER_DUMP_FAILED, Transfer, Usage, parse_samples};
 use drbd_csi::genl::{CopyPhase934, CopyPoint934};
 use std::cell::RefCell;
 
@@ -163,9 +163,9 @@ pub(super) fn transfer<'a>(
     c: &'a RefCell<Observation>,
     mut dump: impl FnMut() -> Result<CopyPoint934, String> + 'a,
 ) -> Transfer<'a> {
-    let mut t = Transfer::new(move || {
-        let p = dump()?;
-        c.borrow_mut().record(p)
+    let mut t = Transfer::classified(move || {
+        let p = dump().map_err(|_| TRANSFER_DUMP_FAILED)?;
+        c.borrow_mut().record(p).map_err(|_| COPY_SEQUENCE_INVALID)
     });
     t.seal = Some(Box::new(move |b, a| c.borrow_mut().seal(b, a)));
     t
@@ -388,8 +388,102 @@ mod tests {
         let mut v = s.clone();
         v[3] = s[0].clone();
         cases.push(v);
+        // Unknown peer.
+        let mut v = s.clone();
+        v[3].peer = 7;
+        cases.push(v);
         for (k, v) in cases.into_iter().enumerate() {
-            assert!(drive(v).is_err(), "case {k}");
+            // Only "never established" (case 2) reaches the window check.
+            let want = if k == 2 {
+                COPY_INCOMPLETE
+            } else {
+                COPY_SEQUENCE_INVALID
+            };
+            assert_eq!(drive(v).unwrap_err(), want, "case {k}");
+        }
+    }
+
+    #[test]
+    fn minimal_three_sample_run_each_direction() {
+        for peer in [1, 0] {
+            let a = if peer == 1 {
+                CopyPhase934::Source
+            } else {
+                CopyPhase934::Target
+            };
+            let v = vec![
+                pt(peer, CopyPhase934::Joined, 0, E),
+                // First active sample: nothing copied yet, OOS == effective.
+                pt(peer, a, 0, E),
+                pt(peer, CopyPhase934::Established, E, 0),
+            ];
+            let (lines, w, dumps) = drive(v).unwrap();
+            assert_eq!((lines.len(), dumps), (3, 3));
+            assert!(lines[1].ends_with(&format!("out_of_sync_sectors={E}")));
+            assert_eq!(
+                w,
+                "copy_window_first=1 copy_window_last=3 window_data_first=500 \
+                 window_data_peak=900 window_data_last=700 window_meta_first=10 \
+                 window_meta_peak=14 window_meta_last=14"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_peer_and_reverse_traffic_exact_refusal() {
+        let mut v = seq(1);
+        v[0].peer = 2;
+        assert_eq!(drive(v).unwrap_err(), COPY_SEQUENCE_INVALID);
+        let mut v = seq(0);
+        v[2].sent = 1;
+        assert_eq!(drive(v).unwrap_err(), COPY_SEQUENCE_INVALID);
+        // Repeated joined baselines remain valid.
+        let mut v = seq(1);
+        v.insert(1, v[0].clone());
+        v.pop();
+        assert!(drive(v).is_ok());
+    }
+
+    #[test]
+    fn repeated_record_before_seal_refused() {
+        let mut o = Observation::default();
+        o.record(seq(1)[0].clone()).unwrap();
+        assert_eq!(
+            o.record(seq(1)[1].clone()),
+            Err(COPY_SEQUENCE_INVALID.into())
+        );
+        // Through Transfer: a sequence refusal at the pre guard is reported
+        // as such, not as a dump failure, and leaves nothing pending.
+        let c = RefCell::new(Observation::default());
+        let mut x = transfer(&c, || Ok(seq(1)[2].clone()));
+        assert_eq!(
+            x.after_guard(Some((1, 1))),
+            Err(COPY_SEQUENCE_INVALID.into())
+        );
+        assert_eq!(x.dumps, 1);
+        assert!(x.decorate("s".into()).is_err());
+        assert_eq!(c.borrow().window(1), Err(COPY_INCOMPLETE.into()));
+    }
+
+    #[test]
+    fn raw_dump_error_redacted_in_both_adapters() {
+        for raw in [
+            COPY_SEQUENCE_INVALID,
+            "copy sequence invalid secret=hunter2",
+        ] {
+            let c = RefCell::new(Observation::default());
+            let mut x = transfer(&c, || Err(raw.to_string()));
+            assert_eq!(
+                x.after_guard(Some((1, 1))),
+                Err(TRANSFER_DUMP_FAILED.into())
+            );
+            assert!(c.borrow().points.is_empty());
+            let mut y = Transfer::new(|| Err(raw.to_string()));
+            assert_eq!(
+                y.after_guard(Some((1, 1))),
+                Err(TRANSFER_DUMP_FAILED.into())
+            );
+            assert!(y.decorate("s".into()).is_err());
         }
     }
 

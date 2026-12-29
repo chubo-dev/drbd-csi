@@ -941,7 +941,8 @@ struct Bracket {
 /// filled by the pre guard (usage last plus one transfer dump) and the post
 /// guard (usage last), consumed once by the sample's output line.
 struct Transfer<'a> {
-    dump: Box<dyn FnMut() -> Result<String, String> + 'a>,
+    /// Dump returning only fixed static diagnostic codes on failure.
+    dump: Box<dyn FnMut() -> Result<String, &'static str> + 'a>,
     pending: Option<Bracket>,
     pub dumps: u32,
     /// Optional typed hook (monitor-copy only) given each completed bracket
@@ -950,7 +951,14 @@ struct Transfer<'a> {
 }
 
 impl<'a> Transfer<'a> {
-    pub fn new(dump: impl FnMut() -> Result<String, String> + 'a) -> Self {
+    /// Untyped source: every raw error (whatever its text) becomes
+    /// [`TRANSFER_DUMP_FAILED`].
+    pub fn new(mut dump: impl FnMut() -> Result<String, String> + 'a) -> Self {
+        Self::classified(move || dump().map_err(|_| TRANSFER_DUMP_FAILED))
+    }
+
+    /// Source already reporting fixed static diagnostic codes.
+    fn classified(dump: impl FnMut() -> Result<String, &'static str> + 'a) -> Self {
         Transfer {
             dump: Box::new(dump),
             pending: None,
@@ -965,7 +973,7 @@ impl<'a> Transfer<'a> {
         match &mut self.pending {
             None => {
                 self.dumps = self.dumps.checked_add(1).ok_or(TRANSFER_SAMPLE_INVALID)?;
-                let line = (self.dump)().map_err(|_| TRANSFER_DUMP_FAILED.to_string())?;
+                let line = (self.dump)()?;
                 self.pending = Some(Bracket {
                     before: last,
                     transfer: line,
