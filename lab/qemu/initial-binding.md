@@ -688,10 +688,19 @@ proves continuous exclusion.
 
 `test_initial_guarded_pair.py` repeats the paired rehearsal with the real
 guardian (`run_guarded`) and a real QMP `_Session` handshake against inert
-loopback Python peers (hosts `csi7`/`csi8`). The test replaces the session's
-watch loop and adds the `orderly` cause; it is not the shipped session.
-Challenges go over a private control socket to that test session, which
-rechecks pins and quiet QMP before each echo and ends `orderly` only on `END`.
+loopback Python peers (hosts `csi42` and `csi43`). Before launch the test
+pins both ordered plans and terminal bindings. Each VM UUID and forwarded
+management port must match the corresponding terminal identity and endpoint.
+The fixture supplies the boot and volume identities. QMP runs over stdio
+and cannot attest the guest boot.
+
+The test replaces the session watch loop and adds the `orderly` cause.
+Each session rechecks pins and quiet QMP, derives its own row from the
+observer plan and open files, and answers a fresh nonce on a private socket.
+The controller checks the answer against the ordinal, original row and
+manifest digest. Exchanging a single field between the launch plans prevents
+launch. A changed boot after Stop 0 prevents Stop 1. Only `END` can request
+an orderly exit.
 Each challenge has an absolute deadline, min(operation, now + challenge),
 fixed before sending; a reply completed at or after it is refused even if the
 operation is still valid, and poisons the trial. Late bytes arriving after the
