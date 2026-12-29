@@ -1,0 +1,109 @@
+# OpenGyoza scratch access (contributor note, #14)
+
+Scope: the scratch-only KV client in `crates/driver/src/gyoza.rs` (`Kv`) and
+the fixture that provisions its `_owner` lock. This note describes the
+minimum ACL policies checked offline against the pinned evaluator
+(OpenGyoza `f9661ea91e7f69207ce06ccdd1096e831efc6c9c`). It makes no claim
+about any live deployment. It is not a storage fence and grants no
+authorization of its own.
+
+`<run>` below is the example run `0123456789abcdef0123456789abcdef`.
+`<full>` is `drbd-csi-scratch/<run>/<key>`. The `_owner` segment cannot be
+reached as a record key.
+
+## Requests and required permissions
+
+| Operation | Request(s) | Permission checked |
+|---|---|---|
+| `observe` / `get` | `GET /v1/kv/<full>?consistent` | KeyRead on `<full>` |
+| `wait`, unchanged | one `GET /v1/kv/<full>?consistent&index=<modify>&wait=1s`. No second GET | KeyRead on `<full>` |
+| `wait`, changed | indexed GET, then one confirming `GET /v1/kv/<full>?consistent` | KeyRead on `<full>` |
+| `wait`, gap | indexed GET, then one discarded `GET /v1/kv/<full>?consistent` | KeyRead on `<full>` |
+| `create` / `update` | one `PUT /v1/txn` with `cas` and `get` on `<full>` | KeyWrite (cas) and KeyRead (get) on `<full>` |
+| `update_held` | one `PUT /v1/txn`: `check-session` on `drbd-csi-scratch/<run>/_owner`, then `cas` and `get` on `<full>` | KeyRead on `_owner`, plus KeyWrite and KeyRead on `<full>` |
+
+Evaluator behavior these rows depend on, at the pinned commit:
+
+- `agent/consul/kvs_endpoint.go` `kvsPreApply` checks KeyRead for
+  `check-session` and KeyWrite for `cas` and lock verbs. The lock path checks
+  the lock delay, and `state/kvs.go` checks only that the session exists. It
+  does not prove that the caller owns that session.
+- `Get` requires KeyRead. `List` may gate on KeyList and then filters the
+  results.
+- `txn_endpoint.go` filters returned results after apply. A denied read inside
+  a transaction can therefore drop a result from a reply that would otherwise
+  succeed.
+- `session_endpoint.go` gates SessionWrite only when `ACLEnforceVersion8` is
+  set. That enforcement is **required**. Without it the session grant below
+  restricts nothing.
+
+## Policies
+
+Both policies assume a deny-all parent (`default_policy = "deny"`) with no
+other grants. Neither policy includes tokens. Each block is a complete
+policy on its own.
+
+Caller (driver under test):
+
+```hcl
+key_prefix "drbd-csi-scratch/0123456789abcdef0123456789abcdef/" {
+  policy = "write"
+}
+
+key "drbd-csi-scratch/0123456789abcdef0123456789abcdef/_owner" {
+  policy = "read"
+}
+```
+
+Provisioner (a separate fixture identity):
+
+```hcl
+key "drbd-csi-scratch/0123456789abcdef0123456789abcdef/_owner" {
+  policy = "write"
+}
+
+session "fixture-node" {
+  policy = "write"
+}
+```
+
+The provisioner creates a fresh session with `Behavior = "release"` on
+`fixture-node` and acquires `_owner` with flags 0. It never reacquires or
+reuses that session.
+
+## Residual powers (verified in `acl/acl.go`, `KeyWritePrefix`)
+
+- Caller: a recursive delete of the whole run prefix is denied because of the
+  exact-key `_owner` read exception. The caller can still delete the `vol/`
+  subtree and individual records. It can also issue unguarded set or CAS
+  writes and take or release locks on record keys. `update_held` protects only
+  writes that go through it.
+- Provisioner: it can create, renew or destroy **any** session on
+  `fixture-node`, including sessions it did not create.
+
+## Failure handling
+
+`selective_acl_loss_after_valid_prior` in `crates/driver/src/gyoza/tests.rs`
+covers losing ACL access after a valid observation:
+
+- `update_held`: a 409 caused by a denial at the lock or at the record, an
+  HTTP 403, or a hypothetical 200 reply that is missing the lock entry or the
+  record result all return `Error::Ambiguous` without retry.
+- Truncated or filtered results are injected defensively in tests. This note
+  does not claim that the server produces them under these policies.
+- An ordinary denied read (`observe` / `get`, non-200) returns
+  `Error::Failed`.
+
+## Stale sessions, restore and fencing
+
+- A stale session (one that is invalidated, destroyed or replaced) causes
+  `check-session` to fail. The result is `Ambiguous`, not proof that another
+  holder exists. "Expired" means the backend has committed the invalidation,
+  not that local time has passed.
+- A snapshot restore can bring back older sessions, lock holders or index
+  values. Indexes and session IDs from before a restore are not continuous
+  with those after it. Recovering from a restore requires external
+  reconciliation.
+- Neither visibility (whether a key or session can be read) nor a session
+  lease proves ownership or absence. Any real exclusion must come from an
+  independent fence outside this client.
