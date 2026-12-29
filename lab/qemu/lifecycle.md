@@ -1332,7 +1332,14 @@ SyncSource (node 0) or SyncTarget (node 1) points, then Established with
 quorum, zero outstanding and exactly 262056 sectors sent or received
 respectively. Reject reverse traffic, counter decrease, increasing
 out-of-sync sectors, missing phases, regressions or a failed dump.
-A copy shorter than the polling interval can be missed and must then
+Every typed point, Joined, SyncSource, SyncTarget and Established alike,
+must carry positive first-use DISK_CONF and NET_CONF policy evidence in
+that same sample. Missing or unsafe policy on either peer fails the dump
+and the run; an earlier valid point never covers it. Active points get no
+idle-only Joined checks, and the generic `transfer` line stays permissive
+about policy. Sampled policy, allocation totals and independent proof of
+quiescent thin mappings are distinct evidence; a one-chunk target alone
+can neither prove nor disprove a full copy. A copy shorter than the polling interval can be missed and must then
 remain unproven.
 
 Only a complete pressure-free run emits the final usage line. Lifetime
