@@ -26,6 +26,13 @@ const UNPUBLISH_ANY: &str = r#"{"volumeId":"fake-0000000000000001"}"#;
 const DELETE: &str = r#"{"volumeId":"fake-0000000000000001"}"#;
 /// gRPC `FAILED_PRECONDITION`; grpcurl exits with 64 + code.
 const FAILED_PRECONDITION: i32 = 9;
+const DEADLINE_EXCEEDED: i32 = 4;
+const ALREADY_EXISTS: i32 = 6;
+const RESOURCE_EXHAUSTED: i32 = 8;
+const CREATE_LAB: &str = r#"{"name":"ext-vol","volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}],"accessibilityRequirements":{"requisite":[{"segments":{"drbd.csi.chubo.dev/zone":"lab"}}]}}"#;
+const CREATE_TOO_BIG: &str = r#"{"name":"ext-vol","capacityRange":{"requiredBytes":"134217729"},"volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}]}"#;
+const CREATE_WRONG_ZONE: &str = r#"{"name":"ext-other","volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}],"accessibilityRequirements":{"requisite":[{"segments":{"drbd.csi.chubo.dev/zone":"elsewhere"}}]}}"#;
+const CAPACITY_LAB: &str = r#"{"volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}],"accessibleTopology":{"segments":{"drbd.csi.chubo.dev/zone":"lab"}}}"#;
 
 struct Server {
     sock: PathBuf,
@@ -54,12 +61,21 @@ impl Server {
     }
 
     async fn call(&self, method: &str, json: &'static str) -> Output {
+        self.call_within(method, json, "5").await
+    }
+
+    async fn call_within(
+        &self,
+        method: &str,
+        json: &'static str,
+        max_time: &'static str,
+    ) -> Output {
         let sock = self.sock.clone();
         let method = format!("csi.v1.Controller/{method}");
         let proto = concat!(env!("CARGO_MANIFEST_DIR"), "/proto");
         tokio::task::spawn_blocking(move || {
             Command::new("grpcurl")
-                .args(["-plaintext", "-unix", "-max-time", "5", "-import-path"])
+                .args(["-plaintext", "-unix", "-max-time", max_time, "-import-path"])
                 .arg(proto)
                 .args(["-proto", "csi.proto", "-d", json])
                 .arg(&sock)
@@ -83,17 +99,23 @@ impl Server {
 
     async fn refused(&self, method: &str, json: &'static str) {
         let out = self.call(method, json).await;
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        assert_eq!(
-            out.status.code(),
-            Some(64 + FAILED_PRECONDITION),
-            "{method} unexpected status: {stderr}"
-        );
-        assert!(
-            stderr.contains("Code: FailedPrecondition"),
-            "{method} stderr: {stderr}"
-        );
+        assert_status(method, &out, FAILED_PRECONDITION, "FailedPrecondition");
     }
+}
+
+/// Requires both grpcurl's exact exit (64 + gRPC code) and the status name
+/// on stderr; any other failure is rejected.
+fn assert_status(method: &str, out: &Output, code: i32, name: &str) {
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(64 + code),
+        "{method} unexpected status: {stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("Code: {name}")),
+        "{method} stderr: {stderr}"
+    );
 }
 
 fn journal(path: &Path, fresh: bool) -> std::fs::File {
@@ -157,5 +179,58 @@ async fn grpcurl_observes_claim_semantics_across_journal_reopen() {
     s.ok("ControllerUnpublishVolume", UNPUBLISH_B).await;
     s.ok("DeleteVolume", DELETE).await;
     s.ok("DeleteVolume", DELETE).await;
+    s.shutdown().await;
+}
+
+fn assert_capacity(out: &str, bytes: &str) {
+    assert!(
+        out.contains(&format!("\"availableCapacity\": \"{bytes}\"")),
+        "capacity: {out}"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires external grpcurl"]
+async fn grpcurl_lost_create_reply_retries_across_journal_reopen() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("journal");
+
+    let runtime = FakeRuntime::initialize_journal(journal(&path, true)).expect("init");
+    let pause = runtime.arm_create().expect("arm create");
+    let s = Server::start(dir.path(), "a.sock", runtime.clone());
+    let reached = pause.reached;
+    let release = pause.release;
+    // First client's reply is held past its 2s deadline; a second,
+    // independent client retries while the first is still held.
+    let (lost, retried) = tokio::join!(s.call_within("CreateVolume", CREATE, "2"), async {
+        let id = tokio::time::timeout(BOUND, reached)
+            .await
+            .expect("pause reached within bound")
+            .expect("committed id");
+        assert_eq!(id, ID);
+        s.ok("CreateVolume", CREATE).await
+    });
+    assert_created(&retried);
+    assert_status("CreateVolume", &lost, DEADLINE_EXCEEDED, "DeadlineExceeded");
+    drop(release);
+    s.shutdown().await;
+    drop(runtime);
+
+    let runtime = FakeRuntime::reopen_journal(journal(&path, false)).expect("reopen");
+    let s = Server::start(dir.path(), "b.sock", runtime.clone());
+    assert_created(&s.ok("CreateVolume", CREATE_LAB).await);
+    let out = s.call("CreateVolume", CREATE_TOO_BIG).await;
+    assert_status("CreateVolume", &out, ALREADY_EXISTS, "AlreadyExists");
+    let out = s.call("CreateVolume", CREATE_WRONG_ZONE).await;
+    assert_status(
+        "CreateVolume",
+        &out,
+        RESOURCE_EXHAUSTED,
+        "ResourceExhausted",
+    );
+    // One volume charged once out of two slots.
+    assert_capacity(&s.ok("GetCapacity", CAPACITY_LAB).await, "134217728");
+    s.ok("DeleteVolume", DELETE).await;
+    assert_capacity(&s.ok("GetCapacity", CAPACITY_LAB).await, "268435456");
     s.shutdown().await;
 }
