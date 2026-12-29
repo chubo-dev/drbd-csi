@@ -1,5 +1,5 @@
-//! Print controller observations. Only `--resources-934`, `--state-934`, `--lineage-934` and
-//! `--watch-934` issue DRBD commands: read-only dumps for the isolated lab guest.
+//! Print controller observations. Only `--resources-934`, `--state-934`, `--lineage-934`,
+//! `--transfer-934` and `--watch-934` issue DRBD commands: read-only dumps for the isolated lab guest.
 
 #[cfg(target_os = "linux")]
 fn main() -> std::io::Result<()> {
@@ -29,6 +29,10 @@ fn main() -> std::io::Result<()> {
         } else if arg == "--lineage-934" {
             let lineage = drbd_csi::genl::dump_drbd_934_lineage()?;
             println!("{lineage}");
+        } else if arg == "--transfer-934" {
+            // One complete non-atomic sample; nothing printed on refusal.
+            let line = drbd_csi::genl::dump_drbd_934_transfer()?;
+            println!("{line}");
         } else if arg == "--watch-934" {
             // One bounded wait, then a full fresh resnapshot. Event bytes are
             // never printed; the reason goes to stderr only after success.
@@ -116,7 +120,7 @@ fn print_state(state: drbd_csi::genl::Drbd934State) {
 fn usage() -> std::io::Error {
     std::io::Error::new(
         std::io::ErrorKind::InvalidInput,
-        "usage: drbd_discover [--check-934 | --resources-934 | --state-934 | --lineage-934 | --watch-934]",
+        "usage: drbd_discover [--check-934 | --resources-934 | --state-934 | --lineage-934 | --transfer-934 | --watch-934]",
     )
 }
 

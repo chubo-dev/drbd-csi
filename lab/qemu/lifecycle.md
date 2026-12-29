@@ -910,6 +910,23 @@ independently requires uninterrupted custody, before/during/after bilateral
 transfer and convergence evidence, and pool and LV samples compared
 separately. Never infer completion from these counters alone.
 
+The read-only `drbd_discover --transfer-934` prints one redacted line from a
+fresh family and one complete, non-atomic sequence of four strict dumps:
+`transfer RESOURCE/VOLUME minor=N peer=N replication=SyncSource|SyncTarget|Established
+quorum=true|false effective_sectors=N received_sectors=N sent_sectors=N
+out_of_sync_sectors=N failed=0`. It accepts only node 0 SyncSource (local
+UpToDate, peer Inconsistent), node 1 SyncTarget (local Inconsistent, peer
+UpToDate), or either node Established with both UpToDate and zero
+out-of-sync; otherwise the joined pair rows exactly (no suspension, opener,
+primary, unknown or other drift), nonzero effective size and zero failed.
+Local quorum is observed, never treated as authority. Any other state,
+extra row, disconnect or ABI error refuses with no line and no retry. One
+sample is not proof of convergence, history, completed IO or authority;
+comparison with thin allocation still requires independent bilateral
+continuous custody, lineage, event loss handling, pool sampling, mapping and
+fresh quorum. The joined lineage and first-use checks still reject these
+transfer profiles. `--check-934` checks only the controller profile.
+
 ### Joined allocation point (`init-pair-connect`)
 
 On each side of the disposable connect trial, `await_join` brackets one
