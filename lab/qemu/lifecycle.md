@@ -898,6 +898,18 @@ to resync. This run authorizes no resync: it does not show real sync traffic
 or its pool use, and does not prove behaviour under data or metadata
 exhaustion.
 
+The read-only `drbd_discover --lineage-934` line ends with
+` effective_sectors=N received_sectors=N sent_sectors=N`: the device
+effective size and the joined peer's received and sent counters, all in
+512-byte sectors, each exactly equal across both complete samples (any
+drift, in either direction, refuses with no line). These are quiescent
+joined baseline observations only, not traffic proof or authority: the
+underlying 9.3.4 counters are `unsigned int` and can reset or wrap, and
+failed transfers can be counted. Measuring thin usage against real transfer
+independently requires uninterrupted custody, before/during/after bilateral
+transfer and convergence evidence, and pool and LV samples compared
+separately. Never infer completion from these counters alone.
+
 ### Joined allocation point (`init-pair-connect`)
 
 On each side of the disposable connect trial, `await_join` brackets one
