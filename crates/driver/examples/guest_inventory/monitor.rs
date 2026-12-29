@@ -2642,6 +2642,148 @@ mod tests {
         }
     }
 
+    /// A high original baseline that falls before the last Joined pre must
+    /// not mask window growth above the fixed charge while lifetime passes.
+    /// Readings: sample k has pre 2k, post 2k+1; window is samples 2..=4,
+    /// readings 2..=7. 65536-byte chunks, 4096-byte meta blocks.
+    #[test]
+    fn copy_window_charge_catches_growth_hidden_by_lifetime_baseline() {
+        use drbd_csi::genl::{CopyPhase934::*, CopyPoint934};
+        use kernel::fake::{big_layout, big_line};
+        let sectors = copy::COPY_EFFECTIVE;
+        let dc = crate::create::LV_BYTES / 65536;
+        let mc = crate::create::META_CHARGE / 4096;
+        // (case, data chunks, meta blocks, expected window error)
+        let base_d = [1000, 900, 0, 10, 20, 30, 40, 50, 60, 70];
+        let base_m = [300, 290, 100, 100, 100, 100, 100, 100, 100, 100];
+        let with = |a: [u64; 10], i: usize, v: u64| {
+            let mut a = a;
+            a[i] = v;
+            a
+        };
+        let cases: Vec<(&str, [u64; 10], [u64; 10], Option<&str>)> = vec![
+            (
+                "exact",
+                with(base_d, 5, dc),
+                with(base_m, 4, 100 + mc),
+                None,
+            ),
+            (
+                "late-peak",
+                with(base_d, 9, 1000 + dc),
+                with(base_m, 8, 300 + mc),
+                None,
+            ),
+            ("decrease", base_d, with(base_m, 6, 50), None),
+            (
+                "data-over",
+                with(base_d, 5, dc + 1),
+                base_m,
+                Some(copy::COPY_WINDOW_DATA_GROWTH),
+            ),
+            (
+                "data-pre-recover",
+                with(base_d, 4, dc + 1),
+                base_m,
+                Some(copy::COPY_WINDOW_DATA_GROWTH),
+            ),
+            (
+                "meta-over",
+                base_d,
+                with(base_m, 7, 100 + mc + 1),
+                Some(copy::COPY_WINDOW_META_GROWTH),
+            ),
+            (
+                "meta-post-recover",
+                base_d,
+                with(base_m, 3, 100 + mc + 1),
+                Some(copy::COPY_WINDOW_META_GROWTH),
+            ),
+        ];
+        for peer in [0, 1] {
+            for (case, d, m, want) in &cases {
+                let mut runner = rig((0..5).map(|_| big_fits()).collect());
+                let mut kernel =
+                    big_layout(d.iter().zip(m).map(|(&c, &b)| big_line(c, b)).collect());
+                let mut active = kernel::ActiveGuard::default();
+                let mut usage = Usage::default();
+                let mut lines = Vec::new();
+                let observation = RefCell::new(copy::Observation::default());
+                let phase = if peer == 1 { Source } else { Target };
+                let mut schedule = [
+                    (Joined, 0),
+                    (Joined, 0),
+                    (phase, 1024),
+                    (Established, sectors),
+                    (Established, sectors),
+                ]
+                .into_iter();
+                let clock = &runner.clk.0;
+                let x = RefCell::new(copy::transfer(&observation, || {
+                    let (phase, n) = schedule.next().expect("one dump per sample");
+                    Ok(CopyPoint934 {
+                        resource: "csi1".into(),
+                        peer,
+                        phase,
+                        quorum: phase == Established,
+                        effective: sectors,
+                        sent: if peer == 1 { n } else { 0 },
+                        received: if peer == 0 { n } else { 0 },
+                        out_of_sync: sectors - n,
+                    })
+                }));
+                let res = {
+                    let (guard, out) = hooked(
+                        Some(&x),
+                        || {
+                            let t = active_totals_with(
+                                &mut active,
+                                &mut kernel,
+                                Some(&mut usage),
+                                VU,
+                                LU,
+                            )?;
+                            Ok((t, usage.last()))
+                        },
+                        |l| {
+                            lines.push(l);
+                            Ok(())
+                        },
+                    );
+                    run_geom(
+                        &mut runner.m,
+                        5,
+                        D,
+                        true,
+                        guard,
+                        || clock.get(),
+                        |ms| clock.set(clock.get() + ms),
+                        out,
+                    )
+                };
+                assert_eq!(res, Ok(false), "{case} peer={peer}: guard passes");
+                // Lifetime charge passes on its own in every case.
+                assert!(usage.summary(5).is_ok(), "{case} peer={peer}");
+                let res = copy::finish_copy(res, &usage, &observation.borrow(), 5, |l| {
+                    lines.push(l);
+                    Ok(())
+                });
+                match want {
+                    None => {
+                        assert_eq!(res, Ok(false), "{case} peer={peer}");
+                        assert_eq!(lines.len(), 6, "{case} peer={peer}");
+                        assert!(lines[5].contains("copy_window_first=2 copy_window_last=4"));
+                    }
+                    Some(e) => {
+                        assert_eq!(res, Err((*e).into()), "{case} peer={peer}");
+                        assert_eq!(lines.len(), 5, "{case} peer={peer}");
+                        assert!(lines.iter().all(|l| !l.contains("usage reads=")));
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn transfer_brackets_each_sample_with_one_dump() {
         use kernel::fake::*;

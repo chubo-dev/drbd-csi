@@ -13,6 +13,9 @@ pub const MIN_COPY_SAMPLES: u32 = 3;
 /// Fixed refusal for any copy sequence violation; no raw input is echoed.
 pub const COPY_SEQUENCE_INVALID: &str = "copy sequence invalid";
 pub const COPY_INCOMPLETE: &str = "copy observation incomplete";
+/// Fixed refusals when sampled window growth exceeds the fixed charge.
+pub const COPY_WINDOW_DATA_GROWTH: &str = "copy window data growth exceeds charge";
+pub const COPY_WINDOW_META_GROWTH: &str = "copy window meta growth exceeds charge";
 
 /// [`parse_samples`] restricted to 3..=60.
 pub fn parse_copy_samples(s: &str) -> Result<u32, String> {
@@ -141,6 +144,16 @@ impl Observation {
         let peak = |f: fn(&KernelUsage) -> u64| {
             w.iter().flat_map(|(b, a)| [f(b), f(a)]).max().unwrap_or(0)
         };
+        // Retrospective sampled budget against this window's first pre
+        // reading: decreases count zero, exact equality passes. Independent
+        // evidence only, not continuous or binding authority.
+        let (d0, m0) = (w[0].0.0, w[0].0.1);
+        if peak(|u| u.0).saturating_sub(d0) > crate::create::LV_BYTES {
+            return Err(COPY_WINDOW_DATA_GROWTH.into());
+        }
+        if peak(|u| u.1).saturating_sub(m0) > crate::create::META_CHARGE {
+            return Err(COPY_WINDOW_META_GROWTH.into());
+        }
         Ok(format!(
             "copy_window_first={} copy_window_last={} window_data_first={} \
              window_data_peak={} window_data_last={} window_meta_first={} \
