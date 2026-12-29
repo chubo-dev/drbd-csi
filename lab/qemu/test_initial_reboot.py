@@ -1,0 +1,292 @@
+"""Tests for initial_reboot with real local pipes, a benign Python QMP peer
+and benign scripted Python children standing in for ssh. No ssh, VM, reboot
+or device is touched."""
+
+import os
+import subprocess
+import sys
+import tempfile
+import time
+import types
+import unittest
+from unittest.mock import patch
+
+import initial_guardian as G
+import initial_qmp
+import initial_reboot as R
+import initial_ssh
+
+HOST = "fixture-a"
+UUID = "11111111-2222-3333-4444-555555555555"
+BOOT = "0123abcd-0123-4abc-8def-0123456789ab"
+BOOT2 = "0123abcd-0123-4abc-8def-0123456789ac"
+IDENT, KNOWN = "/fixture/id", "/fixture/known"
+
+EV = (b'{"timestamp": {"seconds": 1735480000, "microseconds": 123456}, '
+      b'"event": "NIC_RX_FILTER_CHANGED", '
+      b'"data": {"path": "/machine/peripheral-anon/device[3]/virtio-backend"}}\r\n')
+RESET = (b'{"timestamp": {"seconds": 1, "microseconds": 2}, "event": "RESET", '
+         b'"data": {"guest": true, "reason": "guest-reset"}}\r\n')
+
+
+def q(cmd, n):
+    return ('{"execute":"%s","id":%d}\r\n' % (cmd, n)).encode()
+
+
+def ret(obj, n):
+    return ('{"return": %s, "id": %d}\r\n' % (obj, n)).encode()
+
+
+REVAL = [("q", q("query-uuid", 8), ret('{"UUID": "%s"}' % UUID, 8)),
+         ("q", q("query-name", 9), ret('{"name": "%s"}' % HOST, 9)),
+         ("q", q("query-status", 10), ret('{"running": true, "status": "running"}', 10))]
+
+# "w": sleep then write; "f": wait for flag file, sleep, write; "q": expect line, reply.
+QEMU_CHILD = r'''
+import os, sys, time
+for kind, a, b in %r:
+    if kind == "w":
+        time.sleep(b); os.write(1, a)
+    elif kind == "f":
+        while not os.path.exists(%r):
+            time.sleep(0.01)
+        time.sleep(b); os.write(1, a)
+    else:
+        line = b""
+        while not line.endswith(b"\r\n"):
+            c = os.read(0, 1)
+            if not c:
+                sys.exit(3)
+            line += c
+        if line != a:
+            sys.exit(5)
+        os.write(1, b)
+time.sleep(60)
+'''
+
+SSH_CHILD = r'''
+import sys
+w = sys.stdout.buffer
+w.write(%r); w.flush()
+data = sys.stdin.buffer.read()
+with open(%r, "ab") as f:
+    f.write(data)
+if data != %r:
+    sys.exit(4)
+w.write(%r); w.flush(); w.close()
+if %r:
+    open(%r, "w").close()
+sys.exit(%r)
+'''
+
+
+def ready(boot):
+    return ("ready-v1 %s %s %s\n" % (HOST, UUID, boot)).encode()
+
+
+def reply(tag, boot):
+    return ("%s %s %s %s\n" % (tag, HOST, UUID, boot)).encode()
+
+
+class _Fx:
+    def __init__(self, tc, acts, bodies, deadline=15.0):
+        self.tmp = tempfile.TemporaryDirectory()
+        tc.addCleanup(self.tmp.cleanup)
+        self.flag = os.path.join(self.tmp.name, "flag")
+        self.dir_fd = os.open(self.tmp.name, os.O_RDONLY)
+        tc.addCleanup(os.close, self.dir_fd)
+        self.par_r, self.par_w = os.pipe()
+        tc.addCleanup(os.close, self.par_r)
+        tc.addCleanup(os.close, self.par_w)
+        qemu = subprocess.Popen([sys.executable, "-I", "-c", QEMU_CHILD % (acts, self.flag)],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+        def done():
+            qemu.kill()
+            qemu.wait()
+            qemu.stdin.close()
+            qemu.stdout.close()
+
+        tc.addCleanup(done)
+        self.s = initial_qmp._Session(qemu, self.par_r, lambda p: True,
+                                      time.monotonic() + deadline)
+        self.bodies = [b(self) for b in bodies]
+        self.argvs = []
+
+        def popen(argv, **kw):
+            body = self.bodies[len(self.argvs)]
+            self.argvs.append((list(argv), kw))
+            return subprocess.Popen([sys.executable, "-I", "-c", body], **kw)
+
+        self.custody = G._Custody(popen)
+        self.plan = types.SimpleNamespace(host=HOST, uuid=UUID, port=2222, dir_fd=self.dir_fd)
+
+    def log(self, i):
+        p = os.path.join(self.tmp.name, "stdin%d" % i)
+        if not os.path.exists(p):
+            return None
+        with open(p, "rb") as f:
+            return f.read()
+
+    def marker(self):
+        p = os.path.join(self.tmp.name, R.MARKER)
+        if os.path.exists(p):
+            with open(p, "rb") as f:
+                return f.read()
+        return None
+
+    def run(self):
+        return R.inspect(self.plan, self.s, self.custody, IDENT, KNOWN)
+
+
+def ssh(i, rd, request, rp, code=0, flag=False):
+    return lambda fx: SSH_CHILD % (rd, os.path.join(fx.tmp.name, "stdin%d" % i), request,
+                                   rp, flag, fx.flag, code)
+
+
+FIRST = ssh(0, ready(BOOT), b"reboot\n", reply("armed-v1", BOOT), flag=True)
+SECOND = ssh(1, ready(BOOT2), b"identify\n", reply("observed-v1", BOOT2))
+GOOD = [("f", RESET, 0.4)] + REVAL
+
+
+@patch.object(R, "PREBOOT", 1)
+@patch.object(R, "QUIET", 1)
+class RebootTest(unittest.TestCase):
+    def refuse(self, fx, cause, spawns):
+        with self.assertRaises(initial_qmp._Stop) as cm:
+            fx.run()
+        self.assertEqual(cm.exception.cause, cause)
+        self.assertEqual(len(fx.argvs), spawns)
+        self.assertIsNone(fx.marker())
+
+    def test_full_path_exact_argv_frames_and_marker(self):
+        fx = _Fx(self, GOOD, [FIRST, SECOND])
+        self.assertEqual(fx.run(), (BOOT.encode(), BOOT2.encode()))
+        pre = list(initial_ssh._ssh_prefix((2222, IDENT, KNOWN)))
+        self.assertEqual([a for a, _ in fx.argvs],
+                         [pre + ["exec /root/initial-reboot"], pre + ["exec /root/initial-postboot"]])
+        for _, kw in fx.argvs:
+            self.assertEqual(kw["cwd"], "/")
+            self.assertTrue(kw["close_fds"])
+        self.assertEqual(fx.log(0), b"reboot\n")
+        self.assertEqual(fx.log(1), b"identify\n")
+        self.assertEqual(fx.marker(), b"reboot-v1\n")
+        st = os.stat(os.path.join(fx.tmp.name, R.MARKER))
+        self.assertEqual(st.st_mode & 0o777, 0o600)
+        self.assertTrue(fx.custody.seal())
+
+    def test_nic_event_in_preboot_then_full_path(self):
+        pre = [("w", EV, 0.2),
+               ("q", q("query-uuid", 5), ret('{"UUID": "%s"}' % UUID, 5)),
+               ("q", q("query-name", 6), ret('{"name": "%s"}' % HOST, 6)),
+               ("q", q("query-status", 7), ret('{"running": true, "status": "running"}', 7))]
+        fx = _Fx(self, pre + GOOD, [FIRST, SECOND])
+        self.assertEqual(fx.run(), (BOOT.encode(), BOOT2.encode()))
+
+    def test_unchanged_boot_no_identify(self):
+        same = ssh(1, ready(BOOT), b"identify\n", reply("observed-v1", BOOT))
+        fx = _Fx(self, GOOD, [FIRST, same])
+        self.refuse(fx, "reboot-stale", 2)
+        self.assertIn(fx.log(1), (None, b""))
+
+    def test_reset_before_arming_no_spawn(self):
+        fx = _Fx(self, [("w", RESET, 0.2)], [FIRST, SECOND])
+        self.refuse(fx, "event", 0)
+
+    def test_foreign_or_false_reset_no_second_spawn(self):
+        for bad in (RESET.replace(b"guest-reset", b"host-qmp-system-reset"),
+                    RESET.replace(b"true", b"false"),
+                    RESET.replace(b'"RESET"', b'"SHUTDOWN"'),
+                    RESET.replace(b'"seconds": 1', b'"seconds": 1.0'),
+                    RESET[:-2] + b"x\r\n",
+                    RESET + EV):
+            with self.subTest(bad=bad):
+                fx = _Fx(self, [("f", bad, 0.4)], [FIRST, SECOND])
+                self.refuse(fx, "event", 1)
+
+    def test_partial_reset_then_deadline(self):
+        fx = _Fx(self, [("f", RESET[:30], 0.4)], [FIRST, SECOND], deadline=4.0)
+        self.refuse(fx, "deadline", 1)
+
+    def test_second_event_in_quiet_window(self):
+        for extra in (RESET, EV):
+            with self.subTest(extra=extra):
+                fx = _Fx(self, GOOD + [("w", extra, 0.3)], [FIRST, SECOND])
+                self.refuse(fx, "event", 1)
+
+    def test_no_reset_deadline_fatal(self):
+        fx = _Fx(self, [], [FIRST, SECOND], deadline=4.0)
+        self.refuse(fx, "deadline", 1)
+
+    def test_stale_revalidation_reply(self):
+        bad = [("f", RESET, 0.4), ("q", q("query-uuid", 8), ret('{"UUID": "%s"}' % UUID, 5))]
+        fx = _Fx(self, bad, [FIRST, SECOND])
+        self.refuse(fx, "protocol", 1)
+
+    def test_late_status_no_postboot(self):
+        slow = GOOD[:-1] + [("w", b"", 1.2), GOOD[-1]]
+        fx = _Fx(self, slow, [FIRST, SECOND])
+        self.refuse(fx, "event", 1)
+        self.assertIsNone(fx.log(1))
+
+    def test_reset_during_first_ssh(self):
+        def pending(fx):
+            return FIRST(fx).replace("sys.exit(0)", "import time; time.sleep(10)")
+
+        fx = _Fx(self, GOOD, [pending, SECOND])
+        self.refuse(fx, "event", 1)
+        self.assertTrue(fx.custody.seal())
+
+    def test_bad_armed_reply_or_exit(self):
+        cases = (ssh(0, ready(BOOT), b"reboot\n", reply("armed-v1", BOOT2), flag=True),
+                 ssh(0, ready(BOOT), b"reboot\n", reply("observed-v1", BOOT), flag=True),
+                 ssh(0, ready(BOOT).replace(HOST.encode(), b"fixture-b"), b"reboot\n",
+                     reply("armed-v1", BOOT), flag=True))
+        causes = ("reboot-protocol", "reboot-protocol", "reboot-mismatch")
+        for body, cause in zip(cases, causes):
+            with self.subTest(cause=cause):
+                fx = _Fx(self, GOOD, [body, SECOND])
+                self.refuse(fx, cause, 1)
+        fx = _Fx(self, GOOD, [ssh(0, ready(BOOT), b"reboot\n", reply("armed-v1", BOOT),
+                                  code=1, flag=True), SECOND])
+        self.refuse(fx, "reboot-exit", 1)
+
+    def test_second_exit_nonzero_no_marker(self):
+        bad = ssh(1, ready(BOOT2), b"identify\n", reply("observed-v1", BOOT2), code=2)
+        fx = _Fx(self, GOOD, [FIRST, bad])
+        self.refuse(fx, "reboot-exit", 2)
+
+    def test_marker_exists_refuses(self):
+        fx = _Fx(self, GOOD, [FIRST, SECOND])
+        os.close(os.open(R.MARKER, os.O_WRONLY | os.O_CREAT, 0o600, dir_fd=fx.dir_fd))
+        with self.assertRaises(initial_qmp._Stop) as cm:
+            fx.run()
+        self.assertEqual(cm.exception.cause, "reboot-marker")
+        self.assertEqual(len(fx.argvs), 2)
+
+    def test_bad_config_no_spawn(self):
+        fx = _Fx(self, [], [FIRST, SECOND])
+        with self.assertRaises(initial_qmp._Stop) as cm:
+            R.inspect(fx.plan, fx.s, fx.custody, IDENT, IDENT)
+        self.assertEqual(cm.exception.cause, "reboot-config")
+        self.assertEqual(fx.argvs, [])
+
+
+class SessionMainTest(unittest.TestCase):
+    def test_causes_collapse_to_protocol(self):
+        seen = {}
+
+        def fake(cfg, _inspect=None):
+            seen["obs"] = _inspect
+
+        with patch.object(G, "_session_main", fake):
+            R.session_main(object(), IDENT, KNOWN)
+        for cause, want in (("reboot-exit", "protocol"), ("event", "event")):
+            with patch.object(R, "inspect", side_effect=initial_qmp._Stop(cause)):
+                with self.assertRaises(initial_qmp._Stop) as cm:
+                    seen["obs"](None, None, None)
+                self.assertEqual(cm.exception.cause, want)
+
+
+if __name__ == "__main__":
+    unittest.main()

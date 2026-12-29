@@ -1,0 +1,243 @@
+"""One opt-in, lab-only authenticated planned guest reboot observation (issue 12).
+
+Runs once inside the dedicated QMP observer session (G._session_main
+`_inspect`) under the original QMP stdio, custody and absolute deadline. No
+CLI, QMP reconnect, replay or QMP reset is ever sent. Two fixed forced
+commands only: /root/initial-reboot, then (after one exact guest RESET, a
+fresh revalidation and a fixed quiet window) /root/initial-postboot. On
+success it writes the historical marker `reboot.result`; it is never
+authority and grants no provisioning. Python 3.9 stdlib only.
+"""
+
+import json
+import os
+import select
+import subprocess
+import time
+
+import initial_blank as B
+import initial_guardian as G
+import initial_launch as L
+import initial_qmp
+import initial_ssh
+
+REMOTE_REBOOT = "exec /root/initial-reboot"
+REMOTE_POSTBOOT = "exec /root/initial-postboot"
+MARKER = "reboot.result"
+MARKER_DATA = b"reboot-v1\n"
+PREBOOT = 24     # existing verified boot profile delay (s)
+QUIET = 16       # fixed quiet window measured from RESET (s)
+_Stop = initial_qmp._Stop
+
+
+def session_main(cfg, ident, known):
+    """Dedicated session subprocess entry; never returns."""
+    def observe(plan, s, custody):
+        try:
+            inspect(plan, s, custody, ident, known)
+        except _Stop as exc:
+            if exc.cause.startswith("reboot-") or exc.cause.startswith("blank-"):
+                raise _Stop("protocol") from None
+            raise
+
+    G._session_main(cfg, _inspect=observe)
+
+
+def inspect(plan, s, custody, ident, known):
+    if not B.config_ok(ident, known, PREBOOT) or type(plan.port) is not int:
+        raise _Stop("reboot-config")
+    host, uuid = plan.host.encode("ascii"), plan.uuid.encode("ascii")
+    prefix = initial_ssh._ssh_prefix((plan.port, ident, known))
+    B._preboot(plan, s, time.monotonic() + PREBOOT)
+    B._fresh(s)
+    boot1 = _once(s, custody, prefix + (REMOTE_REBOOT,), host, uuid,
+                  b"reboot\n", b"armed-v1", None)
+    B._fresh(s)
+    quiet = _reset(s) + QUIET
+    _revalidate(plan, s, quiet)
+    while time.monotonic() < quiet:
+        B._tick(s)  # any QMP byte (second RESET/NIC event) refuses
+    B._fresh(s)
+    boot2 = _once(s, custody, prefix + (REMOTE_POSTBOOT,), host, uuid,
+                  b"identify\n", b"observed-v1", boot1)
+    B._fresh(s)
+    try:
+        fd = os.open(MARKER, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o600, dir_fd=plan.dir_fd)
+    except OSError:
+        raise _Stop("reboot-marker") from None
+    try:
+        if os.write(fd, MARKER_DATA) != len(MARKER_DATA):
+            raise _Stop("reboot-marker")
+    except OSError:
+        raise _Stop("reboot-marker") from None
+    finally:
+        os.close(fd)
+    B._fresh(s)
+    return boot1, boot2
+
+
+def _once(s, custody, argv, host, uuid, request, tag, prev):
+    """One spawn, same custody/reap/poison rules as initial_blank.inspect."""
+    if custody.sealed or custody.poisoned:
+        raise _Stop("reboot-custody")
+    custody.outstanding += 1
+    try:
+        p = custody._popen(list(argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, close_fds=True, cwd="/", env=dict(L.ENV))
+    except BaseException:
+        custody.poisoned = True
+        raise _Stop("reboot-spawn") from None
+    if not isinstance(p, subprocess.Popen):
+        custody.poisoned = True
+        raise _Stop("reboot-spawn")
+    try:
+        boot, code = _converse(p, s, host, uuid, request, tag, prev)
+    except BaseException as e:
+        B._end(p, custody)
+        if isinstance(e, _Stop):
+            raise
+        raise _Stop("reboot-internal") from None
+    custody.outstanding -= 1
+    for f in (p.stdout, p.stderr):
+        f.close()
+    if code != 0:
+        raise _Stop("reboot-exit")
+    return boot
+
+
+def _converse(p, s, host, uuid, request, tag, prev):
+    fi, fo, fe = p.stdin.fileno(), p.stdout.fileno(), p.stderr.fileno()
+    for fd in (fi, fo, fe):
+        os.set_blocking(fd, False)
+    out = b""
+    while b"\n" not in out:
+        rl, _ = B._tick(s, [fo, fe])
+        if fe in rl and B._chunk(fe, 1) is not None:
+            raise _Stop("reboot-stderr")
+        if fo in rl:
+            out += B._chunk(fo, B.MAX_LINE + 1 - len(out)) or b""
+            if len(out) > B.MAX_LINE:
+                raise _Stop("reboot-protocol")
+    line, extra = out.split(b"\n", 1)
+    if extra:
+        raise _Stop("reboot-unsolicited")
+    head = b"ready-v1 " + host + b" " + uuid + b" "
+    boot = line[len(head):]
+    if not line.startswith(head) or not B._BOOT.match(boot):
+        raise _Stop("reboot-mismatch")
+    if prev is not None and boot == prev:
+        raise _Stop("reboot-stale")
+    B._fresh(s)
+    if select.select([fo, fe], [], [], 0)[0]:
+        raise _Stop("reboot-unsolicited")
+    data = request
+    while data:
+        rl, wl = B._tick(s, [fo, fe], [fi])
+        if fo in rl or fe in rl:
+            raise _Stop("reboot-unsolicited")
+        if fi in wl:
+            try:
+                data = data[os.write(fi, data):]
+            except BlockingIOError:
+                pass
+            except OSError:
+                raise _Stop("reboot-ssh") from None
+    p.stdin.close()
+    want = tag + b" " + host + b" " + uuid + b" " + boot + b"\n"
+    out, open_ = b"", {fo, fe}
+    while open_:
+        rl, _ = B._tick(s, sorted(open_))
+        if fe in rl:
+            c = B._chunk(fe, 1, eof_ok=True)
+            if c:
+                raise _Stop("reboot-stderr")
+            if c == b"":
+                open_.discard(fe)
+        if fo in rl:
+            c = B._chunk(fo, len(want) + 1 - len(out), eof_ok=True)
+            if c == b"":
+                open_.discard(fo)
+            out += c or b""
+            if len(out) > len(want) or not want.startswith(out):
+                raise _Stop("reboot-protocol")
+    if out != want:
+        raise _Stop("reboot-protocol")
+    while p.poll() is None:
+        B._tick(s)
+    code = p.returncode
+    if type(code) is not int:
+        raise _Stop("reboot-wait")
+    return boot, code
+
+
+def _reset(s):
+    """Exactly one strict RESET frame within the original deadline; returns
+    the monotonic time it completed. s._wait enforces deadline/parent/pins."""
+    if s.rbuf:
+        raise _Stop("unsolicited")
+    buf = b""
+    while True:
+        rl, _ = s._wait([s.out], [])
+        if s.out not in rl:
+            continue
+        chunk = s._read()
+        if chunk is None:
+            continue
+        buf += chunk
+        i = buf.find(b"\r\n")
+        if i < 0:
+            if (len(buf) >= initial_qmp.MAX_FRAME or b"\n" in buf
+                    or b"\r" in buf[:-1]):
+                raise _Stop("event")
+            continue
+        line, rest = buf[:i], buf[i + 2:]
+        if rest or s.rbuf or i + 2 > initial_qmp.MAX_FRAME or b"\r" in line or b"\n" in line:
+            raise _Stop("event")
+        t0 = time.monotonic()
+        _reset_event(line)
+        s.check()
+        return t0
+
+
+def _reset_event(line):
+    try:
+        obj = json.loads(line.decode("utf-8"), object_pairs_hook=initial_qmp._pairs,
+                         parse_constant=initial_qmp._const, parse_float=initial_qmp._float)
+    except (ValueError, RecursionError):
+        raise _Stop("event") from None
+    try:
+        d, t = obj["data"], obj["timestamp"]
+        ok = (type(obj) is dict and obj.keys() == {"event", "data", "timestamp"}
+              and type(obj["event"]) is str and obj["event"] == "RESET"
+              and type(d) is dict and d.keys() == {"guest", "reason"}
+              and d["guest"] is True
+              and type(d["reason"]) is str and d["reason"] == "guest-reset"
+              and type(t) is dict and t.keys() == {"seconds", "microseconds"}
+              and type(t["seconds"]) is int and t["seconds"] >= 0
+              and type(t["microseconds"]) is int and 0 <= t["microseconds"] <= 999999)
+    except (KeyError, TypeError):
+        ok = False
+    if not ok:
+        raise _Stop("event")
+
+
+def _revalidate(plan, s, until):
+    """All three exchanges must finish inside the fixed post-reset window."""
+    def fresh():
+        B._fresh(s)
+        if time.monotonic() >= until:
+            raise _Stop("event")
+
+    steps = ((8, "query-uuid", {"UUID": plan.uuid}),
+             (9, "query-name", {"name": plan.host}),
+             (10, "query-status", {"running": True, "status": "running"}))
+    for n, cmd, expect in steps:
+        fresh()
+        s.send({"execute": cmd, "id": n})
+        r = s.frame()
+        if r.keys() != {"return", "id"} or type(r["id"]) is not int or r["id"] != n:
+            raise _Stop("protocol")
+        if not initial_qmp._same(r["return"], expect):
+            raise _Stop("mismatch")
+        fresh()
