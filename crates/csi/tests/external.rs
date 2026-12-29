@@ -69,8 +69,19 @@ impl Server {
         json: &'static str,
         max_time: &'static str,
     ) -> Output {
+        self.call_service("csi.v1.Controller", method, json, max_time)
+            .await
+    }
+
+    async fn call_service(
+        &self,
+        service: &'static str,
+        method: &str,
+        json: &'static str,
+        max_time: &'static str,
+    ) -> Output {
         let sock = self.sock.clone();
-        let method = format!("csi.v1.Controller/{method}");
+        let method = format!("{service}/{method}");
         let proto = concat!(env!("CARGO_MANIFEST_DIR"), "/proto");
         tokio::task::spawn_blocking(move || {
             Command::new("grpcurl")
@@ -171,6 +182,243 @@ fn assert_created(out: &str) {
         out.contains(&format!("\"volumeId\": \"{ID}\"")),
         "create: {out}"
     );
+}
+
+const ID2: &str = "fake-0000000000000002";
+const INVALID_ARGUMENT: i32 = 3;
+const NOT_FOUND: i32 = 5;
+const UNIMPLEMENTED: i32 = 12;
+const EMPTY: &str = "{}";
+const VALIDATE_BLOCK: &str = r#"{"volumeId":"fake-0000000000000001","volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}]}"#;
+const VALIDATE_BLOCK_2: &str = r#"{"volumeId":"fake-0000000000000002","volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}]}"#;
+const VALIDATE_MOUNT: &str = r#"{"volumeId":"fake-0000000000000001","volumeCapabilities":[{"mount":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}]}"#;
+const VALIDATE_MALFORMED_SUFFIX: &str = r#"{"volumeId":"fake-0000000000000001","volumeCapabilities":[{"mount":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}},{"accessMode":{"mode":"SINGLE_NODE_WRITER"}}]}"#;
+const CONFIRMED_BLOCK: &str = r#"{"confirmed":{"volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}]}}"#;
+
+/// Removes JSON whitespace between tokens, preserving quoted contents and
+/// escapes, so replies compare exactly against fixed expectations.
+fn compact(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    let (mut quoted, mut escaped) = (false, false);
+    for c in json.chars() {
+        if quoted {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                quoted = false;
+            }
+        } else if c == '"' {
+            quoted = true;
+            out.push(c);
+        } else if !matches!(c, ' ' | '\t' | '\n' | '\r') {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[test]
+fn compact_preserves_quoted_contents() {
+    assert_eq!(
+        compact("{\n  \"a b\": \"x \\\" y\",\n  \"c\": [ 1, 2 ]\n}\n"),
+        r#"{"a b":"x \" y","c":[1,2]}"#
+    );
+}
+
+fn assert_json(method: &str, out: &Output, expected: &str) {
+    assert!(
+        out.status.success(),
+        "{method} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let got = compact(std::str::from_utf8(&out.stdout).expect("utf8 stdout"));
+    assert_eq!(got, expected, "{method} reply");
+}
+
+/// Exact exit, matching status name and no reply body.
+fn assert_error(method: &str, out: &Output, code: i32, name: &str) {
+    assert_status(method, out, code, name);
+    assert!(
+        out.stdout.is_empty(),
+        "{method} stdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+impl Server {
+    async fn identity(&self, method: &str) -> Output {
+        self.call_service("csi.v1.Identity", method, EMPTY, "5")
+            .await
+    }
+}
+
+/// Advertised Identity and Controller capabilities against actual
+/// Controller replies, through delete and name reuse across a journal
+/// reopen. Protocol behavior of the fake only; says nothing about live
+/// fencing or production readiness.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires external grpcurl"]
+async fn grpcurl_advertised_capabilities_match_controller_replies() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("journal");
+    let read = || std::fs::read(&path).expect("read journal");
+
+    let runtime = FakeRuntime::initialize_journal(journal(&path, true)).expect("init");
+    let s = Server::start(dir.path(), "a.sock", runtime.clone());
+
+    // Absent `ready` would mean ready; require an explicit false.
+    assert_json("Probe", &s.identity("Probe").await, r#"{"ready":false}"#);
+    assert_json(
+        "GetPluginCapabilities",
+        &s.identity("GetPluginCapabilities").await,
+        r#"{"capabilities":[{"service":{"type":"CONTROLLER_SERVICE"}},{"service":{"type":"VOLUME_ACCESSIBILITY_CONSTRAINTS"}}]}"#,
+    );
+    assert_json(
+        "ControllerGetCapabilities",
+        &s.call("ControllerGetCapabilities", EMPTY).await,
+        r#"{"capabilities":[{"rpc":{"type":"CREATE_DELETE_VOLUME"}},{"rpc":{"type":"PUBLISH_UNPUBLISH_VOLUME"}},{"rpc":{"type":"GET_CAPACITY"}}]}"#,
+    );
+    let out = s.call("ListVolumes", EMPTY).await;
+    assert_error("ListVolumes", &out, UNIMPLEMENTED, "Unimplemented");
+
+    let first = s.ok("CreateVolume", CREATE).await;
+    assert_eq!(volume_id(&first), ID);
+    assert_json(
+        "ValidateVolumeCapabilities",
+        &s.call("ValidateVolumeCapabilities", VALIDATE_BLOCK).await,
+        CONFIRMED_BLOCK,
+    );
+    assert_json(
+        "ValidateVolumeCapabilities",
+        &s.call("ValidateVolumeCapabilities", VALIDATE_MOUNT).await,
+        r#"{"message":"only a single block SINGLE_NODE_WRITER capability is supported"}"#,
+    );
+    let out = s
+        .call("ValidateVolumeCapabilities", VALIDATE_MALFORMED_SUFFIX)
+        .await;
+    assert_error(
+        "ValidateVolumeCapabilities",
+        &out,
+        INVALID_ARGUMENT,
+        "InvalidArgument",
+    );
+
+    s.ok("DeleteVolume", DELETE).await;
+    let second = s.ok("CreateVolume", CREATE).await;
+    assert_eq!(volume_id(&second), ID2);
+    s.shutdown().await;
+    drop(runtime);
+
+    let runtime = FakeRuntime::reopen_journal(journal(&path, false)).expect("reopen");
+    let s = Server::start(dir.path(), "b.sock", runtime.clone());
+    let before = read();
+    let out = s.call("ValidateVolumeCapabilities", VALIDATE_BLOCK).await;
+    assert_error("ValidateVolumeCapabilities", &out, NOT_FOUND, "NotFound");
+    assert_json(
+        "ValidateVolumeCapabilities",
+        &s.call("ValidateVolumeCapabilities", VALIDATE_BLOCK_2).await,
+        CONFIRMED_BLOCK,
+    );
+    // One live volume out of two slots leaves exactly one free slot.
+    assert_json(
+        "GetCapacity",
+        &s.call("GetCapacity", CAPACITY_LAB).await,
+        r#"{"availableCapacity":"134217728","maximumVolumeSize":"134217728","minimumVolumeSize":"134217728"}"#,
+    );
+    let out = s.call("ListVolumes", EMPTY).await;
+    assert_error("ListVolumes", &out, UNIMPLEMENTED, "Unimplemented");
+    assert_eq!(read(), before, "read-only calls must not grow the journal");
+    s.shutdown().await;
+}
+
+const CAPACITY_MIXED_LAB: &str = r#"{"volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}],"accessibleTopology":{"segments":{"drbd.csi.chubo.dev/ZoNe":"lab"}}}"#;
+const CAPACITY_UPPER_VALUE: &str = r#"{"volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}],"accessibleTopology":{"segments":{"drbd.csi.chubo.dev/zone":"LAB"}}}"#;
+const CAPACITY_COLLISION: &str = r#"{"volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}],"accessibleTopology":{"segments":{"drbd.csi.chubo.dev/zone":"lab","drbd.csi.chubo.dev/Zone":"lab"}}}"#;
+const CAPACITY_TWO: &str = r#"{"availableCapacity":"268435456","maximumVolumeSize":"134217728","minimumVolumeSize":"134217728"}"#;
+const CAPACITY_ONE: &str = r#"{"availableCapacity":"134217728","maximumVolumeSize":"134217728","minimumVolumeSize":"134217728"}"#;
+/// Preferred `elsewhere`, requisite `elsewhere` or `lab`; one key mixed case.
+const CREATE_PREFER_ELSEWHERE: &str = r#"{"name":"ext-vol","volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}],"accessibilityRequirements":{"requisite":[{"segments":{"drbd.csi.chubo.dev/zone":"elsewhere"}},{"segments":{"drbd.csi.chubo.dev/Zone":"lab"}}],"preferred":[{"segments":{"drbd.csi.chubo.dev/zone":"elsewhere"}}]}}"#;
+const CREATE_PREFERRED_ONLY: &str = r#"{"name":"ext-vol","volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}],"accessibilityRequirements":{"preferred":[{"segments":{"drbd.csi.chubo.dev/zone":"elsewhere"}}]}}"#;
+const CREATE_REORDERED: &str = r#"{"name":"ext-vol","volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}],"accessibilityRequirements":{"requisite":[{"segments":{"drbd.csi.chubo.dev/zone":"lab"}},{"segments":{"drbd.csi.chubo.dev/ZONE":"elsewhere"}}],"preferred":[{"segments":{"drbd.csi.chubo.dev/zone":"elsewhere"}}]}}"#;
+const CREATE_SAME_UPPER: &str = r#"{"name":"ext-vol","volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}],"accessibilityRequirements":{"requisite":[{"segments":{"drbd.csi.chubo.dev/zone":"LAB"}}]}}"#;
+const CREATE_NEW_UPPER: &str = r#"{"name":"ext-new","volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}],"accessibilityRequirements":{"requisite":[{"segments":{"drbd.csi.chubo.dev/zone":"LAB"}}]}}"#;
+const CREATE_PREFERRED_OUTSIDE: &str = r#"{"name":"ext-vol","volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}],"accessibilityRequirements":{"requisite":[{"segments":{"drbd.csi.chubo.dev/zone":"lab"}}],"preferred":[{"segments":{"drbd.csi.chubo.dev/zone":"elsewhere"}}]}}"#;
+const CREATE_LATE_MALFORMED: &str = r#"{"name":"ext-vol","volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}],"accessibilityRequirements":{"requisite":[{"segments":{"drbd.csi.chubo.dev/zone":"lab"}}],"preferred":[{"segments":{"drbd.csi.chubo.dev/zone":"lab"}},{"segments":{"drbd.csi.chubo.dev/zone":"-bad-"}}]}}"#;
+/// Canonical reply: fixed ID, fixed size, only the exact lab segment.
+const CREATED_LAB: &str = r#"{"volume":{"capacityBytes":"134217728","volumeId":"fake-0000000000000001","accessibleTopology":[{"segments":{"drbd.csi.chubo.dev/zone":"lab"}}]}}"#;
+
+/// Topology predictions an external client can make from GetCapacity and
+/// CreateVolume when preferred and requisite differ, across a journal
+/// reopen. Simulated protocol evidence only: no live release, freshness,
+/// fencing or full CSI conformance claim.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires external grpcurl"]
+async fn grpcurl_topology_predictions_and_retries_across_journal_reopen() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("journal");
+    let read = || std::fs::read(&path).expect("read journal");
+
+    let runtime = FakeRuntime::initialize_journal(journal(&path, true)).expect("init");
+    let s = Server::start(dir.path(), "a.sock", runtime.clone());
+    // Key names fold case; values are exact.
+    assert_json(
+        "GetCapacity",
+        &s.call("GetCapacity", CAPACITY_MIXED_LAB).await,
+        CAPACITY_TWO,
+    );
+    assert_json(
+        "GetCapacity",
+        &s.call("GetCapacity", CAPACITY_UPPER_VALUE).await,
+        EMPTY,
+    );
+    let out = s.call("GetCapacity", CAPACITY_COLLISION).await;
+    assert_error("GetCapacity", &out, INVALID_ARGUMENT, "InvalidArgument");
+
+    assert_json(
+        "CreateVolume",
+        &s.call("CreateVolume", CREATE_PREFER_ELSEWHERE).await,
+        CREATED_LAB,
+    );
+    s.shutdown().await;
+    drop(runtime);
+
+    let runtime = FakeRuntime::reopen_journal(journal(&path, false)).expect("reopen");
+    let s = Server::start(dir.path(), "b.sock", runtime.clone());
+    let before = read();
+    for retry in [
+        CREATE_PREFERRED_ONLY,
+        CREATE_REORDERED,
+        CREATE_PREFER_ELSEWHERE,
+    ] {
+        assert_json(
+            "CreateVolume",
+            &s.call("CreateVolume", retry).await,
+            CREATED_LAB,
+        );
+    }
+    let out = s.call("CreateVolume", CREATE_SAME_UPPER).await;
+    assert_error("CreateVolume", &out, ALREADY_EXISTS, "AlreadyExists");
+    let out = s.call("CreateVolume", CREATE_NEW_UPPER).await;
+    assert_error(
+        "CreateVolume",
+        &out,
+        RESOURCE_EXHAUSTED,
+        "ResourceExhausted",
+    );
+    for bad in [CREATE_PREFERRED_OUTSIDE, CREATE_LATE_MALFORMED] {
+        let out = s.call("CreateVolume", bad).await;
+        assert_error("CreateVolume", &out, INVALID_ARGUMENT, "InvalidArgument");
+    }
+    assert_json(
+        "GetCapacity",
+        &s.call("GetCapacity", CAPACITY_LAB).await,
+        CAPACITY_ONE,
+    );
+    assert_eq!(read(), before, "rejections and retries must not write");
+    s.shutdown().await;
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -296,6 +544,123 @@ async fn time_out_at_pause<F: std::future::Future>(
     assert_deadline(method, &lost);
     drop(release);
     got
+}
+
+const ID3: &str = "fake-0000000000000003";
+const CREATE_2: &str = r#"{"name":"ext-vol-2","volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}]}"#;
+const CREATE_2_TOO_BIG: &str = r#"{"name":"ext-vol-2","capacityRange":{"requiredBytes":"134217729"},"volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}]}"#;
+const CREATE_RIVAL: &str = r#"{"name":"ext-vol-3","volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}]}"#;
+/// Zero `availableCapacity` is a proto3 default that grpcurl omits (no
+/// `-emit-defaults`); the explicit sizes are wrapper fields and stay.
+const CAPACITY_FULL: &str = r#"{"maximumVolumeSize":"134217728","minimumVolumeSize":"134217728"}"#;
+
+fn assert_exhausted(out: &Output) {
+    assert_error("CreateVolume", out, RESOURCE_EXHAUSTED, "ResourceExhausted");
+}
+
+/// Contention for the last of two slots while the committing create is
+/// held at its postcommit pause, then durable retry identity across a
+/// journal reopen. Simulated slots only: no physical allocation, release,
+/// failover or fencing is shown.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires external grpcurl"]
+async fn grpcurl_last_slot_contention_across_journal_reopen() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("journal");
+    let read = || std::fs::read(&path).expect("read journal");
+
+    let runtime = FakeRuntime::initialize_journal(journal(&path, true)).expect("init");
+    let s = Server::start(dir.path(), "a.sock", runtime.clone());
+    let first = s.ok("CreateVolume", CREATE).await;
+    assert_eq!(volume_id(&first), ID);
+
+    let pause = runtime.arm_create().expect("arm create");
+    let reached = pause.reached;
+    let release = pause.release;
+    // The held client's deadline exceeds BOUND so only the release ends it.
+    let (held, (committed, retry, too_big, rival, capacity)) =
+        tokio::join!(s.call_within("CreateVolume", CREATE_2, "30"), async {
+            let id = tokio::time::timeout(BOUND, reached)
+                .await
+                .expect("pause reached within bound")
+                .expect("committed id");
+            assert_eq!(id, ID2);
+            let committed = read();
+            // No order is assumed among these racing clients.
+            let (retry, too_big, rival, capacity) = tokio::join!(
+                s.call("CreateVolume", CREATE_2),
+                s.call("CreateVolume", CREATE_2_TOO_BIG),
+                s.call("CreateVolume", CREATE_RIVAL),
+                s.call("GetCapacity", CAPACITY_LAB),
+            );
+            assert_eq!(read(), committed, "racing calls must not touch the journal");
+            release.send(()).expect("held create still paused");
+            (committed, retry, too_big, rival, capacity)
+        });
+    assert!(
+        retry.status.success(),
+        "retry: {}",
+        String::from_utf8_lossy(&retry.stderr)
+    );
+    let retry = String::from_utf8(retry.stdout).expect("utf8 stdout");
+    assert_eq!(volume_id(&retry), ID2);
+    assert_error("CreateVolume", &too_big, ALREADY_EXISTS, "AlreadyExists");
+    assert_exhausted(&rival);
+    assert_json("GetCapacity", &capacity, CAPACITY_FULL);
+    // The released original reply is exactly the retried one.
+    assert!(
+        held.status.success(),
+        "held: {}",
+        String::from_utf8_lossy(&held.stderr)
+    );
+    let held = String::from_utf8(held.stdout).expect("utf8 stdout");
+    assert_eq!(compact(&held), compact(&retry), "held reply");
+    assert_eq!(read(), committed, "release must not touch the journal");
+    s.shutdown().await;
+    drop(runtime);
+
+    let runtime = FakeRuntime::reopen_journal(journal(&path, false)).expect("reopen");
+    let s = Server::start(dir.path(), "b.sock", runtime.clone());
+    assert_eq!(read(), committed, "reopen must not touch the journal");
+    assert_eq!(
+        compact(&s.ok("CreateVolume", CREATE).await),
+        compact(&first)
+    );
+    assert_eq!(
+        compact(&s.ok("CreateVolume", CREATE_2).await),
+        compact(&held)
+    );
+    assert_exhausted(&s.call("CreateVolume", CREATE_RIVAL).await);
+    assert_json(
+        "GetCapacity",
+        &s.call("GetCapacity", CAPACITY_LAB).await,
+        CAPACITY_FULL,
+    );
+    assert_eq!(read(), committed, "retries must not touch the journal");
+
+    s.ok("DeleteVolume", DELETE).await;
+    let third = s.ok("CreateVolume", CREATE_RIVAL).await;
+    assert_eq!(volume_id(&third), ID3);
+    let full = read();
+    // A repeated delete of the gone ID frees nothing.
+    s.ok("DeleteVolume", DELETE).await;
+    assert_eq!(read(), full, "repeated delete must not touch the journal");
+    assert_json(
+        "GetCapacity",
+        &s.call("GetCapacity", CAPACITY_LAB).await,
+        CAPACITY_FULL,
+    );
+    assert_exhausted(&s.call("CreateVolume", CREATE).await);
+    assert_eq!(
+        compact(&s.ok("CreateVolume", CREATE_2).await),
+        compact(&held)
+    );
+    assert_eq!(
+        compact(&s.ok("CreateVolume", CREATE_RIVAL).await),
+        compact(&third)
+    );
+    assert_eq!(read(), full, "full retries must not touch the journal");
+    s.shutdown().await;
 }
 
 fn volume_id(out: &str) -> String {
