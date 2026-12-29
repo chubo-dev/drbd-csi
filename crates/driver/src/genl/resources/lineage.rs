@@ -291,9 +291,36 @@ fn valid_host(name: &str) -> bool {
         .is_some_and(|d| (1..=16).contains(&d.len()) && d.bytes().all(|c| c.is_ascii_digit()))
 }
 
-/// Exactly one of each row, matching the joined pair trial (attach/join.rs
-/// `joined_state`) for either profile direction. Returns the peer node ID.
-fn joined(s: &Drbd934State) -> io::Result<u32> {
+/// The single row of each kind and the joined pair trial's expected rows.
+struct PairRows<'a> {
+    r: &'a ResourceState,
+    d: &'a DeviceState,
+    c: &'a PeerConnection,
+    p: &'a PeerDevice,
+}
+
+struct PairExpected {
+    left: bool,
+    peer: u32,
+    resource: ResourceState,
+    device: DeviceState,
+    connection: PeerConnection,
+    peer_device: PeerDevice,
+}
+
+impl PairExpected {
+    fn matches(&self, rows: &PairRows<'_>) -> bool {
+        valid_host(&rows.r.name)
+            && *rows.r == self.resource
+            && *rows.d == self.device
+            && *rows.c == self.connection
+            && *rows.p == self.peer_device
+    }
+}
+
+/// Exactly one of each row and an exact lab policy direction; builds the
+/// joined pair trial (attach/join.rs `joined_state`) expected rows.
+fn pair_expected(s: &Drbd934State) -> io::Result<(PairRows<'_>, PairExpected)> {
     let ([r], [d], [c], [p]) = (
         &s.resources[..],
         &s.devices[..],
@@ -352,18 +379,159 @@ fn joined(s: &Drbd934State) -> io::Result<u32> {
         peer_intentional_diskless: false,
         resync_susp_max_parallel: false,
     };
-    if !valid_host(&r.name)
-        || *r != resource
-        || *d != device
-        || *c != connection
-        || *p != peer_device
-    {
-        return Err(invalid());
-    }
-    Ok(peer)
+    Ok((
+        PairRows { r, d, c, p },
+        PairExpected {
+            left,
+            peer,
+            resource,
+            device,
+            connection,
+            peer_device,
+        },
+    ))
 }
 
+/// Exactly one of each row, matching the joined pair trial (attach/join.rs
+/// `joined_state`) for either profile direction. Returns the peer node ID.
+fn joined(s: &Drbd934State) -> io::Result<u32> {
+    let (rows, e) = pair_expected(s)?;
+    if !e.matches(&rows) {
+        return Err(invalid());
+    }
+    Ok(e.peer)
+}
+
+/// Read-only transfer profiles only: node 0 SyncSource (local UpToDate, peer
+/// Inconsistent), node 1 SyncTarget (local Inconsistent, peer UpToDate), or
+/// either node Established with both UpToDate. Local quorum is observed, not
+/// required. Everything else must equal the joined pair rows. Returns the
+/// peer node ID, the replication state and the observed local quorum.
+fn transfer_profile(s: &Drbd934State) -> io::Result<(u32, ReplicationState, bool)> {
+    let (rows, mut e) = pair_expected(s)?;
+    let replication = rows.p.replication;
+    let (local, peer_disk) = match (e.left, replication) {
+        (true, ReplicationState::SyncSource) => (DiskState::UpToDate, DiskState::Inconsistent),
+        (false, ReplicationState::SyncTarget) => (DiskState::Inconsistent, DiskState::UpToDate),
+        (_, ReplicationState::Established) => (DiskState::UpToDate, DiskState::UpToDate),
+        _ => return Err(invalid()),
+    };
+    let quorum = rows.d.quorum;
+    e.device.disk = local;
+    e.device.quorum = quorum;
+    e.peer_device.replication = replication;
+    e.peer_device.peer_disk = Some(peer_disk);
+    if !e.matches(&rows) {
+        return Err(invalid());
+    }
+    Ok((e.peer, replication, quorum))
+}
+
+/// One redacted, non-atomic transfer sample. Not proof of convergence,
+/// history, completed IO or authority. Authorizes nothing; never cache it.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct Transfer934 {
+    resource: String,
+    volume: u32,
+    minor: u32,
+    peer_node_id: u32,
+    /// SyncSource, SyncTarget or Established only.
+    replication: &'static str,
+    quorum: bool,
+    effective_sectors: u64,
+    received_sectors: u64,
+    sent_sectors: u64,
+    out_of_sync_sectors: u64,
+    failed: u64,
+}
+
+impl fmt::Display for Transfer934 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "transfer {}/{} minor={} peer={} replication={} quorum={} \
+             effective_sectors={} received_sectors={} sent_sectors={} \
+             out_of_sync_sectors={} failed={}",
+            self.resource,
+            self.volume,
+            self.minor,
+            self.peer_node_id,
+            self.replication,
+            self.quorum,
+            self.effective_sectors,
+            self.received_sectors,
+            self.sent_sectors,
+            self.out_of_sync_sectors,
+            self.failed
+        )
+    }
+}
+
+/// Validate one raw sample against the transfer profiles: nonzero effective
+/// size, zero failed count and, when Established, zero out-of-sync.
+fn transfer(s: &Sample) -> io::Result<Transfer934> {
+    let (peer, replication, quorum) = transfer_profile(&s.state)?;
+    let (d, p) = (&s.device, &s.peer);
+    if d.dev_size == 0
+        || p.failed != 0
+        || (replication == ReplicationState::Established && p.out_of_sync != 0)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unexpected DRBD transfer counters",
+        ));
+    }
+    let dev = &s.state.devices[0];
+    Ok(Transfer934 {
+        resource: dev.resource.clone(),
+        volume: dev.volume,
+        minor: dev.minor,
+        peer_node_id: peer,
+        replication: match replication {
+            ReplicationState::SyncSource => "SyncSource",
+            ReplicationState::SyncTarget => "SyncTarget",
+            ReplicationState::Established => "Established",
+            _ => return Err(invalid()),
+        },
+        quorum,
+        effective_sectors: d.dev_size,
+        received_sectors: p.received,
+        sent_sectors: p.sent,
+        out_of_sync_sectors: p.out_of_sync,
+        failed: p.failed,
+    })
+}
+
+/// Joined pair trial only: raw assembly, then the joined validator.
 fn assemble(
+    resources: Vec<ResourceState>,
+    devices: Vec<(DeviceState, DeviceRaw)>,
+    connections: Vec<PeerConnection>,
+    peer_devices: Vec<(PeerDevice, PeerRaw)>,
+) -> io::Result<Sample> {
+    let s = assemble_raw(resources, devices, connections, peer_devices)?;
+    joined(&s.state)?;
+    Ok(s)
+}
+
+/// Transfer profiles only: raw assembly, then the transfer validator.
+fn assemble_transfer(
+    resources: Vec<ResourceState>,
+    devices: Vec<(DeviceState, DeviceRaw)>,
+    connections: Vec<PeerConnection>,
+    peer_devices: Vec<(PeerDevice, PeerRaw)>,
+) -> io::Result<Transfer934> {
+    transfer(&assemble_raw(
+        resources,
+        devices,
+        connections,
+        peer_devices,
+    )?)
+}
+
+/// One exact set of rows: joined state and exactly one raw device and peer.
+/// Unvalidated; callers must apply a profile validator.
+fn assemble_raw(
     resources: Vec<ResourceState>,
     devices: Vec<(DeviceState, DeviceRaw)>,
     connections: Vec<PeerConnection>,
@@ -372,7 +540,6 @@ fn assemble(
     let (devices, device_raw): (Vec<_>, Vec<_>) = devices.into_iter().unzip();
     let (peer_devices, peer_raw): (Vec<_>, Vec<_>) = peer_devices.into_iter().unzip();
     let state = peers::join_peers(join(resources, devices)?, connections, peer_devices)?;
-    joined(&state)?;
     let [device] = <[DeviceRaw; 1]>::try_from(device_raw).map_err(|_| invalid())?;
     let [peer] = <[PeerRaw; 1]>::try_from(peer_raw).map_err(|_| invalid())?;
     Ok(Sample {
@@ -448,6 +615,21 @@ pub fn check_drbd_934_initial(expected: &Drbd934State, sectors: u64) -> io::Resu
 
 #[cfg(target_os = "linux")]
 fn sample(id: u16) -> io::Result<Sample> {
+    retrieve(id, assemble)
+}
+
+#[cfg(target_os = "linux")]
+type Assembler<T> = fn(
+    Vec<ResourceState>,
+    Vec<(DeviceState, DeviceRaw)>,
+    Vec<PeerConnection>,
+    Vec<(PeerDevice, PeerRaw)>,
+) -> io::Result<T>;
+
+/// One complete sequence of four strict dumps with same_family checks,
+/// finished by exactly one validating assembler.
+#[cfg(target_os = "linux")]
+fn retrieve<T>(id: u16, finish: Assembler<T>) -> io::Result<T> {
     use super::{GET_RESOURCES, dump, same_family, state_row};
     let resources = dump(id, GET_RESOURCES, state_row)?;
     same_family(id)?;
@@ -457,7 +639,16 @@ fn sample(id: u16) -> io::Result<Sample> {
     same_family(id)?;
     let peer_devices = dump(id, peers::GET_PEER_DEVICES, peer_lineage)?;
     same_family(id)?;
-    assemble(resources, devices, connections, peer_devices)
+    finish(resources, devices, connections, peer_devices)
+}
+
+/// Lab-only: one redacted transfer line from a fresh family and one complete,
+/// non-atomic sequence of four strict dumps. No partial output, mutation or
+/// retry. Not proof of convergence, history, completed IO or authority.
+#[cfg(target_os = "linux")]
+pub fn dump_drbd_934_transfer() -> io::Result<String> {
+    let id = super::super::fresh_drbd_934_id()?;
+    Ok(retrieve(id, assemble_transfer)?.to_string())
 }
 
 /// Lab-only: redacted lineage of the joined diskful pair trial from two
@@ -904,5 +1095,183 @@ mod tests {
             .is_err()
         );
         assert!(assemble(vec![resource()], vec![d], vec![connection()], vec![]).is_err());
+    }
+
+    /// A transfer observation built from the joined rows. `left` is node 0.
+    fn xfer(left: bool, rep: ReplicationState, local: DiskState, peer_disk: DiskState) -> Sample {
+        let mut s = counter_sample(260_000, 1234, 5678);
+        s.peer.out_of_sync = if rep == ReplicationState::Established {
+            0
+        } else {
+            4096
+        };
+        if !left {
+            let r = &mut s.state.resources[0];
+            r.lab_policy = false;
+            r.lab_policy_node1 = true;
+            let c = &mut s.state.connections[0];
+            c.peer_node_id = 0;
+            c.pair_left_profile = false;
+            c.pair_right_profile = true;
+            s.state.peer_devices[0].peer_node_id = 0;
+        }
+        s.state.devices[0].disk = local;
+        s.state.peer_devices[0].replication = rep;
+        s.state.peer_devices[0].peer_disk = Some(peer_disk);
+        s
+    }
+
+    fn source() -> Sample {
+        xfer(
+            true,
+            ReplicationState::SyncSource,
+            DiskState::UpToDate,
+            DiskState::Inconsistent,
+        )
+    }
+
+    fn target() -> Sample {
+        xfer(
+            false,
+            ReplicationState::SyncTarget,
+            DiskState::Inconsistent,
+            DiskState::UpToDate,
+        )
+    }
+
+    fn established(left: bool) -> Sample {
+        xfer(
+            left,
+            ReplicationState::Established,
+            DiskState::UpToDate,
+            DiskState::UpToDate,
+        )
+    }
+
+    #[test]
+    fn transfer_valid_directions_exact_lines() {
+        assert_eq!(
+            transfer(&source()).unwrap().to_string(),
+            "transfer csi1/0 minor=100 peer=1 replication=SyncSource quorum=false \
+             effective_sectors=260000 received_sectors=1234 sent_sectors=5678 \
+             out_of_sync_sectors=4096 failed=0"
+        );
+        let mut t = target();
+        t.state.devices[0].quorum = true;
+        t.peer.received = 9;
+        t.peer.sent = 7;
+        assert_eq!(
+            transfer(&t).unwrap().to_string(),
+            "transfer csi1/0 minor=100 peer=0 replication=SyncTarget quorum=true \
+             effective_sectors=260000 received_sectors=9 sent_sectors=7 \
+             out_of_sync_sectors=4096 failed=0"
+        );
+        for (left, peer) in [(true, 1), (false, 0)] {
+            assert_eq!(
+                transfer(&established(left)).unwrap().to_string(),
+                format!(
+                    "transfer csi1/0 minor=100 peer={peer} replication=Established \
+                     quorum=false effective_sectors=260000 received_sectors=1234 \
+                     sent_sectors=5678 out_of_sync_sectors=0 failed=0"
+                )
+            );
+        }
+        assert!(!transfer(&source()).unwrap().to_string().contains("uuid"));
+    }
+
+    #[test]
+    fn transfer_direction_swaps_refused() {
+        use DiskState::{Inconsistent as I, UpToDate as U};
+        use ReplicationState::{Established as E, SyncSource as S, SyncTarget as T};
+        for (left, rep, local, peer) in [
+            (true, T, I, U),
+            (false, S, U, I),
+            (true, S, I, U),
+            (false, T, U, I),
+            (true, S, U, U),
+            (false, T, I, I),
+            (true, E, I, U),
+            (false, E, U, I),
+            (true, E, I, I),
+            (true, ReplicationState::StartingSyncS, U, I),
+            (false, ReplicationState::WfBitmapT, I, U),
+            (true, ReplicationState::Off, U, I),
+        ] {
+            assert!(transfer(&xfer(left, rep, local, peer)).is_err());
+        }
+    }
+
+    #[test]
+    fn transfer_adverse_substitutions_refused() {
+        type F = fn(&mut Sample);
+        let cases: [F; 21] = [
+            |s| s.state.connections[0].state = ConnectionState::Connecting,
+            |s| s.state.resources[0].suspended = true,
+            |s| s.state.resources[0].suspended_no_data = true,
+            |s| s.state.resources[0].suspended_fencing = true,
+            |s| s.state.resources[0].suspended_quorum = true,
+            |s| s.state.resources[0].fail_io = true,
+            |s| s.state.resources[0].role = Role::Primary,
+            |s| s.state.resources[0].lab_policy_node1 ^= true,
+            |s| s.state.resources[0].lab_policy ^= true,
+            |s| s.state.devices[0].open = true,
+            |s| s.state.devices[0].intentional_diskless = true,
+            |s| s.state.connections[0].peer_role = Some(Role::Primary),
+            |s| s.state.connections[0].peer_role = None,
+            |s| s.state.peer_devices[0].peer_disk = None,
+            |s| s.state.peer_devices[0].resync_susp_user = true,
+            |s| s.state.peer_devices[0].resync_susp_peer = true,
+            |s| s.state.peer_devices[0].resync_susp_dependency = true,
+            |s| s.state.peer_devices[0].resync_susp_max_parallel = true,
+            |s| s.device.dev_size = 0,
+            |s| s.peer.failed = 1,
+            |s| {
+                let d = s.state.devices[0].clone();
+                s.state.devices.push(d);
+            },
+        ];
+        for base in [source(), target(), established(true), established(false)] {
+            transfer(&base).unwrap();
+            for (i, f) in cases.iter().enumerate() {
+                let mut s = base.clone();
+                f(&mut s);
+                assert!(transfer(&s).is_err(), "case {i}");
+            }
+            let mut foreign = base.clone();
+            foreign.state.resources[0].name = "other".into();
+            foreign.state.devices[0].resource = "other".into();
+            foreign.state.connections[0].resource = "other".into();
+            foreign.state.peer_devices[0].resource = "other".into();
+            assert!(transfer(&foreign).is_err());
+        }
+        let mut e = established(true);
+        e.peer.out_of_sync = 1;
+        assert!(transfer(&e).is_err());
+        // Joined (first-use) rows are not a transfer profile.
+        let d = device_lineage(&device_payload(enc(&dev_entries(0, 4, 0)))).unwrap();
+        let p = peer_lineage(&peer_payload(enc(&peer_entries(0, 0)))).unwrap();
+        assert!(assemble_transfer(vec![resource()], vec![d], vec![connection()], vec![p]).is_err());
+    }
+
+    #[test]
+    fn joined_summary_initial_never_accept_transfer() {
+        for mut s in [source(), target(), established(true), established(false)] {
+            for q in [false, true] {
+                s.state.devices[0].quorum = q;
+                transfer(&s).unwrap();
+                assert!(joined(&s.state).is_err());
+                assert!(summary(&s, &s.clone()).is_err());
+                assert!(check_initial(&s, &s.clone(), &s.state, 260_000).is_err());
+                assert!(
+                    assemble(
+                        s.state.resources.clone(),
+                        vec![(s.state.devices[0].clone(), s.device.clone())],
+                        s.state.connections.clone(),
+                        vec![(s.state.peer_devices[0].clone(), s.peer.clone())],
+                    )
+                    .is_err()
+                );
+            }
+        }
     }
 }

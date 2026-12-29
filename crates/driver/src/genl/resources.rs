@@ -32,7 +32,7 @@ mod peers;
 
 pub use lineage::{Lineage934, UuidClass};
 #[cfg(target_os = "linux")]
-pub use lineage::{check_drbd_934_initial, dump_drbd_934_lineage};
+pub use lineage::{check_drbd_934_initial, dump_drbd_934_lineage, dump_drbd_934_transfer};
 pub use peers::{ConnectionState, PeerConnection, PeerDevice, ReplicationState};
 
 const GET_RESOURCES: u8 = 30;
