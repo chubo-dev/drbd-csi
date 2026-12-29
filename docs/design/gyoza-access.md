@@ -104,6 +104,33 @@ three, 5s each including connect). It flushes `observed` after the snapshot,
 then `unchanged` or `changed` and exits 0. A gap, denial or any other failure
 exits nonzero with no further output. Fixture only: no credentials, writes or retries.
 
+## Volume receipt check
+
+`verify-backend --backend=consul --port=N --verify-volume` is separate from
+the scratch watch. It reads exactly one LF-terminated line then EOF (at most
+17000 bytes including LF): `EPOCH EPOCH_INDEX NAME CREATE MODIFY FLAGS HEX`,
+single spaces, where `EPOCH` is 32 lowercase hex (16 raw bytes, not all
+zeros), `NAME` a lowercase DNS label, the indices canonical nonzero u64
+decimals (`FLAGS` may be `0`), `CREATE <= MODIFY`, `FLAGS` 0 iff
+`CREATE == MODIFY` else `CREATE <= FLAGS < MODIFY`, and `HEX` lowercase,
+2..16384 characters, the exact opaque payload. Malformed input is refused
+before any I/O. `gyoza::verify_volume` then sends exactly three sequential
+bodiless `GET`s to `127.0.0.1:N`, 5s each:
+`/v1/kv/drbd-csi/<EPOCH>/meta/epoch?consistent`,
+`/v1/kv/drbd-csi/<EPOCH>/volumes/<NAME>?consistent`, then the epoch again.
+Each body must be exactly one entry for that key with the byte-`1` envelope,
+no lock or session. The epoch record must hold the 16 raw epoch bytes with
+`CreateIndex = ModifyIndex = EPOCH_INDEX` and `Flags = 0` both times; the
+volume record must match the payload, both indices and `Flags` exactly. It
+prints `matched` only on full success; any mismatch, status or deadline fault
+stops without further requests and exits nonzero silently.
+
+This is a positive per-key comparison only. The reads are not atomic and
+prove no absence, completeness, ownership or write authority; no listings,
+fallbacks, retries or writes are used. A stale receipt can still match a
+backend restored to that state, so internal writers must be drained
+externally. No credentials are read.
+
 ## Stale sessions, restore and fencing
 
 - A stale session (one that is invalidated, destroyed or replaced) causes

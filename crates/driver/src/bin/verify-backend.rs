@@ -9,7 +9,9 @@
 //! every other outcome is an opaque nonzero exit.
 //!
 //! `verify-backend --backend=consul --port=N --scratch-watch` instead runs the
-//! read-only scratch KV watch fixture check; see `docs/design/gyoza-access.md`.
+//! read-only scratch KV watch fixture check, and
+//! `verify-backend --backend=consul --port=N --verify-volume` the read-only
+//! volume receipt check; see `docs/design/gyoza-access.md`.
 
 use std::io::{self, BufRead, Write};
 use std::process::ExitCode;
@@ -19,6 +21,8 @@ use drbd_csi::wonton::bootstrap::{BACKEND_SELECTION, Refused, verify_backend, ve
 
 #[path = "verify_backend/consul.rs"]
 mod consul;
+#[path = "verify_backend/consul_volume.rs"]
+mod consul_volume;
 #[path = "verify_backend/http.rs"]
 mod http;
 #[path = "verify_backend/input.rs"]
@@ -128,6 +132,20 @@ fn main() -> ExitCode {
     else {
         return ExitCode::FAILURE;
     };
+    if let Some(parsed) = consul_volume::parse(&args) {
+        let outcome = parsed.and_then(|port| {
+            consul_volume::run_volume(
+                http::Loopback { port },
+                port,
+                &mut io::stdin().lock(),
+                &mut io::stdout(),
+            )
+        });
+        return match outcome {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(Refused) => ExitCode::FAILURE,
+        };
+    }
     if let Some(parsed) = consul::parse(&args) {
         let outcome = parsed.and_then(|port| {
             consul::run_watch(
