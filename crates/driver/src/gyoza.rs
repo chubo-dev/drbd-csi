@@ -22,8 +22,10 @@ use serde::de::{self, Deserialize, Deserializer, MapAccess, Visitor};
 
 mod probes;
 mod snapshots;
+mod volume;
 pub use probes::probe_scratch;
 pub use snapshots::{SnapshotTransport, probe_reversal, probe_snapshots};
+pub use volume::{MAX_RECEIPT, verify_volume};
 
 /// Largest request or response body.
 pub const MAX_BODY: usize = 64 * 1024;
