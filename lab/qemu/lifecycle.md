@@ -1368,7 +1368,13 @@ LEFT RIGHT LV_UUID INIT_BOOT EXPECTED_PLAN` with the retained external
 complete `agree2 RUN …` line without its LF (never read from disk). `--run` is mandatory and the
 current boot must equal `INIT_BOOT`; it shares every `audit-pair-agree`
 gate, mutates nothing, claims no authority and prints only
-`mapped_bytes=N budget_bytes=B`. `LEFT` is the only and required
+`mapped_bytes=N budget_bytes=B`. A trusted controller may instead import
+`copy_measure.Measurement`, constructed before monitoring from the retained
+run, ordered hosts, witnessed creates, init boots and plan, whose one-shot
+`collect` builds both argument vectors, validates both monitor outputs
+before either detached probe and returns only the redacted comparison; its
+callbacks are trusted, not authenticated, and it has not been run live.
+`LEFT` is the only and required
 argument: the externally pinned left guest name (`csi` plus 1 to 16 ASCII
 digits, such as a generated `csi12345678`), checked before any input is
 read. It is never inferred from the bundle and never echoed. It opens no

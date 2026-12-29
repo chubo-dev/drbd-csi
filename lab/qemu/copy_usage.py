@@ -120,9 +120,14 @@ def check_copy(prev, p, peer):
     need(p["oos"] <= prev["oos"] and d >= qd)
 
 
-def validate_side(lines, peer, left):
-    need(MIN_SAMPLES + 2 <= len(lines) <= MAX_SAMPLES + 2)
-    samples = [parse_sample(x, left) for x in lines[:-2]]
+def validate_monitor(lines, peer, left):
+    """Validate one side's sample lines plus its `usage` line (no mapping).
+
+    Returns the recomputed summary values; the detached mapping is checked
+    separately by `check_detached` and is never synthesized here.
+    """
+    need(MIN_SAMPLES + 1 <= len(lines) <= MAX_SAMPLES + 1)
+    samples = [parse_sample(x, left) for x in lines[:-1]]
     n = len(samples)
     geom = (samples[0]["dt"], samples[0]["mt"])
     need(geom[1] == META_TOTAL)
@@ -155,20 +160,32 @@ def validate_side(lines, peer, left):
         win[0][0], max(k[0] for k in win), win[-1][0],
         win[0][1], max(k[1] for k in win), win[-1][1],
     ]
-    m = SUMMARY_RE.fullmatch(lines[-2])
+    m = SUMMARY_RE.fullmatch(lines[-1])
     need(m is not None)
     need(nums(m, range(1, 16)) == expect)
 
-    _, dfirst, dpeak, dlast, mfirst, mpeak, _ = expect[:7]
-    wdfirst, wdpeak, wmfirst, wmpeak = expect[9], expect[10], expect[12], expect[13]
+    _, dfirst, dpeak, _, mfirst, mpeak, _ = expect[:7]
     need(dpeak <= BUDGET)
     need(mpeak <= META_ABS and mpeak - mfirst <= META_GROWTH)
+    return expect
 
-    d = DETACHED_RE.fullmatch(lines[-1])
+
+def check_detached(line, expect):
+    """Check one detached mapping line against a validated summary."""
+    d = DETACHED_RE.fullmatch(line)
     need(d is not None)
     mapped, budget = nums(d, (1, 2))
     need(budget == BUDGET and mapped <= BUDGET)
-    need(mapped % DATA_ALIGN == 0 and mapped == dlast)
+    need(mapped % DATA_ALIGN == 0 and mapped == expect[3])
+    return mapped
+
+
+def validate_side(lines, peer, left):
+    need(MIN_SAMPLES + 2 <= len(lines) <= MAX_SAMPLES + 2)
+    expect = validate_monitor(lines[:-1], peer, left)
+    mapped = check_detached(lines[-1], expect)
+    _, dfirst, dpeak, _, mfirst, mpeak, _ = expect[:7]
+    wdfirst, wdpeak, wmfirst, wmpeak = expect[9], expect[10], expect[12], expect[13]
     return {
         "data_peak": dpeak, "data_growth": dpeak - dfirst,
         "meta_peak": mpeak, "meta_growth": mpeak - mfirst,

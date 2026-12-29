@@ -1,0 +1,261 @@
+"""Tests for copy_measure.py with injected callbacks (stdlib only, no execution)."""
+
+import os
+import sys
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import copy_measure as cm  # noqa: E402
+import copy_usage as cu  # noqa: E402
+from test_copy_usage import E, MiB, side, src_side, tgt_side  # noqa: E402
+
+RUN = "0123456789abcdef0123456789abcdef"
+HOSTS = ("csi12345678", "csi87654321")
+LEFT = HOSTS[0]
+
+
+def lvm(c):
+    return "-".join([c * 6] + [c * 4] * 5 + [c * 6])
+
+
+def boot(c):
+    return f"{c * 8}-{c * 4}-{c * 4}-{c * 4}-{c * 12}"
+
+
+MADE = (("vm-a", HOSTS[0], boot("1"), lvm("A"), lvm("B"), lvm("C")),
+        ("vm-b", HOSTS[1], boot("2"), lvm("D"), lvm("E"), lvm("F")))
+INIT = (boot("3"), boot("4"))
+PLAN = " ".join(
+    ["agree2", RUN, "1 42 1 134217728 2 262056"]
+    + [f"{i} {MADE[i][1]} {MADE[i][2]} {INIT[i]} {MADE[i][3]} {MADE[i][4]} {MADE[i][5]}"
+       for i in range(2)]) + "\n"
+SAMPLES_SRC = 6
+
+
+def enc(lines):
+    return ("\n".join(lines) + "\n").encode()
+
+
+class Harness:
+    def __init__(self, src=None, tgt=None):
+        self.src = src if src is not None else src_side()
+        self.tgt = tgt if tgt is not None else tgt_side()
+        self.calls = []
+        self.alive = True
+        self.mon = None
+        self.det = {}
+
+    def observe(self, argvs):
+        self.calls.append(("observe", argvs))
+        if self.mon is not None:
+            return self.mon
+        return ((0, enc(self.src[:-1]), b""), (0, enc(self.tgt[:-1]), b""))
+
+    def detached(self, i, argv):
+        self.calls.append(("detached", i, argv))
+        if i in self.det:
+            return self.det[i]
+        return (0, enc([(self.src, self.tgt)[i][-1]]), b"")
+
+    def intact(self):
+        return self.alive
+
+
+def make(samples=SAMPLES_SRC, **kw):
+    args = dict(run=RUN, hosts=HOSTS, made=MADE, init_boots=INIT, plan=PLAN,
+                samples=samples)
+    args.update(kw)
+    return cm.Measurement(**args)
+
+
+class CopyMeasure(unittest.TestCase):
+    def refuse(self, m, h):
+        with self.assertRaises(cm.MeasureError) as cx:
+            m.collect(h.observe, h.detached, h.intact)
+        self.assertIsNone(cx.exception.__cause__)
+        for v in (PLAN, RUN, LEFT):
+            self.assertNotIn(v.strip(), str(cx.exception))
+        # Permanently poisoned: no further dispatch.
+        n = len(h.calls)
+        with self.assertRaises(cm.MeasureError):
+            m.collect(h.observe, h.detached, h.intact)
+        self.assertEqual(len(h.calls), n)
+
+    def same_count(self):
+        return Harness(src=src_side(), tgt=side(
+            0, [("Joined", 0), ("SyncTarget", 1), ("SyncTarget", 2), ("Established", E),
+                ("Established", E), ("Established", E)],
+            [(0, 0)] * 6, [(MiB, MiB)] * 6))
+
+    def test_full_and_exact_argv(self):
+        h = Harness(tgt=side(0, [("Joined", 0), ("SyncTarget", 500), ("Established", E)]
+                             + [("Established", E)] * 3,
+                             [(0, 0), (0, 64 * 1024)] + [(128 * MiB, 128 * MiB)] * 4,
+                             [(MiB, MiB)] * 6))
+        out = make().collect(h.observe, h.detached, h.intact)
+        expect = cu.compare(enc(h.src + h.tgt), LEFT)
+        self.assertEqual(out, expect)
+        self.assertIn(f"detached_mapped={128 * MiB}", out.splitlines()[1])
+        self.assertEqual(h.calls[0], ("observe", (
+            ("guest_inventory", "monitor-copy", lvm("A"), lvm("B"), HOSTS[0], "6"),
+            ("guest_inventory", "monitor-copy", lvm("D"), lvm("E"), HOSTS[1], "6"))))
+        for i in range(2):
+            self.assertEqual(h.calls[1 + i], ("detached", i, (
+                "guest_inventory", "check-allocation-pair", "--run", RUN,
+                MADE[i][3], MADE[i][4], HOSTS[i], HOSTS[0], HOSTS[1], MADE[i][5],
+                INIT[i], PLAN[:-1])))
+        self.assertEqual(len(h.calls), 3)
+
+    def test_sparse(self):
+        h = self.same_count()
+        out = make().collect(h.observe, h.detached, h.intact)
+        self.assertIn("detached_mapped=0", out.splitlines()[1])
+
+    def test_bad_parameters(self):
+        z = "0" * 32
+        bad = [dict(run=z), dict(run=RUN.upper()), dict(hosts=(HOSTS[0], HOSTS[0])),
+               dict(hosts=HOSTS[::-1]), dict(hosts=list(HOSTS)),
+               dict(made=(MADE[0], MADE[0])), dict(made=MADE[::-1]),
+               dict(made=(MADE[0], ("vm-a",) + MADE[1][1:])),
+               dict(init_boots=INIT[::-1]), dict(init_boots=(INIT[0], INIT[0])),
+               dict(init_boots=(INIT[0], boot("5"))),
+               dict(plan=PLAN[:-1]), dict(plan=PLAN.replace(RUN, "f" * 32)),
+               dict(samples=2), dict(samples=61), dict(samples=True), dict(samples="6")]
+        for kw in bad:
+            with self.assertRaises(cm.MeasureError, msg=str(kw.keys())):
+                make(**kw)
+
+    def test_sample_count_mismatch(self):
+        h = Harness()  # target has 4 samples, source 6
+        self.refuse(make(), h)
+        self.assertEqual([c[0] for c in h.calls], ["observe"])
+        h = self.same_count()
+        self.refuse(make(samples=5), h)
+
+    def test_wrong_direction_and_left(self):
+        h = self.same_count()
+        h.src, h.tgt = h.tgt, h.src
+        self.refuse(make(), h)
+        self.assertEqual(len(h.calls), 1)
+        h = self.same_count()
+        h.src = [x.replace(f" copy {LEFT} ", f" copy {HOSTS[1]} ") for x in h.src]
+        self.refuse(make(), h)
+
+    def test_failed_or_noisy_monitor(self):
+        good = self.same_count()
+        a, b = good.observe(None)
+        for mon in ((a, (1, b[1], b"")), (a, (0, b[1], b"warn")), (a, (False, b[1], b"")),
+                    (a, (0, b[1].decode(), b"")), (a,), (a, b, b), [a, b],
+                    (a, (0, b[1], b"", 0)), (a, (0, b[1] + b"x" * cu.MAX_INPUT, b"")),
+                    (a, (0, b[1][:-1], b""))):
+            h = self.same_count()
+            h.mon = mon
+            self.refuse(make(), h)
+            self.assertEqual(len(h.calls), 1)
+
+    def test_missing_summary_not_synthesized(self):
+        h = self.same_count()
+        h.mon = ((0, enc(h.src[:-2]), b""), (0, enc(h.tgt[:-1]), b""))
+        self.refuse(make(), h)
+        self.assertEqual(len(h.calls), 1)
+
+    def test_malformed_first_mapping_stops_second(self):
+        for r in ((0, b"mapped_bytes=1 budget_bytes=134217728\n", b""),
+                  (0, b"mapped_bytes=0 budget_bytes=134217728\n", b""),
+                  (0, b"", b""), (2, b"", b""), (0, b"x\n", b"err")):
+            h = self.same_count()
+            h.det[0] = r
+            self.refuse(make(), h)
+            self.assertEqual([c[0] for c in h.calls], ["observe", "detached"])
+
+    def test_raised_callback(self):
+        h = self.same_count()
+
+        def boom(*a):
+            h.calls.append("boom")
+            raise RuntimeError(PLAN)
+        self.refuse(make(), type("H", (), dict(
+            observe=staticmethod(boom), detached=h.detached, intact=h.intact,
+            calls=h.calls))())
+        self.assertEqual(h.calls, ["boom"])
+
+    def test_late_custody_loss(self):
+        for at in range(1, 4):
+            h = self.same_count()
+            orig = h.detached if at > 1 else h.observe
+            seen = []
+
+            def wrap(*a, orig=orig, at=at):
+                seen.append(1)
+                r = orig(*a)
+                if len(h.calls) == at:
+                    h.alive = False
+                return r
+            if at == 1:
+                h.observe = wrap
+            else:
+                h.detached = wrap
+            self.refuse(make(), h)
+            self.assertEqual(len(h.calls), at)
+
+    def test_intact_must_be_literal_true(self):
+        h = self.same_count()
+        h.alive = 1
+        self.refuse(make(), h)
+        self.assertEqual(h.calls, [])
+
+    def test_intact_failure_is_opaque(self):
+        h = self.same_count()
+
+        def lost():
+            raise RuntimeError(PLAN)
+
+        h.intact = lost
+        self.refuse(make(), h)
+        self.assertEqual(h.calls, [])
+
+    def test_reentry_at_every_custody_check(self):
+        control = self.same_count()
+        checks = []
+        make().collect(control.observe, control.detached, lambda: checks.append(1) is None)
+        self.assertTrue(checks)
+        for at in range(len(checks)):
+            h, m, seen = self.same_count(), make(), []
+
+            def reenter():
+                if len(seen) == at:
+                    with self.assertRaises(cm.MeasureError):
+                        m.collect(h.observe, h.detached, h.intact)
+                seen.append(1)
+                return True
+
+            h.intact = reenter
+            self.refuse(m, h)
+            self.assertEqual(len(seen), at + 1)
+
+    def test_swallowed_reentry_and_replay(self):
+        m = make()
+        h = self.same_count()
+        inner = h.observe
+
+        def reenter(argvs):
+            try:
+                m.collect(h.observe, h.detached, h.intact)
+            except cm.MeasureError:
+                pass
+            return inner(argvs)
+        h.observe = reenter
+        self.refuse(m, h)
+        self.assertEqual([c[0] for c in h.calls], ["observe"])
+        # Replay after success is refused without dispatch.
+        m = make()
+        h = self.same_count()
+        m.collect(h.observe, h.detached, h.intact)
+        n = len(h.calls)
+        with self.assertRaises(cm.MeasureError):
+            m.collect(h.observe, h.detached, h.intact)
+        self.assertEqual(len(h.calls), n)
+
+
+if __name__ == "__main__":
+    unittest.main()
