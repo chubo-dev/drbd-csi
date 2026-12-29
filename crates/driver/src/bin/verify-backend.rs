@@ -7,6 +7,9 @@
 //! `wonton.checkpoint` once and prints `retired` instead of `matched`. Protocol and limits are documented in
 //! `docs/design/store.md`. Prints `matched` and exits 0 only on success;
 //! every other outcome is an opaque nonzero exit.
+//!
+//! `verify-backend --backend=consul --port=N --scratch-watch` instead runs the
+//! read-only scratch KV watch fixture check; see `docs/design/gyoza-access.md`.
 
 use std::io::{self, BufRead, Write};
 use std::process::ExitCode;
@@ -14,6 +17,8 @@ use std::process::ExitCode;
 use drbd_csi::wonton::Transport;
 use drbd_csi::wonton::bootstrap::{BACKEND_SELECTION, Refused, verify_backend, verify_checkpoint};
 
+#[path = "verify_backend/consul.rs"]
+mod consul;
 #[path = "verify_backend/http.rs"]
 mod http;
 #[path = "verify_backend/input.rs"]
@@ -123,6 +128,20 @@ fn main() -> ExitCode {
     else {
         return ExitCode::FAILURE;
     };
+    if let Some(parsed) = consul::parse(&args) {
+        let outcome = parsed.and_then(|port| {
+            consul::run_watch(
+                http::Loopback { port },
+                port,
+                &mut io::stdin().lock(),
+                &mut io::stdout(),
+            )
+        });
+        return match outcome {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(Refused) => ExitCode::FAILURE,
+        };
+    }
     #[cfg(unix)]
     if let Some(parsed) = parse_retire(&args) {
         let outcome = parsed.and_then(|(selection, port)| {

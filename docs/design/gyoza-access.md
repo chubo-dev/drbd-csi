@@ -94,6 +94,16 @@ covers losing ACL access after a valid observation:
 - An ordinary denied read (`observe` / `get`, non-200) returns
   `Error::Failed`.
 
+## Fixture scratch watch
+
+`verify-backend --backend=consul --port=N --scratch-watch` reads exactly one
+`<run>\n` line (32 lowercase hex, not all zeros) then EOF from stdin, and
+drives `Kv::observe` then one `Kv::wait` of `vol/probe` against
+`127.0.0.1:N`. It sends only bodiless consistent `GET`s of that key (at most
+three, 5s each including connect). It flushes `observed` after the snapshot,
+then `unchanged` or `changed` and exits 0. A gap, denial or any other failure
+exits nonzero with no further output. Fixture only: no credentials, writes or retries.
+
 ## Stale sessions, restore and fencing
 
 - A stale session (one that is invalidated, destroyed or replaced) causes
