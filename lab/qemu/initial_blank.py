@@ -8,11 +8,13 @@ separate proof of cleanup. Python 3.9 stdlib only.
 """
 
 import json
+import math
 import os
 import re
 import select
 import subprocess
 import time
+import weakref
 
 import initial_guardian as G
 import initial_launch as L
@@ -206,6 +208,12 @@ def inspect(plan, s, custody, ident, known, delay):
 
 
 def _converse(p, s, host, uuid):
+    boot = _ready(p, s, host, uuid)
+    return boot, _scan(p, s, host, uuid, boot)
+
+
+def _ready(p, s, host, uuid):
+    """Phase 1 only: leaves the child holding at its validated ready line."""
     fi, fo, fe = p.stdin.fileno(), p.stdout.fileno(), p.stderr.fileno()
     for fd in (fi, fo, fe):
         os.set_blocking(fd, False)
@@ -226,6 +234,12 @@ def _converse(p, s, host, uuid):
     boot = line[len(head):]
     if not line.startswith(head) or not _BOOT.match(boot):
         raise _Stop("blank-mismatch")
+    return boot
+
+
+def _scan(p, s, host, uuid, boot):
+    """Phase 2 only: one scan request, exact reply, EOFs and reap code."""
+    fi, fo, fe = p.stdin.fileno(), p.stdout.fileno(), p.stderr.fileno()
     # Fresh checks and no unsolicited bytes before the single request.
     _fresh(s)
     if select.select([fo, fe], [], [], 0)[0]:
@@ -268,7 +282,7 @@ def _converse(p, s, host, uuid):
     code = p.returncode
     if type(code) is not int:
         raise _Stop("blank-wait")
-    return boot, code
+    return code
 
 
 def _chunk(fd, n, eof_ok=False):
@@ -304,3 +318,197 @@ def _end(p, custody):
         custody.outstanding -= 1
     else:
         custody.poisoned = True
+
+
+# --- Paired read-only scan (issue 12). Not wired to any launcher yet. ---
+#
+# For a later dedicated controller that already owns both handshaken,
+# boot-ready _Sessions and their original custody objects in ONE process.
+# Never for two independent processes. Never reuses an existing marker and
+# writes none; returns only the two boot ids in memory.
+
+_PARTNERS = weakref.WeakKeyDictionary()  # weak references on both sides
+
+
+def _quiet(p):
+    """A child holding at ready must stay silent and alive."""
+    if p.poll() is not None:
+        raise _Stop("blank-sibling")
+    if select.select([p.stdout.fileno(), p.stderr.fileno()], [], [], 0)[0]:
+        raise _Stop("blank-sibling")
+
+
+class _Guard:
+    """Local delegator: s's own checks wrapped by the other session's fresh
+    check, the waiting sibling's silence and external custody."""
+
+    def __init__(self, s, other, waiting, external):
+        self._s, self._other, self._waiting, self._external = s, other, waiting, external
+        self.out = s.out
+
+    @property
+    def rbuf(self):
+        return self._s.rbuf
+
+    def _extra(self):
+        self._external()
+        _fresh(self._other)
+        for p in self._waiting:
+            _quiet(p)
+
+    def check(self):
+        self._extra()
+        self._s.check()
+        self._extra()
+        self._s._live()
+
+    def _wait(self, r, w):
+        self._extra()
+        rl, wl = self._s._wait(r, w)
+        self._extra()
+        # The sibling pin checks can block after the active select.
+        # Reject active QMP bytes or parent loss during that interval.
+        self._s._live()
+        if self.rbuf or select.select([self.out], [], [], 0)[0]:
+            raise _Stop("event")
+        # Do not send on stale write readiness if SSH spoke meanwhile.
+        if wl and select.select(r, [], [], 0)[0]:
+            raise _Stop("blank-unsolicited")
+        return rl, wl
+
+
+def _pair_valid(peers):
+    (pa, sa, ca, ia, ka), (pb, sb, cb, ib, kb) = peers
+    for plan, ident, known in ((pa, ia, ka), (pb, ib, kb)):
+        if not config_ok(ident, known, 0) or type(plan.port) is not int:
+            return False
+        if type(plan.host) is not str or type(plan.uuid) is not str:
+            return False
+    if len({ia, ka, ib, kb}) != 4:
+        return False
+    if pa.host == pb.host or pa.uuid == pb.uuid or pa.port == pb.port:
+        return False
+    if sa is sb or ca is cb or sa.proc is sb.proc:
+        return False
+    try:
+        da, db = os.fstat(pa.dir_fd), os.fstat(pb.dir_fd)
+    except (OSError, TypeError):
+        return False
+    if (da.st_dev, da.st_ino) == (db.st_dev, db.st_ino):
+        return False
+    for c in (ca, cb):
+        if c.sealed or c.poisoned or c.outstanding != 0:
+            return False
+    d = sa.deadline
+    if type(d) is not float or type(sb.deadline) is not float or sb.deadline != d:
+        return False
+    if not math.isfinite(d) or not 0 < d - time.monotonic() < initial_qmp.LIMIT:
+        return False
+    return True
+
+
+def _spawn(custody, argv):
+    """Same spawn discipline as inspect, through the original custody."""
+    if custody.sealed or custody.poisoned:
+        raise _Stop("blank-custody")
+    custody.outstanding += 1
+    try:
+        p = custody._popen(list(argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, close_fds=True, cwd="/", env=dict(L.ENV))
+    except BaseException:
+        custody.poisoned = True
+        raise _Stop("blank-spawn") from None
+    if not isinstance(p, subprocess.Popen):
+        custody.poisoned = True
+        raise _Stop("blank-spawn")
+    return p
+
+
+def _pair_scan(peers, custody_ok):
+    """peers: ordered tuple of two (plan, s, custody, ident, known).
+    custody_ok: no-arg callback that must return literal True (both original
+    owners and source journal intact). Returns (boot0, boot1) bytes or
+    raises _Stop; any fault is permanent and poisons both custodies."""
+    if (type(peers) is not tuple or len(peers) != 2 or not callable(custody_ok)
+            or any(type(e) is not tuple or len(e) != 5 for e in peers)):
+        raise _Stop("blank-config")
+    objs = [x for e in peers for x in (e[1], e[2])]
+    try:
+        replay = any(x in _PARTNERS for x in objs)
+        partners = weakref.WeakSet(e[2] for e in peers)
+        for x in objs:
+            _PARTNERS.setdefault(x, partners)
+    except TypeError:
+        raise _Stop("blank-config") from None
+    if replay:
+        # Even if the caller swallows the refusal, an in-flight guard
+        # must stop before dispatch. Include the original partners.
+        for x in objs:
+            for c in _PARTNERS.get(x, ()):
+                c.poisoned = True
+        for e in peers:
+            e[2].poisoned = True
+        raise _Stop("blank-replay")
+    plans = [e[0] for e in peers]
+    sess = [e[1] for e in peers]
+    cust = [e[2] for e in peers]
+    procs = [None, None]
+    try:
+        if not _pair_valid(peers):
+            raise _Stop("blank-config")
+
+        def external():
+            try:
+                ok = custody_ok()
+            except Exception:
+                raise _Stop("blank-custody") from None
+            if ok is not True:
+                raise _Stop("blank-custody")
+            for c in cust:
+                if c.sealed or c.poisoned:
+                    raise _Stop("blank-custody")
+
+        waiting = []
+        g = [_Guard(sess[0], sess[1], waiting, external),
+             _Guard(sess[1], sess[0], waiting, external)]
+        ids = [(pl.host.encode("ascii"), pl.uuid.encode("ascii")) for pl in plans]
+        argv = [initial_ssh._ssh_prefix((pl.port, e[3], e[4])) + (REMOTE_BLANK,)
+                for pl, e in zip(plans, peers)]
+        boots = []
+        # Hold both at their ready lines before either scan.
+        for i in (0, 1):
+            _fresh(g[0])
+            _fresh(g[1])
+            procs[i] = _spawn(cust[i], argv[i])
+            boots.append(_ready(procs[i], g[i], *ids[i]))
+            waiting.append(procs[i])
+        if boots[0] == boots[1]:
+            raise _Stop("blank-duplicate")
+        # Scans strictly in order; the other held child must stay silent.
+        for i in (0, 1):
+            waiting[:] = [p for p in procs if p is not None and p is not procs[i]]
+            _fresh(g[0])
+            _fresh(g[1])
+            code = _scan(procs[i], g[i], ids[i][0], ids[i][1], boots[i])
+            p, procs[i] = procs[i], None
+            cust[i].outstanding -= 1  # positive reap through the original Popen
+            for f in (p.stdout, p.stderr):
+                f.close()
+            if code != 0:
+                raise _Stop("blank-exit")
+        waiting[:] = []
+        _fresh(g[0])
+        _fresh(g[1])
+        return tuple(boots)
+    except BaseException as e:
+        for i in (0, 1):
+            if procs[i] is not None:
+                _end(procs[i], cust[i])
+        for c in cust:
+            try:
+                c.poisoned = True
+            except Exception:
+                pass
+        if isinstance(e, _Stop):
+            raise
+        raise _Stop("blank-internal") from None
