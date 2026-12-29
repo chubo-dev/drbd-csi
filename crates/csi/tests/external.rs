@@ -972,3 +972,138 @@ async fn grpcurl_reboot_during_held_publish_strands_claim_across_journal_reopen(
     assert_eq!(read(), before, "refusals must not mutate the journal");
     s.shutdown().await;
 }
+
+const PUBLISH_2_B: &str = r#"{"volumeId":"fake-0000000000000002","nodeId":"lab-b","volumeCapability":{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}}"#;
+const UNPUBLISH_2_B: &str = r#"{"volumeId":"fake-0000000000000002","nodeId":"lab-b"}"#;
+const DELETE_2: &str = r#"{"volumeId":"fake-0000000000000002"}"#;
+
+fn assert_refused(runtime: &FakeRuntime, evidence: &FakeClaim) {
+    assert_eq!(
+        runtime
+            .simulate_release(evidence)
+            .expect_err("stranded claim must not release")
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+}
+
+/// A reboot of lab-a while lab-b's committed publish of a second volume is
+/// held strands only lab-a's claim. Lab-b's reply and full lifecycle still
+/// complete across journal reopens. Simulated claims only; no real release
+/// or fencing.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires external grpcurl"]
+async fn grpcurl_unaffected_volume_completes_while_other_writer_is_stranded() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("journal");
+    let read = || std::fs::read(&path).expect("read journal");
+
+    let runtime = FakeRuntime::initialize_journal(journal(&path, true)).expect("init");
+    let s = Server::start(dir.path(), "a.sock", runtime.clone());
+    assert_created(&s.ok("CreateVolume", CREATE).await);
+    assert_eq!(volume_id(&s.ok("CreateVolume", CREATE_2).await), ID2);
+    assert_json(
+        "ControllerPublishVolume",
+        &s.call("ControllerPublishVolume", PUBLISH_A).await,
+        EMPTY,
+    );
+    let stranded = runtime.claim(ID).expect("claim").expect("active");
+    assert_eq!((stranded.node_id.as_str(), stranded.boot), ("lab-a", 161));
+
+    let pause = runtime.arm_publish().expect("arm publish");
+    let reached = pause.reached;
+    let release = pause.release;
+    let (held, (claim_b, before)) = tokio::join!(
+        s.call_within("ControllerPublishVolume", PUBLISH_2_B, "60"),
+        async {
+            let id = tokio::time::timeout(BOUND, reached)
+                .await
+                .expect("pause reached within bound")
+                .expect("committed id");
+            assert_eq!(id, ID2);
+            let claim = runtime.claim(ID2).expect("claim").expect("active");
+            assert_eq!(claim.node_id, "lab-b");
+            assert_eq!(runtime.simulate_reboot("lab-a", 161).expect("reboot"), 162);
+            let before = read();
+            release.send(()).expect("held publish still waiting");
+            (claim, before)
+        }
+    );
+    assert_json("ControllerPublishVolume", &held, EMPTY);
+    assert_eq!(
+        read(),
+        before,
+        "unaffected reply must not mutate the journal"
+    );
+    assert_eq!(runtime.claim(ID).expect("claim"), Some(stranded.clone()));
+    assert_eq!(runtime.claim(ID2).expect("claim"), Some(claim_b.clone()));
+    s.shutdown().await;
+    drop(runtime);
+
+    let runtime = FakeRuntime::reopen_journal(journal(&path, false)).expect("reopen");
+    assert_eq!(read(), before, "reopen must not mutate the journal");
+    assert_eq!(runtime.claim(ID).expect("claim"), Some(stranded.clone()));
+    assert_eq!(runtime.claim(ID2).expect("claim"), Some(claim_b.clone()));
+    let new_boot = FakeClaim {
+        boot: 162,
+        ..stranded.clone()
+    };
+    assert_refused(&runtime, &stranded);
+    assert_refused(&runtime, &new_boot);
+    assert_eq!(
+        read(),
+        before,
+        "refused release must not mutate the journal"
+    );
+    let s = Server::start(dir.path(), "b.sock", runtime.clone());
+
+    assert_json(
+        "ControllerPublishVolume",
+        &s.call("ControllerPublishVolume", PUBLISH_2_B).await,
+        EMPTY,
+    );
+    assert_eq!(
+        read(),
+        before,
+        "idempotent retry must not mutate the journal"
+    );
+    assert_eq!(runtime.claim(ID2).expect("claim"), Some(claim_b.clone()));
+    runtime.simulate_release(&claim_b).expect("release lab-b");
+    assert_eq!(runtime.claim(ID2).expect("claim"), None);
+    assert_eq!(runtime.claim(ID).expect("claim"), Some(stranded.clone()));
+    assert_json(
+        "ControllerUnpublishVolume",
+        &s.call("ControllerUnpublishVolume", UNPUBLISH_2_B).await,
+        EMPTY,
+    );
+    assert_json(
+        "DeleteVolume",
+        &s.call("DeleteVolume", DELETE_2).await,
+        EMPTY,
+    );
+    assert_capacity(&s.ok("GetCapacity", CAPACITY_LAB).await, "134217728");
+    assert_eq!(runtime.claim(ID).expect("claim"), Some(stranded.clone()));
+    s.shutdown().await;
+    drop(runtime);
+
+    let after = read();
+    let runtime = FakeRuntime::reopen_journal(journal(&path, false)).expect("reopen");
+    assert_eq!(read(), after, "reopen must not mutate the journal");
+    assert_eq!(runtime.claim(ID).expect("claim"), Some(stranded.clone()));
+    assert_eq!(runtime.claim(ID2).expect("claim"), None);
+    assert_refused(&runtime, &stranded);
+    assert_refused(&runtime, &new_boot);
+    let s = Server::start(dir.path(), "c.sock", runtime.clone());
+    for (method, json) in [
+        ("ControllerPublishVolume", PUBLISH_B),
+        ("ControllerUnpublishVolume", UNPUBLISH_ANY),
+        ("DeleteVolume", DELETE),
+    ] {
+        let out = s.call(method, json).await;
+        assert_error(method, &out, FAILED_PRECONDITION, "FailedPrecondition");
+    }
+    assert_capacity(&s.ok("GetCapacity", CAPACITY_LAB).await, "134217728");
+    assert_eq!(runtime.claim(ID).expect("claim"), Some(stranded));
+    assert_eq!(read(), after, "refusals must not mutate the journal");
+    s.shutdown().await;
+}
