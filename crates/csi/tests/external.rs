@@ -69,8 +69,19 @@ impl Server {
         json: &'static str,
         max_time: &'static str,
     ) -> Output {
+        self.call_service("csi.v1.Controller", method, json, max_time)
+            .await
+    }
+
+    async fn call_service(
+        &self,
+        service: &'static str,
+        method: &str,
+        json: &'static str,
+        max_time: &'static str,
+    ) -> Output {
         let sock = self.sock.clone();
-        let method = format!("csi.v1.Controller/{method}");
+        let method = format!("{service}/{method}");
         let proto = concat!(env!("CARGO_MANIFEST_DIR"), "/proto");
         tokio::task::spawn_blocking(move || {
             Command::new("grpcurl")
@@ -171,6 +182,156 @@ fn assert_created(out: &str) {
         out.contains(&format!("\"volumeId\": \"{ID}\"")),
         "create: {out}"
     );
+}
+
+const ID2: &str = "fake-0000000000000002";
+const INVALID_ARGUMENT: i32 = 3;
+const NOT_FOUND: i32 = 5;
+const UNIMPLEMENTED: i32 = 12;
+const EMPTY: &str = "{}";
+const VALIDATE_BLOCK: &str = r#"{"volumeId":"fake-0000000000000001","volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}]}"#;
+const VALIDATE_BLOCK_2: &str = r#"{"volumeId":"fake-0000000000000002","volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}]}"#;
+const VALIDATE_MOUNT: &str = r#"{"volumeId":"fake-0000000000000001","volumeCapabilities":[{"mount":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}]}"#;
+const VALIDATE_MALFORMED_SUFFIX: &str = r#"{"volumeId":"fake-0000000000000001","volumeCapabilities":[{"mount":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}},{"accessMode":{"mode":"SINGLE_NODE_WRITER"}}]}"#;
+const CONFIRMED_BLOCK: &str = r#"{"confirmed":{"volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}]}}"#;
+
+/// Removes JSON whitespace between tokens, preserving quoted contents and
+/// escapes, so replies compare exactly against fixed expectations.
+fn compact(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    let (mut quoted, mut escaped) = (false, false);
+    for c in json.chars() {
+        if quoted {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                quoted = false;
+            }
+        } else if c == '"' {
+            quoted = true;
+            out.push(c);
+        } else if !matches!(c, ' ' | '\t' | '\n' | '\r') {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[test]
+fn compact_preserves_quoted_contents() {
+    assert_eq!(
+        compact("{\n  \"a b\": \"x \\\" y\",\n  \"c\": [ 1, 2 ]\n}\n"),
+        r#"{"a b":"x \" y","c":[1,2]}"#
+    );
+}
+
+fn assert_json(method: &str, out: &Output, expected: &str) {
+    assert!(
+        out.status.success(),
+        "{method} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let got = compact(std::str::from_utf8(&out.stdout).expect("utf8 stdout"));
+    assert_eq!(got, expected, "{method} reply");
+}
+
+/// Exact exit, matching status name and no reply body.
+fn assert_error(method: &str, out: &Output, code: i32, name: &str) {
+    assert_status(method, out, code, name);
+    assert!(
+        out.stdout.is_empty(),
+        "{method} stdout: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+}
+
+impl Server {
+    async fn identity(&self, method: &str) -> Output {
+        self.call_service("csi.v1.Identity", method, EMPTY, "5")
+            .await
+    }
+}
+
+/// Advertised Identity and Controller capabilities against actual
+/// Controller replies, through delete and name reuse across a journal
+/// reopen. Protocol behavior of the fake only; says nothing about live
+/// fencing or production readiness.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires external grpcurl"]
+async fn grpcurl_advertised_capabilities_match_controller_replies() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("journal");
+    let read = || std::fs::read(&path).expect("read journal");
+
+    let runtime = FakeRuntime::initialize_journal(journal(&path, true)).expect("init");
+    let s = Server::start(dir.path(), "a.sock", runtime.clone());
+
+    // Absent `ready` would mean ready; require an explicit false.
+    assert_json("Probe", &s.identity("Probe").await, r#"{"ready":false}"#);
+    assert_json(
+        "GetPluginCapabilities",
+        &s.identity("GetPluginCapabilities").await,
+        r#"{"capabilities":[{"service":{"type":"CONTROLLER_SERVICE"}},{"service":{"type":"VOLUME_ACCESSIBILITY_CONSTRAINTS"}}]}"#,
+    );
+    assert_json(
+        "ControllerGetCapabilities",
+        &s.call("ControllerGetCapabilities", EMPTY).await,
+        r#"{"capabilities":[{"rpc":{"type":"CREATE_DELETE_VOLUME"}},{"rpc":{"type":"PUBLISH_UNPUBLISH_VOLUME"}},{"rpc":{"type":"GET_CAPACITY"}}]}"#,
+    );
+    let out = s.call("ListVolumes", EMPTY).await;
+    assert_error("ListVolumes", &out, UNIMPLEMENTED, "Unimplemented");
+
+    let first = s.ok("CreateVolume", CREATE).await;
+    assert_eq!(volume_id(&first), ID);
+    assert_json(
+        "ValidateVolumeCapabilities",
+        &s.call("ValidateVolumeCapabilities", VALIDATE_BLOCK).await,
+        CONFIRMED_BLOCK,
+    );
+    assert_json(
+        "ValidateVolumeCapabilities",
+        &s.call("ValidateVolumeCapabilities", VALIDATE_MOUNT).await,
+        r#"{"message":"only a single block SINGLE_NODE_WRITER capability is supported"}"#,
+    );
+    let out = s
+        .call("ValidateVolumeCapabilities", VALIDATE_MALFORMED_SUFFIX)
+        .await;
+    assert_error(
+        "ValidateVolumeCapabilities",
+        &out,
+        INVALID_ARGUMENT,
+        "InvalidArgument",
+    );
+
+    s.ok("DeleteVolume", DELETE).await;
+    let second = s.ok("CreateVolume", CREATE).await;
+    assert_eq!(volume_id(&second), ID2);
+    s.shutdown().await;
+    drop(runtime);
+
+    let runtime = FakeRuntime::reopen_journal(journal(&path, false)).expect("reopen");
+    let s = Server::start(dir.path(), "b.sock", runtime.clone());
+    let before = read();
+    let out = s.call("ValidateVolumeCapabilities", VALIDATE_BLOCK).await;
+    assert_error("ValidateVolumeCapabilities", &out, NOT_FOUND, "NotFound");
+    assert_json(
+        "ValidateVolumeCapabilities",
+        &s.call("ValidateVolumeCapabilities", VALIDATE_BLOCK_2).await,
+        CONFIRMED_BLOCK,
+    );
+    // One live volume out of two slots leaves exactly one free slot.
+    assert_json(
+        "GetCapacity",
+        &s.call("GetCapacity", CAPACITY_LAB).await,
+        r#"{"availableCapacity":"134217728","maximumVolumeSize":"134217728","minimumVolumeSize":"134217728"}"#,
+    );
+    let out = s.call("ListVolumes", EMPTY).await;
+    assert_error("ListVolumes", &out, UNIMPLEMENTED, "Unimplemented");
+    assert_eq!(read(), before, "read-only calls must not grow the journal");
+    s.shutdown().await;
 }
 
 #[tokio::test(flavor = "current_thread")]
