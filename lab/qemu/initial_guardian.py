@@ -179,9 +179,11 @@ class _Custody:
         return not self.poisoned and self.outstanding == 0
 
 
-def _session_main(cfg, _lsof=None, _files=None, _popen=subprocess.Popen):
+def _session_main(cfg, _lsof=None, _files=None, _popen=subprocess.Popen, _inspect=None):
     """Entry of the session subprocess. cfg comes only from the guardian.
-    `_lsof`, `_files` (accepting `_run=`) and `_popen` are test seams."""
+    `_lsof`, `_files` (accepting `_run=`) and `_popen` are test seams.
+    `_inspect` (private, initial_blank only) runs once after the identity
+    line and before watch as _inspect(plan, s, custody)."""
     c = json.loads(cfg)
     st = c["status"]
     cause = "internal"
@@ -199,6 +201,8 @@ def _session_main(cfg, _lsof=None, _files=None, _popen=subprocess.Popen):
         s = initial_qmp._Session(view, c["parent"], pins, c["deadline"])
         s.handshake(plan.host, plan.uuid)
         os.write(st, b"identity\n")
+        if _inspect is not None:
+            _inspect(plan, s, custody)
         s.watch()
     except initial_qmp._Stop as e:
         cause = e.cause
