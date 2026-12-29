@@ -459,6 +459,123 @@ async fn time_out_at_pause<F: std::future::Future>(
     got
 }
 
+const ID3: &str = "fake-0000000000000003";
+const CREATE_2: &str = r#"{"name":"ext-vol-2","volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}]}"#;
+const CREATE_2_TOO_BIG: &str = r#"{"name":"ext-vol-2","capacityRange":{"requiredBytes":"134217729"},"volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}]}"#;
+const CREATE_RIVAL: &str = r#"{"name":"ext-vol-3","volumeCapabilities":[{"block":{},"accessMode":{"mode":"SINGLE_NODE_WRITER"}}]}"#;
+/// Zero `availableCapacity` is a proto3 default that grpcurl omits (no
+/// `-emit-defaults`); the explicit sizes are wrapper fields and stay.
+const CAPACITY_FULL: &str = r#"{"maximumVolumeSize":"134217728","minimumVolumeSize":"134217728"}"#;
+
+fn assert_exhausted(out: &Output) {
+    assert_error("CreateVolume", out, RESOURCE_EXHAUSTED, "ResourceExhausted");
+}
+
+/// Contention for the last of two slots while the committing create is
+/// held at its postcommit pause, then durable retry identity across a
+/// journal reopen. Simulated slots only: no physical allocation, release,
+/// failover or fencing is shown.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires external grpcurl"]
+async fn grpcurl_last_slot_contention_across_journal_reopen() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("journal");
+    let read = || std::fs::read(&path).expect("read journal");
+
+    let runtime = FakeRuntime::initialize_journal(journal(&path, true)).expect("init");
+    let s = Server::start(dir.path(), "a.sock", runtime.clone());
+    let first = s.ok("CreateVolume", CREATE).await;
+    assert_eq!(volume_id(&first), ID);
+
+    let pause = runtime.arm_create().expect("arm create");
+    let reached = pause.reached;
+    let release = pause.release;
+    // The held client's deadline exceeds BOUND so only the release ends it.
+    let (held, (committed, retry, too_big, rival, capacity)) =
+        tokio::join!(s.call_within("CreateVolume", CREATE_2, "30"), async {
+            let id = tokio::time::timeout(BOUND, reached)
+                .await
+                .expect("pause reached within bound")
+                .expect("committed id");
+            assert_eq!(id, ID2);
+            let committed = read();
+            // No order is assumed among these racing clients.
+            let (retry, too_big, rival, capacity) = tokio::join!(
+                s.call("CreateVolume", CREATE_2),
+                s.call("CreateVolume", CREATE_2_TOO_BIG),
+                s.call("CreateVolume", CREATE_RIVAL),
+                s.call("GetCapacity", CAPACITY_LAB),
+            );
+            assert_eq!(read(), committed, "racing calls must not touch the journal");
+            release.send(()).expect("held create still paused");
+            (committed, retry, too_big, rival, capacity)
+        });
+    assert!(
+        retry.status.success(),
+        "retry: {}",
+        String::from_utf8_lossy(&retry.stderr)
+    );
+    let retry = String::from_utf8(retry.stdout).expect("utf8 stdout");
+    assert_eq!(volume_id(&retry), ID2);
+    assert_error("CreateVolume", &too_big, ALREADY_EXISTS, "AlreadyExists");
+    assert_exhausted(&rival);
+    assert_json("GetCapacity", &capacity, CAPACITY_FULL);
+    // The released original reply is exactly the retried one.
+    assert!(
+        held.status.success(),
+        "held: {}",
+        String::from_utf8_lossy(&held.stderr)
+    );
+    let held = String::from_utf8(held.stdout).expect("utf8 stdout");
+    assert_eq!(compact(&held), compact(&retry), "held reply");
+    assert_eq!(read(), committed, "release must not touch the journal");
+    s.shutdown().await;
+    drop(runtime);
+
+    let runtime = FakeRuntime::reopen_journal(journal(&path, false)).expect("reopen");
+    let s = Server::start(dir.path(), "b.sock", runtime.clone());
+    assert_eq!(read(), committed, "reopen must not touch the journal");
+    assert_eq!(
+        compact(&s.ok("CreateVolume", CREATE).await),
+        compact(&first)
+    );
+    assert_eq!(
+        compact(&s.ok("CreateVolume", CREATE_2).await),
+        compact(&held)
+    );
+    assert_exhausted(&s.call("CreateVolume", CREATE_RIVAL).await);
+    assert_json(
+        "GetCapacity",
+        &s.call("GetCapacity", CAPACITY_LAB).await,
+        CAPACITY_FULL,
+    );
+    assert_eq!(read(), committed, "retries must not touch the journal");
+
+    s.ok("DeleteVolume", DELETE).await;
+    let third = s.ok("CreateVolume", CREATE_RIVAL).await;
+    assert_eq!(volume_id(&third), ID3);
+    let full = read();
+    // A repeated delete of the gone ID frees nothing.
+    s.ok("DeleteVolume", DELETE).await;
+    assert_eq!(read(), full, "repeated delete must not touch the journal");
+    assert_json(
+        "GetCapacity",
+        &s.call("GetCapacity", CAPACITY_LAB).await,
+        CAPACITY_FULL,
+    );
+    assert_exhausted(&s.call("CreateVolume", CREATE).await);
+    assert_eq!(
+        compact(&s.ok("CreateVolume", CREATE_2).await),
+        compact(&held)
+    );
+    assert_eq!(
+        compact(&s.ok("CreateVolume", CREATE_RIVAL).await),
+        compact(&third)
+    );
+    assert_eq!(read(), full, "full retries must not touch the journal");
+    s.shutdown().await;
+}
+
 fn volume_id(out: &str) -> String {
     let key = "\"volumeId\": \"";
     let start = out.find(key).expect("volumeId in create") + key.len();
