@@ -95,10 +95,17 @@ def _inspect(plan, s, custody, ident, known, diag, *, reset_pair=False):
     if not B.config_ok(ident, known, PREBOOT) or type(plan.port) is not int:
         raise _Stop("reboot-config")
     host, uuid = plan.host.encode("ascii"), plan.uuid.encode("ascii")
+    ready = getattr(plan, "ready_port", False)
+    if type(ready) is not bool or (ready and reset_pair is not True):
+        raise _Stop("reboot-config")
     prefix = initial_ssh._ssh_prefix((plan.port, ident, known))
     _mark(diag, "preboot")
-    B._preboot(plan, s, time.monotonic() + PREBOOT)
-    B._fresh(s)
+    if ready:
+        # Includes the final freshness check inside the preboot deadline.
+        _ready_preboot(plan, s, time.monotonic() + PREBOOT)
+    else:
+        B._preboot(plan, s, time.monotonic() + PREBOOT)
+        B._fresh(s)
     diag["phase"] = "arm"
     boot1 = _once(s, custody, prefix + (REMOTE_REBOOT,), host, uuid,
                   b"reboot\n", b"armed-v1", None, diag)
@@ -481,6 +488,91 @@ def _trail_refused(plan, diag, exc):
 
 RTC_PATH = "/machine/unattached/device[4]/rtc"   # observed literal, pc profile
 _I64 = 1 << 63
+
+
+def _ready_preboot(plan, s, until):
+    """ready_port profile only: within the ORIGINAL preboot window (never
+    extended), at most one exact isolated NIC_RX_FILTER_CHANGED before the
+    open (with B._revalidate ids 5..7), then exactly two strict
+    VSERPORT_CHANGE frames for id "bootready": open true, then open false
+    (QEMU 9.1 qapi/char.json 807-826). Bytes after a validated open may be
+    carried locally (never s.rbuf); nothing may follow the close. s.check
+    after each event; time must stay strictly before `until` through the
+    final checks. Readiness is scheduling only, never identity or proof of
+    boot count; any deviation refuses before SSH with no fallback."""
+    if s.rbuf:
+        raise _Stop("unsolicited")
+    buf = b""
+    nic = False
+    opened = False
+    carry = False
+    while True:
+        if time.monotonic() >= until:
+            raise _Stop("event")
+        if carry:
+            carry = False
+            if s.rbuf:
+                raise _Stop("event")
+        else:
+            rl, _ = s._wait([s.out], [])
+            if time.monotonic() >= until:
+                raise _Stop("event")
+            if s.out not in rl:
+                continue
+            chunk = s._read()
+            if chunk is None:
+                continue
+            buf += chunk
+        i = buf.find(b"\r\n")
+        if i < 0:
+            if (len(buf) >= initial_qmp.MAX_FRAME or b"\n" in buf
+                    or b"\r" in buf[:-1]):
+                raise _Stop("event")
+            continue
+        line, rest = buf[:i], buf[i + 2:]
+        if s.rbuf or i + 2 > initial_qmp.MAX_FRAME or b"\r" in line or b"\n" in line:
+            raise _Stop("event")
+        if not opened:
+            try:
+                _ready_event(line, True)
+            except _Stop:
+                if rest or nic:
+                    raise _Stop("event") from None
+                B._nic_event(line)
+                buf = b""
+                s.check()
+                B._revalidate(plan, s, until)
+                nic = True
+                continue
+            opened = True
+            buf = rest
+            carry = bool(rest)
+            s.check()
+            continue
+        if rest:
+            raise _Stop("event")
+        _ready_event(line, False)
+        s.check()
+        B._fresh(s)
+        if s.rbuf or time.monotonic() >= until:
+            raise _Stop("event")
+        return
+
+
+def _ready_event(line, state):
+    obj = _strict(line)
+    try:
+        d, t = obj["data"], obj["timestamp"]
+        ok = (type(obj) is dict and obj.keys() == {"event", "data", "timestamp"}
+              and type(obj["event"]) is str and obj["event"] == "VSERPORT_CHANGE"
+              and type(d) is dict and d.keys() == {"id", "open"}
+              and type(d["id"]) is str and d["id"] == "bootready"
+              and type(d["open"]) is bool and d["open"] is state
+              and _stamp_ok(t))
+    except (KeyError, TypeError):
+        ok = False
+    if not ok:
+        raise _Stop("event")
 
 
 def _strict(line):

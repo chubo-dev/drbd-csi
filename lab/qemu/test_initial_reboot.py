@@ -717,6 +717,140 @@ class ResetPairTest(unittest.TestCase):
         self.assertFalse(os.path.lexists(os.path.join(fx.tmp.name, R.TRAIL)))
 
 
+def vser(state, id_=b'"bootready"', sec=5, extra=b""):
+    return (b'{"timestamp": {"seconds": %d, "microseconds": 7}, "event": "VSERPORT_CHANGE", '
+            b'"data": {"id": %s, "open": %s%s}}\r\n' % (sec, id_, state, extra))
+
+
+OPEN, CLOSE = vser(b"true"), vser(b"false")
+REVAL5 = [("q", q("query-uuid", 5), ret('{"UUID": "%s"}' % UUID, 5)),
+          ("q", q("query-name", 6), ret('{"name": "%s"}' % HOST, 6)),
+          ("q", q("query-status", 7), ret('{"running": true, "status": "running"}', 7))]
+READY_PAIR = [("f", RESET, 0.2), ("w", R2, 0.1)] + REVAL
+
+
+@patch.object(R, "PREBOOT", 2)
+@patch.object(R, "QUIET", 1)
+class ReadyPortTest(unittest.TestCase):
+    """ready_port=True: readiness ends preboot early; scheduling only."""
+    refuse = ResetPairTest.refuse
+
+    def fx(self, acts, pair=True):
+        f = (_PairFx if pair else _Fx)(self, acts, [FIRST, SECOND])
+        f.plan.ready_port = True
+        return f
+
+    def ok_ready(self, pre):
+        fx = self.fx(pre + READY_PAIR)
+        t0 = time.monotonic()
+        self.assertEqual(fx.run(), (BOOT.encode(), BOOT2.encode()))
+        self.assertEqual(fx.pair_marker(), b"reboot-pair-v1\n")
+        self.assertEqual(len(fx.argvs), 2)
+        return time.monotonic() - t0
+
+    def test_split_open_close_full_path(self):
+        self.ok_ready([("w", OPEN, 0.1), ("w", CLOSE, 0.1)])
+
+    def test_coalesced_open_close_full_path_recovers_time(self):
+        # preboot (2s) not waited out: arm starts right after the close.
+        self.assertLess(self.ok_ready([("w", OPEN + CLOSE, 0.1)]), 2 + 1 + 1.5)
+
+    def test_nic_before_open(self):
+        self.ok_ready([("w", EV, 0.1)] + REVAL5 + [("w", OPEN + CLOSE, 0.1)])
+
+    def bad(self, pre, cause=None, pair=True):
+        fx = self.fx(pre + READY_PAIR, pair)
+        self.refuse(fx, cause, spawns=0)
+        self.assertIsNone(fx.log(0))
+
+    def test_no_signal_refuses_at_deadline_zero_ssh(self):
+        t0 = time.monotonic()
+        self.bad([], "event")
+        self.assertLess(time.monotonic() - t0, 2.5)
+
+    def test_late_close_refuses(self):
+        self.bad([("w", OPEN, 0.1), ("w", CLOSE, 2.5)], "event")
+
+    def test_requires_pair_profile(self):
+        self.bad([("w", OPEN + CLOSE, 0.1)], "reboot-config", pair=False)
+
+    def test_refused_frames(self):
+        for pre in ([("w", vser(b"true", b'"other"') + CLOSE, 0.1)],
+                    [("w", vser(b"1") + CLOSE, 0.1)],
+                    [("w", OPEN + vser(b"0"), 0.1)],
+                    [("w", OPEN + vser(b"false", extra=b', "x": 1'), 0.1)],
+                    [("w", OPEN + OPEN + CLOSE, 0.1)],
+                    [("w", OPEN + CLOSE + CLOSE, 0.1)],
+                    [("w", OPEN + CLOSE + b"{", 0.1)],
+                    [("w", CLOSE, 0.1)],
+                    [("w", OPEN, 0.1), ("w", EV, 0.1)],
+                    [("w", EV + OPEN, 0.1)],
+                    [("w", OPEN + CLOSE[:-2] + b"\n", 0.1)]):
+            with self.subTest(pre=pre):
+                self.bad(pre)
+
+
+class ReadyPrebootTest(unittest.TestCase):
+    PLAN = types.SimpleNamespace(host=HOST, uuid=UUID)
+
+    def go(self, reads, pins=None, until=60):
+        s = _Script(reads, pins)
+        with patch.object(R.B, "_fresh", lambda s: None):
+            R._ready_preboot(self.PLAN, s, time.monotonic() + until)
+        return s
+
+    def test_final_pin_check_is_inside_preboot_budget(self):
+        plan = types.SimpleNamespace(host=HOST, uuid=UUID, port=2222, ready_port=True)
+        for elapsed in (R.PREBOOT - 0.01, R.PREBOOT, R.PREBOOT + 0.01):
+            with self.subTest(elapsed=elapsed):
+                clock = [0.0]
+                s = _Script([OPEN + CLOSE])
+
+                def fresh(session):
+                    session.check()
+                    clock[0] += elapsed
+
+                with patch.object(R.time, "monotonic", lambda: clock[0]), \
+                        patch.object(R.B, "_fresh", side_effect=fresh) as check, \
+                        patch.object(R, "_once", side_effect=initial_qmp._Stop("arm")) as arm:
+                    with self.assertRaises(initial_qmp._Stop) as cm:
+                        R._inspect(plan, s, None, IDENT, KNOWN, {}, reset_pair=True)
+                check.assert_called_once_with(s)
+                self.assertEqual(cm.exception.cause, "arm" if elapsed < R.PREBOOT else "event")
+                self.assertEqual(arm.call_count, int(elapsed < R.PREBOOT))
+
+    def test_every_split(self):
+        b = OPEN + CLOSE
+        for i in range(1, len(b)):
+            self.assertEqual(self.go([b[:i], b[i:]]).reads, [])
+        for i in range(1, len(OPEN)):
+            self.go([OPEN[:i], OPEN[i:] + CLOSE])
+
+    def bad(self, reads, cause="event", **kw):
+        with self.assertRaises(initial_qmp._Stop) as cm:
+            self.go(reads, **kw)
+        self.assertEqual(cm.exception.cause, cause)
+
+    def test_eof_and_partial(self):
+        self.bad([OPEN, CLOSE[:10]], "deadline")
+        self.bad([OPEN[:10]], "deadline")
+
+    def test_pins_lost_after_open(self):
+        self.bad([OPEN + CLOSE], "pins", pins={2})
+
+    def test_rbuf_refuses(self):
+        s = _Script([OPEN + CLOSE])
+        s.rbuf = b"x"
+        with self.assertRaises(initial_qmp._Stop):
+            R._ready_preboot(self.PLAN, s, time.monotonic() + 60)
+
+    def test_expired_refuses(self):
+        self.bad([OPEN + CLOSE], until=0)
+
+    def test_nic_after_open(self):
+        self.bad([OPEN, EV, CLOSE])
+
+
 class _Script:
     """Fake session over a scripted read sequence; None = an idle wait."""
 

@@ -54,6 +54,9 @@ class Plan:
     base_fd: int
     base_path: str
     base_sha512: str
+    # Issue 12 opt-in: add one inert virtio-serial port (null chardev) whose
+    # guest open/close is a scheduling hint only, never identity or proof.
+    ready_port: bool = False
 
 
 @dataclass(frozen=True)
@@ -145,6 +148,8 @@ def _check_plan(plan):
         raise LaunchError("mac not local unicast")
     if type(plan.port) is not int or not 1024 <= plan.port <= 65535:
         raise LaunchError("bad port")
+    if type(plan.ready_port) is not bool:
+        raise LaunchError("bad ready_port")
     if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
         raise LaunchError("SIGCHLD disposition")
     try:
@@ -170,7 +175,20 @@ def _node(obj):
     return json.dumps(obj, sort_keys=True, separators=(",", ":"))
 
 
+READY_ARGV = ("-chardev", "null,id=readynull",
+              "-device", "virtio-serial-pci,id=readybus",
+              "-device", "virtserialport,bus=readybus.0,nr=1,chardev=readynull,"
+                         "id=bootready,name=org.chubo.bootready")
+
+
 def argv(plan):
+    rp = getattr(plan, "ready_port", False)
+    if type(rp) is not bool:
+        raise LaunchError("bad ready_port")
+    return _base_argv(plan) + (list(READY_ARGV) if rp else [])
+
+
+def _base_argv(plan):
     h = plan.host
     vm, data, seed, base = paths(plan)
     return [QEMU_BIN, "-name", h, "-uuid", plan.uuid,

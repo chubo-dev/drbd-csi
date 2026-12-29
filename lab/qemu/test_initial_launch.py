@@ -120,6 +120,27 @@ class Base(unittest.TestCase):
         a.update(kw)
         return L.Plan(**a)
 
+    def test_ready_port_argv(self):
+        base = L.argv(self.plan())
+        self.assertEqual(self.plan().ready_port, False)
+        self.assertEqual(L.argv(self.plan(ready_port=False)), base)
+        self.assertNotIn("-chardev", base)
+        self.assertEqual(base[-2:][0], "-device")
+        self.assertTrue(base[-1].startswith("virtio-net-pci,"))
+        self.assertEqual(L.argv(self.plan(ready_port=True)), base + [
+            "-chardev", "null,id=readynull",
+            "-device", "virtio-serial-pci,id=readybus",
+            "-device", "virtserialport,bus=readybus.0,nr=1,chardev=readynull,"
+                       "id=bootready,name=org.chubo.bootready"])
+
+    def test_ready_port_non_bool_refused(self):
+        for v in (1, 0, "yes", None):
+            with self.subTest(v=v):
+                with self.assertRaises(L.LaunchError):
+                    L.argv(self.plan(ready_port=v))
+                with self.assertRaises(L.LaunchError):
+                    L._check_plan(self.plan(ready_port=v))
+
     def opened(self, pid, access=(b"u", b"u", b"r", b"r"), extra=b""):
         out = b"p%d\n" % pid
         for i, (fd, a) in enumerate(zip(self.fds, access)):

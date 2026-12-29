@@ -81,6 +81,19 @@ Missing proof (supplied by the trusted coordinator, not inferred here): that
 `setup` uses, that no write occurred between scan and setup, and any authority
 for initial sync, role or access. The source record grants none of these.
 
+## Boot-readiness port (`Plan.ready_port`, #12, host side only)
+
+Opt-in, default `False` (argv unchanged). `True` appends, after the NIC, a
+null-chardev virtio-serial port `bootready` (`org.chubo.bootready`); valid
+only with the identity-only `reset_pair=True` reboot profile, otherwise
+refused before SSH. Within the original PREBOOT window (never extended) the
+host requires at most one isolated NIC event before, then exactly one strict
+`VSERPORT_CHANGE` open followed by close, then arms immediately. Any other
+frame, tail, duplicate or lateness refuses before SSH, with no fallback.
+Readiness is scheduling only: never identity, boot count or proof. The guest
+side (port pinning, sshd ownership, one-shot signal) is not implemented and
+needs separate review before any live run.
+
 ## Read-only paired LV preflight (#12)
 
 After `BlankTrial.prepare`, install the exact returned plan in both fresh
