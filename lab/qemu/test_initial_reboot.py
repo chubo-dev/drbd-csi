@@ -40,6 +40,11 @@ def ret(obj, n):
 REVAL = [("q", q("query-uuid", 8), ret('{"UUID": "%s"}' % UUID, 8)),
          ("q", q("query-name", 9), ret('{"name": "%s"}' % HOST, 9)),
          ("q", q("query-status", 10), ret('{"running": true, "status": "running"}', 10))]
+RTC = (b'{"timestamp": {"seconds": 1, "microseconds": 2}, "event": "RTC_CHANGE", '
+       b'"data": {"offset": -3600, "qom-path": "/machine/unattached/device[4]/rtc"}}\r\n')
+REVAL11 = [("q", q("query-uuid", 11), ret('{"UUID": "%s"}' % UUID, 11)),
+           ("q", q("query-name", 12), ret('{"name": "%s"}' % HOST, 12)),
+           ("q", q("query-status", 13), ret('{"running": true, "status": "running"}', 13))]
 
 # "w": sleep then write; "f": wait for flag file, sleep, write; "q": expect line, reply.
 QEMU_CHILD = r'''
@@ -210,6 +215,77 @@ class RebootTest(unittest.TestCase):
     def test_reset_before_arming_no_spawn(self):
         fx = _Fx(self, [("w", RESET, 0.2)], [FIRST, SECOND])
         self.refuse(fx, "event", 0, b"refused-v1 preboot unavailable\n")
+
+    def test_rtc_parser_exact_shape_only(self):
+        R._rtc_event(RTC[:-2])
+        R._rtc_event(RTC[:-2].replace(b"-3600", b"-9223372036854775808"))
+        R._rtc_event(RTC[:-2].replace(b"-3600", b"9223372036854775807"))
+        bad = (RTC.replace(b"-3600", b"9223372036854775808"),
+               RTC.replace(b"-3600", b"-9223372036854775809"),
+               RTC.replace(b"-3600", b"true"), RTC.replace(b"-3600", b"-3600.0"),
+               RTC.replace(b"-3600", b'"-3600"'), RTC.replace(b"-3600", b"null"),
+               RTC.replace(b"device[4]", b"device[5]"),
+               RTC.replace(b'"RTC_CHANGE"', b'"RTC_CHANGEX"'),
+               RTC.replace(b'"offset": -3600', b'"offset": -3600, "offset": -3600'),
+               RTC.replace(b'"offset": -3600, ', b""),
+               RTC.replace(b'"offset": -3600', b'"offset": -3600, "x": 1'),
+               RTC.replace(b'"event"', b'"x": 1, "event"'),
+               RTC.replace(b'"seconds": 1', b'"seconds": -1'),
+               RTC.replace(b'"seconds": 1', b'"seconds": 1.0'),
+               RTC.replace(b'"microseconds": 2', b'"microseconds": 1000000'),
+               RTC.replace(b'"microseconds": 2', b'"microseconds": NaN'),
+               RTC.replace(b'"timestamp"', b'"timestamp": 1, "timestamp"'),
+               RESET)
+        for line in bad:
+            with self.subTest(line=line):
+                with self.assertRaises(initial_qmp._Stop) as cm:
+                    R._rtc_event(line[:-2])
+                self.assertEqual(cm.exception.cause, "event")
+
+    def test_fragmented_rtc_revalidate_then_full_path(self):
+        acts = ([("f", RTC[:40], 0.4), ("w", RTC[40:], 0.1)] + REVAL11
+                + [("w", RESET, 0.1)] + REVAL)
+        fx = _Fx(self, acts, [FIRST, SECOND])
+        self.assertEqual(fx.run(), (BOOT.encode(), BOOT2.encode()))
+        pre = list(initial_ssh._ssh_prefix((2222, IDENT, KNOWN)))
+        self.assertEqual([a for a, _ in fx.argvs],
+                         [pre + ["exec /root/initial-reboot"], pre + ["exec /root/initial-postboot"]])
+        self.assertEqual(fx.marker(), b"reboot-v1\n")
+        self.assertFalse(os.path.lexists(os.path.join(fx.tmp.name, R.REFUSED)))
+
+    def test_rtc_adverse_no_postboot(self):
+        cases = (
+            ([("f", RTC + RESET, 0.4)], "event", b"reset other+reset"),
+            ([("f", RTC + b"\n", 0.4)], "event", None),
+            ([("f", RTC.replace(b"device[4]", b"device[5]"), 0.4)], "event", b"reset other"),
+            ([("f", RTC, 0.4)] + REVAL11 + [("w", RTC, 0.1)], "event", b"reset other"),
+            ([("f", RTC, 0.4), ("q", q("query-uuid", 11), ret('{"UUID": "%s"}' % UUID, 8))],
+             "protocol", None),
+            ([("f", RTC, 0.4), ("q", q("query-uuid", 11),
+                                ret('{"UUID": "%s"}' % UUID.replace("1", "9"), 11))],
+             "mismatch", None),
+            ([("f", RTC, 0.4)] + REVAL11[:1] + [("w", EV, 0.1)], None, None),
+            ([("f", RTC, 0.4)] + REVAL11, "deadline", None),
+        )
+        for acts, cause, kind in cases:
+            with self.subTest(acts=acts):
+                fx = _Fx(self, acts, [FIRST, SECOND], deadline=5.0)
+                with self.assertRaises(initial_qmp._Stop) as cm:
+                    fx.run()
+                if cause is not None:
+                    self.assertEqual(cm.exception.cause, cause)
+                if kind is not None:
+                    self.assertEqual(fx.refused(), b"refused-v1 " + kind + b"\n")
+                self.assertEqual(len(fx.argvs), 1)
+                self.assertIsNone(fx.log(1))
+                self.assertIsNone(fx.marker())
+
+    def test_rtc_before_arm_or_in_quiet_refused(self):
+        fx = _Fx(self, [("w", RTC, 0.2)], [FIRST, SECOND])
+        self.refuse(fx, "event", 0)
+        fx = _Fx(self, GOOD + [("w", RTC, 0.3)], [FIRST, SECOND])
+        self.refuse(fx, "event", 1, b"refused-v1 quiet other\n")
+        self.assertIsNone(fx.log(1))
 
     def test_foreign_or_false_reset_no_second_spawn(self):
         cases = ((RESET.replace(b"guest-reset", b"host-qmp-system-reset"), b"reset-host"),

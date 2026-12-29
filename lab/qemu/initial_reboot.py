@@ -68,7 +68,7 @@ def _inspect(plan, s, custody, ident, known, diag):
                   b"reboot\n", b"armed-v1", None, diag)
     B._fresh(s)
     diag["phase"] = "reset"
-    quiet = _reset(s, diag) + QUIET
+    quiet = _reset(s, diag, plan) + QUIET
     diag["phase"] = "revalidate"
     _revalidate(plan, s, quiet)
     diag["phase"] = "quiet"
@@ -196,13 +196,15 @@ def _converse(p, s, host, uuid, request, tag, prev, diag):
     return boot, code
 
 
-def _reset(s, diag=None):
+def _reset(s, diag=None, plan=None):
     """Exactly one strict RESET frame within the original deadline; returns
     the monotonic time it completed. s._wait enforces deadline/parent/pins.
-    `diag` only retains (never interprets) up to DIAG_MAX already read bytes."""
+    `diag` only retains (never interprets) up to DIAG_MAX already read bytes.
+    With `plan`, at most one exact RTC_CHANGE may precede it (see below)."""
     if s.rbuf:
         raise _Stop("unsolicited")
     buf = b""
+    rtc_seen = False
     while True:
         rl, _ = s._wait([s.out], [])
         if s.out not in rl:
@@ -223,19 +225,57 @@ def _reset(s, diag=None):
         if rest or s.rbuf or i + 2 > initial_qmp.MAX_FRAME or b"\r" in line or b"\n" in line:
             raise _Stop("event")
         t0 = time.monotonic()
-        _reset_event(line)
+        try:
+            _reset_event(line)
+        except _Stop:
+            # QEMU 9.1.0 pc: the guest may rewrite the CMOS clock while
+            # shutting down, emitting RTC_CHANGE (qapi/misc.json:554-576,
+            # hw/rtc/mc146818rtc.c:593-602). Only when a plan is supplied
+            # (the after-armed wait) and only ONCE, an exact isolated
+            # notification is treated as invalidation: full same-channel
+            # revalidation (ids 11..13, original deadline, no events), then
+            # keep waiting for the single original RESET. The RTC value is
+            # never used for time, identity or proof; no extra allowance.
+            if plan is None or rtc_seen:
+                raise
+            _rtc_event(line)
+            rtc_seen = True
+            if diag is not None:
+                diag["seen"] = None
+            s.check()
+            B._fresh(s)
+            _revalidate(plan, s, s.deadline, first=11)
+            B._fresh(s)
+            if s.rbuf:
+                raise _Stop("unsolicited")
+            buf = b""
+            continue
         s.check()
         if diag is not None:
             diag["seen"] = None
         return t0
 
 
-def _reset_event(line):
+RTC_PATH = "/machine/unattached/device[4]/rtc"   # observed literal, pc profile
+_I64 = 1 << 63
+
+
+def _strict(line):
     try:
-        obj = json.loads(line.decode("utf-8"), object_pairs_hook=initial_qmp._pairs,
-                         parse_constant=initial_qmp._const, parse_float=initial_qmp._float)
+        return json.loads(line.decode("utf-8"), object_pairs_hook=initial_qmp._pairs,
+                          parse_constant=initial_qmp._const, parse_float=initial_qmp._float)
     except (ValueError, RecursionError):
         raise _Stop("event") from None
+
+
+def _stamp_ok(t):
+    return (type(t) is dict and t.keys() == {"seconds", "microseconds"}
+            and type(t["seconds"]) is int and t["seconds"] >= 0
+            and type(t["microseconds"]) is int and 0 <= t["microseconds"] <= 999999)
+
+
+def _reset_event(line):
+    obj = _strict(line)
     try:
         d, t = obj["data"], obj["timestamp"]
         ok = (type(obj) is dict and obj.keys() == {"event", "data", "timestamp"}
@@ -243,9 +283,24 @@ def _reset_event(line):
               and type(d) is dict and d.keys() == {"guest", "reason"}
               and d["guest"] is True
               and type(d["reason"]) is str and d["reason"] == "guest-reset"
-              and type(t) is dict and t.keys() == {"seconds", "microseconds"}
-              and type(t["seconds"]) is int and t["seconds"] >= 0
-              and type(t["microseconds"]) is int and 0 <= t["microseconds"] <= 999999)
+              and _stamp_ok(t))
+    except (KeyError, TypeError):
+        ok = False
+    if not ok:
+        raise _Stop("event")
+
+
+def _rtc_event(line):
+    """Exact RTC_CHANGE shape only; its offset is validated, never used."""
+    obj = _strict(line)
+    try:
+        d, t = obj["data"], obj["timestamp"]
+        ok = (type(obj) is dict and obj.keys() == {"event", "data", "timestamp"}
+              and type(obj["event"]) is str and obj["event"] == "RTC_CHANGE"
+              and type(d) is dict and d.keys() == {"offset", "qom-path"}
+              and type(d["qom-path"]) is str and d["qom-path"] == RTC_PATH
+              and type(d["offset"]) is int and -_I64 <= d["offset"] < _I64
+              and _stamp_ok(t))
     except (KeyError, TypeError):
         ok = False
     if not ok:
@@ -343,16 +398,17 @@ def _label(line):
             "NIC_RX_FILTER_CHANGED": "nic-other"}.get(ev, "other")
 
 
-def _revalidate(plan, s, until):
-    """All three exchanges must finish inside the fixed post-reset window."""
+def _revalidate(plan, s, until, first=8):
+    """All three exchanges must finish before `until` (post-reset window, or
+    the original deadline for RTC invalidation with first=11)."""
     def fresh():
         B._fresh(s)
         if time.monotonic() >= until:
             raise _Stop("event")
 
-    steps = ((8, "query-uuid", {"UUID": plan.uuid}),
-             (9, "query-name", {"name": plan.host}),
-             (10, "query-status", {"running": True, "status": "running"}))
+    steps = ((first, "query-uuid", {"UUID": plan.uuid}),
+             (first + 1, "query-name", {"name": plan.host}),
+             (first + 2, "query-status", {"running": True, "status": "running"}))
     for n, cmd, expect in steps:
         fresh()
         s.send({"execute": cmd, "id": n})
