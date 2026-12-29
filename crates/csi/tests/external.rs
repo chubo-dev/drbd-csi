@@ -405,3 +405,105 @@ async fn grpcurl_lost_publish_and_delete_replies_across_journal_reopen() {
     assert_capacity(&s.ok("GetCapacity", CAPACITY_LAB).await, "268435456");
     s.shutdown().await;
 }
+
+/// Issue #17: concurrent claimants on two external clients, and an old
+/// publish reply refused even after the claim returns to the SAME node and
+/// boot via a complete transfer. Simulated claims only; no real fencing.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires external grpcurl"]
+async fn grpcurl_stale_publish_refused_after_same_node_and_boot_reclaim() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("journal");
+    let read = || std::fs::read(&path).expect("read journal");
+
+    let runtime = FakeRuntime::initialize_journal(journal(&path, true)).expect("init");
+    let s1 = Server::start(dir.path(), "a.sock", runtime.clone());
+    let s2 = Server::start(dir.path(), "b.sock", runtime.clone());
+    assert_created(&s1.ok("CreateVolume", CREATE).await);
+    let pause = runtime.arm_publish().expect("arm publish");
+    let reached = pause.reached;
+    let release = pause.release;
+
+    // The held call gets a generous deadline: it must end FailedPrecondition
+    // from the recheck, never a deadline.
+    let (held, (a3, before)) = tokio::join!(
+        s1.call_within("ControllerPublishVolume", PUBLISH_A, "60"),
+        async {
+            let id = tokio::time::timeout(BOUND, reached)
+                .await
+                .expect("pause reached within bound")
+                .expect("committed id");
+            assert_eq!(id, ID);
+            let a1 = runtime.claim(ID).expect("claim").expect("active");
+            assert_eq!(a1.node_id, "lab-a");
+
+            // Concurrent claimants on the other listener.
+            s2.ok("ControllerPublishVolume", PUBLISH_A).await;
+            s2.refused("ControllerPublishVolume", PUBLISH_B).await;
+            assert_eq!(runtime.claim(ID).expect("claim"), Some(a1.clone()));
+
+            // Complete transfer to lab-b and back to lab-a on the same boot.
+            runtime.simulate_release(&a1).expect("exact release A1");
+            s2.ok("ControllerPublishVolume", PUBLISH_B).await;
+            let b2 = runtime.claim(ID).expect("claim").expect("active");
+            assert_eq!(b2.node_id, "lab-b");
+            assert!(b2.generation > a1.generation);
+            runtime.simulate_release(&b2).expect("exact release B2");
+            s2.ok("ControllerPublishVolume", PUBLISH_A).await;
+            let a3 = runtime.claim(ID).expect("claim").expect("active");
+            assert_eq!(a3.volume_id, ID);
+            assert_eq!(a3.node_id, "lab-a");
+            assert_eq!(a3.boot, a1.boot, "same boot");
+            assert!(a3.generation > b2.generation);
+            assert_ne!(a3, a1);
+
+            let before = read();
+            release.send(()).expect("held publish still waiting");
+            (a3, before)
+        }
+    );
+    // Same node and boot, but a newer generation: the old reply is refused.
+    assert_eq!(held.status.code(), Some(64 + FAILED_PRECONDITION));
+    assert_status(
+        "ControllerPublishVolume",
+        &held,
+        FAILED_PRECONDITION,
+        "FailedPrecondition",
+    );
+    assert!(held.stdout.is_empty(), "stale publish stdout");
+    assert!(
+        !deadline_reply(held.status.code(), &held.stderr),
+        "stale publish must not end in a deadline"
+    );
+    assert_eq!(runtime.claim(ID).expect("claim"), Some(a3.clone()));
+    assert_eq!(read(), before, "stale reply must not mutate the journal");
+    s1.shutdown().await;
+    s2.shutdown().await;
+    drop(runtime);
+
+    let runtime = FakeRuntime::reopen_journal(journal(&path, false)).expect("reopen");
+    assert_eq!(runtime.claim(ID).expect("claim"), Some(a3.clone()));
+    let s = Server::start(dir.path(), "c.sock", runtime.clone());
+    let before = read();
+    let a1 = FakeClaim {
+        generation: 1,
+        ..a3.clone()
+    };
+    assert_eq!(
+        runtime
+            .simulate_release(&a1)
+            .expect_err("stale release A1")
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+    s.refused("ControllerUnpublishVolume", UNPUBLISH_A).await;
+    s.refused("ControllerPublishVolume", PUBLISH_B).await;
+    s.ok("ControllerPublishVolume", PUBLISH_A).await;
+    assert_eq!(runtime.claim(ID).expect("claim"), Some(a3));
+    assert_eq!(
+        read(),
+        before,
+        "refusals and retry must not mutate the journal"
+    );
+    s.shutdown().await;
+}
