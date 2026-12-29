@@ -331,6 +331,8 @@ def run_guarded(plan, parent_fd, deadline, *, _popen=subprocess.Popen, _bind=L.b
     session only receives the read-only observer copies from _observer. Raises
     LaunchError only before spawning. `_popen`, `_bind`, `_session` (argv
     prefix of the session program) are test seams."""
+    if _session is not None and not _session:
+        raise L.LaunchError("empty session seam")  # None keeps the default path
     base = L._check_plan(plan)
     try:
         initial_qmp._check_args(int, parent_fd, plan.host, plan.uuid, int, deadline)

@@ -243,6 +243,8 @@ def _launch_observed(plan, parent_fd, deadline, _guardian=None, _control_fd=None
     its copy after spawning the guardian; the caller keeps and closes its own
     copy after launch. It is never part of the receipt's pinned identities."""
     import initial_launch as L
+    if _guardian is not None and not _guardian:
+        raise L.LaunchError("empty guardian seam")  # None keeps the default path
     if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
         raise L.LaunchError("default SIGCHLD required")
     fds, cfg = _prepare(plan, parent_fd, deadline, _guardian)

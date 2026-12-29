@@ -158,6 +158,8 @@ if __name__ == "__main__" and sys.argv[1:2] in (["guard"], ["peer"], ["session"]
 from unittest.mock import patch  # noqa: E402
 
 import initial_containment as C  # noqa: E402
+import initial_guardian as G  # noqa: E402
+import initial_launch as L  # noqa: E402
 import initial_probe as ip  # noqa: E402
 import test_initial_launch as tl  # noqa: E402
 import test_initial_pair as tip  # noqa: E402
@@ -286,3 +288,113 @@ class GuardedPair(tip.Pair):
         self.start_pair(("fmis", ""))
         self.assertFalse(self.ready())
         self.refused(0)
+
+    # ------------------------------------------- delayed challenge (fake clock)
+    def _late_at(self, target):
+        """Run the pair with exchange number `target` (0-based, within
+        run_pair) seeing its clock jump to exactly its challenge deadline once
+        the complete reply has been read, while the operation stays valid.
+        Run_pair exchanges: 0,1 pre-Stop0; 2,3 post-Stop0; 4,5 pre-Stop1;
+        6,7 post-Stop1."""
+        real_exchange, real_time, real_os = self.exchange, tip.time, tip.os
+        n, hits = [0], []
+
+        def exchange(i):
+            k, n[0] = n[0], n[0] + 1
+            if k != target:
+                return real_exchange(i)
+            want = 1 + NONCE + len(self.bound_dig[i])
+            st = {"t0": None, "got": 0}
+
+            class Clock:
+                def __getattr__(self, name):
+                    return getattr(real_time, name)
+
+                def monotonic(self):
+                    if st["t0"] is None:
+                        st["t0"] = real_time.monotonic()
+                        self.until = min(test.op, st["t0"] + tip.CHALLENGE)
+                        test.assertLess(self.until, test.op)
+                    return self.until if st["got"] >= want else st["t0"]
+
+            class Os:
+                def __getattr__(self, name):
+                    return getattr(real_os, name)
+
+                def read(self, fd, size):
+                    b = real_os.read(fd, size)
+                    st["got"] += len(b)
+                    return b
+            with patch.object(tip, "time", Clock()), patch.object(tip, "os", Os()):
+                ok = real_exchange(i)
+            hits.append((i, ok, st["got"] >= want))
+            return ok
+        test = self
+        self.start_pair()
+        self.assertTrue(self.ready())
+        with patch.object(self, "exchange", exchange):
+            with self.assertRaises(ip.ProbeError):
+                self.run_pair()
+        self.assertEqual(len(hits), 1)
+        self.assertFalse(hits[0][1])   # vetoed ...
+        self.assertTrue(hits[0][2])    # ... although the full echo arrived
+        self.assertTrue(self.poisoned)
+        self.assertFalse(self.quiet())  # sticky
+        return hits[0][0]
+
+    def test_late_challenge_before_second_stop_participant0(self):
+        self.assertEqual(self._late_at(4), 0)
+        self.assertEqual(self.order, [0])
+        self.assertEqual([i for i, _ in self.stops], [0])
+        self.refused(2)
+
+    def test_late_challenge_before_second_stop_participant1(self):
+        self.assertEqual(self._late_at(5), 1)
+        self.assertEqual(self.order, [0])
+        self.assertEqual([i for i, _ in self.stops], [0])
+        self.refused(2)
+
+    def test_late_challenge_after_second_stop_participant0(self):
+        self.assertEqual(self._late_at(6), 0)
+        self.assertEqual(self.order, [0, 1])  # both happened, no success
+        self.assertEqual([i for i, _ in self.stops], [0, 1])
+        self.refused(2)
+
+    def test_late_challenge_after_second_stop_participant1(self):
+        self.assertEqual(self._late_at(7), 1)
+        self.assertEqual(self.order, [0, 1])
+        self.assertEqual([i for i, _ in self.stops], [0, 1])
+        self.refused(2)
+
+    # --------------------------------------------- seam rejection before spawn
+    def _no_spawn(self):
+        return patch.object(C.subprocess, "Popen",
+                            side_effect=AssertionError("spawned"))
+
+    def test_empty_guardian_seam_rejected_without_control(self):
+        with self._no_spawn():
+            for seam in ([], ()):
+                with self.assertRaises(L.LaunchError):
+                    C._launch_observed(self.lplans[0], self.pr, self.expiry, _guardian=seam)
+
+    def test_bad_control_seams_rejected_before_spawn(self):
+        seam = [sys.executable, "-c", "pass"]
+        r, w = os.pipe()
+        self.addCleanup(os.close, r)
+        self.addCleanup(os.close, w)
+        cases = [dict(_control_fd=self.socks[0][1].fileno()),  # control without guardian
+                 dict(_guardian=seam, _control_fd=2),            # fd < 3
+                 dict(_guardian=seam, _control_fd=self.lplans[0].vm_fd),  # colliding
+                 dict(_guardian=seam, _control_fd=r)]            # not a socket
+        with self._no_spawn():
+            for kw in cases:
+                with self.subTest(kw=kw), self.assertRaises(L.LaunchError):
+                    C._launch_observed(self.lplans[0], self.pr, self.expiry, **kw)
+
+    def test_empty_session_seam_rejected_before_spawn(self):
+        def popen(*a, **k):
+            raise AssertionError("spawned")
+        for seam in ([], ()):
+            with self.assertRaises(L.LaunchError):
+                G.run_guarded(self.lplans[0], self.pr, self.expiry, _popen=popen,
+                              _bind=lambda p: True, _session=seam)

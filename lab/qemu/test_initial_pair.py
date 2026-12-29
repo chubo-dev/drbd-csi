@@ -162,10 +162,13 @@ class Pair(unittest.TestCase):
         s = self.socks[i][0]
         nonce = os.urandom(NONCE)
         want = b"A" + nonce + self.bound_dig[i].encode("ascii")
+        # Absolute deadline fixed before the challenge is sent; a complete reply
+        # read at or after it is refused (equality included), however delayed.
+        until = min(self.op, time.monotonic() + CHALLENGE)
         try:
             if os.write(s.fileno(), b"C" + nonce) != 1 + NONCE:
                 return False
-            buf, until = b"", min(time.monotonic() + CHALLENGE, self.op)
+            buf = b""
             while len(buf) < len(want):
                 left = until - time.monotonic()
                 if left <= 0 or not select.select([s], [], [], left)[0]:
@@ -174,7 +177,11 @@ class Pair(unittest.TestCase):
                 if not b:
                     return False
                 buf += b
-            return buf == want and self.quiet()
+                if time.monotonic() >= until:
+                    return False  # veto after read
+            if buf != want or not self.quiet():
+                return False
+            return time.monotonic() < until  # veto after quiet
         except OSError:
             return False
 
