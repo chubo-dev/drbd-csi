@@ -789,6 +789,91 @@ class ReadyPortTest(unittest.TestCase):
             with self.subTest(pre=pre):
                 self.bad(pre)
 
+    # --- issue 12: distinguishable preboot histories (opt-in profile only) ---
+    trail = ResetPairTest.trail
+
+    def history(self, pre):
+        fx = self.fx(pre)
+        self.refuse(fx, "event", spawns=0)
+        self.assertIsNone(fx.log(0))
+        return [c for c, _, _ in self.trail(fx)]
+
+    def test_five_preboot_histories_differ(self):
+        got = {
+            "silence": self.history([]),
+            "nic": self.history([("w", EV, 0.1)] + REVAL5),
+            "partial-open": self.history([("w", OPEN[:20], 0.1)]),
+            "open": self.history([("w", OPEN, 0.1)]),
+            "partial-close": self.history([("w", OPEN + CLOSE[:20], 0.1)]),
+        }
+        self.assertEqual(got, {
+            "silence": ["preboot", "fail-event"],
+            "nic": ["preboot", "nic", "nic-checked", "fail-event"],
+            "partial-open": ["preboot", "fail-partial-open"],
+            "open": ["preboot", "port-open", "fail-event"],
+            "partial-close": ["preboot", "port-open", "fail-partial-close"],
+        })
+
+    def test_malformed_complete_frame_not_relabelled(self):
+        self.assertEqual(self.history([("w", OPEN + CLOSE[:-2] + b"\n", 0.1)]),
+                         ["preboot", "port-open", "fail-event"])
+
+    def test_longest_path_to_marker_refusal_fits(self):
+        fx = self.fx([("w", EV, 0.1)] + REVAL5 + [("w", OPEN + CLOSE, 0.1),
+                      ("f", RTC, 0.4)] + REVAL11 + [("w", RESET, 0.1), ("w", R2, 0.1)] + REVAL)
+        with open(os.path.join(fx.tmp.name, R.MARKER_PAIR), "xb") as f:
+            f.write(b"x")
+        with self.assertRaises(initial_qmp._Stop) as cm:
+            fx.run()
+        self.assertEqual(cm.exception.cause, "reboot-marker")
+        self.assertEqual(len(fx.argvs), 2)
+        self.assertEqual(fx.pair_marker(), b"x")
+        self.assertIsNone(fx.marker())
+        self.assertEqual(fx.refused(), b"refused-v1 marker other\n")
+        codes = [c for c, _, _ in self.trail(fx)]
+        self.assertEqual(codes[:6], ["preboot", "nic", "nic-checked", "port-open",
+                                     "port-close", "arm-spawn"])
+        self.assertEqual(codes[14:21], ["reset-wait", "rtc", "reset1", "reset2",
+                                        "revalidate", "quiet", "identify-spawn"])
+        for conversation in (codes[6:14], codes[21:29]):
+            self.assertEqual(conversation[:3], ["ready", "writing", "sent"])
+            self.assertCountEqual(conversation[3:6], ["reply", "eof-err", "eof-out"])
+            self.assertLess(conversation.index("reply"), conversation.index("eof-out"))
+            self.assertEqual(conversation[6:], ["ack", "exited"])
+        self.assertEqual(codes[29:], ["marker", "fail-other"])
+        self.assertLessEqual(len(codes), R.TRAIL_MAX)
+
+    def test_ready_profile_cap_reserves_failure_and_cleanup(self):
+        t = R._Trail(time.monotonic() + 100)
+        t.ready = True
+        for _ in range(40):
+            t.mark("ready")
+        self.assertEqual(len(t.rows), R.TRAIL_MAX - 2)
+        t.fail("fail-stale")
+        t.fail("fail-event")
+        t.mark("reaped")
+        t.mark("uncertain")
+        t.mark("ready")
+        self.assertEqual(len(t.rows), R.TRAIL_MAX)
+        self.assertEqual([c for c, _, _ in t.rows[-2:]], ["fail-stale", "reaped"])
+        t2 = R._Trail(time.monotonic() + 100)
+        t2.ready = True
+        for _ in range(40):
+            t2.mark("ready")
+        t2.mark("reaped")   # cleanup before any failure keeps the failure slot
+        t2.fail("fail-event")
+        self.assertEqual([c for c, _, _ in t2.rows[-2:]], ["reaped", "fail-event"])
+        self.assertEqual(len(t2.rows), R.TRAIL_MAX)
+
+    def test_broken_trail_keeps_refusal_and_success(self):
+        def boom(*a, **k):
+            raise RuntimeError("telemetry")
+        with patch.object(R._Trail, "mark", boom), patch.object(R._Trail, "fail", boom):
+            fx = self.fx([("w", OPEN + CLOSE[:20], 0.1)])
+            self.refuse(fx, "event", spawns=0)
+            self.assertIsNone(fx.log(0))
+            self.ok_ready([("w", EV, 0.1)] + REVAL5 + [("w", OPEN + CLOSE, 0.1)])
+
 
 class ReadyPrebootTest(unittest.TestCase):
     PLAN = types.SimpleNamespace(host=HOST, uuid=UUID)

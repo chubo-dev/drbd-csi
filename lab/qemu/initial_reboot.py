@@ -99,10 +99,16 @@ def _inspect(plan, s, custody, ident, known, diag, *, reset_pair=False):
     if type(ready) is not bool or (ready and reset_pair is not True):
         raise _Stop("reboot-config")
     prefix = initial_ssh._ssh_prefix((plan.port, ident, known))
+    if ready:
+        try:
+            if diag.get("trail") is not None:
+                diag["trail"].ready = True
+        except Exception:
+            pass
     _mark(diag, "preboot")
     if ready:
         # Includes the final freshness check inside the preboot deadline.
-        _ready_preboot(plan, s, time.monotonic() + PREBOOT)
+        _ready_preboot(plan, s, time.monotonic() + PREBOOT, diag)
     else:
         B._preboot(plan, s, time.monotonic() + PREBOOT)
         B._fresh(s)
@@ -122,7 +128,8 @@ def _inspect(plan, s, custody, ident, known, diag, *, reset_pair=False):
         B._tick(s)  # any QMP byte (second RESET/NIC event) refuses
     B._fresh(s)
     diag["phase"] = "identify"
-    _mark(diag, "identify")
+    if not _is_ready(diag):
+        _mark(diag, "identify")
     boot2 = _once(s, custody, prefix + (REMOTE_POSTBOOT,), host, uuid,
                   b"identify\n", b"observed-v1", boot1, diag)
     B._fresh(s)
@@ -210,7 +217,8 @@ def _converse(p, s, host, uuid, request, tag, prev, diag):
     if prev is not None and boot == prev:
         raise _Stop("reboot-stale")
     diag["step"] = "validated"
-    _mark(diag, "validated")
+    if not _is_ready(diag):
+        _mark(diag, "validated")
     B._fresh(s)
     if select.select([fo, fe], [], [], 0)[0]:
         raise _Stop("reboot-unsolicited")
@@ -406,7 +414,11 @@ _TRAIL_VOCAB = frozenset(
      "quiet", "identify", "marker", "reaped", "uncertain")
     + tuple("stderr-" + k for k in ("banner-timeout", "kex", "connect", "closed",
                                     "reset", "denied", "host-key", "warning", "other"))
-    + tuple("fail-" + k for k in _TRAIL_FAIL))
+    + tuple("fail-" + k for k in _TRAIL_FAIL)
+    # ready_port profile only (fixed codes; contents are never inferred)
+    + ("nic", "nic-checked", "port-open", "port-close",
+       "fail-partial-open", "fail-partial-close"))
+_TERMINAL = frozenset(("reaped", "uncertain"))
 
 
 def _bucket(x):
@@ -414,20 +426,30 @@ def _bucket(x):
 
 
 class _Trail:
-    __slots__ = ("t0", "end", "rows", "failed")
+    __slots__ = ("t0", "end", "rows", "failed", "ready")
 
     def __init__(self, deadline):
         self.end = float(deadline)
         self.t0 = time.monotonic()
         self.rows = []
         self.failed = False
+        self.ready = False   # ready_port profile: two reserved slots
 
     def _add(self, code):
         now = time.monotonic()
         self.rows.append((code, _bucket(now - self.t0), _bucket(self.end - now)))
 
     def mark(self, code):
-        if len(self.rows) < TRAIL_MAX - 1:
+        if not self.ready:
+            if len(self.rows) < TRAIL_MAX - 1:
+                self._add(code)
+            return
+        # Reserve one slot for the first failure and one for reaped/uncertain,
+        # even after ordinary marks saturate. Never above TRAIL_MAX.
+        if code in _TERMINAL:
+            if len(self.rows) < TRAIL_MAX - (0 if self.failed else 1):
+                self._add(code)
+        elif len(self.rows) < TRAIL_MAX - 2:
             self._add(code)
 
     def fail(self, code):
@@ -453,6 +475,24 @@ def _fail(diag, cause):
             t.fail("fail-" + k)
     except Exception:
         pass
+
+
+def _fail_code(diag, code):
+    """Best effort first failure with a fixed code; never raises."""
+    try:
+        t = diag.get("trail")
+        if t is not None and code in _TRAIL_VOCAB:
+            t.fail(code)
+    except Exception:
+        pass
+
+
+def _is_ready(diag):
+    try:
+        t = diag.get("trail")
+        return t is not None and t.ready is True
+    except Exception:
+        return False
 
 
 def _ssh_class(c):
@@ -490,7 +530,18 @@ RTC_PATH = "/machine/unattached/device[4]/rtc"   # observed literal, pc profile
 _I64 = 1 << 63
 
 
-def _ready_preboot(plan, s, until):
+def _preboot_expired(diag, buf, opened):
+    """Classify a partial frame at the preboot cutoff by expected stage
+    only. No raw bytes leave the parser. Keep the original event refusal."""
+    try:
+        if (buf and len(buf) < initial_qmp.MAX_FRAME
+                and b"\n" not in buf and b"\r" not in buf[:-1]):
+            _fail_code(diag, "fail-partial-close" if opened else "fail-partial-open")
+    except Exception:
+        pass
+
+
+def _ready_preboot(plan, s, until, diag=None):
     """ready_port profile only: within the ORIGINAL preboot window (never
     extended), at most one exact isolated NIC_RX_FILTER_CHANGED before the
     open (with B._revalidate ids 5..7), then exactly two strict
@@ -508,6 +559,7 @@ def _ready_preboot(plan, s, until):
     carry = False
     while True:
         if time.monotonic() >= until:
+            _preboot_expired(diag, buf, opened)
             raise _Stop("event")
         if carry:
             carry = False
@@ -516,6 +568,7 @@ def _ready_preboot(plan, s, until):
         else:
             rl, _ = s._wait([s.out], [])
             if time.monotonic() >= until:
+                _preboot_expired(diag, buf, opened)
                 raise _Stop("event")
             if s.out not in rl:
                 continue
@@ -541,18 +594,22 @@ def _ready_preboot(plan, s, until):
                 B._nic_event(line)
                 buf = b""
                 s.check()
+                _mark(diag, "nic")
                 B._revalidate(plan, s, until)
                 nic = True
+                _mark(diag, "nic-checked")
                 continue
             opened = True
             buf = rest
             carry = bool(rest)
             s.check()
+            _mark(diag, "port-open")
             continue
         if rest:
             raise _Stop("event")
         _ready_event(line, False)
         s.check()
+        _mark(diag, "port-close")
         B._fresh(s)
         if s.rbuf or time.monotonic() >= until:
             raise _Stop("event")
