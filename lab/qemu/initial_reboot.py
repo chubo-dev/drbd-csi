@@ -48,7 +48,7 @@ def session_main(cfg, ident, known):
 
 def inspect(plan, s, custody, ident, known):
     # Private, in-memory only; written solely after an irrevocable refusal.
-    diag = {"phase": "preboot", "seen": None}
+    diag = {"phase": "preboot", "seen": None, "step": None}
     try:
         return _inspect(plan, s, custody, ident, known, diag)
     except _Stop as exc:
@@ -65,7 +65,7 @@ def _inspect(plan, s, custody, ident, known, diag):
     B._fresh(s)
     diag["phase"] = "arm"
     boot1 = _once(s, custody, prefix + (REMOTE_REBOOT,), host, uuid,
-                  b"reboot\n", b"armed-v1", None)
+                  b"reboot\n", b"armed-v1", None, diag)
     B._fresh(s)
     diag["phase"] = "reset"
     quiet = _reset(s, diag) + QUIET
@@ -77,7 +77,7 @@ def _inspect(plan, s, custody, ident, known, diag):
     B._fresh(s)
     diag["phase"] = "identify"
     boot2 = _once(s, custody, prefix + (REMOTE_POSTBOOT,), host, uuid,
-                  b"identify\n", b"observed-v1", boot1)
+                  b"identify\n", b"observed-v1", boot1, diag)
     B._fresh(s)
     diag["phase"] = "marker"
     try:
@@ -96,8 +96,9 @@ def _inspect(plan, s, custody, ident, known, diag):
     return boot1, boot2
 
 
-def _once(s, custody, argv, host, uuid, request, tag, prev):
+def _once(s, custody, argv, host, uuid, request, tag, prev, diag):
     """One spawn, same custody/reap/poison rules as initial_blank.inspect."""
+    diag["step"] = "before"
     if custody.sealed or custody.poisoned:
         raise _Stop("reboot-custody")
     custody.outstanding += 1
@@ -111,7 +112,7 @@ def _once(s, custody, argv, host, uuid, request, tag, prev):
         custody.poisoned = True
         raise _Stop("reboot-spawn")
     try:
-        boot, code = _converse(p, s, host, uuid, request, tag, prev)
+        boot, code = _converse(p, s, host, uuid, request, tag, prev, diag)
     except BaseException as e:
         B._end(p, custody)
         if isinstance(e, _Stop):
@@ -125,7 +126,7 @@ def _once(s, custody, argv, host, uuid, request, tag, prev):
     return boot
 
 
-def _converse(p, s, host, uuid, request, tag, prev):
+def _converse(p, s, host, uuid, request, tag, prev, diag):
     fi, fo, fe = p.stdin.fileno(), p.stdout.fileno(), p.stderr.fileno()
     for fd in (fi, fo, fe):
         os.set_blocking(fd, False)
@@ -147,6 +148,7 @@ def _converse(p, s, host, uuid, request, tag, prev):
         raise _Stop("reboot-mismatch")
     if prev is not None and boot == prev:
         raise _Stop("reboot-stale")
+    diag["step"] = "validated"
     B._fresh(s)
     if select.select([fo, fe], [], [], 0)[0]:
         raise _Stop("reboot-unsolicited")
@@ -156,12 +158,14 @@ def _converse(p, s, host, uuid, request, tag, prev):
         if fo in rl or fe in rl:
             raise _Stop("reboot-unsolicited")
         if fi in wl:
+            diag["step"] = "writing"  # Partial delivery is possible from here.
             try:
                 data = data[os.write(fi, data):]
             except BlockingIOError:
                 pass
             except OSError:
                 raise _Stop("reboot-ssh") from None
+    diag["step"] = "sent"
     p.stdin.close()
     want = tag + b" " + host + b" " + uuid + b" " + boot + b"\n"
     out, open_ = b"", {fo, fe}
@@ -182,11 +186,13 @@ def _converse(p, s, host, uuid, request, tag, prev):
                 raise _Stop("reboot-protocol")
     if out != want:
         raise _Stop("reboot-protocol")
+    diag["step"] = "ack"
     while p.poll() is None:
         B._tick(s)
     code = p.returncode
     if type(code) is not int:
         raise _Stop("reboot-wait")
+    diag["step"] = "exited"
     return boot, code
 
 
@@ -246,12 +252,29 @@ def _reset_event(line):
         raise _Stop("event")
 
 
+_STEPS = ("before", "validated", "writing", "sent", "ack", "exited")
+_CAUSES = {
+    "reboot-custody": "custody", "reboot-spawn": "spawn",
+    "reboot-internal": "internal", "reboot-exit": "exit",
+    "reboot-stderr": "stderr", "reboot-protocol": "protocol",
+    "reboot-unsolicited": "unsolicited", "reboot-mismatch": "mismatch",
+    "reboot-stale": "stale", "reboot-ssh": "ssh", "reboot-wait": "wait",
+    "blank-eof": "blank-eof", "unsolicited": "qmp-unsolicited", "deadline": "deadline",
+    "parent-lost": "parent-lost", "child-exit": "child-exit", "pins": "pins",
+}
+
+
 def _refused(plan, s, diag, exc):
     """Best effort, after irrevocable refusal only: one fixed-label line to a
     new private file. Never read back, never authority, never raises."""
     try:
-        if exc.cause != "event":
+        cause = exc.cause
+        if type(cause) is not str or cause != "event":
             kind = "other"
+            step = diag.get("step")
+            if (diag["phase"] in ("arm", "identify") and type(step) is str
+                    and step in _STEPS and type(cause) is str):
+                kind = step + "+" + _CAUSES.get(cause, "other")
         elif diag["seen"] is not None:
             kind = _classify(diag["seen"])
         elif diag["phase"] in _READ_PHASES and not os.get_blocking(s.out):

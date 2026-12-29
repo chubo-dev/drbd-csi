@@ -303,19 +303,46 @@ class RebootTest(unittest.TestCase):
                  ssh(0, ready(BOOT), b"reboot\n", reply("observed-v1", BOOT), flag=True),
                  ssh(0, ready(BOOT).replace(HOST.encode(), b"fixture-b"), b"reboot\n",
                      reply("armed-v1", BOOT), flag=True))
-        causes = ("reboot-protocol", "reboot-protocol", "reboot-mismatch")
-        for body, cause in zip(cases, causes):
+        causes = (("reboot-protocol", b"sent+protocol"), ("reboot-protocol", b"sent+protocol"),
+                  ("reboot-mismatch", b"before+mismatch"))
+        for body, (cause, kind) in zip(cases, causes):
             with self.subTest(cause=cause):
                 fx = _Fx(self, GOOD, [body, SECOND])
-                self.refuse(fx, cause, 1, b"refused-v1 arm other\n")
+                self.refuse(fx, cause, 1, b"refused-v1 arm " + kind + b"\n")
         fx = _Fx(self, GOOD, [ssh(0, ready(BOOT), b"reboot\n", reply("armed-v1", BOOT),
                                   code=1, flag=True), SECOND])
-        self.refuse(fx, "reboot-exit", 1)
+        self.refuse(fx, "reboot-exit", 1, b"refused-v1 arm exited+exit\n")
+
+    def test_deadline_before_request_write(self):
+        tick = R.B._tick
+
+        def expire(s, r=(), w=()):
+            if w:
+                raise initial_qmp._Stop("deadline")
+            return tick(s, r, w)
+
+        fx = _Fx(self, GOOD, [FIRST, SECOND])
+        with patch.object(R.B, "_tick", expire):
+            self.refuse(fx, "deadline", 1, b"refused-v1 arm validated+deadline\n")
+        self.assertTrue(fx.custody.seal())
+
+    def test_unknown_cause_canary_redacted_no_retry(self):
+        stop = initial_qmp._Stop("CANARY-9c1e")
+        fx = _Fx(self, GOOD, [FIRST, SECOND])
+        with patch.object(R, "_converse", side_effect=stop):
+            got = self.refuse(fx, "CANARY-9c1e", 1, b"refused-v1 arm before+other\n")
+        self.assertNotIn(b"CANARY", got)
+        self.assertTrue(fx.custody.seal())
+
+    def test_steps_reset_between_calls(self):
+        same = ssh(1, ready(BOOT), b"identify\n", reply("observed-v1", BOOT))
+        fx = _Fx(self, GOOD, [FIRST, same])
+        self.refuse(fx, "reboot-stale", 2, b"refused-v1 identify before+stale\n")
 
     def test_second_exit_nonzero_no_marker(self):
         bad = ssh(1, ready(BOOT2), b"identify\n", reply("observed-v1", BOOT2), code=2)
         fx = _Fx(self, GOOD, [FIRST, bad])
-        self.refuse(fx, "reboot-exit", 2)
+        self.refuse(fx, "reboot-exit", 2, b"refused-v1 identify exited+exit\n")
 
     def test_marker_exists_refuses(self):
         fx = _Fx(self, GOOD, [FIRST, SECOND])
