@@ -10,9 +10,21 @@ challenges over a private control socket. File and listener pins are
 SYNTHETIC (lsof/file listings fabricated from the observer fds). This is
 rehearsal evidence only: no simultaneous-stall proof, no independent VM
 identity, no live custody and no full copy proof.
+
+Issue 12 ordered manifest: before either launch the controller builds one
+immutable ordered two-node manifest (canonical QEMU UUID as vm_id, host, MAC,
+QMP port, directory and file paths, fstat (device, inode) of directory,
+overlay, data, seed and base, base digest; never fd numbers or credentials),
+joined to the exact terminal pins and validated with initial_terminal.derive.
+Each session recomputes its own local part from its observer plan and fresh
+fstats and answers sha256 over (nonce, ordinal, local, manifest digest); the
+controller verifies it for this node. Limitations: the session cannot observe
+guest boot over QMP (boot is bound only via the terminal channel pins); no
+real boot authority, no simultaneous-stall proof, no copy proof.
 """
 
 import dataclasses
+import fcntl
 import hashlib
 import json
 import os
@@ -20,6 +32,7 @@ import signal
 import subprocess
 import sys
 import time
+import uuid as uuidlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -28,6 +41,34 @@ THIS = os.path.abspath(__file__)
 NONCE = 16
 UUID8 = "7a1d2c3b-4e5f-4a6b-9c8d-1e2f3a4b5c6d"
 MAC8 = "52:54:00:12:34:57"
+MAX_ENC = 16384
+STAT_FDS = ("dir_fd", "vm_fd", "data_fd", "seed_fd", "base_fd")
+
+
+def encode(doc):
+    """The single shared immutable encoding: bounded canonical ASCII JSON."""
+    b = json.dumps(doc, sort_keys=True, separators=(",", ":"), ensure_ascii=True,
+                   allow_nan=False).encode("ascii")
+    if len(b) > MAX_ENC or any(c < 0x20 or c > 0x7e for c in b):
+        raise ValueError("encoding")
+    return b
+
+
+def local_of(p):
+    """One node's local part from a plan dict and the actual fstats of its
+    descriptors. Descriptor numbers themselves are never included."""
+    import initial_launch as L
+    st = [os.fstat(p[k]) for k in STAT_FDS]
+    return {"vm_id": p["uuid"], "host": p["host"], "mac": p["mac"], "qmp_port": int(p["port"]),
+            "directory": p["directory"],
+            "files": [os.path.join(p["directory"], n) for n in L.FILES],
+            "base_path": p["base_path"], "base_sha512": p["base_sha512"],
+            "stat": [[s.st_dev, s.st_ino] for s in st]}
+
+
+def proof(nonce, node, local, mdig):
+    return hashlib.sha256(b"issue12-pair-v1\0" + nonce + bytes([node]) + encode(local)
+                          + mdig.encode("ascii")).hexdigest().encode("ascii")
 
 
 def _peer_argv(host, uuid, port):
@@ -72,9 +113,23 @@ def peer(args):
 def session(args):
     import initial_guardian as g
     import initial_qmp as q
-    mode, digest, cfg_json = args[0], args[1].encode("ascii"), args[-1]
+    mode, man, cfg_json = args[0], bytes.fromhex(args[1]), args[-1]
+    rows = json.loads(man.decode("ascii"))["nodes"]
+    mdig = hashlib.sha256(man).hexdigest()
     cfg = json.loads(cfg_json)
     p = cfg["plan"]
+
+    def mine():
+        """Own ordinal and local part, computed only from the guardian plan
+        and fresh fstats; exactly one manifest row must match."""
+        try:
+            loc = local_of(p)
+        except (OSError, KeyError, ValueError):
+            raise q._Stop("protocol") from None
+        hit = [k for k, r in enumerate(rows) if r["local"] == loc]
+        if len(hit) != 1 or rows[hit[0]]["ordinal"] != hit[0]:
+            raise q._Stop("protocol")
+        return hit[0], loc
     obs = [p["vm_fd"], p["data_fd"], p["seed_fd"], p["base_fd"]]
     ctl = cfg["control"]
     state = {"watching": False, "n": 0, "last": None}
@@ -113,6 +168,7 @@ def session(args):
 
     def watch(self):
         state["watching"] = True
+        mine()  # after the exact handshake, before any challenge
         os.set_blocking(ctl, False)
         while True:
             if self.rbuf:
@@ -133,15 +189,27 @@ def session(args):
             quiet_qmp(self)
             if time.monotonic() >= self.deadline:
                 raise q._Stop("protocol")
+            node, loc = mine()  # after each fresh listener and file check
             state["n"] += 1
             sent = nonce
             if mode == "lost3" and state["n"] == 3:
                 raise q._Stop("protocol")
+            if mode == "eof1" and state["n"] == 1:
+                import socket
+                s = socket.socket(fileno=os.dup(ctl))
+                os.write(ctl, b"A")
+                s.shutdown(socket.SHUT_WR)
+                s.close()
+                raise q._Stop("protocol")
+            if mode == "slow1" and state["n"] == 1:
+                time.sleep(2.4)  # beyond the controller's CHALLENGE bound
             if mode == "stale3" and state["n"] == 3:
                 sent = state["last"]
             state["last"] = nonce
-            echo = b"0" * len(digest) if mode == "cross" else digest
-            msg = b"A" + sent + echo
+            if mode == "cross":  # substituted local plan under the same parent digest
+                node = 1 - node
+                loc = rows[node]["local"]
+            msg = b"A" + sent + proof(sent, node, loc, mdig)
             try:
                 if os.write(ctl, msg) != len(msg):
                     raise q._Stop("protocol")
@@ -163,6 +231,8 @@ import initial_launch as L  # noqa: E402
 import initial_probe as ip  # noqa: E402
 import test_initial_launch as tl  # noqa: E402
 import test_initial_pair as tip  # noqa: E402
+import test_initial_ssh as tis_ssh  # noqa: E402
+import initial_terminal as it  # noqa: E402
 
 
 class GuardedPair(tip.Pair):
@@ -180,11 +250,66 @@ class GuardedPair(tip.Pair):
             fx.setUp()
             self.addCleanup(fx.tearDown)
             self.fx.append(fx)
-        self.lplans = [self.fx[0].plan(),
-                       self.fx[1].plan(host="csi8", uuid=UUID8, mac=MAC8)]
         super().setUp()
         self.stops = []
+        # Coherent fixture: the launch hosts are the terminal's ordered hosts.
+        self.hosts = tuple(self.terminal_pins(i)["host"] for i in range(2))
+        self.lplans = self.good_plans()
         self.assertNotEqual(self.lplans[0].port, self.lplans[1].port)
+
+    def good_plans(self):
+        return [self.fx[0].plan(host=self.hosts[0]),
+                self.fx[1].plan(host=self.hosts[1], uuid=UUID8, mac=MAC8)]
+
+    def _ctl(self):
+        """Controller-held pins: original endpoint pair, approved boots, made
+        identities, terminal plan, inventory digest."""
+        return encode({"eps": [list(e) for e in tis_ssh.EP],
+                       "boot": [self.bound[i][6] for i in range(2)],
+                       "made": repr(self.t._made), "plan": self.plan, "inv": self.inv})
+
+    def manifest(self):
+        """The ordered two-node manifest; ValueError on any incoherence."""
+        if self._ctl() != self.ctl_pin:
+            raise ValueError("controller pins")
+        tps = [self.terminal_pins(i) for i in range(2)]
+        locs = [local_of(dataclasses.asdict(p)) for p in self.lplans]
+        hosts = tuple(loc["host"] for loc in locs)
+        nodes = []
+        for i, (loc, tp) in enumerate(zip(locs, tps)):
+            v = loc["vm_id"]
+            if type(v) is not str or str(uuidlib.UUID(v)) != v:
+                raise ValueError("uuid")
+            try:
+                it.derive(i, tp)
+            except ip.ProbeError:
+                raise ValueError("terminal pins") from None
+            if ((tp["run"], tp["plan"], tp["sha256"]) != (self.t.run, self.plan, self.inv)
+                    or (tp["left"], tp["right"]) != hosts or tp["host"] != hosts[i]
+                    or tp["port"] != tis_ssh.EP[i][0] or tp["boot"] != self.bound[i][6]
+                    or tp["vm"] != self.t._made[i][0]):
+                raise ValueError("terminal join")
+            nodes.append({"ordinal": i, "local": loc,
+                          "terminal": {k: tp[k] for k in ("vm", "host", "port", "boot")}})
+        for k in ("vm_id", "host", "mac", "qmp_port", "directory", "base_sha512"):
+            if k != "base_sha512" and locs[0][k] == locs[1][k]:
+                raise ValueError("duplicate " + k)
+        if set(locs[0]["files"]) & set(locs[1]["files"]):
+            raise ValueError("duplicate path")
+        own = [tuple(s) for loc in locs for s in loc["stat"][:4]]
+        if len(set(own)) != 8:
+            raise ValueError("duplicate inode")
+        bases = [tuple(loc["stat"][4]) for loc in locs]
+        for p in self.lplans:  # base is only ever read-only
+            if fcntl.fcntl(p.base_fd, fcntl.F_GETFL) & os.O_ACCMODE != os.O_RDONLY:
+                raise ValueError("base access")
+        if set(bases) & set(own):
+            raise ValueError("base aliases a writable file")
+        same = [locs[0][k] == locs[1][k] for k in ("base_path", "base_sha512")]
+        if (bases[0] == bases[1]) != all(same) or (bases[0] != bases[1] and same[0]):
+            raise ValueError("base sharing")
+        return {"v": 1, "run": self.t.run, "plan": self.plan, "inv": self.inv,
+                "ctl": self.ctl_pin.decode("ascii"), "nodes": nodes}
 
     def revoke(self):
         """Revoke both originals even if one consume/wait fails."""
@@ -203,15 +328,20 @@ class GuardedPair(tip.Pair):
             raise err
 
     def digest(self, i):
-        doc = {"node": i, "lplan": dataclasses.asdict(self.lplans[i]), "plan": self.plan,
-               "pins": self.terminal_pins(i)}
-        return hashlib.sha256(json.dumps(doc, sort_keys=True, separators=(",", ":"))
-                              .encode("ascii")).hexdigest()
+        """Fresh manifest digest, recomputed on every quiet(); '' if incoherent."""
+        try:
+            return hashlib.sha256(encode(self.manifest())).hexdigest()
+        except Exception:
+            return ""
 
     def start_pair(self, modes=("", "")):
-        self.bound_dig = [self.digest(i) for i in range(2)]
+        # Refuse before any launch on any incoherence (raises).
+        self.ctl_pin = self._ctl()
+        self.man = encode(self.manifest())
+        self.mdig = hashlib.sha256(self.man).hexdigest()
+        self.bound_dig = [self.mdig, self.mdig]
         for i in range(2):
-            seam = [sys.executable, "-I", "-B", THIS, "guard", self.bound_dig[i],
+            seam = [sys.executable, "-I", "-B", THIS, "guard", self.man.hex(),
                     modes[i] or "ok"]
             b = self.socks[i][1]
             self.recs.append(C._launch_observed(self.lplans[i], self.pr, self.expiry,
@@ -223,6 +353,37 @@ class GuardedPair(tip.Pair):
 
     def pinned(self):
         return [C._ident(a.fileno()) for a, _ in self.socks]
+
+    def exchange(self, i):
+        """As Pair.exchange (one-shot, bounded, veto after read and quiet), but
+        the reply must be this node's session-side proof for this nonce."""
+        s = self.socks[i][0]
+        nonce = tip.os.urandom(NONCE)
+        try:
+            loc = json.loads(self.man.decode("ascii"))["nodes"][i]["local"]
+            want = b"A" + nonce + proof(nonce, i, loc, self.mdig)
+        except Exception:
+            return False
+        until = min(self.op, tip.time.monotonic() + tip.CHALLENGE)
+        try:
+            if tip.os.write(s.fileno(), b"C" + nonce) != 1 + NONCE:
+                return False
+            buf = b""
+            while len(buf) < len(want):
+                left = until - tip.time.monotonic()
+                if left <= 0 or not tip.select.select([s], [], [], left)[0]:
+                    return False
+                b = tip.os.read(s.fileno(), len(want) - len(buf))
+                if not b:
+                    return False
+                buf += b
+                if tip.time.monotonic() >= until:
+                    return False
+            if buf != want or not self.quiet():
+                return False
+            return tip.time.monotonic() < until
+        except OSError:
+            return False
 
     def run_pair(self, after_stop=None):
         real = tip.REAL_STOP
@@ -287,6 +448,64 @@ class GuardedPair(tip.Pair):
     def test_fresh_file_mismatch_after_handshake(self):
         self.start_pair(("fmis", ""))
         self.assertFalse(self.ready())
+        self.refused(0)
+
+    # ------------------------------------------- issue 12 ordered manifest
+    def _refuse_before_launch(self, plans=None, over=None):
+        self.lplans = plans if plans is not None else self.good_plans()
+        self.pin_over = over or {}
+        with self._no_spawn():
+            with self.assertRaises(ValueError):
+                self.start_pair()
+        self.assertEqual(self.recs, [])
+
+    def test_reversed_plans_refused_before_launch(self):
+        self._refuse_before_launch(self.good_plans()[::-1])
+
+    def test_crossed_fields_refused_before_launch(self):
+        f0, f1, h = self.fx[0], self.fx[1], self.hosts
+        p0 = self.good_plans()[0]
+        other_boot = self.bound[1][6]
+        cases = {
+            "host": [f0.plan(host=h[1]), f1.plan(host=h[0], uuid=UUID8, mac=MAC8)],
+            "dup-host": [p0, f1.plan(host=h[0], uuid=UUID8, mac=MAC8)],
+            "dup-uuid": [p0, f1.plan(host=h[1], mac=MAC8)],
+            "uuid-case": [p0, f1.plan(host=h[1], uuid=UUID8.upper(), mac=MAC8)],
+            "dup-mac": [p0, f1.plan(host=h[1], uuid=UUID8)],
+            "port": [p0, f1.plan(host=h[1], uuid=UUID8, mac=MAC8, port=p0.port)],
+            "path": [p0, f1.plan(host=h[1], uuid=UUID8, mac=MAC8, directory=f0.dir)],
+            "inode": [p0, f1.plan(host=h[1], uuid=UUID8, mac=MAC8, vm_fd=f0.fds[0])],
+            "base": [p0, f1.plan(host=h[1], uuid=UUID8, mac=MAC8, base_fd=f0.fds[3])],
+        }
+        for name, plans in cases.items():
+            with self.subTest(name):
+                self._refuse_before_launch(plans)
+        for name, over in {"endpoint": {1: {"port": tis_ssh.EP[0][0]}},
+                           "boot": {0: {"boot": other_boot}},
+                           "terminal-host": {0: {"host": h[1]}}}.items():
+            with self.subTest(name):
+                self._refuse_before_launch(over=over)
+
+    def test_substituted_plan_after_ready_refused(self):
+        self.start_pair()
+        self.assertTrue(self.ready())
+        self.lplans[1] = self.fx[1].plan(host=self.hosts[1], uuid=UUID8, mac=MAC8,
+                                         port=self.lplans[1].port + 1)
+        self.assertFalse(self.challenge(0, "pre-stop"))
+        self.assertFalse(self.quiet())  # sticky
+        self.lplans = self.good_plans()
+        self.assertFalse(self.quiet())  # still sticky after restoring
+        self.refused(0)
+
+    def test_session_eof_before_ready(self):
+        self.start_pair(("eof1", ""))
+        self.assertFalse(self.ready())
+        self.refused(0)
+
+    def test_session_late_reply_before_ready(self):
+        self.start_pair(("", "slow1"))
+        self.assertFalse(self.ready())
+        self.assertFalse(self.quiet())
         self.refused(0)
 
     # ------------------------------------------- delayed challenge (fake clock)
