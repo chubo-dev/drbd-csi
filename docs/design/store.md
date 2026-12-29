@@ -264,3 +264,43 @@ fenced and drained, or refuses. Writers must mark the state dirty, outside the
 restore domain, before any write, and every restore must still provision a
 fresh namespace and epoch. An untrusted or stale provider remains an external
 blocker. This mode is not a provider and enables no writes.
+
+#### Local checkpoint retirement (`--retire-checkpoint`)
+
+`verify-backend --backend=wonton --port=N --retire-checkpoint` (Unix only, the
+exact optional final argument, separate from both protocols above) runs the
+`--checkpoint` protocol and, only on a full match, retires one local
+checkpoint file once, before any future writer could start. It performs no
+service mutation, grants no authorization and production writes stay disabled.
+
+The trusted supervisor must independently provision, as the process working
+directory, a private stable directory outside the service restore domain:
+mode `0700`, no symlink, holding a preexisting regular single-link `0600`
+`wonton.checkpoint` with the same owner. The file contains exactly the two
+lines of a `--checkpoint` answer (attestation with `id` and `hold` as the
+external drain attestation, then the complete inventory) and EOF. The CLI
+never creates it. It opens it read and append only, checks the descriptor's
+device, inode, mode, link count and owner against the path, and holds a
+nonblocking exclusive `File::try_lock` through completion; a busy lock
+refuses at once.
+
+Both on-demand answers must equal the locked file, including `id` and `hold`,
+and the file is reread fresh to EOF, with identity rechecked, at each prompt
+(before and after the GETs) and once more after the scan. Only then is the
+fixed line `dirty\n` appended and `sync_all` completed before `retired` is
+printed. The file is never truncated, unlinked, rewritten or reset. Any byte
+after the two lines, including a partial suffix left by a failed append,
+refuses every later run, so retirement is one-shot and survives restart.
+
+Refusals, all opaque nonzero with no payload in output: a missing, swapped,
+symlinked, linked, wrongly permissioned or busy file; malformed, stale or
+mismatched attestations, holds, ids or inventories; a failed final check;
+write, flush or sync errors; unexpected trailing bytes. There is no fallback.
+
+Limits. Neither stdin nor the file proves writer drain or latest authority.
+The namespace is trusted to be stable with only cooperating access; checks
+are not atomic against a hostile local actor, the lock is advisory, and the
+owner check compares file to directory rather than to the process user (std
+exposes no effective uid). External provisioning, lifetime fencing of delayed
+requests and a fresh namespace and epoch on every restore remain mandatory.
+No effective writer exists.

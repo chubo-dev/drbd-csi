@@ -217,6 +217,12 @@ trait Effects {
     /// joined device shows exactly `expected` with first-use generation and
     /// the fixed profile's effective size. Read-only, no authority.
     fn joined_initial(&mut self, expected: &Drbd934State) -> Result<(), String>;
+    /// Plain connect only, at Connect preflight after the final capacity:
+    /// opens the read-only usage interval at the committed last sample.
+    fn begin_interval(&mut self) -> Result<(), String>;
+    /// Plain connect only, at Disconnect preflight after the final state
+    /// gate: freezes the interval. No read, no mutation.
+    fn end_interval(&mut self) -> Result<(), String>;
     /// Agreement mode only. Like `release`, for the `INITIAL` file. Never
     /// read by the legacy connect flow.
     fn initial(&mut self) -> Result<Option<Release>, String>;
@@ -986,6 +992,14 @@ impl Effects for Live<'_, '_> {
         Ok(Some((body, (after.dev(), after.ino()))))
     }
 
+    fn begin_interval(&mut self) -> Result<(), String> {
+        self.guard.begin_interval()
+    }
+
+    fn end_interval(&mut self) -> Result<(), String> {
+        self.guard.end_interval()
+    }
+
     fn capacity(&mut self) -> Result<(), String> {
         match self.outer.tick() {
             drbd_csi::poll::monitor::Tick::Idle | drbd_csi::poll::monitor::Tick::Polled(Ok(_)) => {}
@@ -1105,8 +1119,7 @@ impl Effects for Live<'_, '_> {
     }
 
     fn joined_allocation(&mut self) -> Result<(u64, u64), String> {
-        let (rdev, dm_uuid, size) = self.held.as_ref().ok_or("no held identity")?;
-        let sectors = crate::users::held_thin_mapped_sectors(*rdev, dm_uuid, size)?;
+        let sectors = self.agreed_mapped_sectors()?;
         Ok((sectors, self.size.data_charge_bytes()))
     }
 
@@ -1262,6 +1275,9 @@ mod tests {
         dispatch_ms: Option<(usize, u64)>,
         /// (send position, pre-delay clock ms, window) seen at each send entry.
         windows: Vec<(usize, u64, Option<timing::Window>)>,
+        /// Interval marks in order, kept apart from `calls` so existing
+        /// exact call sequences are unchanged.
+        marks: Vec<&'static str>,
     }
 
     const FAKE_BUDGET: u64 = 1 << 20;
@@ -1521,6 +1537,20 @@ mod tests {
                 Some(k) => check_charge_with(k, fake::VU, fake::LU),
                 None => Ok(()),
             })
+        }
+        fn begin_interval(&mut self) -> Result<(), String> {
+            self.marks.push("begin_interval");
+            match self.lifetime {
+                true => self.guard.begin_interval(),
+                false => Ok(()),
+            }
+        }
+        fn end_interval(&mut self) -> Result<(), String> {
+            self.marks.push("end_interval");
+            match self.lifetime {
+                true => self.guard.end_interval(),
+                false => Ok(()),
+            }
         }
         fn ready(&mut self, line: &str) -> Result<(), String> {
             self.readies.push(line.into());
@@ -3790,15 +3820,158 @@ mod tests {
         f.kernel.as_ref().unwrap().status_calls as usize
     }
 
+    /// Plain connect over the lifetime guard with scripted data chunks per
+    /// kernel read (metadata fixed at 100 blocks).
+    fn interval_run(host: &'static str, chunks: &[u64]) -> (Fake, Result<(), String>) {
+        use crate::monitor::kernel::fake::{big_layout, big_line};
+        let mut f = connect_fake(host);
+        f.lifetime = true;
+        f.kernel = Some(big_layout(
+            chunks.iter().map(|c| big_line(*c, 100)).collect(),
+        ));
+        let r = run_connect_fake(&mut f, host).map(|_| ());
+        (f, r)
+    }
+
+    /// Learns the window's lifetime read ordinals from an all-zero run.
+    fn interval_bounds(host: &'static str) -> (u32, u32, u32) {
+        let (f, r) = interval_run(host, &[0; 128]);
+        r.unwrap();
+        assert_eq!(f.marks, ["begin_interval", "end_interval"], "{host}");
+        let iv = f.guard.interval.unwrap();
+        (iv.start, iv.end.unwrap(), f.guard.usage.reads)
+    }
+
+    #[test]
+    fn connect_interval_excludes_out_of_window_peaks() {
+        use crate::monitor::kernel::CHUNK_BYTES;
+        use drbd_csi::pool::status::META_BLOCK_BYTES;
+        let c = charge_chunks();
+        for host in [HOST, "csi43"] {
+            let (start, end, reads) = interval_bounds(host);
+            // Baseline is the committed read with ordinal `start` (index
+            // start-1). Need an early read before it, at least two fresh
+            // reads in the window and a teardown read after `end`.
+            assert!(start >= 2 && end >= start + 2 && reads > end, "{host}");
+            let (s, e) = (start as usize, end as usize);
+            let mut st = vec![0u64; 128];
+            st[s - 2] = c; // early attach peak, excluded
+            st[s - 1] = 10; // interval baseline
+            st[s] = 300; // middle high
+            for x in &mut st[s + 1..e - 1] {
+                *x = 20;
+            }
+            st[e - 1] = 5; // lower last, at Disconnect preflight
+            st[e] = c; // late teardown peak, excluded
+            let (mut f, r) = interval_run(host, &st);
+            r.unwrap();
+            let iv = f.guard.interval.unwrap();
+            assert_eq!((iv.start, iv.end), (start, Some(end)), "{host}");
+            assert_eq!(iv.count, end - start + 1, "{host}");
+            assert_eq!(f.guard.usage.data.unwrap().peak, c * CHUNK_BYTES);
+            let m = 100 * META_BLOCK_BYTES;
+            let line = format!(
+                "ConnectUsage start_read={start} end_read={end} samples={} data_first={} data_peak={} data_last={} meta_first={m} meta_peak={m} meta_last={m}\n",
+                end - start + 1,
+                10 * CHUNK_BYTES,
+                300 * CHUNK_BYTES,
+                5 * CHUNK_BYTES
+            );
+            assert_eq!(f.guard.interval_summary().unwrap(), line, "{host}");
+            let before = f.readies.len();
+            super::allocation::report_connect_usage(&mut f, |f| &f.guard).unwrap();
+            assert_eq!(f.readies[before..], [line], "{host}");
+        }
+    }
+
+    #[test]
+    fn connect_interval_gate_refusal_never_summarizes() {
+        let c = charge_chunks();
+        for host in [HOST, "csi43"] {
+            let (start, _, _) = interval_bounds(host);
+            let mut st = vec![0u64; 128];
+            st[start as usize] = c + 1; // refused growth inside the window
+            let (f, r) = interval_run(host, &st);
+            assert!(r.is_err(), "{host}");
+            assert_eq!(f.marks, ["begin_interval"], "{host}");
+            let iv = f.guard.interval.unwrap();
+            assert_eq!((iv.end, iv.count), (None, 1), "{host}");
+            assert_eq!(
+                f.guard.interval_summary().unwrap_err(),
+                crate::monitor::INTERVAL_ORDER
+            );
+        }
+    }
+
+    #[test]
+    fn connect_interval_order_and_staleness_fail_closed() {
+        use crate::monitor::{INTERVAL_MISSING, INTERVAL_ORDER, INTERVAL_STALE, Lifetime};
+        let mut l = Lifetime::default();
+        assert_eq!(l.begin_interval().unwrap_err(), INTERVAL_MISSING);
+        assert_eq!(l.end_interval().unwrap_err(), INTERVAL_ORDER);
+        assert_eq!(l.interval_summary().unwrap_err(), INTERVAL_MISSING);
+        let (f, r) = interval_run(HOST, &[0; 128]);
+        r.unwrap();
+        // Duplicate marks after a finished window.
+        let mut l = Lifetime {
+            usage: f.guard.usage.clone(),
+            interval: f.guard.interval,
+            ..Lifetime::default()
+        };
+        assert_eq!(l.begin_interval().unwrap_err(), INTERVAL_ORDER);
+        assert_eq!(l.end_interval().unwrap_err(), INTERVAL_ORDER);
+        // No fresh sample after the start.
+        let mut l = Lifetime {
+            usage: f.guard.usage.clone(),
+            ..Lifetime::default()
+        };
+        l.begin_interval().unwrap();
+        assert_eq!(l.end_interval().unwrap_err(), INTERVAL_STALE);
+        // Backwards ordinal: start beyond the committed reads.
+        let mut iv = f.guard.interval.unwrap();
+        iv.end = None;
+        iv.start = f.guard.usage.reads + 1;
+        l.interval = Some(iv);
+        assert_eq!(l.end_interval().unwrap_err(), INTERVAL_STALE);
+        // Missing sample: count disagrees with the ordinals.
+        let mut iv = f.guard.interval.unwrap();
+        iv.end = None;
+        iv.count -= 1;
+        l.interval = Some(iv);
+        assert_eq!(l.end_interval().unwrap_err(), INTERVAL_MISSING);
+        // Frozen end beyond the committed reads is stale.
+        let mut iv = f.guard.interval.unwrap();
+        iv.end = Some(f.guard.usage.reads + 1);
+        iv.count = iv.end.unwrap() - iv.start + 1;
+        l.interval = Some(iv);
+        assert_eq!(l.interval_summary().unwrap_err(), INTERVAL_STALE);
+    }
+
+    #[test]
+    fn connect_interval_write_error_propagates() {
+        let (f, r) = interval_run(HOST, &[0; 128]);
+        r.unwrap();
+        let mut w = Fake {
+            fail_at: Some(0),
+            ..Fake::default()
+        };
+        w.guard.usage = f.guard.usage.clone();
+        w.guard.interval = f.guard.interval;
+        assert!(super::allocation::report_connect_usage(&mut w, |w| &w.guard).is_err());
+        assert_eq!(w.calls, ["ready"]);
+        assert_eq!(w.readies.len(), 1);
+    }
+
     #[test]
     fn lifetime_guard_success_holds_baseline() {
-        use crate::monitor::kernel::fake::{big_healthy, big_line};
+        use crate::monitor::kernel::fake::big_line;
         let c = charge_chunks();
-        // Exact growth, a decrease, exact growth again: all pass.
-        let mut st = vec![big_healthy()];
+        // From a zero baseline: exact growth (== one whole LV absolute), a
+        // decrease, exact growth again: all pass.
+        let mut st = vec![big_line(0, 100)];
         for i in 1..SEQUENCE.len() {
             st.push(if i % 2 == 1 {
-                big_line(400 + c, 100)
+                big_line(c, 100)
             } else {
                 big_line(300, 100)
             });
@@ -3809,14 +3982,12 @@ mod tests {
         assert_eq!(status_calls(&f), SEQUENCE.len());
         let u = &f.guard.usage;
         assert_eq!(u.reads as usize, SEQUENCE.len());
-        assert_eq!(
-            u.data.unwrap().first,
-            400 * crate::monitor::kernel::CHUNK_BYTES
-        );
+        assert_eq!(u.data.unwrap().first, 0);
         assert_eq!(
             u.data.unwrap().peak,
-            (400 + c) * crate::monitor::kernel::CHUNK_BYTES
+            c * crate::monitor::kernel::CHUNK_BYTES
         );
+        assert_eq!(u.data.unwrap().peak, crate::create::LV_BYTES);
         assert_eq!(
             u.meta.unwrap().first,
             100 * drbd_csi::pool::status::META_BLOCK_BYTES
@@ -3897,7 +4068,7 @@ mod tests {
             (0..n)
                 .map(|i| {
                     if i % 2 == 1 {
-                        big_line(400 + c, 100)
+                        big_line(c, 100)
                     } else {
                         big_healthy()
                     }
@@ -4012,6 +4183,86 @@ mod tests {
                 assert_eq!(f.sent, want, "{host} {n}");
                 assert_eq!(*f.calls.last().unwrap(), "capacity", "{host} {n}");
                 assert_eq!(status_calls(&f), n + 1, "{host} {n}");
+            }
+        }
+    }
+
+    /// Absolute data used above one whole LV is refused even when growth
+    /// from the first nonzero sample fits exactly (1 chunk then c + 1).
+    #[test]
+    fn lifetime_guard_absolute_data_refused_when_growth_fits() {
+        use crate::monitor::USAGE_DATA_ABSOLUTE;
+        use crate::monitor::kernel::CHUNK_BYTES;
+        use crate::monitor::kernel::fake::big_line;
+        let c = charge_chunks();
+        // Equality at the absolute limit passes from a nonzero baseline.
+        let mut st = vec![big_line(1, 100)];
+        st.extend((1..SEQUENCE.len()).map(|_| big_line(c, 100)));
+        let mut ok = guarded(st, None);
+        run_with(&mut ok, HOST).unwrap();
+        assert_eq!(ok.sent[..], SEQUENCE[..]);
+        assert_eq!(ok.guard.usage.data.unwrap().peak, crate::create::LV_BYTES);
+        // First status already beyond one LV: nothing sent, nothing kept.
+        let mut f = guarded(vec![big_line(c + 1, 100)], None);
+        let e = run_with(&mut f, HOST).unwrap_err();
+        assert!(e.contains(USAGE_DATA_ABSOLUTE), "{e}");
+        assert!(f.sent.is_empty());
+        assert_eq!(*f.calls.last().unwrap(), "capacity");
+        assert_eq!(status_calls(&f), 1);
+        assert_eq!(f.guard.usage, crate::monitor::Usage::default());
+        // Late: growth is exactly c (fits), absolute is c + 1; with and
+        // without a decrease then rebound before it.
+        for rebound in [false, true] {
+            for n in 1..SEQUENCE.len() {
+                let mut st = vec![big_line(1, 100); n];
+                if rebound && n > 1 {
+                    st[n - 1] = big_line(0, 100);
+                }
+                st.push(big_line(c + 1, 100));
+                let mut f = guarded(st, None);
+                let e = run_with(&mut f, HOST).unwrap_err();
+                assert!(e.contains(USAGE_DATA_ABSOLUTE), "{rebound} {n}: {e}");
+                assert_eq!(f.sent[..], SEQUENCE[..n], "{rebound} {n}");
+                assert_eq!(f.done, n, "{rebound} {n}");
+                assert_eq!(*f.calls.last().unwrap(), "capacity", "{rebound} {n}");
+                assert_eq!(status_calls(&f), n + 1, "{rebound} {n}");
+                let u = &f.guard.usage;
+                assert_eq!(u.reads as usize, n, "{rebound} {n}: rejected not kept");
+                let d = u.data.unwrap();
+                assert_eq!(d.first, CHUNK_BYTES, "{rebound} {n}");
+                assert!(d.peak <= CHUNK_BYTES, "{rebound} {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn lifetime_guard_absolute_data_stops_connected_and_trial_gates() {
+        use crate::monitor::USAGE_DATA_ABSOLUTE;
+        use crate::monitor::kernel::fake::{big_layout, big_line};
+        let c = charge_chunks();
+        for host in [HOST, "csi43"] {
+            for agree in [false, true] {
+                let build = if agree { agree_fake } else { connect_fake };
+                let run = if agree {
+                    run_agree_fake
+                } else {
+                    run_connect_fake
+                };
+                let mut ok = build(host);
+                run(&mut ok, host).unwrap();
+                for (n, sends) in capacity_vetoes(&ok) {
+                    let mut st = vec![big_line(1, 100); n];
+                    st.push(big_line(c + 1, 100));
+                    let mut f = build(host);
+                    f.kernel = Some(big_layout(st));
+                    f.lifetime = true;
+                    let e = run(&mut f, host).unwrap_err();
+                    assert!(e.contains(USAGE_DATA_ABSOLUTE), "{host} {agree} {n}: {e}");
+                    assert_eq!(f.sent, ok.sent[..sends], "{host} {agree} {n}");
+                    assert_eq!(*f.calls.last().unwrap(), "capacity");
+                    assert_eq!(status_calls(&f), n + 1);
+                    assert_eq!(f.guard.usage.reads as usize, n);
+                }
             }
         }
     }
@@ -4169,11 +4420,117 @@ mod tests {
             "fixture",
         ];
 
+        use super::super::allocation::{native_usage_line, report_usage};
+        use crate::create::{LV_BYTES, META_CHARGE};
+        use crate::monitor::{Track, Usage};
+
+        fn track(first: u64, peak: u64, last: u64) -> Option<Track> {
+            Some(Track { first, peak, last })
+        }
+
+        fn usage(reads: u32, d: Option<Track>, m: Option<Track>) -> Usage {
+            Usage {
+                reads,
+                data: d,
+                meta: m,
+            }
+        }
+
+        #[test]
+        fn native_usage_reports_raw_counters_and_growth() {
+            // Growth then fall keeps the sampled peak; equality passes.
+            let u = usage(
+                4,
+                track(10, 10 + LV_BYTES, 12),
+                track(5, 5 + META_CHARGE, 5),
+            );
+            assert_eq!(
+                native_usage_line(&u).unwrap(),
+                format!(
+                    "NativeUsage reads=4 data_first=10 data_peak={} data_last=12 data_peak_growth={LV_BYTES} meta_first=5 meta_peak={} meta_last=5 meta_peak_growth={META_CHARGE}\n",
+                    10 + LV_BYTES,
+                    5 + META_CHARGE
+                )
+            );
+        }
+
+        #[test]
+        fn native_usage_refusals_never_emit() {
+            let ok = track(1, 2, 2);
+            for u in [
+                Usage::default(),
+                usage(3, ok, ok),
+                usage(4, None, ok),
+                usage(4, ok, None),
+                usage(4, track(3, 2, 2), ok),
+                usage(4, ok, track(1, 2, 3)),
+                usage(4, track(0, LV_BYTES + 1, 0), ok),
+                usage(4, ok, track(0, META_CHARGE + 1, 0)),
+            ] {
+                assert!(native_usage_line(&u).is_err(), "{u:?}");
+                let mut f = Fake::default();
+                f.guard.usage = u;
+                assert!(report_usage(&mut f, |f| &f.guard.usage).is_err());
+                assert!(f.calls.is_empty() && f.readies.is_empty());
+            }
+        }
+
+        #[test]
+        fn native_usage_write_error_propagates() {
+            let ok = track(1, 2, 2);
+            let mut f = Fake {
+                fail_at: Some(0),
+                ..Fake::default()
+            };
+            f.guard.usage = usage(4, ok, ok);
+            assert!(report_usage(&mut f, |f| &f.guard.usage).is_err());
+            assert_eq!(f.calls, ["ready"]);
+            assert_eq!(f.readies.len(), 1);
+        }
+
+        /// Full single and connected sequences, the real bracketed
+        /// measurement, then the summary from the guard's kept samples.
+        #[test]
+        fn native_usage_after_full_sequences_and_detached_gates() {
+            use super::{connect_fake, guarded, run_connect_fake, run_with, status_calls};
+            use crate::monitor::kernel::fake::{big_healthy, big_layout};
+            let single = || {
+                let mut f = guarded(vec![big_healthy(); 64], None);
+                run_with(&mut f, HOST).map(|_| f)
+            };
+            let connected = |host: &'static str| {
+                let mut f = connect_fake(host);
+                f.lifetime = true;
+                f.kernel = Some(big_layout(vec![big_healthy(); 128]));
+                run_connect_fake(&mut f, host).map(|_| f)
+            };
+            let mut runs = vec![(HOST, single().unwrap())];
+            for host in [HOST, "csi43"] {
+                runs.push((host, connected(host).unwrap()));
+            }
+            for (host, mut f) in runs {
+                let before = f.readies.len();
+                measure(&mut f, host, 4096, |_| Ok(1)).unwrap();
+                let u = &f.guard.usage;
+                assert_eq!(u.reads as usize, status_calls(&f), "{host}");
+                let line = native_usage_line(u).unwrap();
+                report_usage(&mut f, |f| &f.guard.usage).unwrap();
+                assert_eq!(f.readies.len(), before + 2, "{host}");
+                assert!(f.readies[before].starts_with("AfterDetach "), "{host}");
+                assert_eq!(f.readies[before + 1], line, "{host}");
+                assert_eq!(count_ready(&f), f.readies.len(), "{host}");
+            }
+        }
+
+        fn count_ready(f: &Fake) -> usize {
+            f.calls.iter().filter(|c| **c == "ready").count()
+        }
+
         #[test]
         fn success_brackets_measurement_and_emits_one_line() {
             let mut f = Fake::default();
             let mut measured = false;
-            measure(&mut f, HOST, 4096, || {
+            measure(&mut f, HOST, 4096, |_| {
                 measured = true;
                 Ok(8)
             })
@@ -4198,7 +4555,7 @@ mod tests {
                 };
                 let mut measured = false;
                 assert!(
-                    measure(&mut f, HOST, 4096, || {
+                    measure(&mut f, HOST, 4096, |_| {
                         measured = true;
                         Ok(1)
                     })
@@ -4216,14 +4573,14 @@ mod tests {
                 done: 1,
                 ..Fake::default()
             };
-            assert!(measure(&mut f, HOST, 4096, || panic!("measured")).is_err());
+            assert!(measure(&mut f, HOST, 4096, |_| panic!("measured")).is_err());
             assert!(f.readies.is_empty());
         }
 
         #[test]
         fn measurement_error_stops_without_second_gate() {
             let mut f = Fake::default();
-            assert!(measure(&mut f, HOST, 4096, || Err("malformed".into())).is_err());
+            assert!(measure(&mut f, HOST, 4096, |_| Err("malformed".into())).is_err());
             assert_eq!(f.calls.len(), 9);
             assert!(f.readies.is_empty());
         }
@@ -4236,7 +4593,7 @@ mod tests {
                 (9, 4096),
             ] {
                 let mut f = Fake::default();
-                assert!(measure(&mut f, HOST, budget, || Ok(sectors)).is_err());
+                assert!(measure(&mut f, HOST, budget, |_| Ok(sectors)).is_err());
                 assert!(!f.calls.contains(&"ready"));
                 assert!(f.readies.is_empty());
             }
@@ -4248,7 +4605,7 @@ mod tests {
                 fail_at: Some(18),
                 ..Fake::default()
             };
-            assert!(measure(&mut f, HOST, 4096, || Ok(0)).is_err());
+            assert!(measure(&mut f, HOST, 4096, |_| Ok(0)).is_err());
             assert_eq!(f.calls.last(), Some(&"ready"));
         }
     }

@@ -120,7 +120,14 @@ pub fn run_geom<R: Runner, C: Clock>(
                 sleep(due - t);
             }
         }
+        // One bounded sample: the clock is read immediately before the first
+        // guard, and both guards, `lvs`, admission and the final check must fall
+        // within `policy.max_age` of it (inclusive).
+        let start = m.sample_start().map_err(|e| format!("capacity: {e:?}"))?;
         let pre = guard()?;
+        // A slow first guard means no poll.
+        m.check_sample_age(start)
+            .map_err(|e| format!("capacity: {e:?}"))?;
         let o = match m.tick() {
             Tick::Polled(Ok(o)) => o,
             Tick::Polled(Err(e)) => return Err(format!("poll failed: {e:?}")),
@@ -137,11 +144,17 @@ pub fn run_geom<R: Runner, C: Clock>(
                 _ => return Err(GEOMETRY_MISSING.into()),
             }
         }
+        m.check_sample_age(start)
+            .map_err(|e| format!("capacity: {e:?}"))?;
         let r = if held {
             m.revalidate(ID, demand)
         } else {
             m.admit(ID, demand)
         };
+        // A late sample cannot be reported. Keep any admitted charge
+        // until the monitor is dropped.
+        m.check_sample_age(start)
+            .map_err(|e| format!("capacity: {e:?}"))?;
         let status = match r {
             Ok(()) => {
                 held = true;
@@ -247,12 +260,585 @@ pub fn monitor_pool(
     monitor_mode(Mode::Inactive, vg_uuid, pool_uuid, host, samples, None)
 }
 
+/// `inspect-pressure` core: guest check, one fresh strict kernel read
+/// (`read`, the shared [`kernel::inspect_layout_with`] path), guest check again
+/// with the same boot, all within inclusive [`POLL_TIMEOUT`] measured by
+/// checked monotonic `now` from before the first guest check through the
+/// final one. Returns the single `pressure-v1` line and whether it reports
+/// pressure (any state but `Covered`). Any error, boot change, rollback or
+/// lateness returns `Err` and no line. No `lvs`, no admission, no retry.
+pub fn inspect_pressure_run<B: PartialEq, T: Copy>(
+    mut guest: impl FnMut() -> Result<B, String>,
+    read: impl FnOnce() -> Result<(drbd_csi::pool::status::PoolStatus, kernel::Pressure), String>,
+    mut now: impl FnMut() -> T,
+    elapsed: impl Fn(T, T) -> Option<Duration>,
+) -> Result<(String, bool), String> {
+    let start = now();
+    let boot = guest()?;
+    let (s, p) = read()?;
+    if guest()? != boot {
+        return Err("boot changed".into());
+    }
+    let took = elapsed(now(), start).ok_or("clock went backwards")?;
+    if took > Duration::from_millis(POLL_TIMEOUT) {
+        return Err("inspection too late".into());
+    }
+    let line = format!(
+        "pressure-v1 data_used={} data_total={} meta_used={} meta_total={} {}",
+        s.data_used,
+        s.data_total,
+        s.meta_used,
+        s.meta_total,
+        p.label()
+    );
+    Ok((line, p != kernel::Pressure::Covered))
+}
+
+/// `guest_inventory inspect-pressure VG_UUID POOL_UUID HOSTNAME`
+/// ([`Mode::Inactive`]) and `inspect-pressure-active VG_UUID POOL_UUID
+/// HOSTNAME` ([`Mode::Active`]): read-only kernel pressure report for the
+/// fixed pool fixture under the explicitly named layout
+/// ([`kernel::inspect_layout_with`]). Prints the line only on success;
+/// `Ok(true)` means a pressure state was printed.
+pub fn inspect_pressure(
+    mode: Mode,
+    vg_uuid: &str,
+    pool_uuid: &str,
+    host: &str,
+) -> Result<bool, String> {
+    let id = PoolIdentity {
+        vg_name: "csilab",
+        vg_uuid,
+        lv_name: "pool",
+        lv_uuid: pool_uuid,
+    };
+    id.validate().map_err(|_| "invalid identity")?;
+    let (line, pressure) = inspect_pressure_run(
+        || {
+            id.validate().map_err(|_| "invalid identity")?;
+            check_guest(vg_uuid, pool_uuid, host)
+        },
+        || kernel::inspect(mode, vg_uuid, pool_uuid),
+        Instant::now,
+        |end, start| end.checked_duration_since(start),
+    )?;
+    emit(line)?;
+    Ok(pressure)
+}
+
+/// The only line `inspect-read-only-full` ever prints.
+pub const READ_ONLY_FULL_LINE: &str = "refused-v1 ro no-reported-metadata-space";
+
+/// `inspect-read-only-full` core, diagnostic only: guest check, the sole
+/// kernel read (`read`, [`kernel::read_only_meta_full_with`]), guest check
+/// again with the same boot, all within inclusive [`POLL_TIMEOUT`] by checked
+/// monotonic `now`. Returns the line only when the read confirmed strict `ro`
+/// with zero reported free metadata; `Ok(None)` otherwise. Any error, boot
+/// change, rollback or lateness is `Err`. No extra I/O, retry or admission.
+pub fn read_only_full_run<B: PartialEq, T: Copy>(
+    mut guest: impl FnMut() -> Result<B, String>,
+    read: impl FnOnce() -> Result<bool, String>,
+    mut now: impl FnMut() -> T,
+    elapsed: impl Fn(T, T) -> Option<Duration>,
+) -> Result<Option<&'static str>, String> {
+    let start = now();
+    let boot = guest()?;
+    let confirmed = read()?;
+    if guest()? != boot {
+        return Err("boot changed".into());
+    }
+    let took = elapsed(now(), start).ok_or("clock went backwards")?;
+    if took > Duration::from_millis(POLL_TIMEOUT) {
+        return Err("inspection too late".into());
+    }
+    Ok(confirmed.then_some(READ_ONLY_FULL_LINE))
+}
+
+/// `guest_inventory inspect-read-only-full VG_UUID POOL_UUID HOSTNAME`:
+/// active hidden layout only. Prints [`READ_ONLY_FULL_LINE`] only when
+/// confirmed and returns `Ok(true)`; the caller exits failure either way.
+/// It never diagnoses a cause or authorizes writes, repair or extension.
+pub fn inspect_read_only_full(vg_uuid: &str, pool_uuid: &str, host: &str) -> Result<bool, String> {
+    let id = PoolIdentity {
+        vg_name: "csilab",
+        vg_uuid,
+        lv_name: "pool",
+        lv_uuid: pool_uuid,
+    };
+    id.validate().map_err(|_| "invalid identity")?;
+    let line = read_only_full_run(
+        || {
+            id.validate().map_err(|_| "invalid identity")?;
+            check_guest(vg_uuid, pool_uuid, host)
+        },
+        || kernel::read_only_meta_full(vg_uuid, pool_uuid),
+        Instant::now,
+        |end, start| end.checked_duration_since(start),
+    )?;
+    match line {
+        Some(l) => {
+            emit(l.to_string())?;
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+#[cfg(test)]
+mod read_only_full_tests {
+    use super::kernel::fake::*;
+    use super::*;
+    use std::cell::Cell;
+
+    fn go(
+        boots: &[Result<&str, &str>],
+        f: &mut Fake,
+        times: &[u64],
+    ) -> (Result<Option<&'static str>, String>, usize) {
+        let g = Cell::new(0);
+        let t = Cell::new(0);
+        let r = read_only_full_run(
+            || {
+                let i = g.get();
+                g.set(i + 1);
+                boots[i].map(String::from).map_err(String::from)
+            },
+            || kernel::read_only_meta_full_with(f, VU, LU),
+            || {
+                let i = t.get();
+                t.set(i + 1);
+                times[i]
+            },
+            |end: u64, start: u64| end.checked_sub(start).map(Duration::from_millis),
+        );
+        (r, g.get())
+    }
+
+    const OK2: [Result<&str, &str>; 2] = [Ok("b1"), Ok("b1")];
+
+    fn ro(meta: &str, data: &str) -> Result<Vec<u8>, String> {
+        line(&format!(
+            "7 {meta} {data} - ro discard_passdown queue_if_no_space - 1024 "
+        ))
+    }
+
+    #[test]
+    fn confirmed_prints_exact_line_once() {
+        for s in [
+            ro("512/512", "400/4096"),
+            ro("2048/2048", "400/4096"),
+            // dmsetup may strip the trailing space.
+            line("7 512/512 400/4096 - ro discard_passdown queue_if_no_space - 1024"),
+        ] {
+            let mut f = active_layout(vec![s]);
+            let (r, n) = go(&OK2, &mut f, &[0, POLL_TIMEOUT]);
+            assert_eq!(r, Ok(Some("refused-v1 ro no-reported-metadata-space")));
+            assert_eq!((n, f.status_calls), (2, 1));
+        }
+    }
+
+    #[test]
+    fn adverse_status_prints_nothing() {
+        for s in [
+            // One reported free block: the kernel reserve is already
+            // subtracted, so this is not reported exhaustion.
+            ro("511/512", "400/4096"),
+            ro("512/512", "4096/4096"),
+            ro("100/2048", "400/4096"),
+            meta_line(2048),
+            healthy(),
+            line("7 512/512 400/4096 - ro discard_passdown queue_if_no_space needs_check 1024 "),
+            line("7 512/512 400/4096 3 ro discard_passdown queue_if_no_space - 1024 "),
+            line("7 512/512 400/4096 - ro discard_passdown queue_if_no_space - 1024 x "),
+            line("7 512/512 400/4095 - ro discard_passdown queue_if_no_space - 1024 "),
+            line(
+                "7 512/512 400/18446744073709551616 - ro discard_passdown queue_if_no_space - 1024 ",
+            ),
+            line("Fail"),
+        ] {
+            let mut f = active_layout(vec![s.clone()]);
+            let (r, n) = go(&OK2, &mut f, &[0, 1]);
+            assert_eq!(r, Ok(None), "{s:?}");
+            assert_eq!((n, f.status_calls), (2, 1), "{s:?}");
+        }
+        // Framing or command failure: error, no second guest check.
+        for s in [
+            Ok(b"0 1 thin-pool 7 512/512 400/4096 - ro discard_passdown queue_if_no_space - 1024 \n".to_vec()),
+            Ok(format!(
+                "0 {SECTORS} thin-pool 7 512/512 400/4096 - ro discard_passdown queue_if_no_space - 1024 \n0 1 thin-pool x\n"
+            ).into_bytes()),
+            Err("dmsetup failed".into()),
+        ] {
+            let mut f = active_layout(vec![s.clone()]);
+            let (r, n) = go(&OK2, &mut f, &[0, 1]);
+            assert!(r.is_err(), "{s:?}");
+            assert_eq!((n, f.status_calls), (1, 1), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn identity_boot_and_clock_faults_print_nothing() {
+        let full = || ro("512/512", "400/4096");
+        // Guest refused before: no read.
+        let mut f = active_layout(vec![full()]);
+        let (r, n) = go(&[Err("not root")], &mut f, &[0]);
+        assert_eq!((r, n, f.status_calls), (Err("not root".into()), 1, 0));
+        // After the read: guest refused or boot changed.
+        for b in [[Ok("b1"), Err("not root")], [Ok("b1"), Ok("b2")]] {
+            let mut f = active_layout(vec![full()]);
+            let (r, n) = go(&b, &mut f, &[0, 1]);
+            assert!(r.is_err());
+            assert_eq!((n, f.status_calls), (2, 1));
+        }
+        // Late by one millisecond, or rollback.
+        for times in [[0, POLL_TIMEOUT + 1], [10, 9]] {
+            let mut f = active_layout(vec![full()]);
+            assert!(go(&OK2, &mut f, &times).0.is_err());
+            assert_eq!(f.status_calls, 1);
+        }
+        // Inactive layout: no fallback, no read.
+        let mut f = with_mapper(vec![full()]);
+        f.names = vec!["dm-4".into()];
+        f.files.extend(good_files("/sys/block/dm-4"));
+        let (r, n) = go(&OK2, &mut f, &[0, 1]);
+        assert_eq!(r, Err("pool mapping not in active layout".into()));
+        assert_eq!((n, f.status_calls), (1, 0));
+        // Drift across the read.
+        for (k, first, second) in [
+            ("dm/name", "csilab-pool-tpool\n", "csilab-pool\n"),
+            ("dev", "253:4\n", "253:5\n"),
+            ("size", "524288\n", "1048576\n"),
+        ] {
+            let mut f = active_layout(vec![full()]);
+            let q = f.drift.entry(format!("/sys/block/dm-4/{k}")).or_default();
+            q.push_back(first.as_bytes().to_vec());
+            q.push_back(second.as_bytes().to_vec());
+            let (r, n) = go(&OK2, &mut f, &[0, 1]);
+            assert!(r.is_err(), "{k}");
+            assert_eq!((n, f.status_calls), (1, 1), "{k}");
+        }
+    }
+
+    #[test]
+    fn original_guards_still_veto_read_only_full() {
+        let mut f = active_layout(vec![ro("512/512", "400/4096")]);
+        let r = kernel::inspect_layout_with(Mode::Active, &mut f, VU, LU);
+        assert_eq!(r, Err("pool status: NotWritable".into()));
+        let mut g = kernel::ActiveGuard::default();
+        let mut f = active_layout(vec![ro("512/512", "400/4096")]);
+        assert!(active_totals_with(&mut g, &mut f, None, VU, LU).is_err());
+    }
+}
+
+#[cfg(test)]
+mod inspect_tests {
+    use super::kernel::fake::*;
+    use super::kernel::inspect_with;
+    use super::*;
+    use std::cell::Cell;
+
+    /// Guest boots in order, a fake kernel and millisecond clock readings.
+    fn go(
+        boots: &[Result<&str, &str>],
+        f: &mut Fake,
+        times: &[u64],
+    ) -> (Result<(String, bool), String>, usize) {
+        let g = Cell::new(0);
+        let t = Cell::new(0);
+        let r = inspect_pressure_run(
+            || {
+                let i = g.get();
+                g.set(i + 1);
+                boots[i].map(String::from).map_err(String::from)
+            },
+            || inspect_with(f, VU, LU),
+            || {
+                let i = t.get();
+                t.set(i + 1);
+                times[i]
+            },
+            |end: u64, start: u64| end.checked_sub(start).map(Duration::from_millis),
+        );
+        (r, g.get())
+    }
+
+    const OK2: [Result<&str, &str>; 2] = [Ok("b1"), Ok("b1")];
+
+    #[test]
+    fn line_and_exit_for_each_state() {
+        let (d, m) = (data_edge(), meta_edge());
+        for (s, state, pressure) in [
+            (meta_line(m), "Covered", false),
+            (meta_line(m + 1), "MetaShort", true),
+            (meta_line(2048), "MetaFull", true),
+            (data_line(d + 1), "DataShort", true),
+            (data_line(4096), "DataFull", true),
+        ] {
+            let mut f = with_mapper(vec![s]);
+            let (r, _) = go(&OK2, &mut f, &[0, POLL_TIMEOUT]);
+            let (line, p) = r.unwrap();
+            assert!(line.starts_with("pressure-v1 data_used="), "{line}");
+            assert!(line.ends_with(&format!(" {state}")), "{line}");
+            assert_eq!(line.split(' ').count(), 6);
+            assert_eq!(p, pressure);
+        }
+    }
+
+    #[test]
+    fn full_metadata_line_reports_free_data() {
+        let mut f = with_mapper(vec![meta_line(2048)]);
+        let (line, _) = go(&OK2, &mut f, &[0, 1]).0.unwrap();
+        // 400 of 4096 data chunks used; metadata used equals its total.
+        let used = 400 * kernel::CHUNK_BYTES;
+        let total = 4096 * kernel::CHUNK_BYTES;
+        assert!(line.contains(&format!("data_used={used} data_total={total} ")));
+        let meta: Vec<&str> = line
+            .split(' ')
+            .filter_map(|w| {
+                w.strip_prefix("meta_used=")
+                    .or(w.strip_prefix("meta_total="))
+            })
+            .collect();
+        assert_eq!(meta.len(), 2);
+        assert_eq!(meta[0], meta[1]);
+    }
+
+    #[test]
+    fn failures_before_and_after_give_no_line() {
+        // Guest refused before: no kernel read.
+        let mut f = with_mapper(vec![meta_line(2048)]);
+        let (r, n) = go(&[Err("not root")], &mut f, &[0]);
+        assert_eq!((r, n, f.status_calls), (Err("not root".into()), 1, 0));
+        // Guest refused or boot changed after an exhausted read.
+        for b in [[Ok("b1"), Err("not root")], [Ok("b1"), Ok("b2")]] {
+            let mut f = with_mapper(vec![meta_line(2048)]);
+            let (r, n) = go(&b, &mut f, &[0, 1]);
+            assert!(r.is_err());
+            assert_eq!((n, f.status_calls), (2, 1));
+        }
+        // Late by one millisecond, or clock rollback.
+        for times in [[0, POLL_TIMEOUT + 1], [10, 9]] {
+            let mut f = with_mapper(vec![meta_line(2048)]);
+            assert!(go(&OK2, &mut f, &times).0.is_err());
+        }
+        // Kernel failure: no second guest check, no line.
+        for s in [
+            line("7 100/2048 400/4096 - ro discard_passdown queue_if_no_space - 1024 "),
+            line("7 100/2048 400/4096 - rw discard_passdown queue_if_no_space needs_check 1024 "),
+            line("Fail"),
+            Err("dmsetup failed".into()),
+        ] {
+            let mut f = with_mapper(vec![s]);
+            let (r, n) = go(&OK2, &mut f, &[0, 1]);
+            assert!(r.is_err());
+            assert_eq!((n, f.status_calls), (1, 1));
+        }
+        // Alias drift after the read.
+        let mut f = with_mapper(vec![meta_line(2048)]);
+        let q = f
+            .drift
+            .entry("/sys/dev/block/253:4/dm/uuid".into())
+            .or_default();
+        q.push_back(format!("{}\n", kernel::expected_uuid(VU, LU)).into_bytes());
+        q.push_back(b"LVM-other-tpool\n".to_vec());
+        assert!(go(&OK2, &mut f, &[0, 1]).0.is_err());
+    }
+
+    #[test]
+    fn monitor_veto_then_fresh_recovered_run() {
+        let m = meta_edge();
+        // The monitor-pool guard refuses on the same reads.
+        for (s, e) in [
+            (meta_line(m + 1), kernel::META_SHORT),
+            (meta_line(2048), kernel::META_FULL),
+        ] {
+            let mut g = kernel::InactiveGuard::default();
+            let r = inactive_totals_with(&mut g, &mut with_mapper(vec![s]), VU, LU);
+            assert_eq!(r, Err(e.into()));
+        }
+        // Full, then a fresh invocation on recovered (extended) geometry.
+        let mut f = with_mapper(vec![meta_line(2048)]);
+        assert!(go(&OK2, &mut f, &[0, 1]).0.unwrap().1);
+        let mut f = big_layout_mapper(vec![big_healthy()]);
+        let (line, p) = go(&OK2, &mut f, &[0, 1]).0.unwrap();
+        assert!(!p && line.ends_with(" Covered"), "{line}");
+        let mut g = kernel::InactiveGuard::default();
+        let mut f = big_layout_mapper(vec![big_healthy()]);
+        assert!(inactive_totals_with(&mut g, &mut f, VU, LU).is_ok());
+    }
+
+    /// `inspect-pressure-active` dispatch: the same run helper over the
+    /// shared layout read with the explicit [`Mode`].
+    fn go_mode(
+        mode: Mode,
+        boots: &[Result<&str, &str>],
+        f: &mut Fake,
+        times: &[u64],
+    ) -> (Result<(String, bool), String>, usize) {
+        let g = Cell::new(0);
+        let t = Cell::new(0);
+        let r = inspect_pressure_run(
+            || {
+                let i = g.get();
+                g.set(i + 1);
+                boots[i].map(String::from).map_err(String::from)
+            },
+            || kernel::inspect_layout_with(mode, f, VU, LU),
+            || {
+                let i = t.get();
+                t.set(i + 1);
+                times[i]
+            },
+            |end: u64, start: u64| end.checked_sub(start).map(Duration::from_millis),
+        );
+        (r, g.get())
+    }
+
+    #[test]
+    fn active_reports_hidden_target_states_and_counts() {
+        let (d, m) = (data_edge(), meta_edge());
+        for (s, state, pressure) in [
+            (healthy(), "Covered", false),
+            (meta_line(m), "Covered", false),
+            (meta_line(m + 1), "MetaShort", true),
+            (meta_line(2048), "MetaFull", true),
+            (data_line(d + 1), "DataShort", true),
+            (data_line(4096), "DataFull", true),
+        ] {
+            let mut f = active_layout(vec![s]);
+            let (r, n) = go_mode(Mode::Active, &OK2, &mut f, &[0, POLL_TIMEOUT]);
+            let (line, p) = r.unwrap();
+            assert!(line.starts_with("pressure-v1 data_used="), "{line}");
+            assert!(line.ends_with(&format!(" {state}")), "{line}");
+            assert_eq!(line.split(' ').count(), 6);
+            assert_eq!((p, n, f.status_calls), (pressure, 2, 1));
+        }
+        // Full metadata with data below total: exhaustion, not a shortfall.
+        let mut f = active_layout(vec![meta_line(2048)]);
+        let line = go_mode(Mode::Active, &OK2, &mut f, &[0, 1]).0.unwrap().0;
+        let used = 400 * kernel::CHUNK_BYTES;
+        let total = 4096 * kernel::CHUNK_BYTES;
+        assert!(line.contains(&format!("data_used={used} data_total={total} ")));
+        // Recovery: a fresh invocation on extended geometry is Covered.
+        let mut f = big_layout(vec![big_healthy()]);
+        let (line, p) = go_mode(Mode::Active, &OK2, &mut f, &[0, 1]).0.unwrap();
+        assert!(!p && line.ends_with(" Covered"), "{line}");
+    }
+
+    #[test]
+    fn active_unhealthy_or_malformed_gives_no_line() {
+        for s in [
+            line("7 100/2048 400/4096 - ro discard_passdown queue_if_no_space - 1024 "),
+            line("7 100/2048 400/4096 - rw discard_passdown queue_if_no_space needs_check 1024 "),
+            line("Fail"),
+            Ok(format!(
+                "0 {SECTORS} thin-pool 7 1/2 1/4096 - rw discard_passdown queue_if_no_space - 1 \n0 1 thin-pool x\n"
+            )
+            .into_bytes()),
+            Err("dmsetup failed".into()),
+        ] {
+            let mut f = active_layout(vec![s.clone()]);
+            let (r, n) = go_mode(Mode::Active, &OK2, &mut f, &[0, 1]);
+            assert!(r.is_err(), "{s:?}");
+            assert_eq!((n, f.status_calls), (1, 1), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn wrong_layout_for_either_mode_reads_no_status() {
+        // Active asked, inactive layout present (pool named csilab-pool).
+        let mut f = with_mapper(vec![healthy()]);
+        f.names = vec!["dm-4".into()];
+        let files = good_files("/sys/block/dm-4");
+        f.files.extend(files);
+        let (r, n) = go_mode(Mode::Active, &OK2, &mut f, &[0, 1]);
+        assert_eq!(r, Err("pool mapping not in active layout".into()));
+        assert_eq!((n, f.status_calls), (1, 0));
+        // Inactive asked, active layout present: the alias is refused.
+        let mut f = active_layout(vec![healthy()]);
+        let (r, n) = go_mode(Mode::Inactive, &OK2, &mut f, &[0, 1]);
+        assert!(r.is_err());
+        assert_eq!((n, f.status_calls), (1, 0));
+    }
+
+    #[test]
+    fn active_identity_faults_give_no_line() {
+        let tp = format!("{}\n", kernel::expected_uuid(VU, LU));
+        // Alias only: hidden target absent.
+        let mut f = active_layout(vec![healthy()]);
+        f.names.retain(|n| n != "dm-4");
+        assert!(go_mode(Mode::Active, &OK2, &mut f, &[0, 1]).0.is_err());
+        assert_eq!(f.status_calls, 0);
+        // Same hidden name, wrong UUID.
+        let mut f = active_layout(vec![healthy()]);
+        f.files.insert(
+            "/sys/block/dm-4/dm/uuid".into(),
+            b"LVM-other-tpool\n".to_vec(),
+        );
+        assert!(go_mode(Mode::Active, &OK2, &mut f, &[0, 1]).0.is_err());
+        assert_eq!(f.status_calls, 0);
+        // Duplicate exact UUID.
+        let mut f = active_layout(vec![healthy()]);
+        f.names.push("dm-9".into());
+        f.files
+            .insert("/sys/block/dm-9/dm/uuid".into(), tp.clone().into_bytes());
+        let (r, _) = go_mode(Mode::Active, &OK2, &mut f, &[0, 1]);
+        assert_eq!(r, Err("pool mapping uuid not unique".into()));
+        assert_eq!(f.status_calls, 0);
+        // Name, dev or size changed across the status read.
+        for (k, first, second) in [
+            ("dm/name", "csilab-pool-tpool\n", "csilab-pool\n"),
+            ("dev", "253:4\n", "253:5\n"),
+            ("size", "524288\n", "1048576\n"),
+        ] {
+            let mut f = active_layout(vec![healthy()]);
+            let q = f.drift.entry(format!("/sys/block/dm-4/{k}")).or_default();
+            q.push_back(first.as_bytes().to_vec());
+            q.push_back(second.as_bytes().to_vec());
+            let (r, n) = go_mode(Mode::Active, &OK2, &mut f, &[0, 1]);
+            assert!(r.is_err(), "{k}");
+            assert_eq!((n, f.status_calls), (1, 1), "{k}");
+        }
+    }
+
+    #[test]
+    fn active_boot_and_time_failures_give_no_line() {
+        let mut f = active_layout(vec![meta_line(2048)]);
+        let (r, n) = go_mode(Mode::Active, &[Err("not root")], &mut f, &[0]);
+        assert_eq!((r, n, f.status_calls), (Err("not root".into()), 1, 0));
+        for b in [[Ok("b1"), Err("not root")], [Ok("b1"), Ok("b2")]] {
+            let mut f = active_layout(vec![meta_line(2048)]);
+            let (r, n) = go_mode(Mode::Active, &b, &mut f, &[0, 1]);
+            assert!(r.is_err());
+            assert_eq!((n, f.status_calls), (2, 1));
+        }
+        for times in [[0, POLL_TIMEOUT + 1], [10, 9]] {
+            let mut f = active_layout(vec![meta_line(2048)]);
+            assert!(go_mode(Mode::Active, &OK2, &mut f, &times).0.is_err());
+            assert_eq!(f.status_calls, 1);
+        }
+    }
+
+    /// Mapper-resolved fixture over the extended 512 MiB pool.
+    fn big_layout_mapper(status: Vec<Result<Vec<u8>, String>>) -> Fake {
+        let mut f = with_mapper(status);
+        f.files.insert(
+            "/sys/dev/block/253:4/size".into(),
+            format!("{BIG_SECTORS}\n").into_bytes(),
+        );
+        f
+    }
+}
+
 /// Growth of kernel data used above the first guard's reading exceeded one
 /// full `create::LV_BYTES` charge.
 pub const USAGE_DATA_GROWTH: &str = "kernel pool data growth exceeds lab charge";
 /// Growth of kernel metadata used above the first guard's reading exceeded
 /// `create::META_CHARGE`.
 pub const USAGE_META_GROWTH: &str = "kernel pool metadata growth exceeds lab charge";
+/// [`Lifetime`] only: absolute kernel data used exceeded one whole
+/// `create::LV_BYTES` charge. Assumes the exclusive single-thin fixture.
+pub const USAGE_DATA_ABSOLUTE: &str = "kernel pool data used exceeds one lab charge";
 
 /// First, peak and last kernel bytes of one used counter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -286,7 +872,7 @@ impl Track {
 /// baseline by more than `create::LV_BYTES` or metadata used by more than
 /// `create::META_CHARGE` (equality passes, decreases pass). A refused
 /// reading is not recorded.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Usage {
     pub reads: u32,
     pub data: Option<Track>,
@@ -349,6 +935,26 @@ impl Usage {
 pub struct Lifetime {
     pub(crate) active: kernel::ActiveGuard,
     pub(crate) usage: Usage,
+    /// Plain init-pair-connect only: the Connect-preflight through
+    /// Disconnect-preflight window over the same committed samples.
+    pub(crate) interval: Option<Interval>,
+}
+
+pub const INTERVAL_ORDER: &str = "connect interval order invalid";
+pub const INTERVAL_MISSING: &str = "connect interval samples missing";
+pub const INTERVAL_STALE: &str = "connect interval stale";
+
+/// Read-only interval over [`Lifetime`]'s committed samples. `start` and
+/// `end` are lifetime read ordinals; `count` includes the baseline (the
+/// committed last sample at `start`). Point samples only: no continuous
+/// peak and no attribution to resync. Never governs admission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Interval {
+    pub start: u32,
+    pub end: Option<u32>,
+    pub data: Track,
+    pub meta: Track,
+    pub count: u32,
 }
 
 impl Lifetime {
@@ -363,7 +969,90 @@ impl Lifetime {
         if lvs != Some((s.data_total, s.meta_total)) {
             return Err(kernel::LVS_DRIFT.into());
         }
-        self.usage.observe(&s)
+        // Observe on a clone so a refused sample is never committed. Growth
+        // errors keep precedence; then absolute data used must fit one whole
+        // LV charge (exclusive single-thin fixture). Metadata stays
+        // growth-only: pool overhead makes absolute metadata incomparable.
+        let mut next = self.usage.clone();
+        next.observe(&s)?;
+        if s.data_used > crate::create::LV_BYTES {
+            return Err(USAGE_DATA_ABSOLUTE.into());
+        }
+        // Interval accounting is derived from the committed sample only and
+        // never governs admission; a refused sample above never reaches it.
+        let mut interval = self.interval;
+        if let Some(iv) = interval.as_mut().filter(|iv| iv.end.is_none()) {
+            iv.data.push(s.data_used);
+            iv.meta.push(s.meta_used);
+            iv.count = iv.count.checked_add(1).ok_or("interval count overflow")?;
+        }
+        self.usage = next;
+        self.interval = interval;
+        Ok(())
+    }
+
+    /// Opens the one connect interval at the committed last sample. Refused
+    /// without a committed sample or when an interval already began.
+    pub fn begin_interval(&mut self) -> Result<(), String> {
+        if self.interval.is_some() {
+            return Err(INTERVAL_ORDER.into());
+        }
+        let (Some(d), Some(m)) = (self.usage.data, self.usage.meta) else {
+            return Err(INTERVAL_MISSING.into());
+        };
+        if self.usage.reads == 0 {
+            return Err(INTERVAL_MISSING.into());
+        }
+        self.interval = Some(Interval {
+            start: self.usage.reads,
+            end: None,
+            data: Track::new(d.last),
+            meta: Track::new(m.last),
+            count: 1,
+        });
+        Ok(())
+    }
+
+    /// Freezes the open interval at the committed read ordinal. Requires
+    /// at least one fresh committed sample after the start and an exact
+    /// count of `1 + (end - start)`.
+    pub fn end_interval(&mut self) -> Result<(), String> {
+        let Some(iv) = self.interval.as_mut() else {
+            return Err(INTERVAL_ORDER.into());
+        };
+        if iv.end.is_some() {
+            return Err(INTERVAL_ORDER.into());
+        }
+        let end = self.usage.reads;
+        let fresh = end.checked_sub(iv.start).ok_or(INTERVAL_STALE)?;
+        if fresh == 0 {
+            return Err(INTERVAL_STALE.into());
+        }
+        if fresh.checked_add(1) != Some(iv.count) {
+            return Err(INTERVAL_MISSING.into());
+        }
+        iv.end = Some(end);
+        Ok(())
+    }
+
+    /// The frozen interval's `ConnectUsage` line; refused unless ended.
+    pub fn interval_summary(&self) -> Result<String, String> {
+        let Some(iv) = self.interval else {
+            return Err(INTERVAL_MISSING.into());
+        };
+        let Some(end) = iv.end else {
+            return Err(INTERVAL_ORDER.into());
+        };
+        if end.checked_sub(iv.start).and_then(|f| f.checked_add(1)) != Some(iv.count)
+            || end > self.usage.reads
+        {
+            return Err(INTERVAL_STALE.into());
+        }
+        let (d, m) = (iv.data, iv.meta);
+        Ok(format!(
+            "ConnectUsage start_read={} end_read={end} samples={} data_first={} data_peak={} data_last={} meta_first={} meta_peak={} meta_last={}\n",
+            iv.start, iv.count, d.first, d.peak, d.last, m.first, m.peak, m.last
+        ))
     }
 
     pub fn check(&mut self, vg_uuid: &str, pool_uuid: &str, lvs: Totals) -> Result<(), String> {
@@ -771,6 +1460,71 @@ mod tests {
             assert_eq!(lines.len() as u32, at / 2 - 1);
             assert_eq!(r.script.borrow().len() as u32, 3 - at / 2);
         }
+    }
+
+    fn delay_at(plan: Vec<(u32, Millis)>) -> impl FnMut(u32, &Cell<Millis>) -> Result<(), String> {
+        move |k, c| {
+            for &(at, ms) in &plan {
+                if k == at {
+                    c.set(c.get() + ms);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn slow_first_guard_means_no_poll() {
+        let mut r = rig(vec![fits(), fits()]);
+        let (res, lines) = go_with(&mut r, 2, delay_at(vec![(1, POLICY.max_age + 1)]));
+        assert_eq!(res, Err("capacity: Stale".into()));
+        assert!(lines.is_empty());
+        assert_eq!(r.script.borrow().len(), 2, "no poll");
+        assert!(!r.m.release(ID), "no charge");
+    }
+
+    #[test]
+    fn slow_later_first_guard_keeps_held_charge_without_poll() {
+        let mut r = rig(vec![fits(), fits(), fits()]);
+        let (res, lines) = go_with(&mut r, 3, delay_at(vec![(3, POLICY.max_age + 1)]));
+        assert_eq!(res, Err("capacity: Stale".into()));
+        assert_eq!(statuses(&lines), ["Held"]);
+        assert_eq!(r.script.borrow().len(), 2, "no further polls");
+        assert!(r.m.release(ID) && !r.m.release(ID), "exactly one charge");
+    }
+
+    #[test]
+    fn split_guard_delays_are_cumulative() {
+        // The poll itself takes 10 ms of fake time.
+        let a = POLICY.max_age / 2;
+        for (first, later) in [(1, 2), (3, 4)] {
+            // Exact inclusive boundary passes.
+            let b = POLICY.max_age - 10 - a;
+            let mut r = rig(vec![fits(), fits()]);
+            let (res, lines) = go_with(&mut r, 2, delay_at(vec![(first, a), (later, b)]));
+            assert_eq!(res, Ok(false));
+            assert_eq!(statuses(&lines), ["Held", "Held"]);
+            assert!(r.m.release(ID) && !r.m.release(ID));
+            // One more millisecond: no admission, no line, no later poll.
+            let mut r = rig(vec![fits(), fits(), fits()]);
+            let (res, lines) = go_with(&mut r, 3, delay_at(vec![(first, a), (later, b + 1)]));
+            assert_eq!(res, Err("capacity: Stale".into()));
+            let done = (first / 2) as usize;
+            assert_eq!(lines.len(), done);
+            assert_eq!(r.script.borrow().len(), 2 - done, "no later poll");
+            assert_eq!(r.m.release(ID), done == 1, "no leaked proposed charge");
+        }
+    }
+
+    #[test]
+    fn first_guard_at_exact_boundary_then_poll_is_stale() {
+        let mut r = rig(vec![fits(), fits()]);
+        let (res, lines) = go_with(&mut r, 2, delay_at(vec![(1, POLICY.max_age)]));
+        // Passes the pre-tick check, but the poll's 10 ms ages it out.
+        assert_eq!(res, Err("capacity: Stale".into()));
+        assert!(lines.is_empty());
+        assert_eq!(r.script.borrow().len(), 1);
+        assert!(!r.m.release(ID));
     }
 
     #[test]

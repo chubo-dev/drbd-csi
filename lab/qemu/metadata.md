@@ -160,7 +160,7 @@ cargo test -p drbd-csi --example guest_inventory -- \
 
 `DRBD_CSI_CREATE_BOOT` and `LV_UUID` are the create boot and LV UUID that
 the supervisor witnessed and retained outside the guest at creation, as for
-`init-metadata`; never read them back from the guest. All five single-guest
+`init-metadata`; never read them back from the guest. All single-guest
 tests in this file require both. Immediately after pinning the guest's
 create proof, and before the attempt check or any arming, each test
 requires the pinned create boot and binding to equal those two values and
@@ -299,6 +299,167 @@ establish it: a nonzero activity log region and a zero superblock, then the
 identical partial state, attempt marker and binding after a reboot. The test
 never reads or logs device bytes. No retry, resume or reinitialization. Any
 unknown outcome means discard the guest.
+
+## Exit before drbdmeta
+
+This ignored Linux test (#11) checks that abrupt loss of the real guest
+initialization process, immediately after the one-time authorization is
+spent and before any utility call, cannot cause a second dispatch after a
+reboot. Unlike `stop_before_drbdmeta`, the call never returns, so unwinding
+and destructors are not a confounder. Use one new dedicated disposable
+single v2 guest, prepared exactly as for the interruption test above. Never
+reuse a guest, and never use one that has run any `init-*` mode or another
+test in this file.
+
+Before running, independently record the LV identity, verify the entire LV
+reads as zero, check the bound LV UUID against the original witness, and
+verify the plan and the absence of `/root/lifecycle/metadata-attempt`.
+Use the already verified Linux test executable for the example, installed
+as `/root/guest-tests` in the guest. Run only the exact test in its own
+process so you can observe its exit status directly.
+
+```sh
+if DRBD_CSI_EXIT_METADATA=YES VG_UUID=... POOL_UUID=... HOSTNAME=csiN \
+  DRBD_CSI_CREATE_BOOT=... LV_UUID=... \
+  /root/guest-tests --ignored --exact initialize::stop::exit_before_drbdmeta --test-threads=1
+then
+  exit 1
+else
+  status=$?
+fi
+test "$status" = 86 || exit 1
+```
+
+Only the exact `DRBD_CSI_EXIT_METADATA=YES` enables this test, and it
+enables no other; `DRBD_CSI_STOP_METADATA` and the other opt-ins do not
+enable it. Inputs and preconditions are refused before dispatch exactly as
+for `stop_before_drbdmeta`, through the same shared setup and exact plan
+check. It then runs `init-attach`'s path (attach, no pair, mandatory caller
+history) with every real guard and the full outer charge. At the final tool
+closure only, it calls `std::process::exit(86)`: no panic, no Rust
+destructors and no utility. Any return from the guarded path fails the
+test. A normal test result, including "ok", is never proof.
+
+The trial is valid only if all of these hold, checked independently:
+
+1. The test process exit status is exactly 86. Any other status, an earlier
+   refusal or failure, or an ordinary pass invalidates the trial.
+2. With read-only commands, the attempt marker equals the original plan
+   line, the plan marker, binding and create witness are unchanged, and the
+   whole LV still reads as zeros. The minor is absent and DRBD is idle.
+3. Reboot the guest and record a boot ID distinct from both the create boot
+   and the boot that ran this test (the init boot).
+4. Repeat the read-only checks in step 2.
+5. Run `reboot_spent_attempt` below with `DRBD_CSI_INIT_BOOT` set to the
+   init boot from your own records. It must pass with the exact
+   `... already exists` refusal and zero closure calls.
+6. Repeat the read-only checks once more, then discard the guest.
+
+Absent or wrong opt-in, wrong caller history, a missing plan, an earlier
+failure, an ordinary success, a wrong exit status, a marker mismatch, a
+nonblank LV or a reused boot ID invalidates the trial. Do not retry on any
+ambiguity. Never delete the attempt or make a spend retryable, never run the
+real `drbdmeta` and never attach. This is a process exit, not a power
+failure or SIGKILL, and it shows nothing about a completed utility call. Do
+not log raw device bytes.
+
+## Exit after drbdmeta
+
+This ignored Linux test (#11) checks that abrupt loss of the real guest
+initialization process, after the real `drbdmeta` returned success but
+before any readback, attach or acknowledgement to the caller, cannot cause
+a second dispatch after a reboot. Use one new dedicated disposable single
+v2 guest, prepared exactly as for the interruption test above. Never reuse
+a guest, and never use one that has run any `init-*` mode or another test
+in this file. Record the same independent preconditions as for "Exit before
+drbdmeta", and retain the create boot ID externally.
+
+Run only the exact test in a fresh process of the verified executable so
+you observe its exit status directly:
+
+```sh
+if DRBD_CSI_POST_EXIT_METADATA=YES VG_UUID=... POOL_UUID=... HOSTNAME=csiN \
+  DRBD_CSI_CREATE_BOOT=... LV_UUID=... \
+  /root/guest-tests --ignored --exact initialize::stop::exit_after_drbdmeta --test-threads=1
+then
+  exit 1
+else
+  status=$?
+fi
+test "$status" = 87 || exit 1
+```
+
+Only the exact `DRBD_CSI_POST_EXIT_METADATA=YES` enables this test, and it
+enables no other; none of the other opt-ins enable it. Inputs and
+preconditions are refused before dispatch through the same shared setup and
+exact plan check as `exit_before_drbdmeta`. It then runs `init-attach`'s
+path (attach, no pair, mandatory caller history) with every real guard and
+the full outer charge. At the final tool closure only, it calls
+`run_tool` for the real `drbdmeta` exactly once. A utility failure
+propagates unchanged and the test fails without exiting. Only on success
+does it call `std::process::exit(87)`. Init never sees the success, so
+nothing is read back, attached, retried or resumed. Any return from the
+guarded path fails the test; a normal test result is never proof.
+
+The trial is valid only if all of these hold, checked independently:
+
+1. The test process exit status is exactly 87. Any other status, an earlier
+   refusal, a utility failure or an ordinary pass invalidates the trial.
+2. With read-only commands, the attempt marker equals the original plan
+   line, and the plan marker, binding and create witness are unchanged. The
+   utility state matches the idle post-success shape from
+   `lost_drbdmeta_success`: exactly one root-owned regular single-link
+   `/var/lib/drbd/drbd-minor-100.lkbd`, the minor absent and DRBD idle.
+   Check independently for a fresh v09 metadata structure (blank metadata
+   invalidates the trial), that the exposed data area outside the metadata
+   still reads as zeros, and record digests of the geometry and bitmap.
+3. Reboot the guest and record a boot ID distinct from both the create boot
+   and the init boot that ran this test.
+4. Repeat the checks in step 2; the geometry and bitmap digests must match.
+5. Run `reboot_spent_attempt` with `DRBD_CSI_INIT_BOOT` set to the init
+   boot from your own records. It must pass with the exact
+   `... already exists` refusal and zero closure calls.
+6. Repeat the checks once more, keep the markers, then discard the guest.
+
+Absent or wrong opt-in, another opt-in alone, swapped caller history, a
+missing proof or stale plan, a utility failure, a wrong exit status,
+unchanged blank metadata, a marker mismatch or a reused boot ID invalidates
+the trial. Do not retry on any ambiguity, never delete the attempt and never
+run the utility a second time. This is a process exit, not a power failure
+or SIGKILL. Do not log raw device bytes.
+
+## Spent attempt after another reboot
+
+This ignored Linux test (#11) checks that the real single-guest
+initialization caller still refuses a spent attempt after another reboot.
+Use only a disposable guest that already ran one interruption, lost-success,
+partial-write or exit test above, then rebooted with its markers retained. Hold
+the isolated fixture exclusively throughout. Order: spend the attempt,
+record that boot ID externally, reboot, run your independent read-only
+device and checksum checks, run this test, then repeat those checks. The
+create and init boot IDs come from the supervisor's own records, never from
+the guest. As root:
+
+```sh
+DRBD_CSI_REBOOT_SPENT=YES VG_UUID=... POOL_UUID=... HOSTNAME=csiN \
+DRBD_CSI_CREATE_BOOT=... DRBD_CSI_INIT_BOOT=... LV_UUID=... \
+cargo test -p drbd-csi --example guest_inventory -- \
+  --ignored --exact initialize::stop::reboot_spent_attempt
+```
+
+Only the exact `DRBD_CSI_REBOOT_SPENT=YES` enables this test, and it
+enables no other. It requires single mode, a create boot, init boot and
+current boot that are all valid and distinct, the pinned witnessed create
+proof matching the caller history and `LV_UUID`, and plan and attempt
+markers both pinned to the exact plan line for the init boot. A delete
+attempt refuses the test. It then makes one `init-metadata` call (no attach)
+with a refusal-only closure, and passes only on the exact
+`... already exists` refusal with zero closure calls. Afterwards it requires
+the same boot, the original proof and both original marker pins. It does
+not read DRBD state or device bytes, and it never recreates markers, cleans
+up, attaches or reinitializes. A spent marker is never a completion receipt.
+A pass does not show that restored state is identical. Only your independent
+checks can show that.
 
 ## Lost final DelResource acknowledgement
 

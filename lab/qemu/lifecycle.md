@@ -178,6 +178,18 @@ never reset, not on an `Idle` tick, decreased usage or teardown): the
 and geometry pinned) with the strict charge plus reserve, then
 `monitor::Usage` on that same status, refusing growth above the original
 baseline by more than one data charge or `META_CHARGE` (equality passes).
+After the growth check passes, the same status's absolute kernel
+`data_used` must not exceed one whole `LV_BYTES` charge (equality passes),
+else terminal `USAGE_DATA_ABSOLUTE`; this closes the case where growth from
+a nonzero first sample fits (for example 1 chunk then 2049) but the pool
+already holds more than one LV. `Usage` is observed on a copy and only
+committed when both checks pass, so a refused sample is never kept, and
+the shared `monitor-usage` semantics are unchanged. This assumes the
+exclusive single 128 MiB thin fixture with no other thin or snapshot;
+absolute metadata stays growth-only because pool metadata overhead makes
+it incomparable to the LV charge. Like the rest, it is a sampled point
+check: it does not prove actual sparse resync allocation or rule out
+exhaustion between samples.
 Between that read and `Usage`, the kernel `data_total`/`meta_total` bytes
 must exactly equal the `lvs` totals of the one outer observation retained
 after the tick and revalidation (the same observation whose time feeds the
@@ -830,6 +842,74 @@ later writes. Any absent identity, nonempty dump, drift on either side,
 malformed status, overflow, excess or output error stops with the attempt
 spent, no success line and no further storage effect.
 
+Kernel agreement (both the joined measurement and this post-detach one):
+the single thin read is bracketed, inside the outer gates, by one fresh
+capacity check immediately before and one immediately after on the same
+pinned held identity. Each check must commit exactly one new lifetime guard
+sample (otherwise stale), and that sample's kernel pool data used must be
+present and exactly equal to MAPPED * 512. The held charge must be the full
+fixed `LV_BYTES`. The whole check/read/check bracket is also one bounded
+observation: a monotonic clock is sampled immediately before the first check
+and after each check and the read, every sample must be no earlier than the
+previous one, and the last must be at most 5000 ms (inclusive) after the
+first, so individually timely steps cannot hide a delayed thin read. A
+backward or expired sample stops at once with no further read. This bounds
+only the observation, not the time to print or later validity. Any discrepancy, even one 64 KiB chunk on either side or a
+transient mismatch that returns to the original value, a missing or stale
+sample, overflow, changed identity or read error stops before any line is
+printed and before agreement, with no retry, fallback or guard reset. This
+relies on the explicit fixture having no other thins, sharing, snapshots or
+parallel activity, and is taken only at quiescent points, never during a
+moving resync. It does not infer identity or continuous exclusion from the
+counters, and it is not a proof of behaviour under physical pool exhaustion
+or that a sparse resync stays sparse; neither has been demonstrated.
+
+On the single native attach and the `init-pair-connect` trial only (excluding
+agreement, hold, audit, diagnose and path modes), a successful `AfterDetach` is followed by one more
+flushed line from the samples the lifetime guard already kept from its
+first read through the final detached gates:
+`NativeUsage reads=R data_first=.. data_peak=.. data_last=..
+data_peak_growth=.. meta_first=.. meta_peak=.. meta_last=..
+meta_peak_growth=..` (one line, raw pool bytes). No extra reads or reset.
+It requires at least 4 reads, both tracks, peak at least first and last,
+and peak growth within `LV_BYTES` / `META_CHARGE` (equality passes). The
+peak is the maximum of discrete guard samples, not a continuous peak; the
+growth is pool-wide and not attributed to this LV or to resync. Any
+refusal or output error stops with no success line.
+
+On plain `init-pair-connect` only (not agreement), a successful
+`NativeUsage` is followed by one more flushed line:
+`ConnectUsage start_read=S end_read=E samples=N data_first=.. data_peak=..
+data_last=.. meta_first=.. meta_peak=.. meta_last=..` (raw pool bytes).
+It is an interval over the very same committed lifetime guard samples,
+with no extra reads, mutations, threads, deadlines or gate changes. It opens
+at Connect preflight after the final capacity gate and before the final
+approvals and clock tick, from the already committed last sample (lifetime
+read ordinal `S`, included as baseline). It closes at Disconnect preflight
+after the final state gate and before its approvals and clock tick (ordinal
+`E`), so on the right side it includes the retreat. Attach samples before
+`S` and teardown samples after `E` are excluded. `N = E - S + 1` exactly;
+at least one fresh sample after `S` is required. Missing samples, duplicate
+or backwards marks, stale ordinals, a refused gate inside the interval or an
+output error stop with no success line, with no retry or fallback. The
+lifetime budget, not interval growth, governs admission. The peak is the
+maximum of discrete samples, not a continuous peak, and nothing is attributed
+to resync. This run authorizes no resync: it does not show real sync traffic
+or its pool use, and does not prove behaviour under data or metadata
+exhaustion.
+
+The read-only `drbd_discover --lineage-934` line ends with
+` effective_sectors=N received_sectors=N sent_sectors=N`: the device
+effective size and the joined peer's received and sent counters, all in
+512-byte sectors, each exactly equal across both complete samples (any
+drift, in either direction, refuses with no line). These are quiescent
+joined baseline observations only, not traffic proof or authority: the
+underlying 9.3.4 counters are `unsigned int` and can reset or wrap, and
+failed transfers can be counted. Measuring thin usage against real transfer
+independently requires uninterrupted custody, before/during/after bilateral
+transfer and convergence evidence, and pool and LV samples compared
+separately. Never infer completion from these counters alone.
+
 ### Joined allocation point (`init-pair-connect`)
 
 On each side of the disposable connect trial, `await_join` brackets one
@@ -922,6 +1002,21 @@ and `PoolModel::admit` to each of the three geometries with nonzero
 metadata use.
 
 ## Periodic capacity probe
+
+For the periodic pool, active, usage and next-volume monitors, one 5000 ms
+window starts just before the first guard of each due sample. It covers both
+guards, the LVM poll, admission or revalidation and the last check before
+reporting. The one-shot next-volume check starts that window just before
+the first kernel read. A first guard taking 5001 ms prevents the poll.
+With 3000 ms before the poll, 10 ms inside it and 1990 ms after it, the
+sample still fits. One more millisecond stops reporting. The poller's own
+timeout and observation age still apply.
+
+Clock rollback or expiry invalidates capacity. A delay after admission
+suppresses the sample and terminates the invocation with any held charge
+retained until monitor drop. The periodic next-volume probe still releases
+its hypothetical second charge. No usage summary follows a failed sample.
+These checks do not bound output latency or confer authority to mutate storage.
 
 `guest_inventory monitor-pool VG_UUID POOL_UUID HOSTNAME SAMPLES` is
 read-only and independent of create and delete. `SAMPLES` must be a
@@ -1030,6 +1125,96 @@ Other naming conventions fail closed. Physical
 metadata exhaustion is not demonstrated: only injected status text is
 tested. The identity reads before and after the status read cannot detect
 ABA changes between them.
+
+### Kernel pressure inspection
+
+`guest_inventory inspect-pressure VG_UUID POOL_UUID HOSTNAME` is a
+read-only, single-shot report for the inactive fixed pool fixture only
+(64 KiB chunks, no thin active). It validates the identity and runs
+`check_guest`, performs exactly one strict `monitor-pool` kernel read (the
+same identity, `dmsetup status --noflush`, identity, decode path as the
+`monitor-pool` guard, unpinned), then validates and runs `check_guest`
+again with the same boot ID. Everything from before the first guest check
+through the second must fit within the 5000 ms poll timeout (inclusive,
+monotonic). It never runs `lvs`, never admits or holds a charge, never
+retries and writes nothing.
+
+On success it prints exactly one line:
+
+```
+pressure-v1 data_used=B data_total=B meta_used=B meta_total=B STATE
+```
+
+with decoded kernel bytes and `STATE` the first of `DataFull`,
+`MetaFull`, `DataShort`, `MetaShort` or `Covered`, using the same full
+veto and single-charge cover (128 MiB data, 1 MiB metadata, policy
+reserves, metadata reserve counted once) as `monitor-pool`'s guard.
+`Covered` is hypothetical kernel-only headroom and grants nothing. The
+four pressure states exit nonzero after printing; `Covered` exits 0.
+Malformed or unhealthy status (`ro`, `needs_check`, unknown state),
+overflow, identity failure or drift, boot change, timeout, clock
+rollback or any command failure prints no line and exits nonzero.
+
+`MetaFull` with data below its total is healthy `rw` status with zero
+reported free metadata blocks; it separates that from an ordinary
+`MetaShort` charge shortfall. It is not the kernel's metadata exhaustion
+state: Linux v6.18 (`drivers/md/dm-thin.c`) switches the pool to
+`PM_OUT_OF_METADATA_SPACE` on exhaustion and reports it as `ro`, which
+every `inspect-pressure` variant refuses with no line (see
+`inspect-read-only-full` below). Resumption after an extension is
+shown only by a fresh invocation reporting `Covered` on healthy status.
+The counters say nothing about `ENOSPC` outcomes, repair or production
+geometry, and the identity bracket cannot detect ABA changes.
+
+`guest_inventory inspect-pressure-active VG_UUID POOL_UUID HOSTNAME` is
+the same single-shot report (same validation, guest/boot bracket, 5000 ms
+bound, line, states, exit codes, no `lvs`, no admission, no retry, no
+writes) for the hidden layout. On Alpine, as observed in the lab, the
+`csilab-pool` alias becomes a linear mapping as soon as one thin LV
+exists, even when that thin LV is inactive, so the strict
+`inspect-pressure` read then refuses the alias. The active variant never
+reads the alias: it scans `/sys/block` for the unique `dm-N` carrying the
+exact `-tpool` UUID, requires its name to be `csilab-pool-tpool`, issues
+one `dmsetup status --noflush` by its device number, rereads the same
+name, device number, UUID and size, and decodes the single status line at
+that size with the same classifier. The layout is chosen by the operator
+and never inferred; there is no fallback between the two commands.
+An alias-only layout, the hidden name with a different UUID, a duplicate
+exact UUID, the pool still named `csilab-pool`, name/device/size changes
+across the read, malformed or unhealthy status, boot change, lateness or
+clock rollback all print no line and exit nonzero, with at most one
+status read and none when the first identity read fails. This reports
+injected-status behavior only; physical exhaustion is not demonstrated.
+
+`guest_inventory inspect-read-only-full VG_UUID POOL_UUID HOSTNAME` is a
+separate diagnostic for the hidden layout only, with the same identity
+validation, guest/boot bracket, 5000 ms bound and single active-layout
+read as `inspect-pressure-active` (no fallback, no extra I/O). The status
+must be strict `ro` with no held root, no `needs_check`, every geometry
+check passing, metadata used equal to its total (zero reported free
+blocks) and data used below its total. Only then does it print exactly
+
+```
+refused-v1 ro no-reported-metadata-space
+```
+
+and it always exits nonzero, whether or not it printed. `ro` with room
+(for example `511/512`), both full, `rw` full, `needs_check`, unknown
+fields, overflow, data size mismatch, identity drift on either side,
+boot change, lateness or clock rollback print nothing.
+
+The kernel subtracts its metadata reserve before reporting free blocks,
+so `512/512` means no *reported* space, not that every block is used,
+and `511/512` is reported room. Linux v6.18 reports `ro` both for
+`PM_OUT_OF_METADATA_SPACE` and for an ordinary read-only pool (for
+example after a metadata operation failure or an explicit read-only
+mode), so the line is consistent with metadata exhaustion but does not
+diagnose its cause. It is a separate snapshot from any
+`inspect-pressure` run. On `ro` the operator stops: the command never
+infers that repair, `thin_check` or an extension is appropriate, never
+admits or authorizes writes, and every guard and `decode` still refuse
+the same status. Physical exhaustion, a supported recovery procedure
+and DRBD resync remain undemonstrated.
 
 ### Active-layout probe
 

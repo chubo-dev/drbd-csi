@@ -381,6 +381,45 @@ fn main() -> std::process::ExitCode {
             }
         };
     }
+    let inspect_mode = match std::env::args().nth(1).as_deref() {
+        Some("inspect-pressure") => Some(("inspect-pressure", monitor::Mode::Inactive)),
+        Some("inspect-pressure-active") => Some(("inspect-pressure-active", monitor::Mode::Active)),
+        _ => None,
+    };
+    if let Some((cmd, mode)) = inspect_mode {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        let [vg, pool, host] = args.as_slice() else {
+            eprintln!("guest_inventory: usage: {cmd} VG_UUID POOL_UUID HOSTNAME");
+            return std::process::ExitCode::FAILURE;
+        };
+        return match monitor::inspect_pressure(mode, vg, pool, host) {
+            Ok(false) => std::process::ExitCode::SUCCESS,
+            Ok(true) => {
+                eprintln!("guest_inventory: {cmd} observed kernel pool pressure");
+                std::process::ExitCode::FAILURE
+            }
+            Err(e) => {
+                eprintln!("guest_inventory: {cmd}: {e}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
+    if std::env::args().nth(1).as_deref() == Some("inspect-read-only-full") {
+        // Diagnostic only: always exits failure, printing the one refusal
+        // line only when strict `ro` with zero reported free metadata was
+        // confirmed inside the guest/boot bracket.
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        let [vg, pool, host] = args.as_slice() else {
+            eprintln!("guest_inventory: usage: inspect-read-only-full VG_UUID POOL_UUID HOSTNAME");
+            return std::process::ExitCode::FAILURE;
+        };
+        match monitor::inspect_read_only_full(vg, pool, host) {
+            Ok(true) => {}
+            Ok(false) => eprintln!("guest_inventory: inspect-read-only-full: not confirmed"),
+            Err(e) => eprintln!("guest_inventory: inspect-read-only-full: {e}"),
+        }
+        return std::process::ExitCode::FAILURE;
+    }
     if std::env::args().nth(1).as_deref() == Some("monitor-pool") {
         let args: Vec<String> = std::env::args().skip(2).collect();
         let [vg, pool, host, samples] = args.as_slice() else {
