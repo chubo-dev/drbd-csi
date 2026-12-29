@@ -494,16 +494,66 @@ class GuardedPair(tip.Pair):
         self.refused(0)
 
     # ------------------------------------------- issue 12 ordered manifest
-    def _refuse_before_launch(self, plans=None, over=None):
+    def _refuse_before_launch(self, plans=None, over=None, msg=None):
+        self.assertIsNotNone(msg)  # every refusal names its exact reason
         self.lplans = plans if plans is not None else self.good_plans()
         self.pin_over = over or {}
         with self._no_spawn():
-            with self.assertRaises(ValueError):
+            with self.assertRaises(ValueError) as cm:
                 self.start_pair()
+        self.assertEqual(str(cm.exception), msg)
         self.assertEqual(self.recs, [])
 
     def test_reversed_plans_refused_before_launch(self):
-        self._refuse_before_launch(self.good_plans()[::-1])
+        self._refuse_before_launch(self.good_plans()[::-1], msg="approved local rows")
+
+    # Malformed ORIGINAL approval: the caller pinned the malformed rows
+    # themselves (scoped to each case), so the approved-rows equality passes
+    # and only the structural manifest check can refuse. Distinct from the
+    # later-substitution tests above/below, which fail at "approved local rows".
+    def _refuse_original(self, plans, msg):
+        bad_pin = encode([local_of(dataclasses.asdict(p)) for p in plans])
+        try:
+            with patch.object(self, "local_pin", bad_pin):
+                self._refuse_before_launch(plans, msg=msg)
+        finally:
+            self.pin_over = {}
+            self.lplans = self.good_plans()
+        # The original pin is restored and still yields a valid manifest.
+        self.assertEqual(self.manifest()["nodes"][1]["local"]["vm_id"], UUID8)
+
+    def test_malformed_original_rows_refused_before_launch(self):
+        f0, f1, h = self.fx[0], self.fx[1], self.hosts
+        p0 = self.good_plans()[0]
+        self.assertEqual(self.manifest()["nodes"][0]["local"]["vm_id"], p0.uuid)  # positive
+        upper = UUID8.upper()
+        self.assertNotEqual(upper, UUID8)
+        self.assertEqual(str(uuidlib.UUID(upper)), UUID8)  # valid, but noncanonical
+        other = "0c9b8a7f-6e5d-4c3b-8a19-f0e1d2c3b4a5"
+        self.assertEqual(str(uuidlib.UUID(other)), other)
+        vm1_ro = os.open(os.path.join(f1.dir, "vm.qcow2"), os.O_RDONLY)  # synthetic only
+        self.addCleanup(os.close, vm1_ro)
+        p1 = dict(host=h[1], uuid=UUID8, mac=MAC8)
+        cases = (
+            ("host order", [f0.plan(host=h[1]), f1.plan(host=h[0], uuid=UUID8, mac=MAC8)]),
+            ("uuid", [p0, f1.plan(**dict(p1, uuid=upper))]),
+            ("uuid join", [p0, f1.plan(**dict(p1, uuid=other))]),
+            ("port join", [p0, f1.plan(port=p0.port, **p1)]),
+            ("duplicate mac", [p0, f1.plan(**dict(p1, mac=p0.mac))]),
+            ("duplicate directory", [p0, f1.plan(directory=f0.dir, **p1)]),
+            ("duplicate inode", [p0, f1.plan(vm_fd=f0.fds[0], **p1)]),
+            ("base access", [p0, f1.plan(base_fd=f1.fds[0], **p1)]),
+            ("base aliases a writable file", [p0, f1.plan(base_fd=vm1_ro, **p1)]),
+            ("base sharing", [p0, f1.plan(base_fd=f0.fds[3], **p1)]),
+        )
+        for msg, plans in cases:
+            with self.subTest(msg):
+                self._refuse_original(plans, msg)
+        self.start_pair()  # positive after: the untouched pins still launch
+        self.assertEqual(len(self.recs), 2)
+        self.assertTrue(self.ready())
+        self.assertIsNone(self.run_pair())
+        self.assertEqual(self.finish(), [C.Disposal(True, "disposed")] * 2 + [-9, -9])
 
     def test_crossed_fields_refused_before_launch(self):
         f0, f1, h = self.fx[0], self.fx[1], self.hosts
@@ -522,12 +572,12 @@ class GuardedPair(tip.Pair):
         }
         for name, plans in cases.items():
             with self.subTest(name):
-                self._refuse_before_launch(plans)
-        for name, over in {"endpoint": {1: {"port": tis_ssh.EP[0][0]}},
-                           "boot": {0: {"boot": other_boot}},
-                           "terminal-host": {0: {"host": h[1]}}}.items():
+                self._refuse_before_launch(plans, msg="approved local rows")
+        for name, over, msg in (("endpoint", {1: {"port": tis_ssh.EP[0][0]}}, "port join"),
+                                ("boot", {0: {"boot": other_boot}}, "terminal pins"),
+                                ("terminal-host", {0: {"host": h[1]}}, "terminal pins")):
             with self.subTest(name):
-                self._refuse_before_launch(over=over)
+                self._refuse_before_launch(over=over, msg=msg)
 
     def test_terminal_identity_is_launch_identity(self):
         good = self.good_plans()
@@ -553,11 +603,13 @@ class GuardedPair(tip.Pair):
                 a, b = getattr(p0, field), getattr(p1, field)
                 self.assertNotEqual(a, b)
                 self._refuse_before_launch([dataclasses.replace(p0, **{field: b}),
-                                            dataclasses.replace(p1, **{field: a})])
+                                            dataclasses.replace(p1, **{field: a})],
+                                           msg="approved local rows")
 
     def test_port_type_change_refused_before_launch(self):
         p0, p1 = self.good_plans()
-        self._refuse_before_launch([p0, dataclasses.replace(p1, port=float(p1.port))])
+        self._refuse_before_launch([p0, dataclasses.replace(p1, port=float(p1.port))],
+                                   msg="port type")
 
     def test_changed_controller_pins_refused_before_launch(self):
         good = self.good_plans()
@@ -576,7 +628,7 @@ class GuardedPair(tip.Pair):
             with self.subTest(name):
                 change()
                 try:
-                    self._refuse_before_launch(good)
+                    self._refuse_before_launch(good, msg="controller pins")
                 finally:
                     tis_ssh.EP = tterm.EP = ep
                     self.bound[0] = b0
