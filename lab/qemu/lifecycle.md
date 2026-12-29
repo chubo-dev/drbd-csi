@@ -1356,12 +1356,19 @@ No observation permits a storage operation.
 
 Bilateral offline comparison (`copy_usage.py`): after both peers'
 `monitor-copy` runs and an independently obtained detached
-`check-allocation` on each, concatenate on stdin, in this order, the source
+`check-allocation-pair` on each, concatenate on stdin, in this order, the source
 block (its sample lines with `peer=1`, its `usage` line, its
 `mapped_bytes=… budget_bytes=…` line) then the target block (`peer=0`), and
 run `python3 -I lab/qemu/copy_usage.py LEFT < bundle`. Both peers'
-`monitor-copy` and both detached `check-allocation` probes must have
-succeeded before a bundle is formed. `LEFT` is the only and required
+`monitor-copy` and both detached `check-allocation-pair` probes must have
+succeeded before a bundle is formed. Single-node `check-allocation` cannot
+read the paired markers. Run on each side
+`guest_inventory check-allocation-pair --run RUN VG_UUID POOL_UUID HOST
+LEFT RIGHT LV_UUID INIT_BOOT EXPECTED_PLAN` with the retained external
+complete `agree2 RUN …` line without its LF (never read from disk). `--run` is mandatory and the
+current boot must equal `INIT_BOOT`; it shares every `audit-pair-agree`
+gate, mutates nothing, claims no authority and prints only
+`mapped_bytes=N budget_bytes=B`. `LEFT` is the only and required
 argument: the externally pinned left guest name (`csi` plus 1 to 16 ASCII
 digits, such as a generated `csi12345678`), checked before any input is
 read. It is never inferred from the bundle and never echoed. It opens no

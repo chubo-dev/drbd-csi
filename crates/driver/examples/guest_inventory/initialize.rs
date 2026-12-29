@@ -166,7 +166,9 @@ pub use proof::{CreateProof, Expected};
 
 #[path = "initialize/audit.rs"]
 mod audit;
-pub use audit::{audit_pair, audit_pair_agree, diagnose_pair, diagnose_pair_agree};
+pub use audit::{
+    audit_pair, audit_pair_agree, check_allocation_pair, diagnose_pair, diagnose_pair_agree,
+};
 
 #[path = "initialize/agreement.rs"]
 mod agreement;

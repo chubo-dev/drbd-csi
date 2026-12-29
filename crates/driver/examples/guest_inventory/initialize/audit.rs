@@ -136,6 +136,44 @@ pub fn audit_pair_agree(
     })
 }
 
+/// `check-allocation-pair`: a mandatory installed run, checked before any
+/// IO. Pure; errors carry no values.
+fn require_run(run: Option<&str>) -> Result<(), String> {
+    run.map(|_| ())
+        .ok_or_else(|| "check-allocation-pair requires --run".into())
+}
+
+/// `check-allocation-pair`: the current boot must be the init boot (no
+/// reboot since the run). Pure; errors carry no values.
+fn require_init_boot(current: &str, init_boot: &str) -> Result<(), String> {
+    if current != init_boot {
+        return Err("boot changed since the run".into());
+    }
+    Ok(())
+}
+
+/// `check-allocation-pair`: the `audit-pair-agree` setup with a mandatory
+/// run and no reboot since it, then the same audit gates, emitting only
+/// `mapped_bytes=N budget_bytes=B`. Read-only; claims no authority.
+#[allow(clippy::too_many_arguments)]
+pub fn check_allocation_pair(
+    vg: &str,
+    pool: &str,
+    host: &str,
+    left: &str,
+    right: &str,
+    lv: &str,
+    init_boot: &str,
+    expected: &str,
+) -> Result<(), String> {
+    require_run(crate::placement::installed().and_then(|p| p.run()))?;
+    let ids = [vg, pool, host, left, right, lv, init_boot];
+    with_live(ids, Source::Agree(expected), |live, _| {
+        require_init_boot(live.boot, init_boot)?;
+        live.check_allocation_pair()
+    })
+}
+
 /// `diagnose-pair-agree`: `diagnose-pair` for an `init-pair-agree` run.
 #[allow(clippy::too_many_arguments)]
 pub fn diagnose_pair_agree(
@@ -283,6 +321,20 @@ fn with_live(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn check_allocation_pair_requires_run_and_same_boot() {
+        assert!(require_run(None).is_err());
+        assert_eq!(
+            require_run(Some("0123456789abcdef0123456789abcdef")),
+            Ok(())
+        );
+        let b = "0123456789abcdef0123456789abcdef";
+        assert_eq!(require_init_boot(b, b), Ok(()));
+        // A changed boot refuses even when the old plan would still validate.
+        let e = require_init_boot("fedcba9876543210fedcba9876543210", b).unwrap_err();
+        assert!(!e.contains(b));
+    }
 
     const VG: &str = "aaaaaa-bbbb-cccc-dddd-eeee-ffff-gggggg";
     const POOL: &str = "AAAAAA-BBBB-CCCC-DDDD-EEEE-FFFF-GGGGGG";

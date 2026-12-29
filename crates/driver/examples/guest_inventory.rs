@@ -109,6 +109,7 @@ fn main() -> std::process::ExitCode {
         | "diagnose-pair"
         | "audit-pair-agree"
         | "diagnose-pair-agree"
+        | "check-allocation-pair"
         | "monitor-next-pair"
         | "monitor-pending-pair"),
     ) = std::env::args().nth(1).as_deref()
@@ -149,21 +150,29 @@ fn main() -> std::process::ExitCode {
         }
         // The agree audits take LV_UUID INIT_BOOT EXPECTED_PLAN; the last is
         // the external agreement line without LF. Never inferred from markers.
-        if matches!(mode, "audit-pair-agree" | "diagnose-pair-agree") {
+        if matches!(
+            mode,
+            "audit-pair-agree" | "diagnose-pair-agree" | "check-allocation-pair"
+        ) {
             let [vg, pool, host, left, right, lv, init_boot, plan] = args else {
                 eprintln!(
                     "guest_inventory: usage: {mode} VG_UUID POOL_UUID HOST LEFT RIGHT LV_UUID INIT_BOOT EXPECTED_PLAN"
                 );
                 return std::process::ExitCode::FAILURE;
             };
+            // Mandatory validated run, refused before any IO.
+            if mode == "check-allocation-pair" && run.is_none() {
+                eprintln!("guest_inventory: {mode} refused: --run RUN is required");
+                return std::process::ExitCode::FAILURE;
+            }
             if let Err(e) = placement::install_run(host, left, right, run) {
                 eprintln!("guest_inventory: {mode} refused: {e}");
                 return std::process::ExitCode::FAILURE;
             }
-            let run = if mode == "diagnose-pair-agree" {
-                initialize::diagnose_pair_agree
-            } else {
-                initialize::audit_pair_agree
+            let run = match mode {
+                "diagnose-pair-agree" => initialize::diagnose_pair_agree,
+                "check-allocation-pair" => initialize::check_allocation_pair,
+                _ => initialize::audit_pair_agree,
             };
             return match run(vg, pool, host, left, right, lv, init_boot, plan) {
                 Ok(()) => std::process::ExitCode::SUCCESS,
