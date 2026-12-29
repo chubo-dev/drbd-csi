@@ -916,6 +916,106 @@ impl Usage {
             self.reads, d.first, d.peak, d.last, m.first, m.peak, m.last
         ))
     }
+
+    /// Last recorded kernel data and metadata used bytes.
+    fn last(&self) -> Option<KernelUsage> {
+        Some((self.data?.last, self.meta?.last))
+    }
+}
+
+/// Fixed refusal for any native transfer dump error; raw text is dropped.
+pub const TRANSFER_DUMP_FAILED: &str = "transfer dump failed";
+/// A guard without exactly one pending pre/post bracket.
+pub const TRANSFER_SAMPLE_INVALID: &str = "transfer sample invalid";
+
+type KernelUsage = (u64, u64);
+
+struct Bracket {
+    before: KernelUsage,
+    transfer: String,
+    after: Option<KernelUsage>,
+}
+
+/// `monitor-transfer` per-invocation state: at most one pending sample,
+/// filled by the pre guard (usage last plus one transfer dump) and the post
+/// guard (usage last), consumed once by the sample's output line.
+struct Transfer<'a> {
+    dump: Box<dyn FnMut() -> Result<String, String> + 'a>,
+    pending: Option<Bracket>,
+    pub dumps: u32,
+}
+
+impl<'a> Transfer<'a> {
+    pub fn new(dump: impl FnMut() -> Result<String, String> + 'a) -> Self {
+        Transfer {
+            dump: Box::new(dump),
+            pending: None,
+            dumps: 0,
+        }
+    }
+
+    /// Called after every successful guard with that guard's usage last.
+    fn after_guard(&mut self, last: Option<KernelUsage>) -> Result<(), String> {
+        let last = last.ok_or(TRANSFER_SAMPLE_INVALID)?;
+        match &mut self.pending {
+            None => {
+                self.dumps = self.dumps.checked_add(1).ok_or(TRANSFER_SAMPLE_INVALID)?;
+                let line = (self.dump)().map_err(|_| TRANSFER_DUMP_FAILED.to_string())?;
+                self.pending = Some(Bracket {
+                    before: last,
+                    transfer: line,
+                    after: None,
+                });
+            }
+            Some(sample) if sample.after.is_none() => sample.after = Some(last),
+            Some(_) => return Err(TRANSFER_SAMPLE_INVALID.into()),
+        }
+        Ok(())
+    }
+
+    /// Append the completed bracket to `line`, consuming the pending sample.
+    fn decorate(&mut self, line: String) -> Result<String, String> {
+        let Some(Bracket {
+            before: b,
+            transfer: t,
+            after: Some(a),
+        }) = self.pending.take()
+        else {
+            return Err(TRANSFER_SAMPLE_INVALID.into());
+        };
+        Ok(format!(
+            "{line} kernel_data_before={} kernel_meta_before={} kernel_data_after={} kernel_meta_after={} {t}",
+            b.0, b.1, a.0, a.1
+        ))
+    }
+}
+
+/// Wrap a guard (returning its usage last too) and an output sink for
+/// `run_geom`. Without `x` both pass through unchanged.
+fn hooked<'a, 'b: 'a>(
+    x: Option<&'a std::cell::RefCell<Transfer<'b>>>,
+    mut guard: impl FnMut() -> Result<(Totals, Option<KernelUsage>), String> + 'a,
+    mut out: impl FnMut(String) -> Result<(), String> + 'a,
+) -> (
+    impl FnMut() -> Result<Totals, String> + 'a,
+    impl FnMut(String) -> Result<(), String> + 'a,
+) {
+    (
+        move || {
+            let (t, last) = guard()?;
+            if let Some(x) = x {
+                x.borrow_mut().after_guard(last)?;
+            }
+            Ok(t)
+        },
+        move |l| match x {
+            Some(x) => {
+                let l = x.borrow_mut().decorate(l)?;
+                out(l)
+            }
+            None => out(l),
+        },
+    )
 }
 
 /// Invocation-owned lifetime veto for the native attach caller: one
@@ -1126,8 +1226,25 @@ fn monitor_mode(
     pool_uuid: &str,
     host: &str,
     samples: &str,
-    mut usage: Option<&mut Usage>,
+    usage: Option<&mut Usage>,
 ) -> Result<bool, String> {
+    monitor_mode_with(mode, vg_uuid, pool_uuid, host, samples, usage, None)
+}
+
+/// [`monitor_mode`] with an optional `monitor-transfer` hook, which requires
+/// `usage` (and so active mode).
+fn monitor_mode_with(
+    mode: Mode,
+    vg_uuid: &str,
+    pool_uuid: &str,
+    host: &str,
+    samples: &str,
+    mut usage: Option<&mut Usage>,
+    xfer: Option<&std::cell::RefCell<Transfer<'_>>>,
+) -> Result<bool, String> {
+    if xfer.is_some() && usage.is_none() {
+        return Err("transfer requires usage".into());
+    }
     if usage.is_some() && mode != Mode::Active {
         return Err("usage requires active mode".into());
     }
@@ -1151,29 +1268,64 @@ fn monitor_mode(
     // One pin per invocation: never reset, so drift ends the run.
     let mut active = kernel::ActiveGuard::default();
     let mut inactive = kernel::InactiveGuard::default();
-    run_geom(
-        &mut m,
-        samples,
-        demand,
-        mode.geometry(),
+    let (guard, out) = hooked(
+        xfer,
         || {
             match check_guest(vg_uuid, pool_uuid, host)? {
                 b if b == boot => {}
                 _ => return Err("boot changed".into()),
             }
             // Both kernel reads must match this sample's `lvs` geometry.
-            mode.kernel_check(
+            let t = mode.kernel_check(
                 &mut active,
                 &mut inactive,
                 usage.as_deref_mut(),
                 vg_uuid,
                 pool_uuid,
-            )
+            )?;
+            Ok((t, usage.as_deref().and_then(Usage::last)))
         },
+        emit,
+    );
+    run_geom(
+        &mut m,
+        samples,
+        demand,
+        mode.geometry(),
+        guard,
         || clock.now(),
         |ms| std::thread::sleep(Duration::from_millis(ms)),
-        emit,
+        out,
     )
+}
+
+/// `monitor-transfer VG_UUID POOL_UUID HOSTNAME SAMPLES` (Linux only):
+/// `monitor-usage` where each sample's pre guard also takes one native
+/// DRBD 9.3.4 transfer dump, and each sample line carries the bracketing
+/// kernel used bytes plus the redacted transfer line. Read-only observer:
+/// no first-use or ownership authority, no rebaseline, no retries.
+#[cfg(target_os = "linux")]
+pub fn monitor_transfer(
+    vg_uuid: &str,
+    pool_uuid: &str,
+    host: &str,
+    samples: &str,
+) -> Result<bool, String> {
+    let n = parse_samples(samples)?;
+    let mut usage = Usage::default();
+    let x = std::cell::RefCell::new(Transfer::new(|| {
+        drbd_csi::genl::dump_drbd_934_transfer().map_err(|_| TRANSFER_DUMP_FAILED.to_string())
+    }));
+    let res = monitor_mode_with(
+        Mode::Active,
+        vg_uuid,
+        pool_uuid,
+        host,
+        samples,
+        Some(&mut usage),
+        Some(&x),
+    );
+    finish(res, &usage, n, emit)
 }
 
 #[cfg(test)]
@@ -2262,6 +2414,170 @@ mod tests {
             Ok(())
         });
         (res, lines, u)
+    }
+
+    /// [`go_usage`] through [`hooked`] with a [`Transfer`] whose injected
+    /// dump records the guard read count at each call. `dump_err` fails the
+    /// dump at that 1-based call; `fail_out` fails sample output.
+    fn go_transfer(
+        r: &mut Rig,
+        n: u32,
+        f: Rc<RefCell<kernel::fake::Fake>>,
+        dump_err: Option<u32>,
+        fail_out: bool,
+    ) -> (Result<bool, String>, Vec<String>, Vec<u32>, u32) {
+        let mut g = kernel::ActiveGuard::default();
+        let mut u = Usage::default();
+        let lines = RefCell::new(Vec::new());
+        let seen = RefCell::new(Vec::new());
+        let x = RefCell::new(Transfer::new(|| {
+            seen.borrow_mut().push(f.borrow().status_calls);
+            let k = seen.borrow().len() as u32;
+            if Some(k) == dump_err {
+                return Err("raw secret".into());
+            }
+            Ok(format!("transfer k={k}"))
+        }));
+        let (c1, c2) = (r.clk.0.clone(), r.clk.0.clone());
+        let res = {
+            let (guard, out) = hooked(
+                Some(&x),
+                || {
+                    let t = active_totals_with(&mut g, &mut *f.borrow_mut(), Some(&mut u), VU, LU)?;
+                    Ok((t, u.last()))
+                },
+                |l| {
+                    if fail_out {
+                        return Err("output failed".into());
+                    }
+                    lines.borrow_mut().push(l);
+                    Ok(())
+                },
+            );
+            run_geom(
+                &mut r.m,
+                n,
+                D,
+                Mode::Active.geometry(),
+                guard,
+                || c1.get(),
+                |ms| c2.set(c2.get() + ms),
+                out,
+            )
+        };
+        let res = finish(res, &u, n, |l| {
+            lines.borrow_mut().push(l);
+            Ok(())
+        });
+        let dumps = x.into_inner().dumps;
+        (res, lines.into_inner(), seen.into_inner(), dumps)
+    }
+
+    #[test]
+    fn transfer_brackets_each_sample_with_one_dump() {
+        use kernel::fake::*;
+        let st = [
+            big_line(400, 100),
+            big_line(410, 101),
+            big_line(420, 102),
+            big_line(405, 100),
+        ];
+        let w: Vec<_> = st.iter().cloned().map(big_st).collect();
+        let f = Rc::new(RefCell::new(big_layout(st.to_vec())));
+        let mut r = rig(vec![big_fits(), big_fits()]);
+        let (res, lines, seen, dumps) = go_transfer(&mut r, 2, f.clone(), None, false);
+        assert_eq!(res, Ok(false));
+        assert_eq!(dumps, 2);
+        // Each dump follows its pre guard read and precedes the post read.
+        assert_eq!(seen, [1, 3]);
+        assert_eq!(f.borrow().status_calls, 4);
+        assert_eq!(lines.len(), 3);
+        for (i, l) in lines[..2].iter().enumerate() {
+            let (b, a) = (&w[2 * i], &w[2 * i + 1]);
+            assert!(l.starts_with(&format!("sample {}", i + 1)));
+            assert!(l.ends_with(&format!(
+                "Held kernel_data_before={} kernel_meta_before={} kernel_data_after={} kernel_meta_after={} transfer k={}",
+                b.data_used, b.meta_used, a.data_used, a.meta_used, i + 1
+            )));
+        }
+        assert_ne!(w[0].data_used, w[1].data_used, "distinct before/after");
+        // Peak after the drop is retained in the unchanged summary.
+        assert!(lines[2].contains(&format!(
+            "data_peak={} data_last={}",
+            w[2].data_used, w[3].data_used
+        )));
+    }
+
+    #[test]
+    fn transfer_dump_failure_stops_before_poll_without_raw_text() {
+        use kernel::fake::*;
+        let st = [big_line(400, 100), big_line(400, 100), big_line(400, 100)];
+        let f = Rc::new(RefCell::new(big_layout(st.to_vec())));
+        let mut r = rig(vec![big_fits(), big_fits()]);
+        let (res, lines, seen, dumps) = go_transfer(&mut r, 2, f.clone(), Some(2), false);
+        assert_eq!(res, Err(TRANSFER_DUMP_FAILED.into()));
+        assert_eq!(r.script.borrow().len(), 1, "second lvs poll never ran");
+        assert_eq!((dumps, seen.len()), (2, 2));
+        assert_eq!(
+            f.borrow().status_calls,
+            3,
+            "no post guard after refused dump"
+        );
+        assert_eq!(lines.len(), 1, "no partial line, no summary");
+    }
+
+    #[test]
+    fn transfer_pressure_stays_visible_after_recovery() {
+        use kernel::fake::*;
+        let f = Rc::new(RefCell::new(big_layout(vec![big_healthy(); 6])));
+        let mut r = rig(vec![big_fits(), big_short_data(), big_fits()]);
+        let (res, lines, seen, dumps) = go_transfer(&mut r, 3, f, None, false);
+        assert_eq!(res, Ok(true));
+        assert_eq!(seen, [1, 3, 5]);
+        assert_eq!(dumps, 3);
+        assert_eq!(lines.len(), 3, "no success summary");
+        assert!(lines[0].contains(" Held kernel_data_before="));
+        assert!(lines[1].contains(" InsufficientData kernel_data_before="));
+        assert!(lines[2].contains(" Held kernel_data_before="));
+    }
+
+    #[test]
+    fn transfer_overage_and_output_refusal_fail_closed() {
+        use kernel::fake::*;
+        let (c, _) = budgets();
+        let st = [big_line(400, 100), big_line(400 + c + 1, 100)];
+        let f = Rc::new(RefCell::new(big_layout(st.to_vec())));
+        let mut r = rig(vec![big_fits()]);
+        let (res, lines, _, dumps) = go_transfer(&mut r, 1, f, None, false);
+        assert_eq!(res, Err(USAGE_DATA_GROWTH.into()));
+        assert_eq!((dumps, lines.len()), (1, 0));
+
+        let st = [big_line(400, 100), big_line(400, 100)];
+        let f = Rc::new(RefCell::new(big_layout(st.to_vec())));
+        let mut r = rig(vec![big_fits(), big_fits()]);
+        let (res, lines, _, dumps) = go_transfer(&mut r, 2, f, None, true);
+        assert_eq!(res, Err("output failed".into()));
+        assert_eq!((dumps, lines.len()), (1, 0));
+    }
+
+    #[test]
+    fn transfer_refuses_missing_or_double_bracket() {
+        let mut x = Transfer::new(|| Ok("t".into()));
+        assert_eq!(x.decorate("s".into()), Err(TRANSFER_SAMPLE_INVALID.into()));
+        assert_eq!(x.after_guard(None), Err(TRANSFER_SAMPLE_INVALID.into()));
+        x.after_guard(Some((1, 2))).unwrap();
+        assert_eq!(
+            x.decorate("s".into()),
+            Err(TRANSFER_SAMPLE_INVALID.into()),
+            "no post"
+        );
+        x.after_guard(Some((1, 2))).unwrap();
+        x.after_guard(Some((3, 4))).unwrap();
+        assert_eq!(
+            x.after_guard(Some((5, 6))),
+            Err(TRANSFER_SAMPLE_INVALID.into())
+        );
+        assert_eq!(x.dumps, 2);
     }
 
     /// Decoded kernel status of one big-pool line through a fresh guard.
