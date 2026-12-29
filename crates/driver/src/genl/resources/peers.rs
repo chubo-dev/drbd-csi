@@ -342,6 +342,53 @@ fn protocol_c_single_primary(net: &[u8]) -> io::Result<bool> {
     Ok(!flagged && protocol == Some(PROTOCOL_C) && two_primaries == Some(false))
 }
 
+/// NET_CONF fields of the fixed 9.3.4 first-use policy (net_conf_to_skb).
+const NET_CSUMS_ALG: u16 = 5;
+const NET_AFTER_SB_0P: u16 = 17;
+const NET_AFTER_SB_1P: u16 = 18;
+const NET_AFTER_SB_2P: u16 = 19;
+const NET_RR_CONFLICT: u16 = 20;
+const NET_FENCING_POLICY: u16 = 30;
+/// Native u32 fields that must each be explicitly 0: ASB_DISCONNECT for
+/// after-sb-0/1/2pri and rr-conflict, FP_DONT_CARE for fencing.
+const NET_POLICY_ZERO: [u16; 5] = [
+    NET_AFTER_SB_0P,
+    NET_AFTER_SB_1P,
+    NET_AFTER_SB_2P,
+    NET_RR_CONFLICT,
+    NET_FENCING_POLICY,
+];
+
+/// First-use only. Same framing walk as [`protocol_c_single_primary`] on
+/// the same NET_CONF bytes. Duplicates and wrong widths are errors. True only
+/// when csums_alg is exactly one NUL byte and every field in
+/// [`NET_POLICY_ZERO`] is present, plain and explicitly zero. A flagged
+/// alias of any policy field yields false. Absence is never a default.
+/// Retains no field value or string.
+pub(super) fn net_first_use_policy(net: &[u8]) -> io::Result<bool> {
+    let mut csums_empty = None;
+    let mut zero = [None; NET_POLICY_ZERO.len()];
+    let mut flagged = false;
+    tlvs(net, |kind, value| {
+        let dup = if kind == NET_CSUMS_ALG {
+            csums_empty.replace(value == [0u8]).is_some()
+        } else if let Some(i) = NET_POLICY_ZERO.iter().position(|&k| k == kind) {
+            zero[i].replace(u32_field(value)? == 0).is_some()
+        } else {
+            let plain = kind & 0x3fff;
+            if plain != kind && (plain == NET_CSUMS_ALG || NET_POLICY_ZERO.contains(&plain)) {
+                flagged = true;
+            }
+            false
+        };
+        if dup {
+            return Err(invalid());
+        }
+        Ok(())
+    })?;
+    Ok(!flagged && csums_empty == Some(true) && zero.iter().all(|z| *z == Some(true)))
+}
+
 pub(super) fn connection_row(payload: &[u8]) -> io::Result<PeerConnection> {
     let (minor, attrs) = header(payload, GET_CONNECTIONS)?;
     if minor != MINOR_ANY {

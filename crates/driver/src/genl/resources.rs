@@ -404,8 +404,27 @@ fn disk_conf_width(kind: u16) -> Option<Width> {
 /// immediately precede the u64 field 4. Returns whether backing (1), meta
 /// (2) and index (3) are exactly the trial flex-internal configuration.
 fn trial_disk_conf(data: &[u8]) -> io::Result<bool> {
+    parse_disk_conf(data).map(|(trial, _)| trial)
+}
+
+/// rs_discard_granularity (DISK_CONF 25, native u32) value required by the
+/// fixed 9.3.4 first-use profile.
+const DISK_RS_DISCARD_GRANULARITY: u16 = 25;
+
+/// First-use only: the same strict DISK_CONF validation as
+/// [`trial_disk_conf`], plus positive evidence that field 25 is present,
+/// plain and exactly zero. Absent is not treated as a default. Returns only
+/// a boolean; no configuration value is retained.
+pub(super) fn disk_conf_first_use_policy(data: &[u8]) -> io::Result<bool> {
+    let (_, discard) = parse_disk_conf(data)?;
+    Ok(discard == Some(0))
+}
+
+/// Shared strict parser: (trial flex-internal, rs_discard_granularity).
+fn parse_disk_conf(data: &[u8]) -> io::Result<(bool, Option<u32>)> {
     let mut seen = [false; 28];
     let (mut backing, mut meta, mut index) = (None, None, None);
+    let mut discard = None;
     let mut rest = data;
     let mut pad_pending = false;
     let mut pad_used = false;
@@ -451,6 +470,8 @@ fn trial_disk_conf(data: &[u8]) -> io::Result<bool> {
             Width::Bytes(n) if value.len() == n => {
                 if kind == 3 {
                     index = Some(u32_at(value, 0) as i32);
+                } else if kind == DISK_RS_DISCARD_GRANULARITY {
+                    discard = Some(u32_at(value, 0));
                 }
             }
             Width::Bytes(_) => return Err(invalid()),
@@ -465,7 +486,10 @@ fn trial_disk_conf(data: &[u8]) -> io::Result<bool> {
     let (Some(backing), Some(meta), Some(index)) = (backing, meta, index) else {
         return Err(invalid());
     };
-    Ok(backing == TRIAL_PATH && meta == TRIAL_PATH && index == FLEX_INTERNAL)
+    Ok((
+        backing == TRIAL_PATH && meta == TRIAL_PATH && index == FLEX_INTERNAL,
+        discard,
+    ))
 }
 
 fn backing_evidence(info_path: &[u8], disk_conf: Option<&[u8]>) -> io::Result<BackingEvidence> {

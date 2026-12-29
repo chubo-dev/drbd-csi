@@ -244,14 +244,22 @@ fn connection_stats(stats: &[u8]) -> io::Result<ConnectionActivity> {
     })
 }
 
-type ConnectionRow = (PeerConnection, ConnectionActivity);
+/// Private, redacted first-use policy evidence: true only when the exact
+/// dump showed every required value explicitly. Never Debug; carries no
+/// configuration value. Excluded from the generic two-sample equality and
+/// enforced only by [`check_initial`].
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+struct PolicyEvidence(bool);
+
+type ConnectionRow = (PeerConnection, (ConnectionActivity, PolicyEvidence));
 
 /// All existing validation via [`peers::connection_row`], plus a strict
-/// decode of the same row's CONNECTION_STATS.
+/// decode of the same row's CONNECTION_STATS and the redacted NET_CONF
+/// first-use policy. A missing NET_CONF is no evidence.
 fn connection_lineage(payload: &[u8]) -> io::Result<ConnectionRow> {
     let state = peers::connection_row(payload)?;
     let (_, attrs) = header(payload, peers::GET_CONNECTIONS)?;
-    let [_, _, _, _, stats] = fields(
+    let [_, _, net, _, stats] = fields(
         attrs,
         [
             CFG_CONTEXT,
@@ -261,7 +269,11 @@ fn connection_lineage(payload: &[u8]) -> io::Result<ConnectionRow> {
             peers::CONNECTION_STATS,
         ],
     )?;
-    Ok((state, connection_stats(req(stats)?)?))
+    let policy = match net {
+        Some(n) => PolicyEvidence(peers::net_first_use_policy(n)?),
+        None => PolicyEvidence(false),
+    };
+    Ok((state, (connection_stats(req(stats)?)?, policy)))
 }
 
 impl DeviceActivity {
@@ -331,6 +343,10 @@ struct Sample {
     device_activity: DeviceActivity,
     peer_activity: PeerActivity,
     connection_activity: ConnectionActivity,
+    /// DISK_CONF first-use policy from the device row of this sample.
+    disk_policy: PolicyEvidence,
+    /// NET_CONF first-use policy from the connection row of this sample.
+    net_policy: PolicyEvidence,
 }
 
 /// Joined summaries require stable peer sector totals. Other activity is
@@ -418,13 +434,13 @@ fn peer_stats(stats: &[u8]) -> io::Result<(PeerRaw, PeerActivity)> {
     ))
 }
 
-type DeviceRow = (DeviceState, (DeviceRaw, DeviceActivity));
+type DeviceRow = (DeviceState, (DeviceRaw, DeviceActivity, PolicyEvidence));
 type PeerRow = (PeerDevice, (PeerRaw, PeerActivity));
 
 fn device_lineage(payload: &[u8]) -> io::Result<DeviceRow> {
     let state = device_row(payload)?;
     let (_, attrs) = header(payload, GET_DEVICES)?;
-    let [_, _, _, stats, _] = fields(
+    let [_, _, _, stats, disk] = fields(
         attrs,
         [
             CFG_CONTEXT,
@@ -434,7 +450,12 @@ fn device_lineage(payload: &[u8]) -> io::Result<DeviceRow> {
             DISK_CONF,
         ],
     )?;
-    Ok((state, device_stats(req(stats)?)?))
+    let policy = match disk {
+        Some(d) => PolicyEvidence(super::disk_conf_first_use_policy(d)?),
+        None => PolicyEvidence(false),
+    };
+    let (raw, activity) = device_stats(req(stats)?)?;
+    Ok((state, (raw, activity, policy)))
 }
 
 fn peer_lineage(payload: &[u8]) -> io::Result<PeerRow> {
@@ -707,9 +728,11 @@ fn assemble_raw(
     let (devices, device_raw): (Vec<_>, Vec<_>) = devices.into_iter().unzip();
     let (peer_devices, peer_raw): (Vec<_>, Vec<_>) = peer_devices.into_iter().unzip();
     let state = peers::join_peers(join(resources, devices)?, connections, peer_devices)?;
-    let [(device, device_activity)] = <[_; 1]>::try_from(device_raw).map_err(|_| invalid())?;
+    let [(device, device_activity, disk_policy)] =
+        <[_; 1]>::try_from(device_raw).map_err(|_| invalid())?;
     let [(peer, peer_activity)] = <[_; 1]>::try_from(peer_raw).map_err(|_| invalid())?;
-    let [connection_activity] = <[_; 1]>::try_from(connection_raw).map_err(|_| invalid())?;
+    let [(connection_activity, net_policy)] =
+        <[_; 1]>::try_from(connection_raw).map_err(|_| invalid())?;
     Ok(Sample {
         state,
         device,
@@ -717,6 +740,8 @@ fn assemble_raw(
         device_activity,
         peer_activity,
         connection_activity,
+        disk_policy,
+        net_policy,
     })
 }
 
@@ -754,6 +779,10 @@ fn summary(a: &Sample, b: &Sample) -> io::Result<Lineage934> {
 /// exposed, history and bitmap UUID all zero, device flags exactly 0 or
 /// MDF_AL_CLEAN, peer flags and UUID flags exactly the first-use profile
 /// on both samples, and every device/peer I/O counter zero on both samples.
+/// Both samples must also carry positive first-use policy evidence
+/// (DISK_CONF rs_discard_granularity 0; NET_CONF csums_alg empty,
+/// after-sb-0/1/2pri and rr-conflict disconnect, fencing dont-care), even if
+/// both share the same unsafe values; missing evidence refuses.
 /// Zero counters never prove continuous inactivity (a reconnect resets
 /// them), nor exclude prior-role history. Authorizes nothing.
 fn check_initial(a: &Sample, b: &Sample, expected: &Drbd934State, sectors: u64) -> io::Result<()> {
@@ -762,7 +791,11 @@ fn check_initial(a: &Sample, b: &Sample, expected: &Drbd934State, sectors: u64) 
     let active = [a, b].iter().any(|s| {
         !s.device_activity.idle() || !s.peer_activity.idle() || !s.connection_activity.idle()
     });
+    let policy = [a, b]
+        .iter()
+        .all(|s| s.disk_policy == PolicyEvidence(true) && s.net_policy == PolicyEvidence(true));
     if active
+        || !policy
         || [a, b].iter().any(|s| s.device.flags & !MDF_AL_CLEAN != 0)
         || [a, b].iter().any(|s| !peer_flags_first_use(&s.peer))
         || a.state != *expected
@@ -903,7 +936,17 @@ mod tests {
 
     const PATH: &[u8] = b"/dev/csilab/trial\0";
 
+    /// The valid DISK_CONF first-use policy tail: field 25 explicit zero.
+    fn disk_policy() -> Vec<u8> {
+        attr(25, &0u32.to_ne_bytes())
+    }
+
     fn device_payload(stats: Vec<u8>) -> Vec<u8> {
+        device_payload_with(stats, disk_policy())
+    }
+
+    /// `extra` replaces the policy tail of DISK_CONF verbatim.
+    fn device_payload_with(stats: Vec<u8>, extra: Vec<u8>) -> Vec<u8> {
         let ctx = [
             attr(CTX_VOLUME, &0u32.to_ne_bytes()),
             attr(RESOURCE_NAME, b"csi1\0"),
@@ -921,6 +964,7 @@ mod tests {
             attr(1, PATH),
             attr(2, PATH),
             attr(3, &(-3i32).to_ne_bytes()),
+            extra,
         ]
         .concat();
         row(
@@ -997,6 +1041,24 @@ mod tests {
 
     /// A real GET_CONNECTIONS row for the left pair profile.
     fn conn_payload(stats: Vec<u8>) -> Vec<u8> {
+        conn_payload_with(stats, net_policy())
+    }
+
+    /// The valid NET_CONF first-use policy entries, in wire order.
+    fn net_policy_entries() -> E {
+        let mut e = vec![(5u16, vec![0u8])];
+        for k in [17u16, 18, 19, 20, 30] {
+            e.push((k, 0u32.to_ne_bytes().to_vec()));
+        }
+        e
+    }
+
+    fn net_policy() -> Vec<u8> {
+        enc(&net_policy_entries())
+    }
+
+    /// `extra` replaces the policy tail of NET_CONF verbatim.
+    fn conn_payload_with(stats: Vec<u8>, extra: Vec<u8>) -> Vec<u8> {
         let ctx = [
             attr(RESOURCE_NAME, b"csi1\0"),
             attr(peers::CTX_PEER_NODE, &1u32.to_ne_bytes()),
@@ -1005,6 +1067,7 @@ mod tests {
         let net = [
             attr(peers::NET_PROTOCOL, &3u32.to_ne_bytes()),
             attr(peers::NET_TWO_PRIMARIES, &[0]),
+            extra,
         ]
         .concat();
         let info = [attr(1, &9u32.to_ne_bytes()), attr(2, &2u32.to_ne_bytes())].concat();
@@ -1403,11 +1466,129 @@ mod tests {
         assemble(vec![resource()], vec![d], vec![conn_row(e)], vec![p]).unwrap()
     }
 
+    /// A first-use sample through the real four-row decoders with the
+    /// DISK_CONF and NET_CONF policy tails replaced verbatim.
+    fn policy_sample(size: u64, disk: Vec<u8>, net: Vec<u8>) -> io::Result<Sample> {
+        let mut de = dev_entries(0, UUID_JUST_CREATED, 0);
+        de[0].1 = size.to_ne_bytes().to_vec();
+        let d = device_lineage(&device_payload_with(enc(&de), disk))?;
+        let p = peer_lineage(&peer_payload(enc(&peer_entries(size, 0))))?;
+        let c = connection_lineage(&conn_payload_with(enc(&conn_entries(false, 0, 0)), net))?;
+        assemble(vec![resource()], vec![d], vec![c], vec![p])
+    }
+
+    fn net_with(f: impl FnOnce(&mut E)) -> Vec<u8> {
+        let mut e = net_policy_entries();
+        f(&mut e);
+        enc(&e)
+    }
+
+    fn set(e: &mut E, kind: u16, v: Vec<u8>) {
+        e.iter_mut().find(|x| x.0 == kind).unwrap().1 = v;
+    }
+
+    #[test]
+    fn initial_requires_exact_policy_on_both_samples() {
+        const N: u64 = 260_000;
+        let u32v = |v: u32| v.to_ne_bytes().to_vec();
+        let ok = policy_sample(N, disk_policy(), net_policy()).unwrap();
+        let exp = ok.state.clone();
+        check_initial(&ok, &ok.clone(), &exp, N).unwrap();
+
+        // Each substitution decodes, keeps the generic equality, and refuses.
+        let subs: Vec<(Vec<u8>, Vec<u8>)> = vec![
+            (attr(25, &u32v(65536)), net_policy()),
+            (disk_policy(), net_with(|e| set(e, 5, b"md5\0".to_vec()))),
+            (disk_policy(), net_with(|e| set(e, 17, u32v(5)))),
+            (disk_policy(), net_with(|e| set(e, 17, u32v(6)))),
+            (disk_policy(), net_with(|e| set(e, 18, u32v(1)))),
+            (disk_policy(), net_with(|e| set(e, 19, u32v(2)))),
+            (disk_policy(), net_with(|e| set(e, 20, u32v(1)))),
+            (disk_policy(), net_with(|e| set(e, 30, u32v(1)))),
+            // Missing evidence, never a default.
+            (Vec::new(), net_policy()),
+            (disk_policy(), Vec::new()),
+            (disk_policy(), net_with(|e| e.retain(|x| x.0 != 5))),
+            (disk_policy(), net_with(|e| e.retain(|x| x.0 != 30))),
+            // Embedded NUL, trailing data, empty csums value.
+            (disk_policy(), net_with(|e| set(e, 5, vec![0, 0]))),
+            (disk_policy(), net_with(|e| set(e, 5, b"\0a".to_vec()))),
+            (disk_policy(), net_with(|e| set(e, 5, Vec::new()))),
+            // Flagged alias only.
+            (
+                disk_policy(),
+                net_with(|e| {
+                    e.iter_mut().for_each(|x| {
+                        if x.0 == 20 {
+                            x.0 |= 0x4000;
+                        }
+                    })
+                }),
+            ),
+        ];
+        for (i, (disk, net)) in subs.into_iter().enumerate() {
+            let bad = policy_sample(N, disk, net).unwrap();
+            assert!(summary(&ok, &bad).is_ok(), "equality {i}");
+            assert!(
+                check_initial(&ok, &bad, &exp, N).is_err(),
+                "baseline then changed {i}"
+            );
+            assert!(
+                check_initial(&bad, &ok, &exp, N).is_err(),
+                "changed then baseline {i}"
+            );
+            assert!(
+                check_initial(&bad, &bad, &exp, N).is_err(),
+                "unchanged bad {i}"
+            );
+        }
+
+        // Complementary after-sb-0pri encodings, both directions.
+        let five = policy_sample(N, disk_policy(), net_with(|e| set(e, 17, u32v(5)))).unwrap();
+        let six = policy_sample(N, disk_policy(), net_with(|e| set(e, 17, u32v(6)))).unwrap();
+        assert!(check_initial(&five, &six, &exp, N).is_err());
+        assert!(check_initial(&six, &five, &exp, N).is_err());
+
+        // Malformed framing is never evidence: wrong widths, duplicates,
+        // and a flagged DISK_CONF alias fail decoding.
+        let malformed: Vec<(Vec<u8>, Vec<u8>)> = vec![
+            (attr(25, &0u64.to_ne_bytes()), net_policy()),
+            (attr(25, &[0u8; 2]), net_policy()),
+            ([disk_policy(), disk_policy()].concat(), net_policy()),
+            (attr(25 | 0x4000, &u32v(0)), net_policy()),
+            (
+                disk_policy(),
+                net_with(|e| set(e, 20, 0u64.to_ne_bytes().to_vec())),
+            ),
+            (disk_policy(), net_with(|e| set(e, 30, vec![0]))),
+            (disk_policy(), [net_policy(), attr(18, &u32v(0))].concat()),
+            (disk_policy(), [net_policy(), attr(5, &[0])].concat()),
+        ];
+        for (i, (disk, net)) in malformed.into_iter().enumerate() {
+            assert!(policy_sample(N, disk, net).is_err(), "malformed {i}");
+        }
+
+        // Earlier refusals still apply with valid policy evidence.
+        let mut flags = ok.clone();
+        flags.peer.flags = 0;
+        assert!(check_initial(&flags, &flags, &exp, N).is_err());
+        assert!(check_initial(&ok, &ok, &exp, N - 1).is_err());
+
+        // Generic transfer observation ignores policy.
+        let bad = policy_sample(N, Vec::new(), Vec::new()).unwrap();
+        for mut active in [source(), target(), established(true), established(false)] {
+            let expected = transfer(&active).unwrap().to_string();
+            active.disk_policy = bad.disk_policy;
+            active.net_policy = bad.net_policy;
+            assert_eq!(transfer(&active).unwrap().to_string(), expected);
+        }
+    }
+
     #[test]
     fn connection_row_matches_shared_validation() {
-        let (c, a) = conn_row(&conn_entries(false, 0, 0));
-        assert!(c == connection() && a.idle());
-        let (_, a) = conn_row(&conn_entries(true, 1 << 40, u64::MAX));
+        let (c, (a, policy)) = conn_row(&conn_entries(false, 0, 0));
+        assert!(c == connection() && a.idle() && policy == PolicyEvidence(true));
+        let (_, (a, _)) = conn_row(&conn_entries(true, 1 << 40, u64::MAX));
         assert!(a.congested && a.ap_in_flight == 1 << 40 && a.rs_in_flight == u64::MAX);
     }
 
@@ -1804,11 +1985,11 @@ mod tests {
                         s.state.resources.clone(),
                         vec![(
                             s.state.devices[0].clone(),
-                            (s.device.clone(), s.device_activity.clone())
+                            (s.device.clone(), s.device_activity.clone(), s.disk_policy)
                         )],
                         vec![(
                             s.state.connections[0].clone(),
-                            s.connection_activity.clone()
+                            (s.connection_activity.clone(), s.net_policy)
                         )],
                         vec![(
                             s.state.peer_devices[0].clone(),

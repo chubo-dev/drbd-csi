@@ -564,6 +564,26 @@ postchecks, the final allocation measurement, PairStopped and clean exit.
 Any lost channel, stale identity, uncertain result or refusal leaves the
 attempt spent. Quarantine both guests without further storage commands.
 
+### First-use replication policy evidence (#12, observation only)
+
+`Live::joined_initial` -> `check_drbd_934_initial` takes two complete
+samples of the same four strict dumps (no extra requests). Besides the
+existing protocol C, two-primaries-off, endpoint, binding, quorum, flag,
+pin and activity checks, both samples must show, explicitly and in their
+native ABI widths, the fixed 9.3.4 profile: DISK_CONF 25
+`rs_discard_granularity` u32 0; NET_CONF 5 `csums_alg` exactly one NUL
+byte; 17/18/19 `after_sb_0p/1p/2p` and 20 `rr_conflict` u32 0
+(ASB_DISCONNECT); 30 `fencing_policy` u32 0 for the helper-disabled lab.
+Missing fields, flagged aliases and differing values refuse even when
+both samples agree; duplicates, wrong widths and malformed framing are
+decode errors. Only redacted booleans are kept and no value is reported.
+Ordinary transfer and lineage dumps stay measurements and ignore these
+fields. The gate authorizes nothing: a future copy authorization must
+re-check these settings before Connect and at the final effect
+boundary, after confirming the guest ABI, and stop on incompatibility.
+The values are source-derived for 9.3.4 and not yet confirmed by a live
+guest observation.
+
 ### Terminal controller orchestration (test doubles only)
 
 `BlankTrial(directory, hosts, terminal=True)` (strict bool, default
