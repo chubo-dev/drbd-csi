@@ -868,3 +868,65 @@ fn debug_is_redacted() {
         );
     }
 }
+
+/// Issue #14 (docs/design/gyoza-access.md): a valid prior is observed, then
+/// the caller's ACL selectively loses key read on `_owner`, write on the
+/// record, or read on the record. Denied held writes are ambiguous (never a
+/// stale conflict, never retried); a denied ordinary read is a failure.
+#[test]
+fn selective_acl_loss_after_valid_prior() {
+    let v = enc(b"y");
+    let body = held_body(5, &v);
+    let denied = |op: u32| {
+        reply(
+            409,
+            &format!(
+                r#"{{"Results":null,"Errors":[{{"OpIndex":{op},"What":"Permission denied"}}]}}"#
+            ),
+        )
+    };
+    let cas = entry(5, None, 3, 9);
+    let get = entry(5, Some(&v), 3, 9);
+    let denials = vec![
+        denied(0),
+        denied(1),
+        reply(403, "Permission denied: token secret lacks key:write"),
+        // List/read filtering under the ACL drops the lock or the result.
+        reply(
+            200,
+            &format!(r#"{{"Results":[{{"KV":{cas}}},{{"KV":{get}}}],"Errors":null}}"#),
+        ),
+        reply(
+            200,
+            &format!(
+                r#"{{"Results":[{{"KV":{l}}},{{"KV":{cas}}}],"Errors":null}}"#,
+                l = good_lock()
+            ),
+        ),
+    ];
+    let n = denials.len();
+    let mut script = Script::default().expect("GET", GET, "", one(3, b"x", 3, 5));
+    for r in denials {
+        script = script.expect("PUT", "/v1/txn", &body, r);
+    }
+    script = script.expect("GET", GET, "", reply(403, "Permission denied secret"));
+    let mut kv = kv(script);
+    let prior = kv.observe(KEY).expect("observe");
+    assert_eq!(prior.bytes(), b"x");
+    for i in 0..n {
+        let err = kv.update_held(KEY, b"y", &ver(3, 5), SID).unwrap_err();
+        assert_eq!(err, Error::Ambiguous, "case {i}");
+        let text = format!("{err:?}");
+        assert!(
+            !text.contains(SID)
+                && !text.contains("secret")
+                && !text.contains(&v)
+                && !text.contains("ermission"),
+            "{text}"
+        );
+    }
+    let err = kv.get(KEY).unwrap_err();
+    assert_eq!(err, Error::Failed);
+    assert!(!format!("{err:?}").contains("ermission"));
+    done(&kv);
+}
