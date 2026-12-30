@@ -9,7 +9,7 @@
 use std::io::{BufRead, Read, Write};
 use std::time::Instant;
 
-use drbd_csi::gyoza::{MAX_RECEIPT, verify_volume};
+use drbd_csi::gyoza::{MAX_RECEIPT, verify_volume, watch_volume};
 use drbd_csi::wonton::bootstrap::Refused;
 use drbd_csi_store::Unavailable;
 
@@ -37,21 +37,104 @@ pub fn parse(args: &[String]) -> Option<Result<u16, Refused>> {
 fn allowed(path: &str) -> bool {
     path.strip_prefix("/v1/kv/drbd-csi/")
         .and_then(|p| p.strip_suffix("?consistent"))
-        .is_some_and(|k| {
-            !k.is_empty()
-                && k.bytes()
-                    .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'/'))
-                && k.split('/').all(|s| !s.is_empty())
-        })
+        .is_some_and(key_ok)
+}
+
+fn key_ok(k: &str) -> bool {
+    !k.is_empty()
+        && k.bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'/'))
+        && k.split('/').all(|s| !s.is_empty())
+}
+
+/// Watch mode only: the strict form, or exactly
+/// `?consistent&index=N&wait=1s` with canonical nonzero u64 `N`.
+fn allowed_indexed(path: &str) -> bool {
+    allowed(path)
+        || path
+            .strip_prefix("/v1/kv/drbd-csi/")
+            .and_then(|p| p.strip_suffix("&wait=1s"))
+            .and_then(|p| p.split_once("?consistent&index="))
+            .is_some_and(|(k, n)| {
+                key_ok(k)
+                    && !n.is_empty()
+                    && !n.starts_with('0')
+                    && n.bytes().all(|b| b.is_ascii_digit())
+                    && n.parse::<u64>().is_ok()
+            })
+}
+
+/// Exact final argument selecting the bounded volume watch.
+pub const WATCH_FLAG: &str = "--watch-volume";
+/// Epoch, volume, epoch, indexed volume, volume, epoch.
+pub const MAX_WATCH_EXCHANGES: usize = 6;
+
+/// Validates the exact `--backend=consul --port=N --watch-volume` form.
+pub fn parse_watch(args: &[String]) -> Option<Result<u16, Refused>> {
+    match (args.first(), args.last()) {
+        (Some(s), Some(f)) if s == SELECTION && f == WATCH_FLAG => {}
+        _ => return None,
+    }
+    Some(match args {
+        [_, port, _] => crate::parse_port(port),
+        _ => Err(Refused),
+    })
+}
+
+/// Reads at most [`MAX_RECEIPT`] + 1 bytes and runs [`watch_volume`].
+/// Flushes `observed` only at the callback, then `changed` or `unchanged`
+/// only on full success. Every failure is an opaque refusal.
+pub fn run_watch_volume<C: Connect>(
+    connect: C,
+    port: u16,
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+) -> Result<(), Refused> {
+    let mut buf = Vec::with_capacity(MAX_RECEIPT + 1);
+    input
+        .take(MAX_RECEIPT as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|_| Refused)?;
+    let mut sent = 0;
+    let changed = watch_volume(
+        &buf,
+        |path| {
+            if !allowed_indexed(path) || sent >= MAX_WATCH_EXCHANGES {
+                return Err(Unavailable);
+            }
+            let wire = wire(port, path);
+            sent += 1;
+            let deadline = Instant::now() + EXCHANGE_TIMEOUT;
+            http::send_wire(&connect, &wire, deadline).map_err(|_| Unavailable)
+        },
+        || {
+            output
+                .write_all(b"observed\n")
+                .and_then(|()| output.flush())
+                .map_err(|_| Unavailable)
+        },
+    )
+    .map_err(|_| Refused)?;
+    let line: &[u8] = if changed {
+        b"changed\n"
+    } else {
+        b"unchanged\n"
+    };
+    output
+        .write_all(line)
+        .and_then(|()| output.flush())
+        .map_err(|_| Refused)
+}
+
+fn wire(port: u16, path: &str) -> Vec<u8> {
+    format!(
+        "GET {path} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+    )
+    .into_bytes()
 }
 
 fn encode(port: u16, path: &str) -> Option<Vec<u8>> {
-    allowed(path).then(|| {
-        format!(
-            "GET {path} HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
-        )
-        .into_bytes()
-    })
+    allowed(path).then(|| wire(port, path))
 }
 
 /// Reads at most [`MAX_RECEIPT`] + 1 bytes, runs the check and flushes
@@ -248,6 +331,187 @@ mod tests {
             "/v1/kv/drbd-csi/?consistent",
         ] {
             assert!(!allowed(p), "{p}");
+        }
+    }
+
+    fn next_volume() -> Vec<u8> {
+        reply(
+            "200 OK",
+            &format!(
+                r#"[{{"Key":"drbd-csi/{EPOCH}/volumes/pv-1","CreateIndex":10,"ModifyIndex":30,"LockIndex":0,"Flags":20,"Value":"AWFi"}}]"#
+            ),
+        )
+    }
+
+    fn watch(stdin: &[u8], replies: Vec<Vec<u8>>) -> (Result<(), Refused>, String, Vec<String>) {
+        let script = Script::default();
+        script.replies.borrow_mut().extend(replies);
+        let mut out = Vec::new();
+        let r = run_watch_volume(
+            script.clone(),
+            8500,
+            &mut Cursor::new(stdin.to_vec()),
+            &mut out,
+        );
+        let reqs = script
+            .requests
+            .borrow()
+            .iter()
+            .map(|r| String::from_utf8(r.clone()).unwrap())
+            .collect();
+        (r, String::from_utf8(out).unwrap(), reqs)
+    }
+
+    fn six() -> Vec<String> {
+        vec![
+            get("meta/epoch"),
+            get("volumes/pv-1"),
+            get("meta/epoch"),
+            get("volumes/pv-1").replacen("?consistent", "?consistent&index=20&wait=1s", 1),
+            get("volumes/pv-1"),
+            get("meta/epoch"),
+        ]
+    }
+
+    #[test]
+    fn watch_unchanged_and_changed_with_exact_wire_sequence() {
+        let (r, out, reqs) = watch(
+            &receipt(),
+            vec![epoch(), volume(), epoch(), volume(), volume(), epoch()],
+        );
+        assert_eq!(r, Ok(()));
+        assert_eq!(out, "observed\nunchanged\n");
+        assert_eq!(reqs, six());
+        let (r, out, reqs) = watch(
+            &receipt(),
+            vec![
+                epoch(),
+                volume(),
+                epoch(),
+                next_volume(),
+                next_volume(),
+                epoch(),
+            ],
+        );
+        assert_eq!(r, Ok(()));
+        assert_eq!(out, "observed\nchanged\n");
+        assert_eq!(reqs, six());
+    }
+
+    #[test]
+    fn watch_refusals_are_bounded_and_print_no_result() {
+        for (replies, n, out) in [
+            (vec![epoch(), volume()], 3, ""),
+            (vec![epoch(), volume(), epoch()], 4, "observed\n"),
+            (
+                vec![epoch(), volume(), epoch(), reply("500 Internal", "")],
+                4,
+                "observed\n",
+            ),
+            (vec![epoch(), volume(), epoch(), epoch()], 4, "observed\n"),
+            (
+                vec![epoch(), volume(), epoch(), next_volume(), volume()],
+                5,
+                "observed\n",
+            ),
+            (
+                vec![epoch(), volume(), epoch(), volume(), volume(), volume()],
+                6,
+                "observed\n",
+            ),
+            (
+                vec![
+                    epoch(),
+                    volume(),
+                    epoch(),
+                    volume(),
+                    volume(),
+                    epoch(),
+                    epoch(),
+                ],
+                6,
+                "observed\nunchanged\n",
+            ),
+        ] {
+            let (r, o, reqs) = watch(&receipt(), replies);
+            assert_eq!(reqs.len(), n);
+            assert_eq!(o, out);
+            // Only the final case (a surplus reply never requested) succeeds.
+            assert_eq!(r.is_ok(), out.ends_with("unchanged\n"));
+        }
+    }
+
+    #[test]
+    fn watch_failed_observed_flush_sends_nothing_more() {
+        struct Broken;
+        impl Write for Broken {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::other("closed"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::other("closed"))
+            }
+        }
+        let script = Script::default();
+        script.replies.borrow_mut().extend([
+            epoch(),
+            volume(),
+            epoch(),
+            volume(),
+            volume(),
+            epoch(),
+        ]);
+        let r = run_watch_volume(
+            script.clone(),
+            8500,
+            &mut Cursor::new(receipt()),
+            &mut Broken,
+        );
+        assert_eq!(r, Err(Refused));
+        assert_eq!(script.requests.borrow().len(), 3);
+    }
+
+    #[test]
+    fn indexed_allowance_is_watch_only_and_canonical() {
+        let base = format!("/v1/kv/drbd-csi/{EPOCH}/volumes/pv-1?consistent");
+        assert!(allowed_indexed(&base));
+        assert!(allowed_indexed(&format!("{base}&index=20&wait=1s")));
+        assert!(!allowed(&format!("{base}&index=20&wait=1s")));
+        for s in [
+            "&index=0&wait=1s",
+            "&index=020&wait=1s",
+            "&index=&wait=1s",
+            "&index=+1&wait=1s",
+            "&index=18446744073709551616&wait=1s",
+            "&index=20&wait=2s",
+            "&index=20",
+            "&wait=1s&index=20",
+        ] {
+            assert!(!allowed_indexed(&format!("{base}{s}")), "{s}");
+        }
+        assert!(!allowed_indexed(
+            "/v1/kv/drbd-csi/a//b?consistent&index=1&wait=1s"
+        ));
+    }
+
+    #[test]
+    fn parse_watch_exact_form() {
+        let a = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            parse_watch(&a(&[SELECTION, "--port=8500", VOLUME_FLAG])),
+            None
+        );
+        assert_eq!(parse(&a(&[SELECTION, "--port=8500", WATCH_FLAG])), None);
+        assert_eq!(
+            parse_watch(&a(&[SELECTION, "--port=8500", WATCH_FLAG])),
+            Some(Ok(8500))
+        );
+        for bad in [
+            a(&[SELECTION, WATCH_FLAG]),
+            a(&[SELECTION, "--port=8500", "--x", WATCH_FLAG]),
+            a(&[SELECTION, "--port=0850", WATCH_FLAG]),
+        ] {
+            assert_eq!(parse_watch(&bad), Some(Err(Refused)));
         }
     }
 
