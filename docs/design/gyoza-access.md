@@ -131,6 +131,25 @@ fallbacks, retries or writes are used. A stale receipt can still match a
 backend restored to that state, so internal writers must be drained
 externally. No credentials are read.
 
+## Volume receipt watch
+
+`verify-backend --backend=consul --port=N --watch-volume` takes the same
+receipt line and is separate from both the check above and the scratch watch.
+`gyoza::watch_volume` first runs the unchanged three-read check, then flushes
+`observed` and sends at most three more `GET`s: the volume key with
+`?consistent&index=MODIFY&wait=1s` (only a canonical nonzero u64 index is
+allowed, and only in this mode), the plain consistent volume key, then the
+epoch. The indexed entry must be the exact key with the receipt's
+`CreateIndex` and either identical indices, `Flags` and payload (`unchanged`)
+or a strictly higher `ModifyIndex` whose `Flags` equal the receipt's
+`ModifyIndex`, the one direct successor (`changed`, even with identical
+bytes). The plain read must equal the indexed entry in every field and the
+epoch must still match. It prints `changed` or `unchanged` only on full
+success; any gap, drift, fault or failed flush stops without further requests,
+retry or rebase and exits nonzero. Six exchanges at most. The same limits
+apply: non-atomic positive reads, no ownership proof, no writer fencing, and a
+stale service may still match a stale receipt.
+
 ## Stale sessions, restore and fencing
 
 - A stale session (one that is invalidated, destroyed or replaced) causes

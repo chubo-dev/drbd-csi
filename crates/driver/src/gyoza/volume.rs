@@ -149,6 +149,294 @@ pub fn verify_volume(
     check_epoch(get(&epoch_path)?)
 }
 
+/// Runs the exact [`verify_volume`] sequence, then calls `observed` once,
+/// then sends exactly three more consistent `GET`s: one blocking volume read
+/// `&index=MODIFY&wait=1s`, one ordinary volume read that must equal the
+/// indexed result in every field, and one final epoch read. The indexed
+/// result must be the same incarnation and either identical (unchanged) or
+/// the one direct successor of the receipt (`Flags` equal to the receipt's
+/// `ModifyIndex`), possibly with identical bytes. Returns only whether it
+/// changed. Any failure or gap stops at once: no retry or rebase.
+///
+/// Positive comparison only: reads are not atomic, a stale service may
+/// match a stale receipt, and nothing proves ownership or fences writers.
+pub fn watch_volume(
+    input: &[u8],
+    mut get: impl FnMut(&str) -> Result<Vec<u8>, Unavailable>,
+    observed: impl FnOnce() -> Result<(), Unavailable>,
+) -> Result<bool, Unavailable> {
+    verify_volume(input, &mut get)?;
+    // Parsed again only after the unchanged strict path succeeded.
+    let r = parse(input).ok_or(Unavailable)?;
+    observed()?;
+    let epoch_key = format!("{ROOT}/{}/meta/epoch", r.epoch);
+    let volume_key = format!("{ROOT}/{}/volumes/{}", r.epoch, r.name);
+    let volume_path = format!("/v1/kv/{volume_key}?consistent");
+    let wait_path = format!("{volume_path}&index={}&wait=1s", r.modify);
+    let next = decode_entry(&volume_key, &get(&wait_path)?).ok_or(Unavailable)?;
+    let changed = if same(&next, r.create, r.modify, r.flags, &r.bytes) {
+        false
+    } else if next.version.create == r.create
+        && next.version.modify > r.modify
+        && next.predecessor == r.modify
+    {
+        true
+    } else {
+        return Err(Unavailable);
+    };
+    decode_entry(&volume_key, &get(&volume_path)?)
+        .filter(|o| {
+            same(
+                o,
+                next.version.create,
+                next.version.modify,
+                next.predecessor,
+                &next.bytes,
+            )
+        })
+        .ok_or(Unavailable)?;
+    decode_entry(&epoch_key, &get(&format!("/v1/kv/{epoch_key}?consistent"))?)
+        .filter(|o| same(o, r.epoch_index, r.epoch_index, 0, &r.epoch_raw))
+        .ok_or(Unavailable)?;
+    Ok(changed)
+}
+
+#[cfg(test)]
+mod watch_tests {
+    use super::*;
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD;
+    use std::collections::VecDeque;
+
+    const EPOCH: &str = "00112233445566778899aabbccddeeff";
+
+    fn body(key: &str, create: u64, modify: u64, flags: u64, lock: u64, p: &[u8]) -> Vec<u8> {
+        let mut raw = vec![1];
+        raw.extend_from_slice(p);
+        format!(
+            r#"[{{"Key":"{key}","CreateIndex":{create},"ModifyIndex":{modify},"LockIndex":{lock},"Flags":{flags},"Value":"{}"}}]"#,
+            STANDARD.encode(raw)
+        )
+        .into_bytes()
+    }
+
+    fn ep() -> Result<Vec<u8>, Unavailable> {
+        let raw = decode_hex(EPOCH.as_bytes()).unwrap();
+        Ok(body(
+            &format!("drbd-csi/{EPOCH}/meta/epoch"),
+            7,
+            7,
+            0,
+            0,
+            &raw,
+        ))
+    }
+
+    fn ep_at(i: u64) -> Result<Vec<u8>, Unavailable> {
+        let raw = decode_hex(EPOCH.as_bytes()).unwrap();
+        Ok(body(
+            &format!("drbd-csi/{EPOCH}/meta/epoch"),
+            i,
+            i,
+            0,
+            0,
+            &raw,
+        ))
+    }
+
+    fn vol(c: u64, m: u64, f: u64, p: &[u8]) -> Result<Vec<u8>, Unavailable> {
+        Ok(body(
+            &format!("drbd-csi/{EPOCH}/volumes/pv-1"),
+            c,
+            m,
+            f,
+            0,
+            p,
+        ))
+    }
+
+    fn locked(c: u64, m: u64, f: u64, p: &[u8]) -> Result<Vec<u8>, Unavailable> {
+        Ok(body(
+            &format!("drbd-csi/{EPOCH}/volumes/pv-1"),
+            c,
+            m,
+            f,
+            3,
+            p,
+        ))
+    }
+
+    fn receipt() -> Vec<u8> {
+        format!("{EPOCH} 7 pv-1 10 20 15 6162\n").into_bytes()
+    }
+
+    type Reply = Result<Vec<u8>, Unavailable>;
+
+    /// Returns the outcome, paths sent and the step at which `observed` ran
+    /// (number of paths sent before it), if it ran.
+    fn drive(
+        input: &[u8],
+        replies: Vec<Reply>,
+        flush: Result<(), Unavailable>,
+    ) -> (Result<bool, Unavailable>, Vec<String>, Option<usize>) {
+        let mut q: VecDeque<_> = replies.into();
+        let paths = std::cell::RefCell::new(Vec::new());
+        let mut at = None;
+        let r = watch_volume(
+            input,
+            |p| {
+                paths.borrow_mut().push(p.to_owned());
+                q.pop_front().unwrap_or(Err(Unavailable))
+            },
+            || {
+                at = Some(paths.borrow().len());
+                flush
+            },
+        );
+        (r, paths.into_inner(), at)
+    }
+
+    fn prefix() -> Vec<Reply> {
+        vec![ep(), vol(10, 20, 15, b"ab"), ep()]
+    }
+
+    fn with(tail: Vec<Reply>) -> Vec<Reply> {
+        let mut v = prefix();
+        v.extend(tail);
+        v
+    }
+
+    #[test]
+    fn unchanged_with_exact_six_paths() {
+        let (r, paths, at) = drive(
+            &receipt(),
+            with(vec![vol(10, 20, 15, b"ab"), vol(10, 20, 15, b"ab"), ep()]),
+            Ok(()),
+        );
+        assert_eq!(r, Ok(false));
+        assert_eq!(at, Some(3));
+        let e = format!("/v1/kv/drbd-csi/{EPOCH}/meta/epoch?consistent");
+        let v = format!("/v1/kv/drbd-csi/{EPOCH}/volumes/pv-1?consistent");
+        assert_eq!(
+            paths,
+            vec![
+                e.clone(),
+                v.clone(),
+                e.clone(),
+                format!("{v}&index=20&wait=1s"),
+                v,
+                e
+            ]
+        );
+    }
+
+    #[test]
+    fn changed_direct_successor_including_identical_bytes() {
+        for p in [&b"ab"[..], b"cd", b""] {
+            let (r, paths, _) = drive(
+                &receipt(),
+                with(vec![vol(10, 30, 20, p), vol(10, 30, 20, p), ep()]),
+                Ok(()),
+            );
+            assert_eq!(r, Ok(true));
+            assert_eq!(paths.len(), 6);
+        }
+    }
+
+    #[test]
+    fn failures_stop_without_further_requests() {
+        type Case = (Vec<u8>, Vec<Reply>, usize, Option<usize>);
+        let cases: Vec<Case> = vec![
+            // Malformed, oversize and stale initial receipts.
+            (b"x\n".to_vec(), vec![], 0, None),
+            (vec![b'0'; MAX_RECEIPT + 1], vec![], 0, None),
+            (receipt(), vec![ep(), vol(10, 21, 20, b"ab")], 2, None),
+            (
+                receipt(),
+                vec![ep(), vol(10, 20, 15, b"ab"), ep_at(8)],
+                3,
+                None,
+            ),
+            (receipt(), vec![Err(Unavailable)], 1, None),
+            // Delete/recreate with identical data.
+            (receipt(), with(vec![vol(25, 25, 0, b"ab")]), 4, Some(3)),
+            (receipt(), with(vec![vol(11, 30, 20, b"ab")]), 4, Some(3)),
+            // Rollback.
+            (receipt(), with(vec![vol(10, 19, 15, b"ab")]), 4, Some(3)),
+            // Skipped predecessor.
+            (receipt(), with(vec![vol(10, 40, 30, b"ab")]), 4, Some(3)),
+            (receipt(), with(vec![vol(10, 30, 15, b"ab")]), 4, Some(3)),
+            // Same revision, new bytes or flags.
+            (receipt(), with(vec![vol(10, 20, 15, b"zz")]), 4, Some(3)),
+            (receipt(), with(vec![vol(10, 20, 16, b"ab")]), 4, Some(3)),
+            // Lock and bad framing.
+            (receipt(), with(vec![locked(10, 20, 15, b"ab")]), 4, Some(3)),
+            (receipt(), with(vec![Ok(b"[]".to_vec())]), 4, Some(3)),
+            (receipt(), with(vec![Err(Unavailable)]), 4, Some(3)),
+            // Divergent confirm.
+            (
+                receipt(),
+                with(vec![vol(10, 30, 20, b"cd"), vol(10, 31, 30, b"cd")]),
+                5,
+                Some(3),
+            ),
+            (
+                receipt(),
+                with(vec![vol(10, 30, 20, b"cd"), vol(10, 30, 20, b"ce")]),
+                5,
+                Some(3),
+            ),
+            (
+                receipt(),
+                with(vec![vol(10, 20, 15, b"ab"), vol(10, 30, 20, b"ab")]),
+                5,
+                Some(3),
+            ),
+            (
+                receipt(),
+                with(vec![vol(10, 30, 20, b"cd"), Err(Unavailable)]),
+                5,
+                Some(3),
+            ),
+            // Epoch change or loss at the end.
+            (
+                receipt(),
+                with(vec![
+                    vol(10, 30, 20, b"cd"),
+                    vol(10, 30, 20, b"cd"),
+                    ep_at(8),
+                ]),
+                6,
+                Some(3),
+            ),
+            (
+                receipt(),
+                with(vec![
+                    vol(10, 30, 20, b"cd"),
+                    vol(10, 30, 20, b"cd"),
+                    Err(Unavailable),
+                ]),
+                6,
+                Some(3),
+            ),
+        ];
+        for (i, (input, replies, n, at)) in cases.into_iter().enumerate() {
+            let (r, paths, seen) = drive(&input, replies, Ok(()));
+            assert_eq!(r, Err(Unavailable), "case {i}");
+            assert_eq!(paths.len(), n, "case {i}");
+            assert_eq!(seen, at, "case {i}");
+        }
+    }
+
+    #[test]
+    fn failed_flush_stops_before_wait() {
+        let (r, paths, at) = drive(&receipt(), prefix(), Err(Unavailable));
+        assert_eq!(r, Err(Unavailable));
+        assert_eq!(paths.len(), 3);
+        assert_eq!(at, Some(3));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
