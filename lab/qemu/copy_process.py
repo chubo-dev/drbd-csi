@@ -161,16 +161,27 @@ def _detached_one(start_detached, i, argv, held, deadline, own):
                 _need(len(buf) <= DETACHED_MAX)
             if chunk == b"":
                 live.discard(fd)
-    _need(held())
-    left = deadline - time.monotonic()
-    _need(left > 0)
-    rc = p.wait(timeout=left)
+    rc = _exit_wait(p, lambda: _need(held()), deadline)
     _need(type(rc) is int and rc == 0)
     _need(held())
     p.stdout.close()
     p.stderr.close()
     _need(p.stdout.closed and p.stderr.closed)
     return (0, buf, b"")
+
+
+def _exit_wait(p, check, deadline):
+    # Bounded slices so custody loss after EOF is seen within cm.WAIT, not at
+    # the cutoff. A slice timeout is not failure; only check() or the
+    # unchanged absolute deadline refuse. Blocking wait, no busy loop.
+    while True:
+        check()
+        left = deadline - time.monotonic()
+        _need(left > 0)
+        try:
+            return p.wait(timeout=min(cm.WAIT, left))
+        except subprocess.TimeoutExpired:
+            continue
 
 
 def _close(p):
@@ -236,10 +247,7 @@ def _run(measurement, start_one, detached_ready, detached, intact, deadline,
     def finish():
         _need(len(procs) == 2)
         for p in procs:
-            guard()
-            left = deadline - time.monotonic()
-            _need(left > 0)
-            rc = p.wait(timeout=left)
+            rc = _exit_wait(p, guard, deadline)
             _need(type(rc) is int and rc == 0)
         for p in procs:
             p.stdout.close()

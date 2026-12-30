@@ -33,6 +33,8 @@ if mode == "early":
     os.close(1)
 if mode == "open":
     time.sleep(60)
+if mode == "late":
+    os.close(1); os.close(2); time.sleep(float(delay)); os._exit(int(rc))
 time.sleep(float(delay))
 if err:
     sys.stderr.buffer.write(bytes.fromhex(err)); sys.stderr.flush()
@@ -41,7 +43,8 @@ if mode == "hang":
 os._exit(int(rc))
 """
 # Modes: "early" closes stdout before delayed stderr; "open" hangs with both
-# pipes open; "hang" hangs after EOF on both pipes.
+# pipes open; "hang" hangs after EOF on both pipes; "late" closes both pipes
+# then exits with rc after delay.
 
 
 def asym():
@@ -62,6 +65,18 @@ class Kids:
         self.alive_until, self.ready_ret, self.stdin = alive_until, ready, stdin
         self.calls, self.procs, self.joined_ret = [], [], True
         self.dprocs = []
+        self.lose_on_wait = None
+
+    def _track(self, p):
+        # Deterministic post-EOF custody loss: the first exit wait on
+        # procs[lose_on_wait] (only reached after EOF) marks custody lost.
+        if len(self.procs) - 1 == self.lose_on_wait:
+            orig = p.wait
+
+            def wait(timeout=None):
+                self.alive_until = 0
+                return orig(timeout=timeout)
+            p.wait = wait
 
     def start_one(self, i, argv):
         self.calls.append(("start", i, argv))
@@ -74,6 +89,7 @@ class Kids:
             stdin=self.stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             close_fds=True)
         self.procs.append(p)
+        self._track(p)
         return p
 
     def intact(self):
@@ -113,6 +129,7 @@ class Kids:
             close_fds=True)
         self.procs.append(p)
         self.dprocs.append(p)
+        self._track(p)
         return p
 
     def on_joined(self):
@@ -268,6 +285,28 @@ class CopyProcess(unittest.TestCase):
         k = Kids(asym(), mode=("", "hang"))
         self.refused(k, deadline=2.0)
         self.assertEqual([p.returncode for p in k.procs], [0, -signal.SIGKILL])
+
+    def test_custody_lost_in_exit_wait_refuses_promptly(self):
+        # Pipes at EOF, child live, custody lost during the exit wait:
+        # refuse within slices, not at the 5s cutoff; no detached_ready.
+        for i in (0, 1):
+            with self.subTest(i=i):
+                k = Kids(asym(), mode=tuple("hang" if j == i else ""
+                                            for j in (0, 1)))
+                k.lose_on_wait = i
+                t0 = time.monotonic()
+                self.refused(k, deadline=5.0)
+                self.assertLess(time.monotonic() - t0, 2.5)
+                self.assertEqual(k.procs[i].returncode, -signal.SIGKILL)
+
+    def test_delayed_zero_exit_crosses_slices(self):
+        d = 3 * cm.WAIT
+        k = Kids(asym(), mode=("late", "late"), delay=(d, d))
+        self.run_kids(k)
+        self.assertEqual([c[0] for c in k.calls][-3:],
+                         ["ready", "detached", "detached"])
+        self.assertEqual([p.returncode for p in k.procs], [0, 0])
+        self.assert_clean(k)
 
     def test_open_pipes_hit_deadline(self):
         k = Kids(asym(), mode=("", "open"))
@@ -527,6 +566,27 @@ class CopyChildren(unittest.TestCase):
                     k = Kids(asym())
                     k.det_mode = tuple(mode if j == i else "" for j in (0, 1))
                     self.refused(k, spawns=i + 1, deadline=3.0)
+
+    def test_custody_lost_in_detached_exit_wait(self):
+        # Probe 0 loss withholds probe 1; probe 1 loss (last child) refuses.
+        for i in (0, 1):
+            with self.subTest(i=i):
+                k = Kids(asym())
+                k.det_mode = tuple("hang" if j == i else "" for j in (0, 1))
+                k.lose_on_wait = 2 + i
+                t0 = time.monotonic()
+                self.refused(k, spawns=i + 1, deadline=5.0)
+                self.assertLess(time.monotonic() - t0, 2.5)
+                self.assertEqual(k.dprocs[i].returncode, -signal.SIGKILL)
+
+    def test_detached_delayed_zero_exit_crosses_slices(self):
+        h = asym()
+        k = Kids(h)
+        k.det_mode, k.det_delay = ("late", "late"), (3 * cm.WAIT, 3 * cm.WAIT)
+        self.assertEqual(self.run_kids(k),
+                         cu.compare(enc(h.src + h.tgt), LEFT))
+        self.assertEqual([p.returncode for p in k.procs], [0, 0, 0, 0])
+        self.assert_clean(k)
 
     def test_spawn_raises_redacted(self):
         for i in (0, 1):
