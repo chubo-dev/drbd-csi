@@ -10,8 +10,8 @@ use std::fmt;
 use drbd_csi_store::Unavailable;
 use serde::de::{self, Deserialize, Deserializer, MapAccess, Visitor};
 
-use super::super::{KvResult, MAX_BODY, check_entry, need, put};
-use super::{ROOT, parse_set, same};
+use super::super::{KvResult, MAX_BODY, Observation, check_entry, decode_entry, need, put};
+use super::{ROOT, Receipt, parse_set, same};
 
 /// Largest set accepted by [`verify_snapshot`], bounding the 64 KiB
 /// transport including base64 values.
@@ -77,6 +77,55 @@ pub fn verify_snapshot(
     if receipts.len() > MAX_SNAPSHOT {
         return Err(Unavailable);
     }
+    check(&receipts, None, send)
+}
+
+/// Runs the exact [`verify_snapshot`] transaction, then calls `observed`
+/// once, then sends one consistent blocking `GET` of the first ordered
+/// volume `&index=MODIFY&wait=1s` (as [`super::watch_volume`]), then one
+/// more atomic `get`-only transaction that must hold the epoch, that exact
+/// candidate and every original sibling unchanged. The candidate must be
+/// identical or the one direct same-incarnation successor. Returns only
+/// whether the first volume changed. Any failure stops at once: no retry,
+/// rebase or listing. Siblings are confirmed, not watched; no completeness,
+/// writer drain, restore or ownership claim.
+pub fn watch_snapshot(
+    input: &[u8],
+    mut txn: impl FnMut(&[u8]) -> Result<Vec<u8>, Unavailable>,
+    get: impl FnOnce(&str) -> Result<Vec<u8>, Unavailable>,
+    observed: impl FnOnce() -> Result<(), Unavailable>,
+) -> Result<bool, Unavailable> {
+    let receipts = parse_set(input).ok_or(Unavailable)?;
+    if receipts.len() > MAX_SNAPSHOT {
+        return Err(Unavailable);
+    }
+    check(&receipts, None, &mut txn)?;
+    observed()?;
+    let r = &receipts[0];
+    let key = format!("{ROOT}/{}/volumes/{}", r.epoch, r.name);
+    let path = format!("/v1/kv/{key}?consistent&index={}&wait=1s", r.modify);
+    let next = decode_entry(&key, &get(&path)?).ok_or(Unavailable)?;
+    let changed = if same(&next, r.create, r.modify, r.flags, &r.bytes) {
+        false
+    } else if next.version.create == r.create
+        && next.version.modify > r.modify
+        && next.predecessor == r.modify
+    {
+        true
+    } else {
+        return Err(Unavailable);
+    };
+    check(&receipts, Some(&next), txn)?;
+    Ok(changed)
+}
+
+/// One `get`-only transaction over the epoch and `receipts`, the first
+/// volume compared against `first` instead of its receipt when given.
+fn check(
+    receipts: &[Receipt],
+    first: Option<&Observation>,
+    send: impl FnOnce(&[u8]) -> Result<Vec<u8>, Unavailable>,
+) -> Result<(), Unavailable> {
     let head = &receipts[0];
     let mut keys = vec![format!("{ROOT}/{}/meta/epoch", head.epoch)];
     keys.extend(
@@ -111,9 +160,18 @@ pub fn verify_snapshot(
     check_entry(&keys[0], e)
         .filter(|o| same(o, head.epoch_index, head.epoch_index, 0, &head.epoch_raw))
         .ok_or(Unavailable)?;
-    for ((r, key), KvResult(e)) in receipts.iter().zip(&keys[1..]).zip(entries) {
+    for (i, ((r, key), KvResult(e))) in receipts.iter().zip(&keys[1..]).zip(entries).enumerate() {
         check_entry(key, e)
-            .filter(|o| same(o, r.create, r.modify, r.flags, &r.bytes))
+            .filter(|o| match first.filter(|_| i == 0) {
+                Some(n) => same(
+                    o,
+                    n.version.create,
+                    n.version.modify,
+                    n.predecessor,
+                    &n.bytes,
+                ),
+                None => same(o, r.create, r.modify, r.flags, &r.bytes),
+            })
             .ok_or(Unavailable)?;
     }
     Ok(())
