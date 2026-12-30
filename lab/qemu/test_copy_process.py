@@ -60,6 +60,7 @@ class Kids:
         self.mode, self.gate, self.fail_at = mode, gate, fail_at
         self.alive_until, self.ready_ret, self.stdin = alive_until, ready, stdin
         self.calls, self.procs, self.joined_ret = [], [], True
+        self.dprocs = []
 
     def start_one(self, i, argv):
         self.calls.append(("start", i, argv))
@@ -87,6 +88,31 @@ class Kids:
     def detached(self, i, argv):
         self.calls.append(("detached", i, argv))
         return self.h.detached(i, argv)
+
+    # Detached children: same inert CHILD, reporting the last validated
+    # line (or an override in det_out[i]); det_err/det_rc/det_mode/det_delay
+    # shape failures. Spawn order is recorded in calls and dprocs.
+    det_out, det_err, det_rc = (None, None), ("", ""), (0, 0)
+    det_mode, det_delay, det_fail_at, det_lost_at = ("", ""), (0, 0), None, None
+
+    def start_detached(self, i, argv):
+        self.calls.append(("spawn", i, argv))
+        if self.det_fail_at == i:
+            raise OSError("spawn failed /secret")
+        if self.det_lost_at == i:
+            self.alive_until = 0
+        out = self.det_out[i]
+        if out is None:
+            out = enc([(self.h.src, self.h.tgt)[i][-1]])
+        p = subprocess.Popen(
+            [sys.executable, "-I", "-B", "-c", CHILD, out.hex(), "",
+             self.det_err[i], str(self.det_delay[i]), str(self.det_rc[i]),
+             self.det_mode[i], ""],
+            stdin=self.stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            close_fds=True)
+        self.procs.append(p)
+        self.dprocs.append(p)
+        return p
 
     def on_joined(self):
         self.calls.append(("joined",))
@@ -152,8 +178,11 @@ class CopyProcess(unittest.TestCase):
         self.assertEqual([c[0] for c in k.calls],
                          ["start", "start", "ready", "detached", "detached"])
         self.assertEqual([c[1] for c in k.calls[3:]], [0, 1])
-        self.assertEqual(k.calls[3][2][1], "check-allocation-pair")
-        self.assertEqual(k.calls[4][2][9], MADE[1][5])
+        for i in range(2):
+            self.assertEqual(k.calls[3 + i][2], (
+                "guest_inventory", "check-allocation-pair", "--run", fixtures.RUN,
+                MADE[i][3], MADE[i][4], HOSTS[i], HOSTS[0], HOSTS[1], MADE[i][5],
+                fixtures.INIT[i], fixtures.PLAN[:-1]))
         self.assertEqual([p.returncode for p in k.procs], [0, 0])
         self.assert_clean(k)
 
@@ -390,6 +419,186 @@ class CopyProcess(unittest.TestCase):
         for r in (False, 1, "True", None):
             with self.subTest(r=r):
                 self.refused(Kids(asym(), ready=r), ready_calls=1)
+
+
+class CopyChildren(unittest.TestCase):
+    """collect_children: detached reports from owned inert children."""
+
+    def run_kids(self, k, m=None, deadline=5.0):
+        self.addCleanup(CopyProcess.fallback, k)
+        return cp.collect_children(
+            m or make(), k.start_one, k.detached_ready, k.start_detached,
+            k.intact, time.monotonic() + deadline)
+
+    def assert_clean(self, k):
+        for p in k.procs:
+            self.assertIsNotNone(p.returncode)
+            self.assertTrue(p.stdout.closed and p.stderr.closed)
+
+    def kinds(self, k):
+        return [c[0] for c in k.calls]
+
+    def refused(self, k, spawns, deadline=5.0):
+        m = make()
+        t0 = time.monotonic()
+        with self.assertRaises(cm.MeasureError) as cx:
+            self.run_kids(k, m, deadline)
+        self.assertLess(time.monotonic() - t0, deadline + 2 * cp.KILL_WAIT + 1)
+        self.assertEqual(str(cx.exception), "measurement refused")
+        self.assertIsNone(cx.exception.__cause__)
+        self.assertIsNone(cx.exception.__context__)
+        self.assertEqual(m._state, "dead")
+        self.assertEqual(self.kinds(k),
+                         ["start", "start", "ready"] + ["spawn"] * spawns)
+        self.assertEqual([c[1] for c in k.calls[3:]], list(range(spawns)))
+        self.assertEqual([p.returncode for p in k.procs[:2]], [0, 0])
+        self.assert_clean(k)
+        return k
+
+    def test_success_matches_callback_path(self):
+        h = asym()
+        k = Kids(h)
+        out = self.run_kids(k)
+        self.assertEqual(out, cu.compare(enc(h.src + h.tgt), LEFT))
+        ref = Kids(asym())
+        self.addCleanup(CopyProcess.fallback, ref)
+        self.assertEqual(out, cp.collect_processes(
+            make(), ref.start_one, ref.detached_ready, ref.detached,
+            ref.intact, time.monotonic() + 5))
+        self.assertEqual(self.kinds(k),
+                         ["start", "start", "ready", "spawn", "spawn"])
+        self.assertEqual([c[1] for c in k.calls[3:]], [0, 1])
+        for i in range(2):
+            self.assertEqual(k.calls[3 + i][2], (
+                "guest_inventory", "check-allocation-pair", "--run", fixtures.RUN,
+                MADE[i][3], MADE[i][4], HOSTS[i], HOSTS[0], HOSTS[1], MADE[i][5],
+                fixtures.INIT[i], fixtures.PLAN[:-1]))
+        self.assertEqual(len(k.dprocs), 2)
+        self.assertEqual([p.returncode for p in k.procs], [0, 0, 0, 0])
+        self.assert_clean(k)
+
+    def test_node0_failures_withhold_node1(self):
+        cases = [
+            dict(det_err=("6f6f", "")),                  # stderr after stdout
+            dict(det_rc=(3, 0)),                          # nonzero exit
+            dict(det_out=(b"x" * (cp.DETACHED_MAX + 1), None)),  # overlong
+            dict(det_out=(b"bad mapping\n", None)),       # malformed
+        ]
+        for kw in cases:
+            with self.subTest(kw=sorted(kw)):
+                k = Kids(asym())
+                for a, v in kw.items():
+                    setattr(k, a, v)
+                self.refused(k, spawns=1)
+
+    def test_node1_failures_withhold_result(self):
+        cases = [dict(det_err=("", "6f6f")), dict(det_rc=(0, 1)),
+                 dict(det_out=(None, b"y" * (cp.DETACHED_MAX + 1))),
+                 dict(det_out=(None, b"bad\n"))]
+        for kw in cases:
+            with self.subTest(kw=sorted(kw)):
+                k = Kids(asym())
+                for a, v in kw.items():
+                    setattr(k, a, v)
+                self.refused(k, spawns=2)
+
+    def test_deadline_hung_and_open(self):
+        for i in (0, 1):
+            for mode in ("hang", "open"):
+                with self.subTest(i=i, mode=mode):
+                    k = Kids(asym())
+                    k.det_mode = tuple(mode if j == i else "" for j in (0, 1))
+                    self.refused(k, spawns=i + 1, deadline=3.0)
+
+    def test_spawn_raises_redacted(self):
+        for i in (0, 1):
+            with self.subTest(i=i):
+                k = Kids(asym())
+                k.det_fail_at = i
+                self.refused(k, spawns=i + 1)
+                self.assertEqual(len(k.dprocs), i)
+
+    def test_custody_lost_on_spawn_reaps(self):
+        for i in (0, 1):
+            with self.subTest(i=i):
+                k = Kids(asym())
+                k.det_lost_at = i
+                self.refused(k, spawns=i + 1)
+                self.assertEqual(len(k.dprocs), i + 1)
+
+    def test_spawn_returns_non_popen(self):
+        k = Kids(asym())
+        k.start_detached = lambda i, argv: (
+            k.calls.append(("spawn", i, argv)), object())[1]
+        self.refused(k, spawns=1)
+
+    def test_regular_file_instead_of_pipe(self):
+        for which in ("stdout", "stderr"):
+            with self.subTest(which=which):
+                k = Kids(asym())
+                orig = k.start_detached
+
+                def substitute(i, argv):
+                    p = orig(i, argv)
+                    stream = getattr(p, which)
+                    with stream:
+                        data = stream.read()
+                    f = tempfile.TemporaryFile()
+                    setattr(p, which, f)
+                    f.write(data)
+                    f.seek(0)
+                    return p
+
+                k.start_detached = substitute
+                self.refused(k, spawns=1)
+
+    def test_reentry_refused(self):
+        for probe in (0, 1):
+            with self.subTest(probe=probe):
+                self.check_reentry(probe)
+
+    def check_reentry(self, probe):
+        k = Kids(asym())
+        holder = {}
+        orig = k.start_detached
+
+        def nested(i, argv):
+            p = orig(i, argv)
+            if i != probe:
+                return p
+            try:
+                holder["inner"] = holder["det"](i, argv)
+            except Exception as e:  # noqa: BLE001
+                holder["err"] = type(e).__name__
+            return p
+
+        k.start_detached = nested
+        # Capture the wrapper by intercepting collect_processes' detached arg.
+        real_cp = cp.collect_processes
+
+        def capture(m, s, r, det, it, dl, on_joined=None):
+            holder["det"] = det
+            return real_cp(m, s, r, det, it, dl, on_joined=on_joined)
+        cp.collect_processes = capture
+        try:
+            self.refused(k, spawns=probe + 1)
+        finally:
+            cp.collect_processes = real_cp
+        self.assertNotIn("inner", holder)
+        self.assertEqual(holder.get("err"), "_Fail")
+
+    def test_ready_false_spawns_nothing(self):
+        self.refused(Kids(asym(), ready=False), spawns=0)
+
+    def test_non_callable_start_detached(self):
+        k = Kids(asym())
+        m = make()
+        with self.assertRaises(cm.MeasureError):
+            cp.collect_children(m, k.start_one, k.detached_ready, None,
+                                k.intact, time.monotonic() + 5)
+        self.addCleanup(CopyProcess.fallback, k)
+        self.assertEqual(m._state, "dead")
+        self.assertEqual(k.calls, [])
 
 
 if __name__ == "__main__":

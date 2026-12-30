@@ -6,7 +6,7 @@ on stdin, the real producer output for node 0 (peer=1: 5 samples, usage
 summary, Bare detached line) then node 1 (peer=0, same shape, substantially
 sparser usage history). Feeds them to `copy_measure.Measurement.collect`
 through the test Harness, then (after all strict checks) through
-`copy_process.collect_processes` with inert host Python children from
+`copy_process.collect_children` with inert host Python children from
 test_copy_process.Kids that only echo the validated rows. No arguments, no
 shell, no guest, no devices. Exit 0 only if every check passes. Failure messages never echo
 input lines or values.
@@ -184,29 +184,32 @@ def process_run(src, tgt, expect, what, ok):
         got, refused_ = None, False
         try:
             try:
-                got = cp.collect_processes(
-                    m, k.start_one, k.detached_ready, k.detached, k.intact,
-                    time.monotonic() + 3, on_joined=k.on_joined)
+                # Detached children echo the actual last Rust line per side.
+                got = cp.collect_children(
+                    m, k.start_one, k.detached_ready, k.start_detached,
+                    k.intact, time.monotonic() + 3, on_joined=k.on_joined)
             except cm.MeasureError:
                 refused_ = True
             # Checks run before the independent fallback, so cleanup by the
             # fallback never masks a leak in the code under test.
             check(m._state == "dead", what + ": measurement not consumed")
-            check(len(k.procs) == 2, what + ": children not started")
+            n = 4 if ok else 2
+            check(len(k.procs) == n, what + ": wrong child count")
             for p in k.procs:
                 check(p.returncode is not None, what + ": child not reaped")
                 check(p.stdout.closed and p.stderr.closed,
                       what + ": pipes left open")
             kinds = [c[0] for c in k.calls]
-            check([p.returncode for p in k.procs] == [0, 0],
+            check([p.returncode for p in k.procs] == [0] * n,
                   what + ": nonzero exit")
             if ok:
                 check(not refused_, what + ": refused")
                 check(kinds == ["start", "start", "joined", "ready",
-                                "detached", "detached"], what + ": order")
+                                "spawn", "spawn"], what + ": order")
                 check([c[1] for c in k.calls[:2]] == [0, 1]
                       and [c[1] for c in k.calls[4:]] == [0, 1],
                       what + ": index order")
+                check(len(k.dprocs) == 2, what + ": detached children")
                 check(got == expect, what + ": result differs from synchronous")
             else:
                 check(refused_ and got is None, what + ": not refused")
