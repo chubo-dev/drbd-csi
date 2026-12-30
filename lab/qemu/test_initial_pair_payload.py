@@ -23,6 +23,10 @@ with open(P.__file__, "rb") as _f:
     SCRIPT = _f.read()
 BINARY = b"\x7fELF inert guest_inventory fixture\n"
 PINS = (hashlib.sha256(SCRIPT).hexdigest(), hashlib.sha256(BINARY).hexdigest())
+with open(B.__file__, "rb") as _f:
+    BOOT = _f.read()
+OBSERVER = b"#!/bin/sh\n# inert observer fixture\nexit 0\n"
+EXTRA = (hashlib.sha256(BOOT).hexdigest(), hashlib.sha256(OBSERVER).hexdigest())
 
 
 class Base(unittest.TestCase):
@@ -121,7 +125,13 @@ class BootTest(Base):
     def installed(self, i):
         side, root = self.side(i)
         B.install(root, self.out[i])
+        B._install_observer(root, OBSERVER, EXTRA[1])
         return side, root
+
+    def route(self, root, pins, *a):
+        if type(pins) is tuple and len(pins) == 3:
+            pins = pins + EXTRA
+        return B._route(root, pins, *a)
 
     def refused(self, fn, *a, **kw):
         with self.assertRaises(B.Refused) as cm:
@@ -147,25 +157,29 @@ class BootTest(Base):
         self.assertEqual(tuple(B.OBSERVE), (initial_reboot.REMOTE_REBOOT, initial_reboot.REMOTE_POSTBOOT))
         self.assertEqual(B.EXEC[0], P.SCAN_COMMAND)
         for sel in B.EXEC:
-            self.assertEqual(B.route(root, pins, sel, self.execute, self.observe), "ran")
+            self.assertEqual(self.route(root, pins, sel, self.execute, self.observe), "ran")
         for sel in B.OBSERVE:
-            self.assertEqual(B.route(root, pins, sel, self.execute, self.observe), "observed")
+            self.assertEqual(self.route(root, pins, sel, self.execute, self.observe), "observed")
         env = {"PATH": B.ENV_PATH, "LC_ALL": "C"}
+        argv = ("/usr/bin/python3", "-I", "-B", os.path.join(root, B.SCRIPT))
+        obs = os.path.join(root, B.OBSERVER_NAME)
         self.assertEqual(self.calls, [
-            ("exec", B.PYTHON, dict(env, SSH_ORIGINAL_COMMAND="exec /root/initial-scan")),
-            ("exec", B.PYTHON, dict(env, SSH_ORIGINAL_COMMAND="exec /root/initial-provision")),
-            ("observe", (B.OBSERVER, "reboot")),
-            ("observe", (B.OBSERVER, "postboot")),
+            ("exec", argv, dict(env, SSH_ORIGINAL_COMMAND="exec /root/initial-scan")),
+            ("exec", argv, dict(env, SSH_ORIGINAL_COMMAND="exec /root/initial-provision")),
+            ("observe", (obs, "reboot")),
+            ("observe", (obs, "postboot")),
         ])
+        self.assertEqual(B.OBSERVER, os.path.join(B.ROOT, B.OBSERVER_NAME))
+        self.assertEqual(B.PYTHON[3], os.path.join(B.ROOT, B.SCRIPT))
         self.assertEqual(B.PYTHON, ("/usr/bin/python3", "-I", "-B", "/root/initial-provision"))
 
     def test_reverify_after_simulated_reboot(self):
         _, root = self.installed(0)
         pins = self.out[0][3]
-        B.route(root, pins, "exec /root/initial-reboot", self.execute, self.observe)
-        B.route(root, pins, "exec /root/initial-postboot", self.execute, self.observe)
+        self.route(root, pins, "exec /root/initial-reboot", self.execute, self.observe)
+        self.route(root, pins, "exec /root/initial-postboot", self.execute, self.observe)
         os.chmod(os.path.join(root, B.SCRIPT), 0o700)  # unchanged, still fine
-        self.assertEqual(B.route(root, pins, "exec /root/initial-scan", self.execute), "ran")
+        self.assertEqual(self.route(root, pins, "exec /root/initial-scan", self.execute), "ran")
 
     def test_selector_faults(self):
         _, root = self.installed(0)
@@ -174,7 +188,7 @@ class BootTest(Base):
                     "exec /root/initial-provision x", "initial-scan", "/root/../root/initial-scan",
                     "", "exec /root/initial-reboot", b"exec /root/initial-scan", None):
             with self.subTest(sel=sel):
-                self.refused(B.route, root, pins, sel, self.execute)
+                self.refused(self.route, root, pins, sel, self.execute)
         self.assertEqual(self.calls, [])
 
     def test_altered_files_refuse_before_dispatch(self):
@@ -185,17 +199,18 @@ class BootTest(Base):
                 root = os.path.join(os.path.realpath(tmp.name), "root")
                 os.mkdir(root, 0o700)
                 B.install(root, self.out[0])
+                B._install_observer(root, OBSERVER, EXTRA[1])
                 path = os.path.join(root, name)
                 os.chmod(path, 0o600)
                 with open(path, "ab") as f:
                     f.write(b"#")
                 os.chmod(path, B.MODES[B.NAMES.index(name)])
-                self.refused(B.route, root, self.out[0][3], "exec /root/initial-scan", self.execute)
+                self.refused(self.route, root, self.out[0][3], "exec /root/initial-scan", self.execute)
         self.assertEqual(self.calls, [])
 
     def test_mixed_sides_refuse(self):
         _, root = self.installed(0)
-        self.refused(B.route, root, self.out[1][3], "exec /root/initial-provision", self.execute)
+        self.refused(self.route, root, self.out[1][3], "exec /root/initial-provision", self.execute)
         _, root1 = self.side(1)
         mixed = (self.out[1][0],) + self.out[0][1:]
         self.refused(B.install, root1, mixed)
@@ -205,43 +220,43 @@ class BootTest(Base):
         _, root = self.installed(0)
         pins = self.out[0][3]
         os.chmod(os.path.join(root, B.PLAN), 0o640)
-        self.refused(B.route, root, pins, "exec /root/initial-scan", self.execute)
+        self.refused(self.route, root, pins, "exec /root/initial-scan", self.execute)
         os.chmod(os.path.join(root, B.PLAN), 0o600)
         os.link(os.path.join(root, B.BINARY), os.path.join(self.tmp, "extra"))
-        self.refused(B.route, root, pins, "exec /root/initial-scan", self.execute)
+        self.refused(self.route, root, pins, "exec /root/initial-scan", self.execute)
         os.unlink(os.path.join(self.tmp, "extra"))
         os.chmod(root, 0o750)
-        self.refused(B.route, root, pins, "exec /root/initial-scan", self.execute)
+        self.refused(self.route, root, pins, "exec /root/initial-scan", self.execute)
         os.chmod(root, 0o700)
         os.chmod(os.path.dirname(root), 0o777)
-        self.refused(B.route, root, pins, "exec /root/initial-scan", self.execute)
+        self.refused(self.route, root, pins, "exec /root/initial-scan", self.execute)
         os.chmod(os.path.dirname(root), 0o700)
         os.rename(root, root + ".gone")
-        self.refused(B.route, root, pins, "exec /root/initial-scan", self.execute)
+        self.refused(self.route, root, pins, "exec /root/initial-scan", self.execute)
         self.assertEqual(self.calls, [])
 
     def test_symlink_root_and_file_refused(self):
         _, root = self.installed(0)
         link = os.path.join(self.tmp, "guest0", "alias")
         os.symlink(root, link)
-        self.refused(B.route, link, self.out[0][3], "exec /root/initial-scan", self.execute)
+        self.refused(self.route, link, self.out[0][3], "exec /root/initial-scan", self.execute)
         p = os.path.join(root, B.BINARY)
         os.rename(p, p + ".real")
         os.symlink(p + ".real", p)
-        self.refused(B.route, root, self.out[0][3], "exec /root/initial-scan", self.execute)
+        self.refused(self.route, root, self.out[0][3], "exec /root/initial-scan", self.execute)
 
     def test_fifo_refused_without_writer(self):
         _, root = self.installed(0)
         path = os.path.join(root, B.PLAN)
         os.rename(path, path + ".real")
         os.mkfifo(path, 0o600)
-        self.refused(B.route, root, self.out[0][3], B.EXEC[0], self.execute)
+        self.refused(self.route, root, self.out[0][3], B.EXEC[0], self.execute)
         self.assertEqual(self.calls, [])
 
     def test_duplicate_install_refused_without_replacing(self):
         _, root = self.installed(0)
         self.refused(B.install, root, self.out[0])
-        B.route(root, self.out[0][3], "exec /root/initial-scan", self.execute)
+        self.route(root, self.out[0][3], "exec /root/initial-scan", self.execute)
         self.assertEqual(len(self.calls), 1)
 
     def test_install_interruption_leaves_unusable_partial(self):
@@ -257,7 +272,7 @@ class BootTest(Base):
         with mock.patch.object(B.os, "write", flaky):
             self.refused(B.install, root, self.out[0])
         self.assertEqual(sorted(os.listdir(root)), sorted([B.PLAN, B.SCRIPT]))
-        self.refused(B.route, root, self.out[0][3], "exec /root/initial-scan", self.execute)
+        self.refused(self.route, root, self.out[0][3], "exec /root/initial-scan", self.execute)
         self.refused(B.install, root, self.out[0])
         self.assertEqual(self.calls, [])
 
@@ -266,7 +281,9 @@ class BootTest(Base):
         real = os.write
         with mock.patch.object(B.os, "write", lambda fd, d: real(fd, bytes(d[:7]))):
             B.install(root, self.out[0])
-        B.route(root, self.out[0][3], "exec /root/initial-scan", self.execute)
+        self.refused(self.route, root, self.out[0][3], "exec /root/initial-scan", self.execute)
+        B._install_observer(root, OBSERVER, EXTRA[1])
+        self.route(root, self.out[0][3], "exec /root/initial-scan", self.execute)
         _, root1 = self.side(1)
         with mock.patch.object(B.os, "write", lambda fd, d: 0):
             self.refused(B.install, root1, self.out[1])
@@ -280,9 +297,10 @@ class BootTest(Base):
             self.refused(B.install, root, bundle)
         self.assertEqual(os.listdir(root), [])
         B.install(root, self.out[0])
+        B._install_observer(root, OBSERVER, EXTRA[1])
         for pins in (d[:2], list(d), (d[0], d[1], "0" * 64)):
-            self.refused(B.route, root, pins, "exec /root/initial-scan", self.execute)
-        self.refused(B.route, root, d, "exec /root/initial-scan", "not callable")
+            self.refused(self.route, root, pins, "exec /root/initial-scan", self.execute)
+        self.refused(self.route, root, d, "exec /root/initial-scan", "not callable")
         self.assertEqual(self.calls, [])
 
     def test_executor_errors_are_opaque(self):
@@ -290,7 +308,22 @@ class BootTest(Base):
 
         def boom(argv, env):
             raise RuntimeError("secret detail")
-        self.refused(B.route, root, self.out[0][3], "exec /root/initial-scan", boom)
+        with self.assertRaises(B.Uncertain) as cm:
+            self.route(root, self.out[0][3], "exec /root/initial-scan", boom)
+        self.assertEqual(cm.exception.args, ("uncertain",))
+        self.assertIsNone(cm.exception.__cause__)
+        self.assertFalse(issubclass(B.Uncertain, B.Refused))
+
+    def test_observer_drift_refuses_every_dispatch(self):
+        _, root = self.installed(0)
+        path = os.path.join(root, B.OBSERVER_NAME)
+        os.chmod(path, 0o600)
+        with open(path, "ab") as f:
+            f.write(b"#")
+        os.chmod(path, 0o700)
+        for sel in B.EXEC + tuple(B.OBSERVE):
+            self.refused(self.route, root, self.out[0][3], sel, self.execute, self.observe)
+        self.assertEqual(self.calls, [])
 
 
 if __name__ == "__main__":
