@@ -1755,3 +1755,89 @@ async fn grpcurl_unaffected_volume_completes_while_other_writer_is_stranded() {
     assert_eq!(read(), after, "refusals must not mutate the journal");
     s.shutdown().await;
 }
+
+/// Issue #17: DeleteVolume races the first ControllerPublishVolume of the
+/// same unclaimed ID on two external clients with no preselected winner.
+/// Neither a deleted volume may gain a writer nor a claimed volume be
+/// deleted, across a journal reopen. Fake runtime only: says nothing about
+/// fencing or whether the server ran the handlers simultaneously.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires external grpcurl"]
+async fn grpcurl_delete_races_first_publish_across_journal_reopen() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("journal");
+    let read = || std::fs::read(&path).expect("read journal");
+
+    let runtime = FakeRuntime::initialize_journal(journal(&path, true)).expect("init");
+    let s = Server::start(dir.path(), "a.sock", runtime.clone());
+    assert_created(&s.ok("CreateVolume", CREATE).await);
+    assert_eq!(runtime.claim(ID).expect("claim"), None);
+    let created = read();
+    let (del, publ) = tokio::join!(
+        s.call("DeleteVolume", DELETE),
+        s.call("ControllerPublishVolume", PUBLISH_A),
+    );
+    let publish_won = match (del.status.success(), publ.status.success()) {
+        (false, true) => true,
+        (true, false) => false,
+        _ => panic!(
+            "expected exactly one success: delete {:?} {}, publish {:?} {}",
+            del.status.code(),
+            String::from_utf8_lossy(&del.stderr),
+            publ.status.code(),
+            String::from_utf8_lossy(&publ.stderr)
+        ),
+    };
+    // Checks one outcome pair; returns the expected persisted claim.
+    let check = |del: &Output, publ: &Output, runtime: &FakeRuntime| {
+        if publish_won {
+            assert_json("ControllerPublishVolume", publ, EMPTY);
+            assert_error(
+                "DeleteVolume",
+                del,
+                FAILED_PRECONDITION,
+                "FailedPrecondition",
+            );
+            let claim = runtime.claim(ID).expect("claim").expect("active");
+            assert_eq!(claim.volume_id, ID);
+            assert_eq!(claim.node_id, "lab-a");
+            assert_eq!(claim.generation, 1);
+            Some(claim)
+        } else {
+            assert_json("DeleteVolume", del, EMPTY);
+            assert_error("ControllerPublishVolume", publ, NOT_FOUND, "NotFound");
+            assert_eq!(runtime.claim(ID).expect("claim"), None);
+            None
+        }
+    };
+    let expected = check(&del, &publ, &runtime);
+    let raced = read();
+    assert!(raced.starts_with(&created), "journal is append-only");
+    assert_eq!(snaps(&raced), snaps(&created) + 1, "one winner snapshot");
+    s.shutdown().await;
+    drop(runtime);
+
+    let runtime = FakeRuntime::reopen_journal(journal(&path, false)).expect("reopen");
+    assert_eq!(read(), raced, "reopen must not mutate the journal");
+    assert_eq!(runtime.claim(ID).expect("claim"), expected);
+    let s = Server::start(dir.path(), "b.sock", runtime.clone());
+    // Serial retries: loser first, then winner.
+    let (del, publ) = if publish_won {
+        let del = s.call("DeleteVolume", DELETE).await;
+        (del, s.call("ControllerPublishVolume", PUBLISH_A).await)
+    } else {
+        let publ = s.call("ControllerPublishVolume", PUBLISH_A).await;
+        (s.call("DeleteVolume", DELETE).await, publ)
+    };
+    assert_eq!(check(&del, &publ, &runtime), expected);
+    if publish_won {
+        s.refused("ControllerPublishVolume", PUBLISH_B).await;
+        s.refused("ControllerUnpublishVolume", UNPUBLISH_ANY).await;
+    } else {
+        let out = s.call("ValidateVolumeCapabilities", VALIDATE_BLOCK).await;
+        assert_error("ValidateVolumeCapabilities", &out, NOT_FOUND, "NotFound");
+    }
+    assert_eq!(runtime.claim(ID).expect("claim"), expected);
+    assert_eq!(read(), raced, "retries and refusals must not write");
+    s.shutdown().await;
+}
