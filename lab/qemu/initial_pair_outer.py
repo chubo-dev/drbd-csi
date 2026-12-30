@@ -19,6 +19,7 @@ import os
 import signal
 import subprocess
 import sys
+import time
 
 import initial_containment as C
 import initial_pair_experiment as E
@@ -32,7 +33,10 @@ _ENTRY = ("import sys; sys.path.insert(0, sys.argv[1]); import initial_pair_oute
 # Fixed trusted test controller; never a user command or executable.
 _CTL = ("import sys; sys.path.insert(0, sys.argv[1]); import test_initial_pair_outer as T; "
         "T._controller(*sys.argv[2:])")
-_MODES = ("fixture", "block")
+# Fixed trusted exchange test controller (whitelisted "exchange" mode only).
+_XCTL = ("import sys; sys.path.insert(0, sys.argv[1]); import test_initial_pair_exchange as T; "
+         "T._controller(*sys.argv[2:])")
+_MODES = ("fixture", "block", "exchange")
 _FAULTS = (None, "exit", "stall")
 
 
@@ -81,6 +85,10 @@ def _guardian_entry(cfg_json):
                                              cfg["deadline"], cfg.get("seam"))
         if _check_common(directory, pairs, parent, deadline, seam) != cfg["pin"]:
             raise _Stop("outer-parent")
+        if seam["mode"] == "exchange":
+            if seam["fault"] == "exit":
+                raise _Stop("outer-seam")
+            return _exchange_entry(directory, pairs, parent, deadline, seam)
         if seam["fault"] is not None:
             from test_initial_pair_outer import _Fault
             R.select = _Fault(R.select, seam["flag"], seam["fault"])
@@ -101,3 +109,44 @@ def _guardian_entry(cfg_json):
         return 0
     except (_Stop, KeyError, TypeError, ValueError, OSError):
         return 6
+
+
+def _exchange_entry(directory, pairs, parent, deadline, seam):
+    """Private exchange fixture: a separate socketpair whose child end is the
+    only extra fd passed; a bounded producer thread started after the ACK.
+    Done only after clean producer completion AND original supervision."""
+    import functools
+    import socket
+    import initial_pair_exchange as X
+    import test_initial_pair_exchange as TX
+    make = functools.partial(TX._make, seam["flag"], seam["fault"])
+    xa, xb = socket.socketpair()
+    prod = None
+    try:
+        prod = X._Producer(xa, pairs, parent, deadline, make)
+
+        def start(fd):
+            try:
+                return subprocess.Popen(
+                    [sys.executable, "-I", "-B", "-c", _XCTL, HERE, directory,
+                     pairs[0][0], pairs[0][1], pairs[1][0], pairs[1][1],
+                     str(parent), repr(deadline), str(fd), seam["flag"], seam["lock"],
+                     str(xb.fileno())],
+                    pass_fds=(fd, parent, xb.fileno()), close_fds=True, cwd="/", env={},
+                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL)
+            finally:
+                xb.close()  # close the extra child end promptly
+
+        R._supervise(directory, pairs, parent, deadline, start, _after_ack=prod.begin)
+        prod.join(max(0.0, deadline - R.MARGIN - time.monotonic()))
+        if prod.is_alive() or not prod.ok:
+            raise _Stop("xc-producer")
+        open(seam["flag"] + ".done", "x").close()
+        return 0
+    finally:
+        xb.close()
+        if prod is None or not prod.is_alive():
+            xa.close()
+        if prod is not None:
+            prod.retire()  # controller reaped (or guardian failing) by now

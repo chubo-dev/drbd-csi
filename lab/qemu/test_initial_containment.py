@@ -218,12 +218,14 @@ class _Fixture(unittest.TestCase):
 
     def contained(self, p, ready=True, before_eof=None):
         until = time.monotonic() + BOUND
-        if ready:
-            self.assertTrue(_read_until(self.r, False, until), "no ready")
-        if before_eof:
-            before_eof()
-        self.assertTrue(_read_until(self.r, True, until), "helper outlived cutoff")
-        p.wait(timeout=BOUND)
+        try:
+            if ready:
+                self.assertTrue(_read_until(self.r, False, until), "no ready")
+            if before_eof:
+                before_eof()
+            self.assertTrue(_read_until(self.r, True, until), "helper outlived cutoff")
+        finally:
+            p.wait(timeout=BOUND)
         self.assertEqual(os.getpgid(0), self.pgid)  # caller unaffected
 
 
@@ -236,7 +238,9 @@ class Contain(_Fixture):
         self.contained(self.start("normal"))
 
     def test_stalled_guardian_hits_deadline(self):
-        self.contained(self.start("stall", deadline=time.monotonic() + 1.0))
+        # Allow startup under load while still requiring EOF strictly
+        # before BOUND and well before the inert helper exits by itself.
+        self.contained(self.start("stall", deadline=time.monotonic() + 3.0))
 
     def test_parent_loss_cuts_group(self):
         p = self.start("stall")

@@ -138,7 +138,7 @@ class _Guardian:
         self._guard()
         return sock in r
 
-    def _serve(self, sock, proc):
+    def _serve(self, sock, proc, after_ack=None):
         buf = b""
         while len(buf) < RUNLEN:
             if self._wait(sock):
@@ -159,6 +159,9 @@ class _Guardian:
         self._guard()
         if proc.poll() is not None or sock.send(ack) != len(ack):
             raise _Stop("rv-protocol")
+        self._guard()
+        if after_ack is not None:
+            after_ack(run)  # private test seam: once, after ACK and guard
         marker, buf = _done(run), b""
         while True:
             if self._wait(sock):
@@ -197,11 +200,13 @@ def _reap(proc, deadline):
         raise _Stop("rv-unreaped") from None
 
 
-def _supervise(directory, pairs, parent_fd, deadline, start):
+def _supervise(directory, pairs, parent_fd, deadline, start, _after_ack=None):
     """Trusted guardian. start(child_socket_fd) must return the sole original
     direct subprocess.Popen controller inheriting only that socket and the same
-    parent read fd. Returns the verified run id on clean completion."""
-    if not callable(start):
+    parent read fd. Returns the verified run id on clean completion.
+    _after_ack: private disabled test seam, called once with the verified run
+    id after the ACK was sent; it must not block the guard loop."""
+    if not callable(start) or (_after_ack is not None and not callable(_after_ack)):
         raise _Stop("rv-config")
     g = _Guardian(directory, pairs, parent_fd, deadline)
     proc = None
@@ -215,7 +220,7 @@ def _supervise(directory, pairs, parent_fd, deadline, start):
                 theirs.close()
             if type(proc) is not subprocess.Popen:
                 raise _Stop("rv-start")
-            return g._serve(mine, proc)
+            return g._serve(mine, proc, _after_ack)
         except BaseException:
             mine.close()
             if type(proc) is subprocess.Popen:
