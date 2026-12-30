@@ -76,14 +76,46 @@ fn check_fd(file: &File, node: &Metadata) -> Result<(), String> {
     Ok(())
 }
 
+const CHUNK: usize = 1 << 20;
+const ALIGN: usize = 4096;
+const CHUNKS: usize = (SIZE / CHUNK as u64) as usize;
+const _: () = assert!(CHUNKS == 2048 && CHUNKS as u64 * CHUNK as u64 == SIZE);
+const _: () = assert!(CHUNK.is_multiple_of(ALIGN));
+
+/// Exactly `chunks` complete sequential `CHUNK` reads, then one aligned
+/// `CHUNK` read that must return 0 (EOF). Every read targets the same
+/// 4096-byte-aligned subslice of one zeroed buffer. Any error, interrupt,
+/// short or overlong count, nonzero byte or trailing data fails at once.
+/// No seek, skip, sample or retry. Success grants no authority.
+fn scan_zero<R: std::io::Read>(mut r: R, chunks: usize) -> Result<(), String> {
+    const FAIL: &str = "whole-disk read failed";
+    let mut buf = vec![0u8; CHUNK + ALIGN - 1];
+    let off = (ALIGN - buf.as_ptr() as usize % ALIGN) % ALIGN;
+    let zero = vec![0u8; CHUNK];
+    let chunk = &mut buf[off..off + CHUNK];
+    for _ in 0..chunks {
+        match r.read(chunk) {
+            Ok(n) if n == CHUNK => {}
+            _ => return Err(FAIL.into()),
+        }
+        if chunk[..] != zero[..] {
+            return Err("device is not blank".into());
+        }
+    }
+    match r.read(chunk) {
+        Ok(0) => Ok(()),
+        _ => Err(FAIL.into()),
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 fn open(path: &str) -> Result<File, String> {
     use std::fs::OpenOptions;
     use std::os::unix::fs::OpenOptionsExt;
-    // O_NOFOLLOW | O_EXCL on Linux x86_64.
+    // O_NOFOLLOW | O_EXCL | O_DIRECT on Linux x86_64. No buffered fallback.
     OpenOptions::new()
         .read(true)
-        .custom_flags(0x20000 | 0x80)
+        .custom_flags(0x20000 | 0x80 | 0x4000)
         .open(path)
         .map_err(|_| "cannot open device".into())
 }
@@ -100,7 +132,7 @@ pub fn check_blank(host: &str) -> Result<(), String> {
     let node = identity(host)?;
     let file = open(DEVICE)?;
     check_fd(&file, &node)?;
-    initialize::check_zero(&file, SIZE)?;
+    scan_zero(&file, CHUNKS)?;
     check_fd(&file, &node)?;
     let again = identity(host)?;
     if !same(&again, &node) {
@@ -150,5 +182,122 @@ mod tests {
         assert!(initialize::check_zero(&[0, 0, 0, 1u8][..], 4).is_err());
         assert!(initialize::check_zero(&[0u8; 3][..], 4).is_err());
         assert!(initialize::check_zero(&[0u8; 5][..], 4).is_err());
+    }
+
+    use std::io::{self, Read};
+
+    /// Scripted reader: each step is a returned count (filled with zero, or
+    /// with `poke` applied) or an error kind. Records every request.
+    enum Step {
+        Count(usize),
+        Poke(usize, usize, u8),
+        Fail(io::ErrorKind),
+    }
+
+    struct Fake {
+        steps: Vec<Step>,
+        calls: Vec<(usize, usize)>,
+    }
+
+    impl Read for Fake {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.calls.push((buf.as_ptr() as usize % ALIGN, buf.len()));
+            if self.steps.is_empty() {
+                panic!("read past refusal or EOF");
+            }
+            match self.steps.remove(0) {
+                Step::Count(n) => {
+                    let k = n.min(buf.len());
+                    buf[..k].fill(0);
+                    Ok(n)
+                }
+                Step::Poke(n, at, v) => {
+                    buf[..n].fill(0);
+                    buf[at] = v;
+                    Ok(n)
+                }
+                Step::Fail(k) => Err(io::Error::from(k)),
+            }
+        }
+    }
+
+    fn run(steps: Vec<Step>, chunks: usize) -> (Result<(), String>, Vec<(usize, usize)>) {
+        let mut f = Fake {
+            steps,
+            calls: Vec::new(),
+        };
+        let r = scan_zero(&mut f, chunks);
+        assert!(f.steps.is_empty(), "unconsumed steps");
+        (r, f.calls)
+    }
+
+    #[test]
+    fn production_coverage() {
+        assert_eq!(CHUNKS, 2048);
+        assert_eq!(CHUNKS as u64 * CHUNK as u64, SIZE);
+    }
+
+    #[test]
+    fn scan_ok_requests_aligned_exact() {
+        let (r, calls) = run(
+            vec![Step::Count(CHUNK), Step::Count(CHUNK), Step::Count(0)],
+            2,
+        );
+        assert!(r.is_ok());
+        assert_eq!(calls, vec![(0, CHUNK); 3]);
+    }
+
+    #[test]
+    fn scan_nonzero_bytes_fail() {
+        for at in [0, 1, ALIGN - 1, ALIGN, CHUNK - 1] {
+            let (r, calls) = run(vec![Step::Count(CHUNK), Step::Poke(CHUNK, at, 1)], 2);
+            assert!(r.is_err(), "{at}");
+            assert_eq!(calls.len(), 2);
+        }
+        let (r, _) = run(vec![Step::Poke(CHUNK, 0, 0x80)], 2);
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn scan_short_overrun_and_errors_fail() {
+        // Short read midstream, even if more data would follow.
+        let (r, calls) = run(vec![Step::Count(CHUNK - ALIGN)], 2);
+        assert!(r.is_err());
+        assert_eq!(calls.len(), 1);
+        let (r, _) = run(vec![Step::Count(CHUNK), Step::Count(1)], 2);
+        assert!(r.is_err());
+        let (r, _) = run(vec![Step::Count(0)], 2);
+        assert!(r.is_err());
+        let (r, _) = run(vec![Step::Count(CHUNK + 1)], 2);
+        assert!(r.is_err());
+        for k in [
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::InvalidInput,
+            io::ErrorKind::Other,
+        ] {
+            let (r, calls) = run(vec![Step::Fail(k)], 2);
+            assert_eq!(r, Err("whole-disk read failed".into()));
+            assert_eq!(calls.len(), 1);
+        }
+    }
+
+    #[test]
+    fn scan_eof_failures() {
+        // Trailing data, any size, after the exact count.
+        for n in [1, ALIGN, CHUNK] {
+            let (r, calls) = run(vec![Step::Count(CHUNK), Step::Count(n)], 1);
+            assert!(r.is_err(), "{n}");
+            assert_eq!(calls, vec![(0, CHUNK); 2]);
+        }
+        let (r, _) = run(
+            vec![Step::Count(CHUNK), Step::Fail(io::ErrorKind::Interrupted)],
+            1,
+        );
+        assert!(r.is_err());
+        let (r, _) = run(
+            vec![Step::Count(CHUNK), Step::Fail(io::ErrorKind::Other)],
+            1,
+        );
+        assert!(r.is_err());
     }
 }
