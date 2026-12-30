@@ -294,7 +294,7 @@ class FaultLabelTest(unittest.TestCase):
         toks = [t for t, _ in P.FAULTS.values()]
         self.assertEqual(len(toks), len(set(toks)))
         self.assertTrue(all(len(t) == 2 and t[:1] == b"!" for t in toks))
-        self.assertTrue(all(40 <= c <= 91 for c in P.FAULTS))
+        self.assertTrue(all(40 <= c <= 103 for c in P.FAULTS))
         self.assertFalse(set(toks) & set(P.STEPS))
 
     def test_after_open_refinements_mapped(self):
@@ -311,7 +311,28 @@ class FaultLabelTest(unittest.TestCase):
         # existing mappings preserved
         self.assertEqual(P.FAULTS[68], (b"!q", "observer-node0-after-open"))
         self.assertEqual(P.FAULTS[72], (b"!u", "observer-node1-after-open"))
-        self.assertTrue(set(range(40, 60)) | set(range(66, 92)) >= set(S.OBSERVER_EXITS))
+        self.assertTrue(set(range(40, 60)) | set(range(66, 104)) >= set(S.OBSERVER_EXITS))
+
+    def test_expiry_refinements_mapped(self):
+        import initial_pair_session as S
+        import initial_pair_guardian as G
+        names = ("nic", "nic-checked", "open", "close", "partial-open", "partial-close")
+        old = {t for c, (t, _) in P.FAULTS.items() if c < 92}
+        for n in (0, 1):
+            for k, name in enumerate(names):
+                c = 92 + 6 * n + k
+                self.assertIn(c, S.OBSERVER_EXITS)
+                tok, label = P.FAULTS[c]
+                self.assertNotIn(tok, old)
+                self.assertEqual(label, "observer-node%d-expiry-%s" % (n, name))
+                self.assertEqual(P._TOKENS[tok], label)
+                res = G.Paired("observer-exit", False, (0, 0, c), True, False, False, None)
+                self.assertEqual(P._fault_code(res, G), c)
+                self.assertEqual(P._read_token(self._pair(b""), tok), label)
+                self.assertIsNone(P._read_token(self._pair(b"x"), tok))
+        self.assertEqual(len(S._EXPIRY_MARKS), len(names))
+        self.assertIsNone(P._fault_code(
+            G.Paired("observer-exit", False, (0, 0, 104), True, False, False, None), G))
 
     def test_after_open_refinement_through_guardian_gate(self):
         import initial_pair_guardian as G

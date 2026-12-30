@@ -57,6 +57,13 @@ for _n, _tag in enumerate((b"012345678", b"EHIJKMORT")):
     for _k, _name in enumerate(_PAIR_FAULTS):
         FAULTS[74 + 9 * _n + _k] = (b"!" + _tag[_k:_k + 1],
                                     "observer-node%d-after-open-%s" % (_n, _name))
+# Pair-only refinement of ready-expiry by last validated preboot mark:
+# 92 + 6*node + offset; must match initial_pair_session._EXPIRY_MARKS order.
+_EXPIRY_MARKS = ("nic", "nic-checked", "open", "close", "partial-open", "partial-close")
+for _n, _tag in enumerate((b"wxyz9U", b"VWYZ#$")):
+    for _k, _name in enumerate(_EXPIRY_MARKS):
+        FAULTS[92 + 6 * _n + _k] = (b"!" + _tag[_k:_k + 1],
+                                    "observer-node%d-expiry-%s" % (_n, _name))
 del _n, _base, _tag, _k, _name
 _TOKENS = {tok: label for tok, label in FAULTS.values()}
 _GUARD_CODES = {"child-exit": 60, "pins": 61, "observer-spawn": 62,

@@ -326,7 +326,7 @@ class ExitCodeTest(unittest.TestCase):
         self.assertEqual(code(None, "mismatch"), 1)
         self.assertEqual(S.exit_code(types.SimpleNamespace(phase=("ready", 0)),
                                      RuntimeError("event")), 1)
-        self.assertTrue(all(40 <= c < 60 or 66 <= c <= 91 for c in S.OBSERVER_EXITS))
+        self.assertTrue(all(40 <= c < 60 or 66 <= c <= 103 for c in S.OBSERVER_EXITS))
 
 
 def _ev(name, data=None):
@@ -426,7 +426,64 @@ class PairAfterOpenTest(PairTest):
         self.assertEqual(P.exit_code(obs, _Stop("event")), 72)
         obs._until = time.monotonic() - 1
         obs._pair = {"node": 1, "fault": "rtc"}
-        self.assertEqual(P.exit_code(obs, _Stop("event")), 57)
+        # Expiry is refined by the last validated mark (design: 92 + 6*node + offset).
+        self.assertEqual(P.exit_code(obs, _Stop("event")), 100)
+
+
+class ExpiryMilestoneTest(unittest.TestCase):
+    """Issue 12: readiness expiry keeps the last validated preboot mark."""
+
+    def _obs(self, node, marks, until):
+        import types
+        import initial_reboot as R
+        tr = R._Trail(time.monotonic() + 60)
+        for m in marks:
+            R._mark({"trail": tr}, m)
+        return types.SimpleNamespace(phase=("ready", node), _until=until, _trail=tr)
+
+    def test_each_mark_both_nodes(self):
+        past = time.monotonic() - 1
+        marks = ("nic", "nic-checked", "port-open", "port-close",
+                 "fail-partial-open", "fail-partial-close")
+        for node in (0, 1):
+            for k, m in enumerate(marks):
+                for cause in ("event", "protocol", "unsolicited"):
+                    obs = self._obs(node, ["preboot", m], past)
+                    c = P.exit_code(obs, _Stop(cause))
+                    self.assertEqual(c, 92 + 6 * node + k, (node, m, cause))
+                    self.assertIn(c, P.OBSERVER_EXITS)
+
+    def test_generic_fallback_and_failures(self):
+        import types
+        past, far = time.monotonic() - 1, time.monotonic() + 60
+        for node, generic in ((0, 49), (1, 57)):
+            # no milestone, unknown final mark, missing/bad trail
+            self.assertEqual(P.exit_code(self._obs(node, [], past), _Stop("event")), generic)
+            self.assertEqual(P.exit_code(self._obs(node, ["preboot"], past), _Stop("event")), generic)
+            self.assertEqual(P.exit_code(self._obs(node, ["nic", "post-open"], past),
+                                         _Stop("event")), generic)
+            bad = types.SimpleNamespace(phase=("ready", node), _until=past,
+                                        _trail=types.SimpleNamespace(rows=[(None,)]))
+            self.assertEqual(P.exit_code(bad, _Stop("event")), generic)
+            bad._trail = types.SimpleNamespace(rows="x")
+            self.assertEqual(P.exit_code(bad, _Stop("event")), generic)
+            # no expiry: existing non-expiry classification preserved (late NIC)
+            self.assertEqual(P.exit_code(self._obs(node, ["nic"], far), _Stop("event")),
+                             66 + 4 * node)
+            self.assertEqual(P.exit_code(self._obs(node, ["port-close"], far),
+                                         _Stop("event")), 46 + 8 * node)
+            # other causes never refined
+            self.assertEqual(P.exit_code(self._obs(node, ["nic"], past), _Stop("mismatch")),
+                             47 + 8 * node)
+            self.assertEqual(P.exit_code(self._obs(node, ["nic"], past), _Stop("bogus")), 1)
+            self.assertEqual(P.exit_code(self._obs(node, ["nic"], past), _Stop("pins")),
+                             44 + 8 * node)
+        # wrong node / handshake phase never refined
+        obs = self._obs(0, ["nic"], past)
+        obs.phase = ("ready", 2)
+        self.assertEqual(P.exit_code(obs, _Stop("event")), 1)
+        obs.phase = ("handshake", 0)
+        self.assertEqual(P.exit_code(obs, _Stop("event")), 69)
 
 
 if __name__ == "__main__":

@@ -303,9 +303,27 @@ _K_PINS, _K_HS, _K_EVENT, _K_MISMATCH, _K_EOF, _K_EXPIRY, _K_EXIT = range(7)
 OBSERVER_EXITS = frozenset({EXIT_PARENT, EXIT_SCAN, EXIT_ACQUIRE}
                            | {b + k for b in _NODE_BASE for k in range(7)}
                            | {43, 51, 59} | set(range(66, 74))
-                           | set(range(74, 74 + 2 * len(R.PAIR_FAULTS))))
+                           | set(range(74, 74 + 2 * len(R.PAIR_FAULTS)))
+                           | set(range(92, 104)))
 # Pair-only refinement of 68/72 (after-open): 74 + 9*node + R.PAIR_FAULTS index.
 _PAIR_BASE = (74, 74 + len(R.PAIR_FAULTS))
+# Pair-only refinement of readiness expiry by the last validated preboot mark:
+# 92 + 6*node + offset. Diagnostic only; never authority or causality.
+_EXPIRY_MARKS = ("nic", "nic-checked", "port-open", "port-close",
+                 "fail-partial-open", "fail-partial-close")
+
+
+def _expiry_refine(trail, i):
+    rows = getattr(trail, "rows", None) if trail else None
+    if not rows or i not in (0, 1):
+        return None
+    last = rows[-1]
+    if type(last) not in (tuple, list) or not last:
+        return None
+    m = last[0]
+    if type(m) is not str or m not in _EXPIRY_MARKS:
+        return None
+    return 92 + 6 * i + _EXPIRY_MARKS.index(m)
 
 
 def _pair_refine(obs, i):
@@ -359,6 +377,10 @@ def exit_code(obs, exc):
             u = getattr(obs, "_until", None)
             k = _K_EXPIRY if type(u) is float and time.monotonic() >= u else _K_EVENT
             trail = getattr(obs, "_trail", None)
+            if k == _K_EXPIRY:
+                r = _expiry_refine(trail, i)
+                if r is not None:
+                    return r
             if k == _K_EVENT and trail and trail.rows:
                 offset = {"nic": 0, "nic-checked": 1, "port-open": 2}.get(trail.rows[-1][0])
                 if offset is not None:
