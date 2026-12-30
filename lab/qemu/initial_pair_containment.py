@@ -1,0 +1,387 @@
+"""Private paired containment for #12's disabled read-only scan (inert).
+
+Reuses initial_containment's owner/watcher/report/cutoff unchanged: the owner
+runs a dedicated pair guardian entry that calls initial_pair_guardian.run_pair.
+The trusted admit/record callbacks stay in the caller; the guardian reaches
+them only through a private socketpair passed solely through the owner.
+Fixed request order: A0, R0+pid(8 bytes BE), A1, R1+pid; one OK byte each,
+sent only after the callback returned literally True. No CLI; import only.
+"""
+import dataclasses
+import fcntl
+import json
+import os
+import select
+import socket
+import stat
+import subprocess
+import sys
+import time
+
+import initial_containment as C
+
+HERE = C.HERE
+OK = b"K"
+PIDLEN = 8
+STEPS = (b"A0", b"R0", b"A1", b"R1")
+_PAIR_GUARD = ("import sys; sys.path.insert(0, sys.argv[1]); "
+               "import initial_pair_containment as p; sys.exit(p._pair_guardian_main(sys.argv[2]))")
+
+
+def _wait_fd(fd, deadline, parent, write=False):
+    """True when fd is ready before the absolute deadline and parent intact."""
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0 or (parent is not None and C._lost(parent)):
+            return False
+        try:
+            r, w, _ = select.select([] if write else [fd] + ([parent] if parent is not None else []),
+                                    [fd] if write else [], [], min(C.TICK, left))
+        except (OSError, ValueError):
+            return False
+        if parent is not None and parent in r:
+            return False
+        if fd in (w if write else r):
+            return True
+
+
+def _read_exact(fd, n, deadline, parent):
+    """Exactly n bytes, or None on EOF/error/deadline/parent loss."""
+    buf = b""
+    while len(buf) < n:
+        if not _wait_fd(fd, deadline, parent):
+            return None
+        try:
+            chunk = os.read(fd, n - len(buf))
+        except BlockingIOError:
+            continue
+        except OSError:
+            return None
+        if not chunk:
+            return None
+        buf += chunk
+    return buf
+
+
+def _write_all(fd, data, deadline, parent):
+    while data:
+        if not _wait_fd(fd, deadline, parent, write=True):
+            return False
+        try:
+            n = os.write(fd, data)
+        except BlockingIOError:
+            continue
+        except OSError:
+            return False
+        data = data[n:]
+    return True
+
+
+def _eof(fd, deadline, parent):
+    """True only for a clean EOF with no trailing byte."""
+    if not _wait_fd(fd, deadline, parent):
+        return False
+    try:
+        return os.read(fd, 1) == b""
+    except OSError:
+        return False
+
+
+def _pin_fds(plans, parent_fd):
+    """All pin fds >=3; distinct except the shared backing base_fd."""
+    import initial_launch as L
+    seen = {parent_fd}
+    bases = set()
+    if parent_fd < 3:
+        raise L.LaunchError("fd alias")
+    for p in plans:
+        for f in C._FIELDS:
+            fd = getattr(p, f)
+            if type(fd) is not int or fd < 3:
+                raise L.LaunchError("fd alias")
+            if f == "base_fd" and fd in bases:
+                continue
+            if fd in seen:
+                raise L.LaunchError("fd alias")
+            seen.add(fd)
+            if f == "base_fd":
+                bases.add(fd)
+    return sorted(seen)
+
+
+class _PairObserved(C.ObservedLaunch):
+    """ObservedLaunch whose pinned identities cover the parent AND both plans."""
+
+    def __init__(self, proc, reader, reader_id, plans, parent_fd, deadline, idents):
+        super().__init__(proc, reader, reader_id, plans[0], parent_fd, deadline, idents)
+        self._plans = plans
+
+    def _fds(self):
+        return [self._parent] + [getattr(p, f) for p in self._plans for f in C._FIELDS]
+
+
+class PairLaunch:
+    """Single-use handle. `proc` is the original owner Popen; the caller is
+    its only waiter on every outcome."""
+
+    def __init__(self, observed, ctl, ctl_id):
+        self.proc = observed.proc
+        self._obs = observed
+        self._ctl = ctl
+        self._ctl_id = ctl_id
+        self._used = False
+        self._reentered = False
+
+    def _close_ctl(self):
+        c, self._ctl = self._ctl, None
+        if c is not None:
+            try:
+                if C._ident(c) == self._ctl_id:
+                    os.close(c)
+            except OSError:
+                pass
+
+    def _abandon(self, cause):
+        self._close_ctl()
+        r, self._obs._reader = self._obs._reader, None
+        self._obs._used = True
+        if r is not None and self._obs._owns_reader(r):
+            os.close(r)
+        return C.Disposal(False, cause)
+
+    def _check(self):
+        o = self._obs
+        if self._reentered:
+            return "reentry"
+        if time.monotonic() >= o._deadline or C._lost(o._parent):
+            return "deadline"
+        try:
+            if [C._ident(fd) for fd in o._fds()] != o._idents:
+                return "plan-fd"
+            if C._ident(self._ctl) != self._ctl_id or not o._owns_reader(o._reader):
+                return "control"
+        except OSError:
+            return "control"
+        # The guardian must be waiting for this ack. No EOF or pipelining.
+        if C._lost(self._ctl):
+            return "protocol"
+        return None
+
+    def _serve(self, admit, record):
+        o = self._obs
+        dl, parent, ctl = o._deadline, o._parent, self._ctl
+        try:
+            if C._ident(ctl) != self._ctl_id:
+                return "control"
+        except OSError:
+            return "control"
+        pids = set()
+        for step in STEPS:
+            head = _read_exact(ctl, 2, dl, parent)
+            if head != step:
+                return "protocol"
+            i = int(step[1:2])
+            pid = None
+            if step[:1] == b"R":
+                raw = _read_exact(ctl, PIDLEN, dl, parent)
+                if raw is None:
+                    return "protocol"
+                pid = int.from_bytes(raw, "big")
+                if not 0 < pid < 1 << 63 or pid in pids:
+                    return "pid"
+                pids.add(pid)
+            cause = self._check()
+            if cause:
+                return cause
+            ok = admit(i) if pid is None else record(i, pid)
+            if ok is not True:
+                return "callback"
+            cause = self._check()
+            if cause:
+                return cause
+            if not _write_all(ctl, OK, dl, parent):
+                return "protocol"
+        if not _eof(ctl, dl, parent):
+            return "protocol"
+        return None
+
+    def consume(self, admit, record):
+        if self._used:
+            self._reentered = True  # poisons an active consume even if caught
+            return C.Disposal(False, "consumed")
+        self._used, self._reentered = True, False
+        if not (callable(admit) and callable(record)):
+            return self._abandon("callback")
+        try:
+            cause = self._serve(admit, record)
+        except Exception:
+            cause = "callback"
+        if cause is None and self._reentered:
+            cause = "reentry"
+        if cause is not None:
+            return self._abandon(cause)
+        self._close_ctl()
+        return self._obs.consume()
+
+
+def launch(plans, idents, knowns, parent_fd, deadline):
+    """Real paired guardian only; returns a single-use PairLaunch."""
+    return _launch(plans, idents, knowns, parent_fd, deadline)
+
+
+def _launch(plans, idents, knowns, parent_fd, deadline, _guardian=None):
+    import initial_launch as L
+    import initial_qmp
+    if _guardian is not None and (type(_guardian) not in (list, tuple) or not _guardian
+                                  or not all(type(a) is str for a in _guardian)):
+        raise L.LaunchError("bad guardian seam")
+    if type(plans) is not tuple or len(plans) != 2:
+        raise L.LaunchError("pair config")
+    if type(deadline) is not float or not 0 < deadline - time.monotonic() < initial_qmp.LIMIT:
+        raise L.LaunchError("deadline")
+    if C.signal.getsignal(C.signal.SIGCHLD) != C.signal.SIG_DFL:
+        raise L.LaunchError("default SIGCHLD required")
+    import initial_blank as B
+    if (type(idents) is not tuple or type(knowns) is not tuple
+            or len(idents) != 2 or len(knowns) != 2
+            or not all(B.config_ok(idents[i], knowns[i], 0) for i in (0, 1))
+            or len(set(idents + knowns)) != 4):
+        raise L.LaunchError("pair paths")
+    for p in plans:
+        C._prepare(p, parent_fd, deadline, None)  # shared clock, parent, plan, deadline
+    fds = _pin_fds(plans, parent_fd)
+    try:
+        pins = [C._ident(fd) for fd in [parent_fd] + [getattr(p, f) for p in plans
+                                                       for f in C._FIELDS]]
+    except OSError:
+        raise L.LaunchError("plan fd unavailable") from None
+    try:
+        cfg = {"plans": [dataclasses.asdict(p) for p in plans], "idents": idents,
+               "knowns": knowns, "parent_fd": parent_fd, "deadline": deadline,
+               "guardian": list(_guardian or [sys.executable, "-I", "-B", "-c",
+                                              _PAIR_GUARD, HERE])}
+        json.dumps(cfg)
+    except (TypeError, ValueError):
+        raise L.LaunchError("pair config") from None
+    ctl, g_ctl = socket.socketpair()
+    ctl_fd, g_fd = ctl.detach(), g_ctl.detach()
+    r = w = None
+    try:
+        os.set_blocking(ctl_fd, False)
+        if g_fd < 3 or g_fd in fds:
+            raise L.LaunchError("bad control fd")
+        cfg["control_fd"] = g_fd
+        cfg["fds"] = sorted(set(fds) | {g_fd})
+        ctl_id = C._ident(ctl_fd)
+        r, w = os.pipe()
+        reader_id = C._ident(r)
+        cfg["receipt_fd"] = w
+        if time.monotonic() >= deadline or C._lost(parent_fd):
+            raise L.LaunchError("deadline or parent before launch")
+        proc = subprocess.Popen([sys.executable, "-I", "-B", "-c", C._OWNER, HERE,
+                                 json.dumps(cfg)],
+                                pass_fds=sorted(set(cfg["fds"]) | {w}), close_fds=True,
+                                cwd="/", env={}, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except BaseException:
+        for fd in (ctl_fd, r):
+            if fd is not None:
+                os.close(fd)
+        raise
+    finally:
+        os.close(g_fd)
+        if w is not None:
+            os.close(w)
+    obs = _PairObserved(proc, r, reader_id, plans, parent_fd, deadline, pins)
+    return PairLaunch(obs, ctl_fd, ctl_id)
+
+
+def _proxies(ctl, deadline, parent):
+    """Guardian-side admit/record: strict order, ack byte must be exactly OK."""
+    state = {"n": 0, "dead": False, "busy": False}
+
+    def ask(step, extra):
+        if state["dead"] or state["busy"] or state["n"] >= len(STEPS) \
+                or STEPS[state["n"]] != step:
+            state["dead"] = True
+            return False
+        state["busy"] = True
+        try:
+            ok = (_write_all(ctl, step + extra, deadline, parent)
+                  and _read_exact(ctl, 1, deadline, parent) == OK)
+        except Exception:
+            ok = False
+        state["busy"] = False
+        if not ok or state["dead"]:
+            state["dead"] = True
+            return False
+        state["n"] += 1
+        return True
+
+    def admit(i):
+        if type(i) is not int or i not in (0, 1):
+            state["dead"] = True
+            return False
+        return ask(b"A%d" % i, b"")
+
+    def record(i, pid):
+        if not (type(i) is int and i in (0, 1) and type(pid) is int and 0 < pid < 1 << 63):
+            state["dead"] = True
+            return False
+        return ask(b"R%d" % i, pid.to_bytes(PIDLEN, "big"))
+
+    return admit, record, state
+
+
+def _pair_guardian_main(cfg_json, *, _run=None):
+    """Dedicated pair guardian. Writes GUARD_FRAME only for an exact fully
+    disposed Paired; `_run` is a private test seam for run_pair."""
+    import initial_launch as L
+    cfg = json.loads(cfg_json)
+    rep, ctl = cfg.get("report_fd"), cfg.get("control_fd")
+    if type(rep) is not int or type(ctl) is not int:
+        return 2
+    try:
+        os.set_inheritable(rep, False)
+        os.set_inheritable(ctl, False)
+        if not (stat.S_ISSOCK(os.fstat(ctl).st_mode) and stat.S_ISFIFO(os.fstat(rep).st_mode)
+                and fcntl.fcntl(rep, fcntl.F_GETFL) & os.O_ACCMODE == os.O_WRONLY):
+            return 2
+        os.set_blocking(ctl, False)
+    except OSError:
+        return 2
+    parent, deadline = cfg["parent_fd"], cfg["deadline"]
+    admit, record, state = _proxies(ctl, deadline, parent)
+    try:
+        import initial_pair_guardian as G
+        if _run is None:
+            _run = G.run_pair
+        plans = tuple(L.Plan(**p) for p in cfg["plans"])
+        res = _run(plans, tuple(cfg["idents"]), tuple(cfg["knowns"]),
+                   parent, deadline, admit, record)
+    except L.LaunchError:
+        return 2
+    except Exception:
+        return 1
+    finally:
+        try:
+            os.close(ctl)  # EOF tells the caller the protocol is over
+        except OSError:
+            pass
+    if state["n"] != len(STEPS) or state["dead"]:
+        return 1
+    if type(res) is not G.Paired:
+        return 1
+    exits = res.exits
+    if not (res.cause == "done" and res.observed is True
+            and res.disposed is True and res.reaped is True and res.reclaimed is True
+            and res.procs is None and type(exits) is tuple and len(exits) == 3
+            and all(type(e) is int for e in exits) and exits[2] == 0):
+        return 1
+    try:
+        if os.write(rep, C.GUARD_FRAME) != len(C.GUARD_FRAME):
+            return 1
+        os.close(rep)
+    except OSError:
+        return 1
+    return 0
