@@ -149,6 +149,70 @@ pub fn verify_volume(
     check_epoch(get(&epoch_path)?)
 }
 
+/// Largest receipt set accepted by [`verify_volumes`].
+pub const MAX_RECEIPTS: usize = 8;
+
+/// Parses a count line `N\n` (canonical `1..=8`) followed by exactly `N`
+/// receipt lines, all validated before any request: strictly increasing
+/// unique names (bytewise) sharing one epoch and epoch index. Then sends
+/// one consistent epoch `GET`, each volume in order, and the epoch again.
+/// Positive comparison only: no listing, absence, atomicity or completeness
+/// claim. Stops at the first mismatch or failure; never retries.
+pub fn verify_volumes(
+    input: &[u8],
+    mut get: impl FnMut(&str) -> Result<Vec<u8>, Unavailable>,
+) -> Result<(), Unavailable> {
+    if input.len() > 2 + MAX_RECEIPTS * MAX_RECEIPT {
+        return Err(Unavailable);
+    }
+    let (n, rest) = match input {
+        [c @ b'1'..=b'8', b'\n', rest @ ..] => (usize::from(c - b'0'), rest),
+        _ => return Err(Unavailable),
+    };
+    let mut receipts: Vec<Receipt> = Vec::with_capacity(n);
+    let mut rest = rest;
+    for _ in 0..n {
+        let end = rest.iter().position(|b| *b == b'\n').ok_or(Unavailable)?;
+        let (line, tail) = rest.split_at(end + 1);
+        let r = parse(line).ok_or(Unavailable)?;
+        if receipts
+            .first()
+            .is_some_and(|f| f.epoch != r.epoch || f.epoch_index != r.epoch_index)
+        {
+            return Err(Unavailable);
+        }
+        if receipts
+            .last()
+            .is_some_and(|p| p.name.as_bytes() >= r.name.as_bytes())
+        {
+            return Err(Unavailable);
+        }
+        receipts.push(r);
+        rest = tail;
+    }
+    if !rest.is_empty() {
+        return Err(Unavailable);
+    }
+    let head = &receipts[0];
+    let epoch_key = format!("{ROOT}/{}/meta/epoch", head.epoch);
+    let epoch_path = format!("/v1/kv/{epoch_key}?consistent");
+    let check_epoch = |body: Vec<u8>| {
+        decode_entry(&epoch_key, &body)
+            .filter(|o| same(o, head.epoch_index, head.epoch_index, 0, &head.epoch_raw))
+            .map(drop)
+            .ok_or(Unavailable)
+    };
+    check_epoch(get(&epoch_path)?)?;
+    for r in &receipts {
+        let key = format!("{ROOT}/{}/volumes/{}", r.epoch, r.name);
+        let body = get(&format!("/v1/kv/{key}?consistent"))?;
+        decode_entry(&key, &body)
+            .filter(|o| same(o, r.create, r.modify, r.flags, &r.bytes))
+            .ok_or(Unavailable)?;
+    }
+    check_epoch(get(&epoch_path)?)
+}
+
 /// Runs the exact [`verify_volume`] sequence, then calls `observed` once,
 /// then sends exactly three more consistent `GET`s: one blocking volume read
 /// `&index=MODIFY&wait=1s`, one ordinary volume read that must equal the
@@ -500,6 +564,127 @@ mod tests {
 
     fn epoch_path() -> String {
         format!("/v1/kv/drbd-csi/{EPOCH}/meta/epoch?consistent")
+    }
+
+    fn named(name: &str, idx: u64) -> Vec<u8> {
+        format!("{EPOCH} {idx} {name} 10 20 15 6162\n").into_bytes()
+    }
+
+    fn named_body(name: &str, payload: &[u8]) -> Vec<u8> {
+        body(
+            &format!("drbd-csi/{EPOCH}/volumes/{name}"),
+            10,
+            20,
+            15,
+            0,
+            payload,
+        )
+    }
+
+    fn set(names: &[&str]) -> Vec<u8> {
+        let mut v = format!("{}\n", names.len()).into_bytes();
+        for n in names {
+            v.extend(named(n, 7));
+        }
+        v
+    }
+
+    fn drive_set(input: &[u8], replies: Vec<Result<Vec<u8>, Unavailable>>) -> (bool, Vec<String>) {
+        let mut q: VecDeque<_> = replies.into();
+        let mut paths = Vec::new();
+        let ok = verify_volumes(input, |p| {
+            paths.push(p.to_owned());
+            q.pop_front().unwrap_or(Err(Unavailable))
+        })
+        .is_ok();
+        (ok, paths)
+    }
+
+    fn good_replies(names: &[&str]) -> Vec<Result<Vec<u8>, Unavailable>> {
+        let mut r = vec![Ok(epoch_body(7))];
+        r.extend(names.iter().map(|n| Ok(named_body(n, b"ab"))));
+        r.push(Ok(epoch_body(7)));
+        r
+    }
+
+    const EIGHT: [&str; 8] = ["a", "b", "c", "d", "e", "f", "g", "h"];
+
+    #[test]
+    fn set_matches_two_and_max_with_exact_order() {
+        for names in [&EIGHT[..2], &EIGHT[..]] {
+            let (ok, paths) = drive_set(&set(names), good_replies(names));
+            assert!(ok);
+            let mut want = vec![epoch_path()];
+            want.extend(
+                names
+                    .iter()
+                    .map(|n| format!("/v1/kv/drbd-csi/{EPOCH}/volumes/{n}?consistent")),
+            );
+            want.push(epoch_path());
+            assert_eq!(paths, want);
+        }
+    }
+
+    #[test]
+    fn set_shape_refused_before_io() {
+        let mut extra = set(&["a", "b"]);
+        extra.extend(named("c", 7));
+        let mut mixed = b"2\n".to_vec();
+        mixed.extend(named("a", 7));
+        mixed.extend(named("b", 8));
+        let mut bad_last = set(&["a"]);
+        bad_last[0] = b'2';
+        bad_last.extend(b"garbage\n");
+        let mut no_lf = set(&["a", "b"]);
+        no_lf.pop();
+        let mut huge = b"1\n".to_vec();
+        huge.resize(3 + MAX_RECEIPTS * MAX_RECEIPT, b'0');
+        for input in [
+            Vec::new(),
+            b"0\n".to_vec(),
+            b"9\n".to_vec(),
+            b"01\n".to_vec(),
+            [b"3\n".to_vec(), named("a", 7), named("b", 7)].concat(),
+            extra,
+            set(&["a", "a"]),
+            set(&["b", "a"]),
+            mixed,
+            bad_last,
+            no_lf,
+            huge,
+        ] {
+            let (ok, paths) = drive_set(&input, good_replies(&EIGHT));
+            assert!(!ok);
+            assert!(paths.is_empty());
+        }
+    }
+
+    #[test]
+    fn set_every_failed_position_stops() {
+        let names = ["a", "b", "c"];
+        let total = names.len() + 2;
+        for at in 0..total {
+            for bad in [
+                Err(Unavailable),
+                Ok(if at == 0 || at == total - 1 {
+                    epoch_body(8)
+                } else {
+                    named_body(names[at - 1], b"zz")
+                }),
+            ] {
+                let mut replies = good_replies(&names);
+                replies[at] = bad;
+                let (ok, paths) = drive_set(&set(&names), replies);
+                assert!(!ok);
+                assert_eq!(paths.len(), at + 1);
+            }
+        }
+        // Missing middle row: reply for "b" absent.
+        let mut replies = good_replies(&names);
+        assert!(replies.remove(2).is_ok());
+        let (ok, paths) = drive_set(&set(&names), replies);
+        assert!(!ok);
+        assert_eq!(paths.len(), 3);
     }
 
     #[test]

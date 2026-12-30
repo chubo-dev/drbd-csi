@@ -150,6 +150,19 @@ retry or rebase and exits nonzero. Six exchanges at most. The same limits
 apply: non-atomic positive reads, no ownership proof, no writer fencing, and a
 stale service may still match a stale receipt.
 
+`verify-backend --backend=consul --port=N --verify-volumes` is a separate,
+independent check for use after a watch has stopped on a gap. It never retries,
+resumes a watch or derives inventory from the failed read. Stdin is a count
+line `N` (canonical `1`..`8`) and exactly `N` receipt lines, each ending in LF,
+at most `2 + 8 * MAX_RECEIPT` bytes. Every line is validated before any
+request: names strictly increasing bytewise and unique, one shared epoch and
+epoch index. `gyoza::verify_volumes` then sends one consistent epoch `GET`,
+each named volume in order and the epoch again (ten exchanges at most), and
+stops at the first mismatch or failure. It prints `matched` only on full
+success and otherwise exits nonzero silently. It lists nothing and claims no
+absence, atomicity or completeness: an external authority must supply the
+complete current receipts, drain writers and fence restores.
+
 ## Stale sessions, restore and fencing
 
 - A stale session (one that is invalidated, destroyed or replaced) causes
