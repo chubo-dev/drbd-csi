@@ -2,11 +2,13 @@
 actual provision_blank and prepare, inert Router and Kids with real pipes.
 No SSH, network, guest or device."""
 
+import gc
 import os
 import sys
 import tempfile
 import time
 import unittest
+import weakref
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -174,6 +176,79 @@ class CopyTrial(unittest.TestCase):
         self.alive = lambda: len(k.procs) < 2
         self.refused(k)
         self.assertNotIn("spawn", [c[0] for c in k.calls])
+
+    def test_replay_after_success_refused_and_collectable(self):
+        self.ready()
+        k = Kids(asym())
+        self.run_trial(k)
+        self.assertEqual(len(k.calls), 5)
+        k2 = Kids(asym())
+        probes = len(self.probes)
+        self.refused(k2)
+        self.assertEqual(k2.calls, [])
+        self.assertEqual(len(self.probes), probes)
+        old = weakref.ref(self.t)
+        self.fresh_trial()  # distinct new original trial still works
+        self.ready()
+        k3 = Kids(asym())
+        self.run_trial(k3)
+        self.assertEqual(len(k3.calls), 5)
+        gc.collect()
+        self.assertIsNone(old())
+
+    def test_replay_after_partial_failure_refused(self):
+        self.ready()
+        k = Kids(asym())
+        self.alive = lambda: len(k.procs) < 2
+        self.refused(k)
+        self.alive = True
+        k2 = Kids(asym())
+        self.refused(k2)
+        self.assertEqual(k2.calls, [])
+
+    def nested(self):
+        k2 = Kids(asym())
+        self.inner.append(k2)
+        try:
+            ct.collect_trial(self.t, SAMPLES_SRC, EPS, k2.detached_ready,
+                             lambda: True, time.monotonic() + 5.0)
+        except cm.MeasureError:
+            pass  # swallowed: the outer run must still be poisoned
+        return True
+
+    def test_nested_reuse_swallowed_at_each_callback(self):
+        for where in ("intact", "ready", "joined"):
+            with self.subTest(where=where):
+                self.fresh_trial()
+                self.ready()
+                self.inner = []
+                k = Kids(asym())
+                if where == "joined":
+                    k = process.CopyProcess.staged(asym(), self.d)
+                    k.joined_ret = self.nested
+                if where == "intact":
+                    self.alive = lambda: len(k.procs) < 2 or self.nested()
+                else:
+                    self.alive = True
+                if where == "ready":
+                    k.ready_ret = self.nested
+                self.addCleanup(process.CopyProcess.fallback, k)
+                with mock.patch.object(cs, "_Popen", Router(self, k)):
+                    with self.assertRaises(cm.MeasureError) as cx:
+                        ct.collect_trial(
+                            self.t, SAMPLES_SRC, EPS, k.detached_ready,
+                            self.intact, time.monotonic() + 5.0,
+                            on_joined=k.on_joined
+                            if where == "joined" else None)
+                self.assertEqual(str(cx.exception), "measurement refused")
+                self.assertIsNone(cx.exception.__cause__)
+                self.assertTrue(self.inner)
+                for k2 in self.inner:
+                    self.assertEqual(k2.calls, [])
+                    process.CopyProcess.assert_clean(self, k2)
+                self.assertNotIn("spawn", [c[0] for c in k.calls])
+                self.assertEqual(len(k.procs), 2)
+                process.CopyProcess.assert_clean(self, k)
 
 
 if __name__ == "__main__":

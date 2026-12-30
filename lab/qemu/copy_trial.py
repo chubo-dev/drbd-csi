@@ -14,10 +14,18 @@ detach. A later legitimate starting record is left to `trial._check()`.
 
 import os
 import time
+import weakref
 
 import copy_measure as cm
 import copy_ssh as cs
 import initial as ini
+
+# Per-process, single-threaded spent registry keyed by the exact original
+# BlankTrial (identity hash and equality). Values are one-element poison flags
+# holding no reference to the key, so finished trials can be collected. It
+# carries no authority, is never persisted or reset, and never writes into the
+# trial or its journal. Not thread-safe by design: callers stay single-threaded.
+_SPENT = weakref.WeakKeyDictionary()
 
 
 def _refuse():
@@ -64,18 +72,31 @@ def _derive(trial, samples):
 def collect_trial(trial, samples, endpoints, detached_ready, intact, deadline, *,
                   on_joined=None):
     """Return the redacted comparison text or raise a fixed MeasureError."""
+    if type(trial) is not ini.BlankTrial:
+        _refuse()
+    state = _SPENT.get(trial)
+    if state is not None:
+        # Replay, including a nested call from a live pair's callback: poison
+        # the pending measurement and refuse before anything is spawned.
+        state[0] = True
+        _refuse()
     m = None
     try:
         m = _derive(trial, samples)
         if m is not None:
             pins = _snapshot(trial)
             fields = cs._fields(m)
+            # Spent before any callback or dispatch; never unspent.
+            state = [False]
+            _SPENT[trial] = state
     except Exception:
         m = None
-    if m is None:
+    if m is None or state is None:
         _refuse()
 
     def pinned():
+        if state[0]:
+            return False
         cur = _snapshot(trial)
         if not (len(cur) == len(pins) and all(a is b for a, b in zip(cur, pins))
                 and cur == pins and cs._fields(m) == fields):
@@ -92,7 +113,7 @@ def collect_trial(trial, samples, endpoints, detached_ready, intact, deadline, *
     try:
         out = cs.collect_ssh(m, endpoints, detached_ready, guarded, deadline,
                              on_joined=on_joined)
-        ok = pinned() and time.monotonic() < deadline
+        ok = pinned() and time.monotonic() < deadline and not state[0]
     except cm.MeasureError:
         raise
     except Exception:
