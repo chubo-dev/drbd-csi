@@ -601,6 +601,7 @@ def _ready_preboot(plan, s, until, diag=None, *, post=False):
         if carry:
             carry = False
             if s.rbuf:
+                _pair_fault(diag, post, "framing")
                 raise _Stop("event")
         else:
             rl, _ = s._wait([s.out], [])
@@ -617,10 +618,14 @@ def _ready_preboot(plan, s, until, diag=None, *, post=False):
         if i < 0:
             if (len(buf) >= initial_qmp.MAX_FRAME or b"\n" in buf
                     or b"\r" in buf[:-1]):
+                if opened:
+                    _pair_fault(diag, post, "framing")
                 raise _Stop("event")
             continue
         line, rest = buf[:i], buf[i + 2:]
         if s.rbuf or i + 2 > initial_qmp.MAX_FRAME or b"\r" in line or b"\n" in line:
+            if opened:
+                _pair_fault(diag, post, "framing")
             raise _Stop("event")
         if not opened:
             try:
@@ -643,14 +648,65 @@ def _ready_preboot(plan, s, until, diag=None, *, post=False):
             _mark(diag, codes[0])
             continue
         if rest:
+            _pair_fault(diag, post, line)
             raise _Stop("event")
-        _ready_event(line, False)
+        try:
+            _ready_event(line, False)
+        except _Stop:
+            _pair_fault(diag, post, line)
+            raise
         s.check()
         _mark(diag, codes[1])
         B._fresh(s)
         if s.rbuf or time.monotonic() >= until:
             raise _Stop("event")
         return
+
+
+# Pair-only, value-free refusal detail after a validated preboot OPEN. Fixed
+# codes only; never trail rows, never raw bytes, never on success.
+PAIR_FAULTS = ("repeat-open", "invalid-port", "nic", "rtc", "reset",
+               "other-event", "malformed", "close-tail", "framing")
+_PAIR_EVENTS = {"NIC_RX_FILTER_CHANGED": "nic", "RTC_CHANGE": "rtc", "RESET": "reset"}
+
+
+def _pair_classify(line):
+    """Already-refused close line -> fixed code. Raises on anything else."""
+    try:
+        obj = _strict(line)
+    except _Stop:
+        return "malformed"
+    if type(obj) is not dict or type(obj.get("event")) is not str:
+        return "malformed"
+    ev = obj["event"]
+    if ev == "VSERPORT_CHANGE":
+        try:
+            _ready_event(line, True)
+            return "repeat-open"
+        except _Stop:
+            pass
+        try:
+            _ready_event(line, False)
+            return "close-tail"   # only reachable when refused for trailing bytes
+        except _Stop:
+            return "invalid-port"
+    return _PAIR_EVENTS.get(ev, "other-event")
+
+
+def _pair_fault(diag, post, what):
+    """Record the first fixed code into the opt-in diag["pair"] dict only
+    (preboot, pair callers). Any failure falls back to the plain refusal."""
+    try:
+        if post or type(diag) is not dict:
+            return
+        box = diag.get("pair")
+        if type(box) is not dict or "fault" in box:
+            return
+        code = what if type(what) is str else _pair_classify(what)
+        if code in PAIR_FAULTS:
+            box["fault"] = code
+    except Exception:
+        pass
 
 
 def _ready_event(line, state):

@@ -326,7 +326,107 @@ class ExitCodeTest(unittest.TestCase):
         self.assertEqual(code(None, "mismatch"), 1)
         self.assertEqual(S.exit_code(types.SimpleNamespace(phase=("ready", 0)),
                                      RuntimeError("event")), 1)
-        self.assertTrue(all(40 <= c < 60 or 66 <= c <= 73 for c in S.OBSERVER_EXITS))
+        self.assertTrue(all(40 <= c < 60 or 66 <= c <= 91 for c in S.OBSERVER_EXITS))
+
+
+def _ev(name, data=None):
+    o = {"event": name, "timestamp": {"seconds": 1, "microseconds": 2}}
+    if data is not None:
+        o["data"] = data
+    return _line(o)
+
+
+class PairAfterOpenTest(PairTest):
+    """Issue 12: after-open refusals refined through the real readiness parser."""
+    CASES = {
+        "repeat-open": _ready(True),
+        "invalid-port": _ev("VSERPORT_CHANGE", {"id": "other", "open": False}),
+        "nic": _ev("NIC_RX_FILTER_CHANGED", {"path": "/x"}),
+        "rtc": _ev("RTC_CHANGE", {"offset": 1}),
+        "reset": _ev("RESET", {"guest": True}),
+        "other-event": _ev("SECRET_CANARY_EVENT"),
+        "malformed": b"{secret-canary\r\n",
+        "close-tail": _ready(False) + b"{}",
+        "framing": b"x\rsecret-canary\r\n",
+    }
+
+    def _run(self, i, frame):
+        f = self.fakes[i]
+        f.ready = False
+        orig = f.run
+
+        def run():
+            orig()
+            try:
+                time.sleep(0.05)
+                os.write(f.ow, _ready(True))
+                time.sleep(0.05)
+                os.write(f.ow, frame)
+            except OSError:
+                pass
+        f.run = run
+        c = self.ctl()
+        with self.assertRaises(_Stop):
+            c.run()
+        return c
+
+    def test_each_kind_both_nodes(self):
+        import initial_pair_containment as PC
+        for i in (0, 1):
+            for k, (name, frame) in enumerate(self.CASES.items()):
+                with self.subTest(node=i, kind=name):
+                    self.tearDown()
+                    self.setUp()
+                    c = self._run(i, frame)
+                    self.assertEqual(c.failure, 74 + 9 * i + k)
+                    self.assertIn(c.failure, P.OBSERVER_EXITS)
+                    tok, label = PC.FAULTS[c.failure]
+                    self.assertEqual(label, "observer-node%d-after-open-%s" % (i, name))
+                    self.assertNotIn(b"canary", tok)
+                    self.assertNotIn("canary", repr(c._pair))
+                    self.assertEqual(set(c._pair), {"node", "fault"})
+                    self.assertEqual(self.scan_calls, [])
+                    self.assertEqual(self.calls, [("acquire", j) for j in range(i + 1)])
+
+    def test_failed_close_with_tail_uses_line_kind(self):
+        c = self._run(0, _ev("RESET", {"guest": True}) + b"x")
+        self.assertEqual(c.failure, 74 + 4)
+
+    def test_success_records_no_fault(self):
+        c = self.ctl()
+        c.run()
+        self.assertEqual(c._pair, {"node": 1})
+
+    def test_classifier_failure_falls_back(self):
+        import initial_reboot as R
+        orig = R._pair_classify
+
+        def boom(line):
+            raise RuntimeError("classifier")
+        R._pair_classify = boom
+        try:
+            c = self._run(0, _ev("RESET"))
+        finally:
+            R._pair_classify = orig
+        self.assertEqual(c.failure, 68)
+        self.assertEqual(c._pair, {"node": 0})
+
+    def test_stale_node0_fault_never_labels_node1(self):
+        import types
+        import initial_reboot as R
+        tr = R._Trail(time.monotonic() + 60)
+        R._mark({"trail": tr}, "port-open")
+        obs = types.SimpleNamespace(phase=("ready", 1), _until=time.monotonic() + 60,
+                                    _trail=tr, _pair={"node": 0, "fault": "rtc"})
+        self.assertEqual(P.exit_code(obs, _Stop("event")), 72)
+        obs._pair = {"node": 1, "fault": "rtc"}
+        self.assertEqual(P.exit_code(obs, _Stop("event")), 83 + 3)
+        self.assertEqual(P.exit_code(obs, _Stop("protocol")), 72)
+        obs._pair = {"node": 1, "fault": "bogus"}
+        self.assertEqual(P.exit_code(obs, _Stop("event")), 72)
+        obs._until = time.monotonic() - 1
+        obs._pair = {"node": 1, "fault": "rtc"}
+        self.assertEqual(P.exit_code(obs, _Stop("event")), 57)
 
 
 if __name__ == "__main__":

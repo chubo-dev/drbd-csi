@@ -223,7 +223,8 @@ class _PairObserver:
         self.phase = ("ready", i)
         if self._ready is R._ready_preboot:
             self._trail = R._Trail(until)
-            self._ready(plan, s, until, {"trail": self._trail})
+            self._pair = {"node": i}   # per-node, in memory only, never persisted
+            self._ready(plan, s, until, {"trail": self._trail, "pair": self._pair})
         else:
             self._ready(plan, s, until)
         B._fresh(s)
@@ -301,7 +302,20 @@ _NODE_BASE = (44, 52)
 _K_PINS, _K_HS, _K_EVENT, _K_MISMATCH, _K_EOF, _K_EXPIRY, _K_EXIT = range(7)
 OBSERVER_EXITS = frozenset({EXIT_PARENT, EXIT_SCAN, EXIT_ACQUIRE}
                            | {b + k for b in _NODE_BASE for k in range(7)}
-                           | {43, 51, 59} | set(range(66, 74)))
+                           | {43, 51, 59} | set(range(66, 74))
+                           | set(range(74, 74 + 2 * len(R.PAIR_FAULTS))))
+# Pair-only refinement of 68/72 (after-open): 74 + 9*node + R.PAIR_FAULTS index.
+_PAIR_BASE = (74, 74 + len(R.PAIR_FAULTS))
+
+
+def _pair_refine(obs, i):
+    box = getattr(obs, "_pair", None)
+    if type(box) is not dict or box.get("node") != i:
+        return None
+    f = box.get("fault")
+    if type(f) is not str or f not in R.PAIR_FAULTS:
+        return None
+    return _PAIR_BASE[i] + R.PAIR_FAULTS.index(f)
 
 
 def exit_code(obs, exc):
@@ -348,6 +362,10 @@ def exit_code(obs, exc):
             if k == _K_EVENT and trail and trail.rows:
                 offset = {"nic": 0, "nic-checked": 1, "port-open": 2}.get(trail.rows[-1][0])
                 if offset is not None:
+                    if offset == 2 and cause == "event":
+                        r = _pair_refine(obs, i)
+                        if r is not None:
+                            return r
                     return 66 + 4 * i + offset
         return 1 if k is None else _NODE_BASE[i] + k
     except Exception:

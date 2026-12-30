@@ -49,6 +49,14 @@ for _n, _base, _tag in ((0, 44, b"abcdefg"), (1, 52, b"hijklmn")):
 for _n, _tag in enumerate((b"opqr", b"stuv")):
     for _k, _name in enumerate(("nic-check", "after-nic", "after-open", "handshake-frame")):
         FAULTS[66 + 4 * _n + _k] = (b"!" + _tag[_k:_k + 1], "observer-node%d-%s" % (_n, _name))
+# Pair-only refinement of after-open (68/72): 74 + 9*node + kind index; must
+# match initial_reboot.PAIR_FAULTS order.
+_PAIR_FAULTS = ("repeat-open", "invalid-port", "nic", "rtc", "reset",
+                "other-event", "malformed", "close-tail", "framing")
+for _n, _tag in enumerate((b"012345678", b"EHIJKMORT")):
+    for _k, _name in enumerate(_PAIR_FAULTS):
+        FAULTS[74 + 9 * _n + _k] = (b"!" + _tag[_k:_k + 1],
+                                    "observer-node%d-after-open-%s" % (_n, _name))
 del _n, _base, _tag, _k, _name
 _TOKENS = {tok: label for tok, label in FAULTS.values()}
 _GUARD_CODES = {"child-exit": 60, "pins": 61, "observer-spawn": 62,
