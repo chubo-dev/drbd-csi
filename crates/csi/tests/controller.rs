@@ -2778,6 +2778,150 @@ async fn second_claim_refused_when_both_releases_would_not_fit() {
     assert_eq!(runtime.claim(TWO_V3).expect("claim"), None);
 }
 
+/// Keep V1 claimed. For the create case, delete the temporary V3 first
+/// so the new volume can use slot two. Tune the history to the byte.
+fn writer_seed(short: usize, create_case: bool) -> String {
+    let head = |t: usize| {
+        format!(
+            "{JOURNAL_HEADER}snap 0 0\nsnap 1 1 a 1 0 none\nsnap 1 1 a 1 1 lab-b\nsnap 2 2 a 1 1 lab-b {} 2 0 none\nsnap 2 1 a 1 1 lab-b\nsnap 3 2 a 1 1 lab-b b 3 0 none\n",
+            "t".repeat(t)
+        )
+    };
+    let deleted = "snap 3 1 a 1 1 lab-b\n";
+    let (tail, need) = if create_case {
+        let n = "c".repeat(128);
+        (
+            deleted,
+            format!("snap 4 2 a 1 1 lab-b {n} 4 0 none\nsnap 4 2 a 1 1 none {n} 4 0 none\n").len(),
+        )
+    } else {
+        ("", deleted.len() + "snap 3 1 a 1 1 none\n".len())
+    };
+    let target = JOURNAL_MAX_BYTES + short;
+    let mut cycles = String::new();
+    for k in 1..=JOURNAL_MAX_BYTES {
+        let base = head(1).len() + cycles.len() + tail.len() + need;
+        let d = target.checked_sub(base).expect("tuning overshot");
+        if d < 128 {
+            let seed = format!("{}{cycles}{tail}", head(1 + d));
+            assert_eq!(seed.len() + need, target);
+            return seed;
+        }
+        cycles.push_str(&format!(
+            "snap 3 2 a 1 1 lab-b b 3 {k} lab-a\nsnap 3 2 a 1 1 lab-b b 3 {k} none\n"
+        ));
+    }
+    panic!("no fitting seed")
+}
+
+/// #17: GetCapacity and CreateVolume must not consume an active writer's
+/// immediate release bytes. One short: capacity 0, create refused with no
+/// mutation; the writer still releases at the cap edge; reopen agrees.
+#[tokio::test(flavor = "current_thread")]
+async fn create_refused_when_it_would_consume_live_release_room() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("journal");
+    let seed = writer_seed(1, true);
+    write_journal(&path, &seed);
+    let bytes = || std::fs::read(&path).expect("read journal");
+    let runtime = FakeRuntime::reopen_journal(open_rw(&path)).expect("valid seed");
+    let mut s = Server::start(&dir, "create-short.sock", runtime.clone()).await;
+    tokio::time::timeout(BOUND, async {
+        let c = &mut s.client;
+        assert_eq!(capacity_code(c, lab()).await, Ok(0));
+        assert_eq!(
+            create(c, req("c")).await.err(),
+            Some(Code::ResourceExhausted)
+        );
+        assert_eq!(bytes(), seed.as_bytes());
+        assert_eq!(
+            runtime.claim(TWO_V1).expect("not poisoned"),
+            Some(evidence(TWO_V1, "lab-b", 1))
+        );
+        // Foreign evidence refused; exact release still fits.
+        assert!(
+            runtime
+                .simulate_release(&evidence(TWO_V1, "lab-a", 1))
+                .is_err()
+        );
+        runtime
+            .simulate_release(&evidence(TWO_V1, "lab-b", 1))
+            .expect("exact release fits");
+    })
+    .await
+    .expect("bounded");
+    s.shutdown().await;
+    drop(runtime);
+    let runtime = FakeRuntime::reopen_journal(open_rw(&path)).expect("reopen");
+    assert_eq!(runtime.claim(TWO_V1).expect("claim"), None);
+}
+
+/// #17 equality: the create plus the writer's release fit exactly.
+#[tokio::test(flavor = "current_thread")]
+async fn create_admitted_at_exact_live_release_room() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("journal");
+    let seed = writer_seed(0, true);
+    write_journal(&path, &seed);
+    let runtime = FakeRuntime::reopen_journal(open_rw(&path)).expect("valid seed");
+    let mut s = Server::start(&dir, "create-eq.sock", runtime.clone()).await;
+    tokio::time::timeout(BOUND, async {
+        let c = &mut s.client;
+        assert!(capacity_code(c, lab()).await.expect("capacity") > 0);
+        create(c, req(&"c".repeat(128))).await.expect("fits");
+        runtime
+            .simulate_release(&evidence(TWO_V1, "lab-b", 1))
+            .expect("release fits at the cap");
+        assert_eq!(std::fs::read(&path).unwrap().len(), JOURNAL_MAX_BYTES);
+    })
+    .await
+    .expect("bounded");
+    s.shutdown().await;
+    drop(runtime);
+    let runtime = FakeRuntime::reopen_journal(open_rw(&path)).expect("reopen");
+    assert_eq!(runtime.claim(TWO_V1).expect("claim"), None);
+}
+
+/// #17: an unrelated unclaimed delete that would strand the active writer's
+/// release is refused (`ResourceExhausted`, no mutation, no hook); absent
+/// delete stays a no-op; at equality the delete and release both succeed.
+#[tokio::test(flavor = "current_thread")]
+async fn unclaimed_delete_cannot_consume_live_release_room() {
+    for short in [1usize, 0] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("journal");
+        let seed = writer_seed(short, false);
+        write_journal(&path, &seed);
+        let bytes = || std::fs::read(&path).expect("read journal");
+        let runtime = FakeRuntime::reopen_journal(open_rw(&path)).expect("valid seed");
+        let mut s = Server::start(&dir, "delete-room.sock", runtime.clone()).await;
+        tokio::time::timeout(BOUND, async {
+            let c = &mut s.client;
+            assert_eq!(delete(c, "fake-0000000000000009").await, Ok(()));
+            assert_eq!(bytes(), seed.as_bytes());
+            if short == 1 {
+                assert_eq!(delete(c, TWO_V3).await, Err(Code::ResourceExhausted));
+                assert_eq!(bytes(), seed.as_bytes());
+            } else {
+                assert_eq!(delete(c, TWO_V3).await, Ok(()));
+                assert_eq!(delete(c, TWO_V3).await, Ok(()));
+            }
+            runtime
+                .simulate_release(&evidence(TWO_V1, "lab-b", 1))
+                .expect("active writer still releasable");
+            if short == 0 {
+                assert_eq!(bytes().len(), JOURNAL_MAX_BYTES);
+            }
+        })
+        .await
+        .expect("bounded");
+        s.shutdown().await;
+        drop(runtime);
+        let runtime = FakeRuntime::reopen_journal(open_rw(&path)).expect("reopen");
+        assert_eq!(runtime.claim(TWO_V1).expect("claim"), None);
+    }
+}
+
 /// #17 two writers at exact equality: the second claim is admitted and both
 /// exact releases succeed in either order, the worst order ending at the
 /// cap; reopen resurrects no claim and stale evidence cannot release.

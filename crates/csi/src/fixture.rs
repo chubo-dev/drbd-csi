@@ -113,9 +113,11 @@ impl Ledger {
     /// admission and GetCapacity: bounded by free slots and remaining
     /// sequential IDs and, for a journal runtime, by the cumulative
     /// canonical snapshot lines of the next creates each charged a
-    /// maximum-length name (independent of the request's spelling). This
-    /// covers admission only; it does not reserve space for any later
-    /// publish, release, delete or reboot record, which may still fail and
+    /// maximum-length name (independent of the request's spelling), plus
+    /// the worst immediate release of existing current-boot writers on each
+    /// resulting projection. This covers admission only; it does not
+    /// reserve space for any later publish, delete or reboot record, nor
+    /// for releases of claims made later, which may still fail and
     /// poison the runtime. Call only under the ledger lock.
     fn available_creates(&self) -> Result<usize, Status> {
         let slots = SLOTS.saturating_sub(self.by_name.len());
@@ -679,6 +681,17 @@ impl Controller for FakeController {
             if ledger.claims.get(&id).is_some_and(|s| s.node.is_some()) {
                 return Err(Status::failed_precondition(
                     "volume has an unreleased writer claim",
+                ));
+            }
+            // An unclaimed delete must not consume another live writer's
+            // immediate exact release bytes: preflight the exact post-delete
+            // snapshot plus those releases before any mutation or hook.
+            if let Some(j) = &ledger.journal
+                && journal::has_other_releasable(ledger, &id)
+                && !journal::delete_cycle_fits(ledger, &id, j.remaining())
+            {
+                return Err(Status::resource_exhausted(
+                    "delete would consume an active writer's release room",
                 ));
             }
             if let Some(name) = ledger.by_id.remove(&id) {
