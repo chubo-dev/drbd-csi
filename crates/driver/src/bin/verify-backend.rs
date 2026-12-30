@@ -146,6 +146,20 @@ fn main() -> ExitCode {
             Err(Refused) => ExitCode::FAILURE,
         };
     }
+    if let Some(parsed) = consul_volume::parse_volumes(&args) {
+        let outcome = parsed.and_then(|port| {
+            consul_volume::run_volumes(
+                http::Loopback { port },
+                port,
+                &mut io::stdin().lock(),
+                &mut io::stdout(),
+            )
+        });
+        return match outcome {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(Refused) => ExitCode::FAILURE,
+        };
+    }
     if let Some(parsed) = consul_volume::parse_watch(&args) {
         let outcome = parsed.and_then(|port| {
             consul_volume::run_watch_volume(

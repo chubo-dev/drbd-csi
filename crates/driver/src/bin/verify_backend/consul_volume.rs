@@ -9,7 +9,7 @@
 use std::io::{BufRead, Read, Write};
 use std::time::Instant;
 
-use drbd_csi::gyoza::{MAX_RECEIPT, verify_volume, watch_volume};
+use drbd_csi::gyoza::{MAX_RECEIPT, MAX_RECEIPTS, verify_volume, verify_volumes, watch_volume};
 use drbd_csi::wonton::bootstrap::Refused;
 use drbd_csi_store::Unavailable;
 
@@ -154,6 +154,54 @@ pub fn run_volume<C: Connect>(
     verify_volume(&buf, |path| {
         let wire = encode(port, path).ok_or(Unavailable)?;
         if sent >= MAX_EXCHANGES {
+            return Err(Unavailable);
+        }
+        sent += 1;
+        let deadline = Instant::now() + EXCHANGE_TIMEOUT;
+        http::send_wire(&connect, &wire, deadline).map_err(|_| Unavailable)
+    })
+    .map_err(|_| Refused)?;
+    output
+        .write_all(b"matched\n")
+        .and_then(|()| output.flush())
+        .map_err(|_| Refused)
+}
+
+/// Exact final argument selecting the bounded receipt-set check.
+pub const VOLUMES_FLAG: &str = "--verify-volumes";
+/// Epoch, up to eight volumes, epoch.
+pub const MAX_SET_EXCHANGES: usize = MAX_RECEIPTS + 2;
+
+/// Validates the exact `--backend=consul --port=N --verify-volumes` form.
+pub fn parse_volumes(args: &[String]) -> Option<Result<u16, Refused>> {
+    match (args.first(), args.last()) {
+        (Some(s), Some(f)) if s == SELECTION && f == VOLUMES_FLAG => {}
+        _ => return None,
+    }
+    Some(match args {
+        [_, port, _] => crate::parse_port(port),
+        _ => Err(Refused),
+    })
+}
+
+/// Reads at most the set cap + 1 bytes, runs [`verify_volumes`] and flushes
+/// `matched` only on full success. Every failure is an opaque refusal.
+pub fn run_volumes<C: Connect>(
+    connect: C,
+    port: u16,
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+) -> Result<(), Refused> {
+    let cap = 2 + MAX_RECEIPTS * MAX_RECEIPT;
+    let mut buf = Vec::with_capacity(cap + 1);
+    input
+        .take(cap as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|_| Refused)?;
+    let mut sent = 0;
+    verify_volumes(&buf, |path| {
+        let wire = encode(port, path).ok_or(Unavailable)?;
+        if sent >= MAX_SET_EXCHANGES {
             return Err(Unavailable);
         }
         sent += 1;
@@ -332,6 +380,108 @@ mod tests {
         ] {
             assert!(!allowed(p), "{p}");
         }
+    }
+
+    fn named_volume(name: &str) -> Vec<u8> {
+        reply(
+            "200 OK",
+            &format!(
+                r#"[{{"Key":"drbd-csi/{EPOCH}/volumes/{name}","CreateIndex":10,"ModifyIndex":20,"LockIndex":0,"Flags":15,"Value":"AWFi"}}]"#
+            ),
+        )
+    }
+
+    fn set_input(names: &[&str]) -> Vec<u8> {
+        let mut v = format!("{}\n", names.len()).into_bytes();
+        for n in names {
+            v.extend(format!("{EPOCH} 7 {n} 10 20 15 6162\n").into_bytes());
+        }
+        v
+    }
+
+    fn set_replies(names: &[&str]) -> Vec<Vec<u8>> {
+        let mut r = vec![epoch()];
+        r.extend(names.iter().map(|n| named_volume(n)));
+        r.push(epoch());
+        r
+    }
+
+    fn drive_set(
+        stdin: &[u8],
+        replies: Vec<Vec<u8>>,
+    ) -> (Result<(), Refused>, String, Vec<String>) {
+        let script = Script::default();
+        script.replies.borrow_mut().extend(replies);
+        let mut out = Vec::new();
+        let r = run_volumes(
+            script.clone(),
+            8500,
+            &mut Cursor::new(stdin.to_vec()),
+            &mut out,
+        );
+        let reqs = script
+            .requests
+            .borrow()
+            .iter()
+            .map(|r| String::from_utf8(r.clone()).unwrap())
+            .collect();
+        (r, String::from_utf8(out).unwrap(), reqs)
+    }
+
+    const NAMES: [&str; 8] = ["a", "b", "c", "d", "e", "f", "g", "h"];
+
+    #[test]
+    fn set_matched_with_exact_wire_sequence() {
+        for names in [&NAMES[..2], &NAMES[..]] {
+            let (r, out, reqs) = drive_set(&set_input(names), set_replies(names));
+            assert_eq!(r, Ok(()));
+            assert_eq!(out, "matched\n");
+            let mut want = vec![get("meta/epoch")];
+            want.extend(names.iter().map(|n| get(&format!("volumes/{n}"))));
+            want.push(get("meta/epoch"));
+            assert_eq!(reqs, want);
+        }
+    }
+
+    #[test]
+    fn set_refusals_are_silent_and_bounded() {
+        let names = ["a", "b", "c"];
+        let mut cases = vec![
+            (b"0\n".to_vec(), set_replies(&names), 0),
+            (set_input(&["b", "a"]), set_replies(&names), 0),
+            (set_input(&["a", "a"]), set_replies(&names), 0),
+            (vec![b'1'; 2 + 8 * MAX_RECEIPT + 5], vec![], 0),
+        ];
+        for at in 0..names.len() + 2 {
+            let mut denied = set_replies(&names);
+            denied[at] = reply("403 Forbidden", "");
+            cases.push((set_input(&names), denied, at + 1));
+            let mut drift = set_replies(&names);
+            drift[at] = if at == 0 || at == names.len() + 1 {
+                named_volume("a")
+            } else {
+                epoch()
+            };
+            cases.push((set_input(&names), drift, at + 1));
+        }
+        for (stdin, replies, n) in cases {
+            let (r, out, reqs) = drive_set(&stdin, replies);
+            assert_eq!(r, Err(Refused));
+            assert!(out.is_empty());
+            assert_eq!(reqs.len(), n);
+        }
+    }
+
+    #[test]
+    fn set_parse_is_exact() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(parse_volumes(&a(&[SELECTION, "--port=8500", VOLUMES_FLAG])).is_some());
+        assert_eq!(
+            parse_volumes(&a(&[SELECTION, "--port=8500", "x", VOLUMES_FLAG])),
+            Some(Err(Refused))
+        );
+        assert!(parse_volumes(&a(&[SELECTION, "--port=8500", VOLUME_FLAG])).is_none());
+        assert!(parse(&a(&[SELECTION, "--port=8500", VOLUMES_FLAG])).is_none());
     }
 
     fn next_volume() -> Vec<u8> {
