@@ -5,18 +5,24 @@ Driven by the Linux Rust test
 on stdin, the real producer output for node 0 (peer=1: 5 samples, usage
 summary, Bare detached line) then node 1 (peer=0, same shape, substantially
 sparser usage history). Feeds them to `copy_measure.Measurement.collect`
-through the test Harness. No arguments, no subprocesses, no guest, no
-devices. Exit 0 only if every check passes. Failure messages never echo
+through the test Harness, then (after all strict checks) through
+`copy_process.collect_processes` with inert host Python children from
+test_copy_process.Kids that only echo the validated rows. No arguments, no
+shell, no guest, no devices. Exit 0 only if every check passes. Failure messages never echo
 input lines or values.
 """
 
 import os
 import sys
+import tempfile
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import copy_measure as cm  # noqa: E402
+import copy_process as cp  # noqa: E402
 import copy_usage as cu  # noqa: E402
 from test_copy_measure import LEFT, Harness, enc, make  # noqa: E402
+from test_copy_process import CopyProcess, Kids  # noqa: E402
 
 CHUNK = 65536
 BUDGET = 128 * 1024 * 1024
@@ -149,7 +155,65 @@ def main():
     refused(src[:-2] + src[-1:], tgt, "missing source summary")
     refused(src, tgt[:-2] + tgt[-1:], "missing target summary")
     refused(src, src, "missing target")
+
+    # Process path: same validated lines through inert host children, split
+    # after the first (Joined) sample so the notice precedes the active phase.
+    process_run(src, tgt, out, "process path", ok=True)
+    process_run(src, tgt[:-2] + [bad, tgt[-1]], None, "process wrong window",
+                ok=False)
     return 0
+
+
+def split_head(side, name):
+    # Head: first sample only, which must be Joined. Tail:
+    # four remaining samples plus summary. Detached line stays separate.
+    check(len(side) == 7, name + ": shape")
+    check(" phase=Joined " in side[0], name + ": first sample not Joined")
+    return enc(side[:1]), enc(side[1:6])
+
+
+def process_run(src, tgt, expect, what, ok):
+    sh, st = split_head(src, what + " source")
+    th, tt = split_head(tgt, what + " target")
+    h = Harness(src=list(src), tgt=list(tgt))
+    m = make(samples=5)
+    with tempfile.TemporaryDirectory() as d:
+        gate = os.path.join(d, "gate")
+        check(not os.path.exists(gate), what + ": gate pre-exists")
+        k = Kids(h, heads=((sh, th), (st, tt)), gate=gate)
+        got, refused_ = None, False
+        try:
+            try:
+                got = cp.collect_processes(
+                    m, k.start_one, k.detached_ready, k.detached, k.intact,
+                    time.monotonic() + 3, on_joined=k.on_joined)
+            except cm.MeasureError:
+                refused_ = True
+            # Checks run before the independent fallback, so cleanup by the
+            # fallback never masks a leak in the code under test.
+            check(m._state == "dead", what + ": measurement not consumed")
+            check(len(k.procs) == 2, what + ": children not started")
+            for p in k.procs:
+                check(p.returncode is not None, what + ": child not reaped")
+                check(p.stdout.closed and p.stderr.closed,
+                      what + ": pipes left open")
+            kinds = [c[0] for c in k.calls]
+            check([p.returncode for p in k.procs] == [0, 0],
+                  what + ": nonzero exit")
+            if ok:
+                check(not refused_, what + ": refused")
+                check(kinds == ["start", "start", "joined", "ready",
+                                "detached", "detached"], what + ": order")
+                check([c[1] for c in k.calls[:2]] == [0, 1]
+                      and [c[1] for c in k.calls[4:]] == [0, 1],
+                      what + ": index order")
+                check(got == expect, what + ": result differs from synchronous")
+            else:
+                check(refused_ and got is None, what + ": not refused")
+                check(kinds == ["start", "start", "joined"],
+                      what + ": wrong refusal stage")
+        finally:
+            CopyProcess.fallback(k)
 
 
 if __name__ == "__main__":
