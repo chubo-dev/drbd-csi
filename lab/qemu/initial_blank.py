@@ -440,7 +440,22 @@ def _pair_scan(peers, custody_ok, *, _progress=None):
     owners and source journal intact). Returns (boot0, boot1) bytes or
     raises _Stop; any fault is permanent and poisons both custodies.
     `_progress` is an internal optional stage sink (b"C".."F"); not authority."""
-    if (type(peers) is not tuple or len(peers) != 2 or not callable(custody_ok)
+
+    def body(step, boots, guard):
+        step(0)
+        step(1)
+
+    return _pair_core(peers, custody_ok, body, _progress)
+
+
+def _pair_core(peers, custody_ok, body, _progress=None):
+    """Shared ordered ready/scan/reap protocol. After both validated ready
+    lines, with both children held, calls body(step, boots, guard) exactly
+    once; step(i) drives the exact i-th held child (0 then 1, once each) and
+    returns its boot only on exact reply, EOFs and zero exit; guard() rechecks
+    both sessions, custody and the held sibling. Both scans must have run
+    before body returns. Any fault is permanent and poisons both custodies."""
+    if not callable(body) or (type(peers) is not tuple or len(peers) != 2 or not callable(custody_ok)
             or any(type(e) is not tuple or len(e) != 5 for e in peers)):
         raise _Stop("blank-config")
     objs = [x for e in peers for x in (e[1], e[2])]
@@ -497,18 +512,61 @@ def _pair_scan(peers, custody_ok, *, _progress=None):
         if boots[0] == boots[1]:
             raise _Stop("blank-duplicate")
         # Scans strictly in order; the other held child must stay silent.
-        for i in (0, 1):
-            waiting[:] = [p for p in procs if p is not None and p is not procs[i]]
-            _fresh(g[0])
-            _fresh(g[1])
-            code = _scan(procs[i], g[i], ids[i][0], ids[i][1], boots[i])
-            p, procs[i] = procs[i], None
-            cust[i].outstanding -= 1  # positive reap through the original Popen
-            for f in (p.stdout, p.stderr):
-                f.close()
-            if code != 0:
-                raise _Stop("blank-exit")
-            _mark(_progress, b"EF"[i:i + 1])
+        state = {"next": 0, "busy": False, "dead": False}
+
+        def guard():
+            if state["dead"] or state["busy"]:
+                state["dead"] = True
+                raise _Stop("blank-reentry")
+            state["busy"] = True
+            try:
+                _fresh(g[0])
+                _fresh(g[1])
+                if state["dead"]:
+                    raise _Stop("blank-reentry")
+            except BaseException:
+                state["dead"] = True
+                raise
+            finally:
+                state["busy"] = False
+
+        def step(i):
+            if state["dead"] or state["busy"] or type(i) is not int or i not in (0, 1) or i != state["next"]:
+                state["dead"] = True
+                raise _Stop("blank-order")
+            state["busy"] = True
+            try:
+                waiting[:] = [p for p in procs if p is not None and p is not procs[i]]
+                _fresh(g[0])
+                _fresh(g[1])
+                code = _scan(procs[i], g[i], ids[i][0], ids[i][1], boots[i])
+                p, procs[i] = procs[i], None
+                cust[i].outstanding -= 1  # positive reap through the original Popen
+                for f in (p.stdout, p.stderr):
+                    f.close()
+                if code != 0:
+                    raise _Stop("blank-exit")
+                _mark(_progress, b"EF"[i:i + 1])
+                state["next"] = i + 1
+                waiting[:] = [p for p in procs if p is not None]
+                if state["dead"]:
+                    raise _Stop("blank-reentry")
+            except BaseException:
+                state["dead"] = True
+                raise
+            finally:
+                state["busy"] = False
+            return boots[i]
+
+        try:
+            body(step, tuple(boots), guard)
+        except BaseException:
+            state["dead"] = True
+            raise
+        if state["dead"] or state["next"] != 2:
+            state["dead"] = True
+            raise _Stop("blank-order")
+        state["dead"] = True
         waiting[:] = []
         _fresh(g[0])
         _fresh(g[1])
