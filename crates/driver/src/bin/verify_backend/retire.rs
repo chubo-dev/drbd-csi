@@ -2,7 +2,9 @@
 //!
 //! The trusted supervisor provisions a private 0700 directory outside the
 //! service restore domain holding a preexisting regular, single-link, 0600
-//! [`FILE`] with exactly the two `input::read_checkpoint` lines and EOF. The
+//! [`FILE`] with exactly the two `input::read_checkpoint` lines and EOF
+//! ([`Profile::Legacy`]), or one original seed manifest line followed by
+//! those two lines and EOF ([`Profile::Seeded`]). The
 //! CLI never creates, truncates, unlinks, rewrites or resets it. It holds an
 //! exclusive nonblocking lock on the open file through completion, requires
 //! both on-demand answers of the checkpoint protocol to equal the freshly
@@ -17,7 +19,9 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use drbd_csi::wonton::Transport;
-use drbd_csi::wonton::bootstrap::{Checkpoint, Refused, verify_checkpoint};
+use drbd_csi::wonton::bootstrap::{
+    Checkpoint, Manifest, Refused, verify_checkpoint, verify_seed_checkpoint,
+};
 
 use super::input;
 
@@ -25,11 +29,38 @@ use super::input;
 pub const FILE: &str = "wonton.checkpoint";
 /// Fixed line appended on retirement.
 pub const DIRTY: &[u8] = b"dirty\n";
-/// Largest acceptable file: both line caps.
+/// Largest acceptable legacy file: both checkpoint line caps.
 const MAX_FILE: u64 = (input::MAX_CHECKPOINT_LINE + input::MAX_MANIFEST_LINE) as u64;
+/// Largest acceptable seeded file: the seed line plus a legacy file.
+const MAX_SEEDED_FILE: u64 = MAX_FILE + input::MAX_MANIFEST_LINE as u64;
+
+/// Strictly disjoint file formats, selected only by the exact CLI flag.
+/// There is no detection or fallback between them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Profile {
+    /// Exactly the two checkpoint lines, then EOF.
+    Legacy,
+    /// Exactly one original seed manifest line, the two checkpoint lines,
+    /// then EOF.
+    Seeded,
+}
+
+/// One parsed file: optional seeds (present exactly for [`Profile::Seeded`])
+/// and the checkpoint.
+struct Pinned {
+    seeds: Option<Manifest>,
+    checkpoint: Checkpoint,
+}
+
+impl Pinned {
+    fn same(&self, other: &Pinned) -> bool {
+        self.seeds == other.seeds && same(&self.checkpoint, &other.checkpoint)
+    }
+}
 
 /// The locked checkpoint file and the identity it was opened with.
 struct Locked {
+    profile: Profile,
     file: File,
     path: PathBuf,
     dev: u64,
@@ -62,7 +93,7 @@ fn check_file(meta: &fs::Metadata, uid: u32) -> Result<(), Refused> {
 impl Locked {
     /// Opens the preexisting file read+append, never creating it, and takes
     /// the exclusive lock without waiting.
-    fn open(dir: &Path) -> Result<Self, Refused> {
+    fn open(dir: &Path, profile: Profile) -> Result<Self, Refused> {
         let uid = check_dir(dir)?;
         let path = dir.join(FILE);
         // Refuse symlinks and special files before opening.
@@ -77,6 +108,7 @@ impl Locked {
         check_file(&meta, uid)?;
         file.try_lock().map_err(|_| Refused)?;
         let locked = Locked {
+            profile,
             file,
             path,
             dev: initial.dev(),
@@ -105,24 +137,33 @@ impl Locked {
         Ok(())
     }
 
-    /// Fresh full reread: exactly one checkpoint, then EOF.
-    fn read(&mut self) -> Result<Checkpoint, Refused> {
+    /// Fresh full reread in the selected profile: for `Seeded` exactly one
+    /// seed manifest first; then exactly one checkpoint, then EOF.
+    fn read(&mut self) -> Result<Pinned, Refused> {
         self.check_identity()?;
+        let max = match self.profile {
+            Profile::Legacy => MAX_FILE,
+            Profile::Seeded => MAX_SEEDED_FILE,
+        };
         self.file.seek(SeekFrom::Start(0)).map_err(|_| Refused)?;
         let mut bytes = Vec::new();
         (&self.file)
-            .take(MAX_FILE + 1)
+            .take(max + 1)
             .read_to_end(&mut bytes)
             .map_err(|_| Refused)?;
-        if bytes.len() as u64 > MAX_FILE {
+        if bytes.len() as u64 > max {
             return Err(Refused);
         }
         let mut cursor = Cursor::new(bytes);
+        let seeds = match self.profile {
+            Profile::Legacy => None,
+            Profile::Seeded => Some(input::read_manifest(&mut cursor)?),
+        };
         let checkpoint = input::read_checkpoint(&mut cursor)?;
         if !cursor.fill_buf().map_err(|_| Refused)?.is_empty() {
             return Err(Refused);
         }
-        Ok(checkpoint)
+        Ok(Pinned { seeds, checkpoint })
     }
 
     /// Appends the fixed dirty line and syncs. Never truncates or rewrites.
@@ -143,30 +184,43 @@ fn same(a: &Checkpoint, b: &Checkpoint) -> bool {
 /// requiring each answer, including id and hold, to equal the locked file
 /// reread fresh at that moment, then retires the file. The lock is held
 /// until return. The caller prints `retired` only on `Ok`.
+///
+/// With [`Profile::Seeded`] the retained original seed manifest from the
+/// locked file is mandatory: `verify_seed_checkpoint` refuses any coverage
+/// mismatch with the current manifest before any prompt or request, and the
+/// parsed seeds must also stay equal across every locked reread.
 pub fn run_retire(
+    profile: Profile,
     selection: &str,
     transport: &impl Transport,
     dir: &Path,
     input: &mut impl BufRead,
     output: &mut impl Write,
 ) -> Result<(), Refused> {
-    let mut locked = Locked::open(dir)?;
+    let mut locked = Locked::open(dir, profile)?;
     let pinned = locked.read()?;
     let manifest = input::read_manifest(input)?;
-    verify_checkpoint(selection, transport, &manifest, || {
+    let mut current = || {
         output
             .write_all(b"checkpoint\n")
             .and_then(|()| output.flush())
             .map_err(|_| Refused)?;
         let answer = input::read_checkpoint(input)?;
         let fresh = locked.read()?;
-        if same(&answer, &fresh) && same(&fresh, &pinned) {
+        if same(&answer, &fresh.checkpoint) && fresh.same(&pinned) {
             Ok(answer)
         } else {
             Err(Refused)
         }
-    })?;
-    if !same(&locked.read()?, &pinned) {
+    };
+    match (profile, &pinned.seeds) {
+        (Profile::Legacy, None) => verify_checkpoint(selection, transport, &manifest, current)?,
+        (Profile::Seeded, Some(seeds)) => {
+            verify_seed_checkpoint(selection, transport, seeds, &manifest, &mut current)?
+        }
+        _ => return Err(Refused),
+    }
+    if !locked.read()?.same(&pinned) {
         return Err(Refused);
     }
     locked.retire()
@@ -224,7 +278,7 @@ mod tests {
         let f = Fake::default();
         *f.replies.borrow_mut() = vec![
             var("meta/epoch", 5, 5, &EPOCH),
-            var("a", 1, 2, record),
+            var("a", 6, 8, record),
             var("meta/epoch", 5, 5, &EPOCH),
         ]
         .into();
@@ -233,7 +287,7 @@ mod tests {
 
     fn man(modified: u64, record: &[u8]) -> String {
         format!(
-            "{{\"generation\":{{\"namespace\":\"{NS}\",\"epoch\":\"{}\"}},\"epoch_index\":5,\"slots\":[{{\"key\":\"a\",\"created\":1,\"modified\":{modified},\"record\":\"{}\"}}]}}\n",
+            "{{\"generation\":{{\"namespace\":\"{NS}\",\"epoch\":\"{}\"}},\"epoch_index\":5,\"slots\":[{{\"key\":\"a\",\"created\":6,\"modified\":{modified},\"record\":\"{}\"}}]}}\n",
             hex(&EPOCH),
             hex(record)
         )
@@ -248,11 +302,11 @@ mod tests {
     }
 
     fn good_file() -> String {
-        format!("{}{}", att(&ID, &HOLD), man(2, b"x"))
+        format!("{}{}", att(&ID, &HOLD), man(8, b"x"))
     }
 
     fn good_stdin() -> String {
-        let m = man(2, b"x");
+        let m = man(8, b"x");
         let a = att(&ID, &HOLD);
         format!("{m}{a}{m}{a}{m}")
     }
@@ -295,8 +349,219 @@ mod tests {
     fn go(dir: &Path, t: &Fake, stdin: &str) -> (Result<(), Refused>, String) {
         let mut input = Cursor::new(stdin.as_bytes().to_vec());
         let mut out = Vec::new();
-        let r = run_retire(BACKEND_SELECTION, t, dir, &mut input, &mut out);
+        let r = run_retire(
+            Profile::Legacy,
+            BACKEND_SELECTION,
+            t,
+            dir,
+            &mut input,
+            &mut out,
+        );
         (r, String::from_utf8(out).unwrap())
+    }
+
+    fn go_seeded(dir: &Path, t: &Fake, stdin: &str) -> (Result<(), Refused>, String) {
+        let mut input = Cursor::new(stdin.as_bytes().to_vec());
+        let mut out = Vec::new();
+        let r = run_retire(
+            Profile::Seeded,
+            BACKEND_SELECTION,
+            t,
+            dir,
+            &mut input,
+            &mut out,
+        );
+        (r, String::from_utf8(out).unwrap())
+    }
+
+    fn seeds2() -> String {
+        man(6, b"").replace(
+            "]}",
+            r#",{"key":"b","created":7,"modified":7,"record":""}]}"#,
+        )
+    }
+
+    fn seeded_file(seeds: &str) -> String {
+        format!("{seeds}{}", good_file())
+    }
+
+    #[test]
+    fn seeded_flag_selects_only_the_wonton_profile() {
+        let args = [
+            "--backend=wonton",
+            "--port=4646",
+            "--retire-seeded-checkpoint",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            crate::parse_retire(&args),
+            Some(Ok((Profile::Seeded, BACKEND_SELECTION, 4646)))
+        );
+        let mut wrong = args.clone();
+        wrong[0] = "--backend=consul".to_owned();
+        assert_eq!(crate::parse_retire(&wrong), Some(Err(Refused)));
+        let mut swapped = args;
+        swapped.swap(1, 2);
+        assert_eq!(crate::parse_retire(&swapped), None);
+    }
+
+    #[test]
+    fn seeded_retires_once_then_refuses_replay() {
+        let d = Dir::new(Some(seeded_file(&man(6, b"")).as_bytes()));
+        let t = fake(b"x");
+        let (r, out) = go_seeded(&d.0, &t, &good_stdin());
+        assert_eq!(r, Ok(()));
+        assert_eq!(out, "checkpoint\ncheckpoint\n");
+        assert_eq!(*t.sent.borrow(), 3);
+        let mut want = seeded_file(&man(6, b"")).into_bytes();
+        want.extend_from_slice(DIRTY);
+        assert_eq!(d.bytes(), want);
+        let t2 = fake(b"x");
+        assert_eq!(go_seeded(&d.0, &t2, &good_stdin()).0, Err(Refused));
+        assert_eq!(*t2.sent.borrow(), 0);
+        assert_eq!(d.bytes(), want);
+    }
+
+    #[test]
+    fn cross_profile_files_refuse_without_io() {
+        // Legacy invocation on a seeded three-line file.
+        let c = seeded_file(&man(6, b""));
+        let d = Dir::new(Some(c.as_bytes()));
+        let t = fake(b"x");
+        assert_eq!(go(&d.0, &t, &good_stdin()), (Err(Refused), String::new()));
+        assert_eq!(*t.sent.borrow(), 0);
+        assert_eq!(d.bytes(), c.as_bytes());
+        // Seeded invocation on a legacy two-line file.
+        let d = Dir::new(Some(good_file().as_bytes()));
+        let t = fake(b"x");
+        assert_eq!(
+            go_seeded(&d.0, &t, &good_stdin()),
+            (Err(Refused), String::new())
+        );
+        assert_eq!(*t.sent.borrow(), 0);
+        assert_eq!(d.bytes(), good_file().as_bytes());
+    }
+
+    #[test]
+    fn seeded_truncated_coverage_refuses_before_io() {
+        // The current manifest and every answer omit `b`; the retained
+        // original receipts on disk still list it.
+        let c = seeded_file(&seeds2());
+        let d = Dir::new(Some(c.as_bytes()));
+        let t = fake(b"x");
+        assert_eq!(
+            go_seeded(&d.0, &t, &good_stdin()),
+            (Err(Refused), String::new())
+        );
+        assert_eq!(*t.sent.borrow(), 0);
+        assert_eq!(d.bytes(), c.as_bytes());
+        // Substituted seed record.
+        let c = seeded_file(&man(6, b"z"));
+        let d = Dir::new(Some(c.as_bytes()));
+        let t = fake(b"x");
+        assert_eq!(
+            go_seeded(&d.0, &t, &good_stdin()),
+            (Err(Refused), String::new())
+        );
+        assert_eq!(*t.sent.borrow(), 0);
+        assert_eq!(d.bytes(), c.as_bytes());
+    }
+
+    #[test]
+    fn seeded_malformed_trailing_or_oversize_refuses() {
+        let good = seeded_file(&man(6, b""));
+        let mut cases: Vec<Vec<u8>> = vec![
+            format!("{good}d").into_bytes(),
+            format!("{good}\n").into_bytes(),
+            format!("{}{good}", man(8, b"x")).into_bytes(),
+            good.as_bytes()[..good.len() - 1].to_vec(),
+        ];
+        let mut big = good.clone().into_bytes();
+        big.resize(MAX_SEEDED_FILE as usize + 1, b' ');
+        cases.push(big);
+        for c in cases {
+            let d = Dir::new(Some(&c));
+            let t = fake(b"x");
+            assert_eq!(go_seeded(&d.0, &t, &good_stdin()).0, Err(Refused));
+            assert_eq!(*t.sent.borrow(), 0);
+            assert_eq!(d.bytes(), c);
+        }
+    }
+
+    #[test]
+    fn seeded_stale_answer_or_fault_refuses_without_append() {
+        let c = seeded_file(&man(6, b""));
+        // Wrong hold in the second answer.
+        let m = man(8, b"x");
+        let a = att(&ID, &HOLD);
+        let bad = att(&ID, &[0x33; 16]);
+        let d = Dir::new(Some(c.as_bytes()));
+        let t = fake(b"x");
+        assert_eq!(
+            go_seeded(&d.0, &t, &format!("{m}{a}{m}{bad}{m}")).0,
+            Err(Refused)
+        );
+        assert_eq!(d.bytes(), c.as_bytes());
+        // Lost access after the first GET.
+        let d = Dir::new(Some(c.as_bytes()));
+        let t = fake(b"x");
+        t.replies.borrow_mut().truncate(1);
+        assert_eq!(go_seeded(&d.0, &t, &good_stdin()).0, Err(Refused));
+        assert_eq!(d.bytes(), c.as_bytes());
+    }
+
+    #[test]
+    fn seeded_seed_only_drift_mid_run_refuses() {
+        // Rewrite only the seed line in place (same inode) on each callback.
+        for at in [1usize, 2] {
+            let c = seeded_file(&man(6, b""));
+            let d = Dir::new(Some(c.as_bytes()));
+            let drift = seeded_file(&man(6, b"").replace("\"a\"", "\"b\""));
+            assert_eq!(drift.len(), c.len());
+            struct Drift<'a>(Cursor<Vec<u8>>, &'a Path, usize, usize, &'a str);
+            impl Read for Drift<'_> {
+                fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+                    self.0.read(b)
+                }
+            }
+            impl BufRead for Drift<'_> {
+                fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+                    self.0.fill_buf()
+                }
+                fn consume(&mut self, n: usize) {
+                    let before = self.0.get_ref()[..self.0.position() as usize]
+                        .iter()
+                        .filter(|&&b| b == b'\n')
+                        .count();
+                    self.0.consume(n);
+                    let after = self.0.get_ref()[..self.0.position() as usize]
+                        .iter()
+                        .filter(|&&b| b == b'\n')
+                        .count();
+                    // Line 2k+1 completes answer k (manifest line 0 first).
+                    if before < 1 + 2 * self.2 && after > 2 * self.2 && self.3 == 0 {
+                        self.3 = 1;
+                        let mut f = OpenOptions::new().write(true).open(self.1).unwrap();
+                        f.write_all(self.4.as_bytes()).unwrap();
+                    }
+                }
+            }
+            let file = d.file();
+            let mut input = Drift(Cursor::new(good_stdin().into_bytes()), &file, at, 0, &drift);
+            let mut out = Vec::new();
+            let t = fake(b"x");
+            let r = run_retire(
+                Profile::Seeded,
+                BACKEND_SELECTION,
+                &t,
+                &d.0,
+                &mut input,
+                &mut out,
+            );
+            assert_eq!(r, Err(Refused));
+            assert_eq!(*t.sent.borrow(), if at == 1 { 0 } else { 3 });
+            assert_eq!(d.bytes(), drift.as_bytes());
+        }
     }
 
     #[test]
@@ -384,11 +649,11 @@ mod tests {
 
     #[test]
     fn stale_answers_hold_id_or_live_refuse() {
-        let m = man(2, b"x");
+        let m = man(8, b"x");
         let good = att(&ID, &HOLD);
         let other_hold = att(&ID, &[0x33; 16]);
         let other_id = att(&[0xcd; 16], &HOLD);
-        let stale = man(3, b"y");
+        let stale = man(9, b"y");
         let cases = [
             format!("{m}{other_hold}{m}{good}{m}"),
             format!("{m}{good}{m}{other_hold}{m}"),
@@ -417,7 +682,7 @@ mod tests {
     #[test]
     fn file_swapped_or_edited_mid_run_refuses() {
         let g = good_file();
-        let m = man(2, b"x");
+        let m = man(8, b"x");
         let a = att(&ID, &HOLD);
         // Swap the path to a fresh identical file between the answers.
         struct Swap<'a>(Cursor<Vec<u8>>, &'a Path, usize, bool);
@@ -448,7 +713,14 @@ mod tests {
         let file = d.file();
         let mut input = Swap(Cursor::new(stdin.into_bytes()), &file, at, false);
         let mut out = Vec::new();
-        let r = run_retire(BACKEND_SELECTION, &fake(b"x"), &d.0, &mut input, &mut out);
+        let r = run_retire(
+            Profile::Legacy,
+            BACKEND_SELECTION,
+            &fake(b"x"),
+            &d.0,
+            &mut input,
+            &mut out,
+        );
         assert_eq!(r, Err(Refused));
         assert_eq!(d.bytes(), g.as_bytes());
     }

@@ -346,3 +346,32 @@ owner check compares file to directory rather than to the process user (std
 exposes no effective uid). External provisioning, lifetime fencing of delayed
 requests and a fresh namespace and epoch on every restore remain mandatory.
 No effective writer exists.
+
+#### Seeded checkpoint retirement (`--retire-seeded-checkpoint`)
+
+Running `--seed-checkpoint` and then `--retire-checkpoint` as separate
+commands is unsafe. The second command never sees the original receipts, so a
+truncated current inventory with matching truncated answers and local
+checkpoint passes retirement, even when the earlier seed run compared a
+different inventory. `verify-backend --backend=wonton --port=N
+--retire-seeded-checkpoint` (Unix only) closes this gap in one locked run.
+
+It uses the same private `wonton.checkpoint` path, the same checks, lock and
+stdin protocol (current manifest, then two `checkpoint` prompts and answers),
+with a strictly disjoint file format: exactly one original seed manifest line,
+then the two checkpoint lines, then EOF. The size cap includes the seed line.
+Only the exact flag picks the format. There is no detection or fallback, and
+the CLI never creates the file. `--retire-checkpoint` refuses three-line
+files, and this mode refuses two-line files. The seeds and the checkpoint must
+parse equal on every locked reread, at each prompt and after the scan, before
+`dirty\n` is appended and synced once. The comparison is
+`verify_seed_checkpoint`. An omitted, reordered or substituted seed key refuses
+before any prompt or request.
+
+Provenance. The seed line must be the complete original serial receipt set,
+written by a trustworthy external provisioner for a namespace that has never
+been used before and lies outside the service restore domain. The CLI cannot
+detect absence. If that receipt set itself omits a key, or if receipts,
+checkpoint and service all roll back together, there is no authority to detect
+it. The restore and fencing limits above still apply, and there is no
+independent fencing.
