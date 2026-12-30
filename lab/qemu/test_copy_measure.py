@@ -560,6 +560,9 @@ class CopyMeasureJoinedNotice(unittest.TestCase):
                                     p.intact, time.monotonic() + deadline,
                                     on_joined=p.on_joined)
         finally:
+            # On refusal no notice wakes the staged writers. Release them
+            # before joining so their wait cannot race the join timeout.
+            p.go.set()
             self.assertTrue(p.cleanup())
 
     def refused(self, p, h, deadline=5.0, notices=0):

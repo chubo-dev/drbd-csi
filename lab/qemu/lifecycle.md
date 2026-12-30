@@ -1396,7 +1396,24 @@ false, raising, late or reentrant callback refuses the run with no report or
 detached probe. The notice records validated buffered evidence only: it is
 not a simultaneous barrier or a permission, stream health may change at once,
 and no action may depend on it. Final validation is unchanged.
-Its peer attribution is exercised end to end, simulated only, by the
+
+`copy_process.collect_processes(measurement, start_one, detached_ready,
+detached, intact, deadline, *, on_joined=None)` (import-only, #258) calls
+`collect_pipes` once from two local child processes. The trusted, bounded
+`start_one(i, argv)` gets the exact monitor argv in order and transfers one
+new `subprocess.Popen` (binary stdout/stderr pipes, stdin DEVNULL, no other
+reaper, writers or descendants, default SIGCHLD). The caller authenticates
+transport and owns the external watchdog for uncertain cleanup. The caller
+checks custody, the same supervisor PID, the active measurement
+and the deadline around each start and before later callbacks.
+Both original processes must exit 0. After closing their pipes and validating
+both reports, the caller requires literal `True` from `detached_ready()` before any
+detached probe. Failure closes the pipes and attempts to kill and reap only
+its own live children through `Popen` within a fixed cleanup window.
+Tests use inert host Python children. Live sparse transfer, metadata recovery
+and guest integration remain untested.
+
+The measurement’s peer attribution is exercised end to end, simulated only, by the
 unprivileged Linux example test
 `monitor::tests::copy_window_wire_conforms_to_python_measurement`: the real
 Rust producer for a source and a substantially sparser target history plus
