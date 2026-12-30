@@ -1374,6 +1374,14 @@ run, ordered hosts, witnessed creates, init boots and plan, whose one-shot
 `collect` builds both argument vectors, validates both monitor outputs
 before either detached probe and returns only the redacted comparison; its
 callbacks are trusted, not authenticated, and it has not been run live.
+Its peer attribution is exercised end to end, simulated only, by the
+unprivileged Linux example test
+`monitor::tests::copy_window_wire_conforms_to_python_measurement`: the real
+Rust producer for a source and a substantially sparser target history plus
+the real Bare detached formatter, piped (at most 4 KiB, 10 s bound) to
+`python3 -I -B lab/qemu/check_copy_wire.py`, which requires only a Python 3
+standard library on `PATH`. Run it with `cargo test -p drbd-csi --example
+guest_inventory monitor::tests::copy_window_wire_conforms_to_python_measurement -- --exact`.
 `LEFT` is the only and required
 argument: the externally pinned left guest name (`csi` plus 1 to 16 ASCII
 digits, such as a generated `csi12345678`), checked before any input is

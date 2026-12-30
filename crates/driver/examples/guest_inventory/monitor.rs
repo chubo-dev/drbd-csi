@@ -2525,11 +2525,21 @@ mod tests {
     /// Resource matching Python `test_copy_measure.LEFT`.
     const WIRE_LEFT: &str = "csi12345678";
 
+    /// Source data usage per read (64KiB chunks); reads 2..=7 form the copy
+    /// window. Unchanged baseline history.
+    const SOURCE_HISTORY: [u64; 10] = [400, 900, 300, 310, 400, 700, 610, 620, 800, 950];
+    /// Substantially sparser target history: lifetime first 150, peak/last
+    /// 360; window first 120, peak 280 (read 6, first Established sample),
+    /// last 240; growth continues after first Established (reads 8, 9).
+    const TARGET_HISTORY: [u64; 10] = [150, 320, 120, 130, 160, 260, 280, 240, 300, 360];
+
     /// One production copy-window run (run_geom/hooked/finish_copy) with the
-    /// given peer and fault; returns (result, lines, dumps, status_calls).
+    /// given peer, fault and per-read data usage history (64KiB chunks);
+    /// returns (result, lines, dumps, status_calls).
     fn copy_window_run(
         source: bool,
         fault: Option<&str>,
+        history: [u64; 10],
     ) -> (Result<bool, String>, Vec<String>, u32, u32) {
         use drbd_csi::genl::{CopyPhase934::*, CopyPoint934};
         use kernel::fake::{big_layout, big_line};
@@ -2547,7 +2557,7 @@ mod tests {
                     })
                     .collect());
                 let mut kernel = big_layout(
-                    [400, 900, 300, 310, 400, 700, 610, 620, 800, 950]
+                    history
                         .into_iter()
                         .enumerate()
                         .map(|(i, chunks)| {
@@ -2633,7 +2643,8 @@ mod tests {
     fn copy_window_uses_real_guards_without_restarting_lifetime() {
         for source in [false, true] {
             for fault in [None, Some("pressure"), Some("late"), Some("growth")] {
-                let (res, lines, dumps, status_calls) = copy_window_run(source, fault);
+                let (res, lines, dumps, status_calls) =
+                    copy_window_run(source, fault, SOURCE_HISTORY);
                 match fault {
                     None => {
                         assert_eq!(res, Ok(false));
@@ -2660,30 +2671,34 @@ mod tests {
         }
     }
 
-    /// Opt-in cross-language conformance: the real producer lines plus the
-    /// real Bare detached formatter, fed to `Measurement.collect` via
-    /// lab/qemu/check_copy_wire.py. Simulated inputs only; no guest or device.
+    /// Cross-language conformance (Linux, unprivileged, simulated only): the
+    /// real producer lines (source history for node 0, sparser target history
+    /// for node 1) plus the real Bare detached formatter, fed to
+    /// `Measurement.collect` via lab/qemu/check_copy_wire.py. Requires a
+    /// Python 3 (stdlib only) `python3` on PATH. No guest, device or storage.
+    #[cfg(target_os = "linux")]
     #[test]
-    #[ignore = "runs python3 -I -B on lab/qemu/check_copy_wire.py"]
     fn copy_window_wire_conforms_to_python_measurement() {
         use std::io::Write;
         use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
         const CHUNK: u64 = 65536;
-        const FINAL_CHUNKS: u64 = 950;
         const BUDGET: u64 = 128 << 20;
+        const MAX_INPUT: usize = 4096;
         let mut all = Vec::new();
         // Node 0 is SyncSource (peer=1), node 1 is SyncTarget (peer=0).
-        for source in [true, false] {
-            let (res, mut lines, _, _) = copy_window_run(source, None);
+        for (source, history) in [(true, SOURCE_HISTORY), (false, TARGET_HISTORY)] {
+            let (res, mut lines, dumps, _) = copy_window_run(source, None, history);
             assert_eq!(res, Ok(false));
-            assert_eq!(lines.len(), 6);
-            let det = crate::attach::format_bare_for_test(FINAL_CHUNKS * CHUNK, BUDGET);
+            assert_eq!((lines.len(), dumps), (6, 5));
+            let det = crate::attach::format_bare_for_test(history[9] * CHUNK, BUDGET);
             lines.push(det.strip_suffix('\n').expect("one LF").to_string());
             all.extend(lines);
         }
         assert_eq!(all.len(), 14);
         assert!(all.iter().all(|l| !l.contains('\n')));
         let input = all.join("\n") + "\n";
+        assert!(input.len() <= MAX_INPUT, "input exceeds bound");
         let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../lab/qemu/check_copy_wire.py");
         let mut child = Command::new("python3")
@@ -2691,15 +2706,36 @@ mod tests {
             .arg("-B")
             .arg(&script)
             .stdin(Stdio::piped())
+            .stdout(Stdio::null())
             .spawn()
             .expect("spawn python3");
-        child
-            .stdin
-            .take()
-            .expect("stdin")
-            .write_all(input.as_bytes())
-            .expect("write");
-        let status = child.wait().expect("wait");
+        // Input fits the pipe buffer; stdin is dropped (closed) before waiting
+        // and the child is reaped regardless of the write outcome.
+        let wrote = {
+            let mut stdin = child.stdin.take().expect("stdin");
+            stdin.write_all(input.as_bytes())
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(s)) => break Some(s),
+                Ok(None) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+            }
+        };
+        assert!(wrote.is_ok(), "stdin write failed");
+        let status = status.expect("checker timed out or wait failed");
         assert_eq!(status.code(), Some(0), "wire conformance failed");
     }
 
