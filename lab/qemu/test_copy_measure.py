@@ -2,6 +2,8 @@
 
 import os
 import sys
+import threading
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -82,7 +84,8 @@ class CopyMeasure(unittest.TestCase):
             m.collect(h.observe, h.detached, h.intact)
         self.assertEqual(len(h.calls), n)
 
-    def same_count(self):
+    @staticmethod
+    def same_count():
         return Harness(src=src_side(), tgt=side(
             0, [("Joined", 0), ("SyncTarget", 1), ("SyncTarget", 2), ("Established", E),
                 ("Established", E), ("Established", E)],
@@ -295,6 +298,224 @@ class CopyMeasure(unittest.TestCase):
         with self.assertRaises(cm.MeasureError):
             m.collect(h.observe, h.detached, h.intact)
         self.assertEqual(len(h.calls), n)
+
+
+class Pipes:
+    """Real os.pipe pairs with bounded test-only writer threads (no processes)."""
+
+    def __init__(self, payloads, status=(0, 0), gate=False, timeout=3.0):
+        # payloads: [(out0, err0), (out1, err1)]; None means a silent writer.
+        self.status = status
+        self.calls = []
+        self.alive = True
+        self.done0 = threading.Event()
+        self.pairs, self.threads, self.wends = [], [], []
+        for i, pair in enumerate(payloads):
+            ends = []
+            for j, data in enumerate(pair):
+                r, w = os.pipe()
+                os.set_blocking(r, False)
+                ends.append(r)
+                self.wends.append(w)
+                if data is not None:
+                    after = self.done0 if (gate and i == 1) else None
+                    sig = self.done0 if (gate and (i, j) == (0, 0)) else None
+                    t = threading.Thread(target=self.write, daemon=True,
+                                         args=(w, data, after, sig))
+                    self.threads.append(t)
+            self.pairs.append(tuple(ends))
+        self.fds = tuple(self.pairs)
+        self.closed_w = set()
+        self.lock = threading.Lock()
+        self.timeout = timeout
+
+    def write(self, w, data, after, sig):
+        try:
+            if after is not None and not after.wait(self.timeout):
+                return
+            for k in range(0, len(data), 7):  # fragmented
+                os.write(w, data[k:k + 7])
+        except OSError:
+            pass
+        finally:
+            if sig is not None:
+                sig.set()
+            self.close_w(w)
+
+    def close_w(self, w):
+        with self.lock:
+            if w not in self.closed_w:
+                self.closed_w.add(w)
+                os.close(w)
+
+    def start(self, argvs):
+        self.calls.append(("start", argvs))
+        for t in self.threads:
+            t.start()
+        return self.fds
+
+    def finish(self):
+        self.calls.append(("finish",))
+        return self.status
+
+    def detached(self, i, argv):
+        self.calls.append(("detached", i))
+        return self.det(i)
+
+    def intact(self):
+        return self.alive
+
+    def cleanup(self):
+        # Controller duty: close read ends (unblocks writers), join, close rest.
+        for p in self.pairs:
+            for r in p:
+                os.close(r)
+        for t in self.threads:
+            if t.ident is not None:
+                t.join(self.timeout)
+        for w in self.wends:
+            self.close_w(w)
+        return all(not t.is_alive() for t in self.threads)
+
+
+class CopyMeasurePipes(unittest.TestCase):
+    def run_pipes(self, p, h, deadline=5.0):
+        p.det = lambda i: h.detached(i, None)
+        try:
+            return cm.collect_pipes(make(), p.start, p.finish, p.detached,
+                                    p.intact, time.monotonic() + deadline)
+        finally:
+            self.assertTrue(p.cleanup())
+
+    def payloads(self, h):
+        return [(enc(h.src[:-1]), b""), (enc(h.tgt[:-1]), b"")]
+
+    def refused(self, p, h, deadline=5.0):
+        with self.assertRaises(cm.MeasureError) as cx:
+            self.run_pipes(p, h, deadline)
+        self.assertIsNone(cx.exception.__cause__)
+        self.assertIsNone(cx.exception.__context__)
+        self.assertNotIn(("detached", 0), p.calls)
+
+    def test_sparse_fragmented_and_gated(self):
+        h = CopyMeasure.same_count()
+        p = Pipes(self.payloads(h), gate=True)
+        out = self.run_pipes(p, h)
+        self.assertEqual(out, make().collect(h.observe, h.detached, h.intact))
+        self.assertIn("detached_mapped=0", out.splitlines()[1])
+        self.assertEqual([c[0] for c in p.calls],
+                         ["start", "finish", "detached", "detached"])
+
+    def test_silent_peer_times_out(self):
+        h = CopyMeasure.same_count()
+        pl = self.payloads(h)
+        p = Pipes([pl[0], (None, b"")])
+        t0 = time.monotonic()
+        self.refused(p, h, deadline=0.5)
+        self.assertLess(time.monotonic() - t0, 3.0)
+        self.assertNotIn(("finish",), p.calls)
+
+    def test_stderr_refused(self):
+        h = CopyMeasure.same_count()
+        pl = self.payloads(h)
+        self.refused(Pipes([pl[0], (pl[1][0], b"x")]), h)
+
+    def test_oversize_refused(self):
+        h = CopyMeasure.same_count()
+        big = b"a" * (cu.MAX_INPUT + 1)
+        self.refused(Pipes([(big, b""), self.payloads(h)[1]]), h)
+
+    def test_wrong_order_refused(self):
+        h = CopyMeasure.same_count()
+        pl = self.payloads(h)
+        self.refused(Pipes([pl[1], pl[0]]), h)
+
+    def test_premature_eof_refused(self):
+        h = CopyMeasure.same_count()
+        pl = self.payloads(h)
+        self.refused(Pipes([(pl[0][0][:-20], b""), pl[1]]), h)
+
+    def test_bad_status_refused(self):
+        h = CopyMeasure.same_count()
+        for st in ((0, 1), (False, 0), (0,), [0, 0], (0, 0, 0)):
+            p = Pipes(self.payloads(h), status=st)
+            self.refused(p, h)
+            self.assertIn(("finish",), p.calls)
+
+    def test_custody_loss_refused(self):
+        h = CopyMeasure.same_count()
+        p = Pipes(self.payloads(h))
+        p.alive = 1
+        self.refused(p, h)
+        self.assertEqual(p.calls, [])
+
+    def test_alias_and_blocking_fd_refused(self):
+        h = CopyMeasure.same_count()
+        p = Pipes(self.payloads(h))
+        real = p.fds
+        p.fds = ((real[0][0], real[0][0]), real[1])
+        self.refused(p, h)
+        p = Pipes(self.payloads(h))
+        os.set_blocking(p.fds[1][1], True)
+        self.refused(p, h)
+
+    def test_reentry_and_bad_deadline(self):
+        h = CopyMeasure.same_count()
+        p = Pipes(self.payloads(h))
+        m = make()
+        p.det = lambda i: h.detached(i, None)
+        try:
+            for dl in (float("inf"), True, None, time.monotonic() - 1):
+                with self.assertRaises(cm.MeasureError):
+                    cm.collect_pipes(make(), p.start, p.finish, p.detached,
+                                     p.intact, dl)
+            self.assertEqual(p.calls, [])
+            m._state = "busy"
+            with self.assertRaises(cm.MeasureError):
+                cm.collect_pipes(m, p.start, p.finish, p.detached, p.intact,
+                                 time.monotonic() + 5)
+            self.assertEqual(p.calls, [])
+            self.assertEqual(m._state, "dead")
+        finally:
+            self.assertTrue(p.cleanup())
+
+    def test_caught_reentry_during_final_custody_check(self):
+        h = CopyMeasure.same_count()
+        p = Pipes(self.payloads(h))
+        m = make()
+        seen = []
+
+        def intact():
+            seen.append(m._state)
+            if len(h.calls) == 2:
+                with self.assertRaises(cm.MeasureError):
+                    m.collect(h.observe, h.detached, h.intact)
+            return True
+
+        try:
+            with self.assertRaises(cm.MeasureError):
+                cm.collect_pipes(m, p.start, p.finish, h.detached, intact, time.monotonic() + 5)
+            self.assertEqual(len(h.calls), 2)
+            self.assertEqual(set(seen), {"busy"})
+            self.assertEqual(m._state, "dead")
+        finally:
+            self.assertTrue(p.cleanup())
+
+    def test_detached_after_deadline_refused(self):
+        h = CopyMeasure.same_count()
+        p = Pipes(self.payloads(h))
+
+        def slow(i):
+            time.sleep(0.6)
+            return h.detached(i, None)
+        try:
+            with self.assertRaises(cm.MeasureError):
+                cm.collect_pipes(make(), p.start, p.finish,
+                                 lambda i, a: (p.calls.append(("det", i)), slow(i))[1],
+                                 p.intact, time.monotonic() + 0.5)
+            self.assertEqual([c for c in p.calls if c[0] == "det"], [("det", 0)])
+        finally:
+            self.assertTrue(p.cleanup())
 
 
 if __name__ == "__main__":

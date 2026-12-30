@@ -1374,6 +1374,17 @@ run, ordered hosts, witnessed creates, init boots and plan, whose one-shot
 `collect` builds both argument vectors, validates both monitor outputs
 before either detached probe and returns only the redacted comparison; its
 callbacks are trusted, not authenticated, and it has not been run live.
+`copy_measure.collect_pipes(measurement, start, finish, detached, intact,
+deadline)` drives that `collect` from the two concurrent monitors' four
+caller-owned nonblocking stdout/stderr read ends, draining all of them with
+`select` (at most 100 ms waits, 4 KiB fair reads) so a long run cannot stall
+on a full pipe. The caller must bound its own callbacks. A fixed monotonic
+deadline rejects late responses, including the detached probes. It requires EOF on all four, empty
+stderr, stdout within the input cap and a later `finish()` of exactly
+`(0, 0)` after the controller verified exits, custody and detach; it never
+closes or reconfigures the descriptors or launches processes. Failure
+suppresses all remaining probes and the report. Tested only with in-process pipe
+writers.
 Its peer attribution is exercised end to end, simulated only, by the
 unprivileged Linux example test
 `monitor::tests::copy_window_wire_conforms_to_python_measurement`: the real

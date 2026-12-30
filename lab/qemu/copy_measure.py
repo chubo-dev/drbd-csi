@@ -30,10 +30,19 @@ messages only; no raw lines, plan or identities. No transport, file reads,
 storage or journal authority. Live measurement has not been executed.
 """
 
+import fcntl
+import math
+import os
+import select
+import stat
+import time
+
 import copy_usage as cu
 import initial as ini
 
 TOOL = "guest_inventory"
+WAIT = 0.1
+CHUNK = 4096
 
 
 class MeasureError(Exception):
@@ -164,3 +173,100 @@ class Measurement:
         out = cu.compare("".join(blocks).encode("ascii"), left)
         self._guard(intact)
         return out
+
+
+def _fds_ok(fds):
+    if not (type(fds) is tuple and len(fds) == 2
+            and all(type(p) is tuple and len(p) == 2 for p in fds)):
+        return False
+    flat = [fd for p in fds for fd in p]
+    if not all(type(fd) is int and fd >= 0 for fd in flat) or len(set(flat)) != 4:
+        return False
+    for fd in flat:
+        # Read-only inspection; flags are never changed here.
+        if (not stat.S_ISFIFO(os.fstat(fd).st_mode)
+                or fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE != os.O_RDONLY
+                or os.get_blocking(fd)):
+            return False
+    return True
+
+
+def _poison(measurement):
+    if type(measurement) is Measurement:
+        measurement._state = "dead"
+
+
+def collect_pipes(measurement, start, finish, detached, intact, deadline):
+    """Run `measurement.collect` by concurrently draining two monitor pipe pairs.
+
+    `start(argvs)` is called once and returns ((out0, err0), (out1, err1)):
+    four distinct, already nonblocking pipe read ends owned by the trusted
+    caller. They are never closed or reconfigured here. All four
+    are drained fairly with `select` until EOF or the fixed absolute
+    `time.monotonic()` `deadline`. `finish()` is called once after EOF on all
+    four and must return exactly (0, 0), meaning the caller independently
+    verified both original exits, custody and safe detach. The caller must bound all callbacks
+    itself. Late results are rejected, including after detached probes. Any failure raises a fixed
+    MeasureError and permanently poisons the measurement.
+    """
+    try:
+        out = _collect_pipes(measurement, start, finish, detached, intact, deadline)
+    except Exception:
+        out = None
+    if out is None:
+        _poison(measurement)
+        raise MeasureError("measurement refused")
+    return out
+
+
+def _collect_pipes(measurement, start, finish, detached, intact, deadline):
+    need = cu.need
+    need(type(measurement) is Measurement and measurement._state == "ready")
+    need(callable(start) and callable(finish) and callable(detached)
+         and callable(intact))
+    need(type(deadline) in (int, float) and math.isfinite(deadline))
+    def held():
+        return time.monotonic() < deadline and intact() is True and time.monotonic() < deadline
+
+    def live():
+        measurement._guard(held)
+
+    def observe_pair(argvs):
+        live()
+        fds = start(argvs)
+        live()
+        need(_fds_ok(fds))
+        flat = [fds[0][0], fds[0][1], fds[1][0], fds[1][1]]
+        bufs = {fd: bytearray() for fd in flat}
+        stdouts = (fds[0][0], fds[1][0])
+        open_fds = list(flat)
+        while open_fds:
+            live()
+            wait = min(WAIT, deadline - time.monotonic())
+            need(wait > 0)
+            ready, _, _ = select.select(open_fds, [], [], wait)
+            live()
+            # Fair: one bounded read per ready fd per round, in fixed order.
+            for fd in [f for f in open_fds if f in ready]:
+                try:
+                    data = os.read(fd, CHUNK)
+                except BlockingIOError:
+                    continue
+                live()
+                if not data:
+                    open_fds.remove(fd)
+                    continue
+                need(fd in stdouts and len(bufs[fd]) + len(data) <= cu.MAX_INPUT)
+                bufs[fd] += data
+        live()
+        st = finish()
+        live()
+        need(type(st) is tuple and len(st) == 2
+             and all(type(s) is int and s == 0 for s in st))
+        return tuple((0, bytes(bufs[fds[i][0]]), b"") for i in range(2))
+
+    # All user callbacks, including the final custody check, must run
+    # inside collect's busy scope so even caught reentry poisons the run.
+    out = measurement.collect(observe_pair, detached, held)
+    need(time.monotonic() < deadline)
+    return out
