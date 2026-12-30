@@ -41,6 +41,19 @@ def remote(argv):
     return "exec " + REMOTE_TOOL + " " + shlex.join(argv[1:])
 
 
+def commands(m, i):
+    """Canonical (monitor, pair) remote command pins for side i of a ready
+    Measurement; the same renderer collect_ssh sends. Grants no authority."""
+    if (type(m) is not cm.Measurement or m._state != "ready"
+            or type(i) is not int or i not in (0, 1)):
+        _refuse()
+    try:
+        snap = cm.Measurement(*_fields(m))
+    except cm.MeasureError:
+        _refuse()
+    return (remote(snap._monitor_argv(i)), remote(snap._pair_argv(i)))
+
+
 def collect_ssh(measurement, endpoints, detached_ready, intact, deadline, *,
                 on_joined=None):
     """Return the redacted comparison text or raise a fixed MeasureError."""
@@ -56,6 +69,7 @@ def collect_ssh(measurement, endpoints, detached_ready, intact, deadline, *,
             snap = cm.Measurement(*pins)
             mon = (snap._monitor_argv(0), snap._monitor_argv(1))
             pair = (snap._pair_argv(0), snap._pair_argv(1))
+            cmds = (commands(snap, 0), commands(snap, 1))
             eps = (tuple(endpoints[0]), tuple(endpoints[1]))
     except Exception:
         ok = False
@@ -70,12 +84,12 @@ def collect_ssh(measurement, endpoints, detached_ready, intact, deadline, *,
                 and all(a is b for a, b in zip(cur, pins)) and cur == pins
                 and _fields(snap) == pins and endpoints == eps)
 
-    def spawn(i, argv, want):
+    def spawn(i, argv, want, k):
         if not pinned() or type(i) is not int or i not in (0, 1):
             raise cp._Fail()
         if type(argv) is not tuple or argv != want[i]:
             raise cp._Fail()
-        cmd = issh._ssh_prefix(eps[i]) + (remote(want[i]),)
+        cmd = issh._ssh_prefix(eps[i]) + (cmds[i][k],)
         p = _Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                    stderr=subprocess.PIPE, close_fds=True, env=dict(ENV))
         # Returned unconditionally so collect_children owns it; its next
@@ -83,10 +97,10 @@ def collect_ssh(measurement, endpoints, detached_ready, intact, deadline, *,
         return p
 
     def start_one(i, argv):
-        return spawn(i, argv, mon)
+        return spawn(i, argv, mon, 0)
 
     def start_detached(i, argv):
-        return spawn(i, argv, pair)
+        return spawn(i, argv, pair, 1)
 
     def guarded():
         return pinned() and intact() is True and pinned()
