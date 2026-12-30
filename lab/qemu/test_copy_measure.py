@@ -518,5 +518,176 @@ class CopyMeasurePipes(unittest.TestCase):
             self.assertTrue(p.cleanup())
 
 
+class Staged(Pipes):
+    """Writers send `head`, then withhold `tail` until the notice (go).
+
+    Order of heads/tails: out0, err0, out1, err1. A tail of None closes
+    right after the head without waiting.
+    """
+
+    def __init__(self, heads, tails, ret=True, timeout=3.0):
+        super().__init__([(None, None), (None, None)], timeout=timeout)
+        self.go = threading.Event()
+        self.ret = ret
+        for w, head, tail in zip(self.wends, heads, tails):
+            self.threads.append(threading.Thread(
+                target=self.stage, daemon=True, args=(w, head, tail)))
+
+    def stage(self, w, head, tail):
+        try:
+            for k in range(0, len(head), 7):  # fragmented
+                os.write(w, head[k:k + 7])
+            if tail is not None and self.go.wait(self.timeout):
+                for k in range(0, len(tail), 7):
+                    os.write(w, tail[k:k + 7])
+        except OSError:
+            pass
+        finally:
+            self.close_w(w)
+
+    def on_joined(self, *args):
+        self.calls.append(("joined",) + args)
+        self.go.set()
+        r = self.ret
+        return r() if callable(r) else r
+
+
+class CopyMeasureJoinedNotice(unittest.TestCase):
+    def run_staged(self, p, h, deadline=5.0, m=None):
+        p.det = lambda i: h.detached(i, None)
+        try:
+            return cm.collect_pipes(m or make(), p.start, p.finish, p.detached,
+                                    p.intact, time.monotonic() + deadline,
+                                    on_joined=p.on_joined)
+        finally:
+            self.assertTrue(p.cleanup())
+
+    def refused(self, p, h, deadline=5.0, notices=0):
+        m = make()
+        with self.assertRaises(cm.MeasureError) as cx:
+            self.run_staged(p, h, deadline, m)
+        self.assertIsNone(cx.exception.__cause__)
+        self.assertIsNone(cx.exception.__context__)
+        self.assertEqual(sum(c[0] == "joined" for c in p.calls), notices)
+        if notices == 0:
+            self.assertNotIn(("finish",), p.calls)
+        self.assertFalse(any(c[0] == "detached" for c in p.calls))
+        self.assertEqual(m._state, "dead")
+
+    @staticmethod
+    def split(h, k0=1, k1=1):
+        s, t = enc(h.src[:-1]), enc(h.tgt[:-1])
+        cut = lambda b, k: len(b"".join(b.splitlines(True)[:k]))  # noqa: E731
+        a, b = cut(s, k0), cut(t, k1)
+        return [s[:a], b"", t[:b], b""], [s[a:], b"", t[b:], b""]
+
+    def test_one_notice_then_final_peaks(self):
+        h = CopyMeasure.same_count()
+        heads, tails = self.split(h)
+        p = Staged(heads, tails)
+        out = self.run_staged(p, h)
+        self.assertEqual(out, make().collect(h.observe, h.detached, h.intact))
+        self.assertEqual([c[0] for c in p.calls],
+                         ["start", "joined", "finish", "detached", "detached"])
+        self.assertEqual(p.calls[1], ("joined",))
+
+    def test_fragmented_baseline_never_notifies(self):
+        h = CopyMeasure.same_count()
+        heads, tails = self.split(h)
+        heads[2] = heads[2][:-1]  # pending partial row on target
+        self.refused(Staged(heads, tails, timeout=1.0), h, deadline=0.5)
+
+    def _preloaded(self, heads, tails):
+        # Make every head readable before the first select. Separate writer
+        # threads could otherwise deliver the offending bytes after notice.
+        p = Staged([b""] * 4, tails, timeout=1.0)
+        for fd, head in zip(p.wends, heads):
+            self.assertLessEqual(len(head), 1024)
+            self.assertEqual(os.write(fd, head), len(head))
+        return p
+
+    def test_early_active_refused(self):
+        h = CopyMeasure.same_count()
+        heads, tails = self.split(h, 1, 2)  # target Joined then SyncTarget
+        self.refused(self._preloaded(heads, tails), h, deadline=1.0)
+
+    def test_wrong_peer_refused(self):
+        h = CopyMeasure.same_count()
+        heads, tails = self.split(h)
+        heads[0], heads[2] = heads[2], heads[0]
+        self.refused(Staged(heads, tails, timeout=1.0), h, deadline=1.0)
+
+    def test_changed_geometry_refused(self):
+        h = CopyMeasure.same_count()
+        heads, tails = self.split(h)
+        heads[0] = heads[0].replace(b"meta_total=8388608", b"meta_total=4194304")
+        self.refused(Staged(heads, tails, timeout=1.0), h, deadline=1.0)
+
+    def test_stderr_before_notice_refused(self):
+        h = CopyMeasure.same_count()
+        heads, tails = self.split(h)
+        heads[3] = b"x"
+        self.refused(self._preloaded(heads, tails), h, deadline=1.0)
+
+    def test_premature_eof_refused(self):
+        h = CopyMeasure.same_count()
+        heads, tails = self.split(h)
+        heads[2], tails[2] = heads[2][:-1], None
+        self.refused(Staged(heads, tails, timeout=1.0), h, deadline=1.0)
+
+    def test_false_or_throwing_callback_refused(self):
+        def boom():
+            raise RuntimeError("x")
+        for ret in (False, 1, None, boom):
+            with self.subTest(ret=ret):
+                h = CopyMeasure.same_count()
+                heads, tails = self.split(h)
+                self.refused(Staged(heads, tails, ret=ret), h, notices=1)
+
+    def test_late_callback_refused(self):
+        h = CopyMeasure.same_count()
+        heads, tails = self.split(h)
+        p = Staged(heads, tails)
+
+        def late():
+            p.alive = False
+            return True
+        p.ret = late
+        self.refused(p, h, notices=1)
+
+    def test_caught_reentry_poisons(self):
+        h = CopyMeasure.same_count()
+        heads, tails = self.split(h)
+        p = Staged(heads, tails)
+        m = make()
+
+        def reenter():
+            try:
+                m.collect(h.observe, h.detached, h.intact)
+            except cm.MeasureError:
+                pass
+            return True
+        p.ret = reenter
+        with self.assertRaises(cm.MeasureError):
+            self.run_staged(p, h, m=m)
+        self.assertEqual(m._state, "dead")
+        self.assertFalse(any(c[0] == "detached" for c in p.calls))
+
+    def test_later_drift_refused(self):
+        h = CopyMeasure.same_count()
+        heads, tails = self.split(h)
+        tails[2] = b"".join(tails[2].splitlines(True)[:-1])
+        self.refused(Staged(heads, tails), h, notices=1)
+
+    def test_default_and_keyword_only(self):
+        # Default path is covered by CopyMeasurePipes; the notice is keyword-only.
+        with self.assertRaises(TypeError):
+            cm.collect_pipes(make(), *(lambda *a: None,) * 4,
+                             time.monotonic() + 5, lambda: True)
+        with self.assertRaises(cm.MeasureError):
+            cm.collect_pipes(make(), *(lambda *a: None,) * 4,
+                             time.monotonic() + 5, on_joined=1)
+
+
 if __name__ == "__main__":
     unittest.main()

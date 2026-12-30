@@ -196,7 +196,8 @@ def _poison(measurement):
         measurement._state = "dead"
 
 
-def collect_pipes(measurement, start, finish, detached, intact, deadline):
+def collect_pipes(measurement, start, finish, detached, intact, deadline, *,
+                  on_joined=None):
     """Run `measurement.collect` by concurrently draining two monitor pipe pairs.
 
     `start(argvs)` is called once and returns ((out0, err0), (out1, err1)):
@@ -208,9 +209,20 @@ def collect_pipes(measurement, start, finish, detached, intact, deadline):
     verified both original exits, custody and safe detach. The caller must bound all callbacks
     itself. Late results are rejected, including after detached probes. Any failure raises a fixed
     MeasureError and permanently poisons the measurement.
+
+    Optional `on_joined()` (measurement-only, #258): after a full select
+    round in which both stdout buffers hold only complete, individually
+    validated, all-Joined sample rows (at least one each, no partial bytes,
+    no stderr, all four pipes still open), it is called exactly once with no
+    arguments between `live()` checks and must return literally True. This
+    is a notice of validated buffered evidence only: not a simultaneous
+    barrier, not a permission, and stream health may change immediately
+    afterwards. Non-Joined rows, more than samples-2 rows per side, EOF
+    before the notice, or a missing notice refuse the whole run.
     """
     try:
-        out = _collect_pipes(measurement, start, finish, detached, intact, deadline)
+        out = _collect_pipes(measurement, start, finish, detached, intact,
+                             deadline, on_joined)
     except Exception:
         out = None
     if out is None:
@@ -219,11 +231,17 @@ def collect_pipes(measurement, start, finish, detached, intact, deadline):
     return out
 
 
-def _collect_pipes(measurement, start, finish, detached, intact, deadline):
+def _collect_pipes(measurement, start, finish, detached, intact, deadline,
+                   on_joined=None):
     need = cu.need
     need(type(measurement) is Measurement and measurement._state == "ready")
     need(callable(start) and callable(finish) and callable(detached)
          and callable(intact))
+    need(on_joined is None or callable(on_joined))
+    left, n = measurement._hosts[0], measurement._samples
+    # Joined prefix bound: final validation needs Established at least two
+    # samples after the last Joined one, so at most n - 2 Joined rows.
+    max_joined = n - 2
     need(type(deadline) in (int, float) and math.isfinite(deadline))
     def held():
         return time.monotonic() < deadline and intact() is True and time.monotonic() < deadline
@@ -240,6 +258,39 @@ def _collect_pipes(measurement, start, finish, detached, intact, deadline):
         bufs = {fd: bytearray() for fd in flat}
         stdouts = (fds[0][0], fds[1][0])
         open_fds = list(flat)
+        # Per stdout side: [consumed bytes, prev sample, geometry, first meta].
+        joined = [[0, None, None, None], [0, None, None, None]]
+        pending = on_joined is not None
+
+        def scan():
+            # Parse newly completed LF rows in order; all must be Joined.
+            for i in range(2):
+                st = joined[i]
+                buf = bufs[stdouts[i]]
+                end = buf.rfind(b"\n") + 1
+                if end <= st[0]:
+                    continue
+                rows = bytes(buf[st[0]:end]).decode("ascii").split("\n")[:-1]
+                for row in rows:
+                    p = cu.parse_sample(row, left)
+                    idx = 1 if st[1] is None else st[1]["i"] + 1
+                    need(idx <= max_joined)
+                    if st[2] is None:
+                        st[2] = cu.sample_geom(p)
+                        st[3] = p["kb"][1]
+                    cu.check_sample(st[1], p, idx, 1 - i, st[2])
+                    need(p["phase"] == "Joined")
+                    for k in (p["kb"], p["ka"]):
+                        need(k[0] <= cu.BUDGET
+                             and k[1] - st[3] <= cu.META_GROWTH)
+                    st[1] = p
+                st[0] = end
+            return (all(st[1] is not None for st in joined)
+                    and all(len(bufs[fd]) == st[0]
+                            for fd, st in zip(stdouts, joined))
+                    and all(fd in open_fds for fd in flat)
+                    and not bufs[fds[0][1]] and not bufs[fds[1][1]])
+
         while open_fds:
             live()
             wait = min(WAIT, deadline - time.monotonic())
@@ -254,10 +305,19 @@ def _collect_pipes(measurement, start, finish, detached, intact, deadline):
                     continue
                 live()
                 if not data:
+                    # Any EOF before the notice refuses the run.
+                    need(not pending)
                     open_fds.remove(fd)
                     continue
                 need(fd in stdouts and len(bufs[fd]) + len(data) <= cu.MAX_INPUT)
                 bufs[fd] += data
+            if pending and scan():
+                live()
+                r = on_joined()
+                live()
+                need(r is True)
+                pending = False
+        need(not pending)
         live()
         st = finish()
         live()

@@ -1385,6 +1385,17 @@ stderr, stdout within the input cap and a later `finish()` of exactly
 closes or reconfigures the descriptors or launches processes. Failure
 suppresses all remaining probes and the report. Tested only with in-process pipe
 writers.
+An optional keyword-only `on_joined` (measurement-only, #258) is called
+once, with no arguments and between custody checks, after the first full
+select round in which both stdout buffers hold only complete LF rows, each
+passing the same per-sample checks as final validation and all `Joined`
+(at most samples-2 per side), with at least one row each, no partial bytes,
+no stderr and all four pipes still open. It must return literal `True`.
+A non-`Joined` row, a bad row, EOF or deadline before the notice, or a
+false, raising, late or reentrant callback refuses the run with no report or
+detached probe. The notice records validated buffered evidence only: it is
+not a simultaneous barrier or a permission, stream health may change at once,
+and no action may depend on it. Final validation is unchanged.
 Its peer attribution is exercised end to end, simulated only, by the
 unprivileged Linux example test
 `monitor::tests::copy_window_wire_conforms_to_python_measurement`: the real

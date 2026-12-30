@@ -133,6 +133,34 @@ def held_fits(dt, du, mt, mu):
             and mt - mu >= META_CHARGE + META_RESERVE)
 
 
+def sample_geom(p):
+    """Geometry fixed by a side's first sample."""
+    geom = (p["dt"], p["mt"])
+    need(geom[1] == META_TOTAL)
+    need(geom[0] > 0 and geom[0] % DATA_ALIGN == 0)
+    return geom
+
+
+def check_sample(prev, p, idx, peer, geom):
+    """Per-sample checks shared by final validation and the live baseline
+    notice: exact index, geometry, Held, alignment, absolute budget and
+    copy transfer semantics against `prev` (None for the first sample)."""
+    need(p["i"] == idx)
+    need((p["dt"], p["mt"]) == geom)
+    need(p["du"] <= p["dt"] and p["mu"] <= p["mt"])
+    # Held: the LVM pair and each kernel read must each independently
+    # leave room for the one fixed charge plus policy reserves (equality
+    # passes). Used counters are never compared with each other.
+    need(held_fits(p["dt"], p["du"], p["mt"], p["mu"]))
+    for k in (p["kb"], p["ka"]):
+        need(k[0] % DATA_ALIGN == 0 and k[1] % META_ALIGN == 0)
+        need(k[0] <= p["dt"] and k[1] <= p["mt"])
+        need(held_fits(p["dt"], k[0], p["mt"], k[1]))
+        # Absolute budget per read; implied by the final peak checks too.
+        need(k[0] <= BUDGET and k[1] <= META_ABS)
+    check_copy(prev, p, peer)
+
+
 def validate_monitor(lines, peer, left):
     """Validate one side's sample lines plus its `usage` line (no mapping).
 
@@ -142,23 +170,10 @@ def validate_monitor(lines, peer, left):
     need(MIN_SAMPLES + 1 <= len(lines) <= MAX_SAMPLES + 1)
     samples = [parse_sample(x, left) for x in lines[:-1]]
     n = len(samples)
-    geom = (samples[0]["dt"], samples[0]["mt"])
-    need(geom[1] == META_TOTAL)
-    need(geom[0] > 0 and geom[0] % DATA_ALIGN == 0)
+    geom = sample_geom(samples[0])
     prev = None
     for idx, p in enumerate(samples, 1):
-        need(p["i"] == idx)
-        need((p["dt"], p["mt"]) == geom)
-        need(p["du"] <= p["dt"] and p["mu"] <= p["mt"])
-        # Held: the LVM pair and each kernel read must each independently
-        # leave room for the one fixed charge plus policy reserves (equality
-        # passes). Used counters are never compared with each other.
-        need(held_fits(p["dt"], p["du"], p["mt"], p["mu"]))
-        for k in (p["kb"], p["ka"]):
-            need(k[0] % DATA_ALIGN == 0 and k[1] % META_ALIGN == 0)
-            need(k[0] <= p["dt"] and k[1] <= p["mt"])
-            need(held_fits(p["dt"], k[0], p["mt"], k[1]))
-        check_copy(prev, p, peer)
+        check_sample(prev, p, idx, peer, geom)
         prev = p
 
     phases = [p["phase"] for p in samples]
