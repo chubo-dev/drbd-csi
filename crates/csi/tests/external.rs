@@ -469,6 +469,156 @@ async fn grpcurl_observes_claim_semantics_across_journal_reopen() {
     s.shutdown().await;
 }
 
+/// Snapshot lines in the journal.
+fn snaps(bytes: &[u8]) -> usize {
+    std::str::from_utf8(bytes)
+        .expect("utf8 journal")
+        .lines()
+        .filter(|l| l.starts_with("snap "))
+        .count()
+}
+
+/// Exactly one empty success and one exact FailedPrecondition from two
+/// racing first-writer publishes; returns the winning node ID.
+fn race_winner(a: &Output, b: &Output) -> &'static str {
+    let (win, lose, node) = match (a.status.success(), b.status.success()) {
+        (true, false) => (a, b, "lab-a"),
+        (false, true) => (b, a, "lab-b"),
+        _ => panic!(
+            "expected exactly one winner: a {:?} {}, b {:?} {}",
+            a.status.code(),
+            String::from_utf8_lossy(&a.stderr),
+            b.status.code(),
+            String::from_utf8_lossy(&b.stderr)
+        ),
+    };
+    assert_json("ControllerPublishVolume", win, "{}");
+    assert_error(
+        "ControllerPublishVolume",
+        lose,
+        FAILED_PRECONDITION,
+        "FailedPrecondition",
+    );
+    node
+}
+
+/// Two external clients race the first publish of an unclaimed volume with
+/// no preselected winner, across a journal reopen and again from released
+/// state. Fake runtime only: says nothing about physical release, fencing
+/// or whether the server actually ran the handlers simultaneously.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires external grpcurl"]
+async fn grpcurl_concurrent_first_writer_selects_one_across_journal_reopen() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("journal");
+    let read = || std::fs::read(&path).expect("read journal");
+    let rival = |node: &str| {
+        if node == "lab-a" {
+            PUBLISH_B
+        } else {
+            PUBLISH_A
+        }
+    };
+    let own = |node: &str| {
+        if node == "lab-a" {
+            PUBLISH_A
+        } else {
+            PUBLISH_B
+        }
+    };
+    let own_unpublish = |node: &str| {
+        if node == "lab-a" {
+            UNPUBLISH_A
+        } else {
+            UNPUBLISH_B
+        }
+    };
+
+    // Round 1: race from a fresh, never-claimed volume.
+    let runtime = FakeRuntime::initialize_journal(journal(&path, true)).expect("init");
+    let s = Server::start(dir.path(), "a.sock", runtime.clone());
+    assert_created(&s.ok("CreateVolume", CREATE).await);
+    assert_eq!(runtime.claim(ID).expect("claim"), None);
+    let created = read();
+    let (a, b) = tokio::join!(
+        s.call("ControllerPublishVolume", PUBLISH_A),
+        s.call("ControllerPublishVolume", PUBLISH_B),
+    );
+    let node = race_winner(&a, &b);
+    let first = runtime.claim(ID).expect("claim").expect("active");
+    assert_eq!(first.volume_id, ID);
+    assert_eq!(first.node_id, node);
+    assert_eq!(first.generation, 1);
+    let claimed = read();
+    assert!(claimed.starts_with(&created), "journal is append-only");
+    assert_eq!(snaps(&claimed), snaps(&created) + 1, "one claim snapshot");
+    s.shutdown().await;
+    drop(runtime);
+
+    let runtime = FakeRuntime::reopen_journal(journal(&path, false)).expect("reopen");
+    assert_eq!(runtime.claim(ID).expect("claim"), Some(first.clone()));
+    let s = Server::start(dir.path(), "b.sock", runtime.clone());
+    assert_json(
+        "ControllerPublishVolume",
+        &s.call("ControllerPublishVolume", own(node)).await,
+        "{}",
+    );
+    s.refused("ControllerPublishVolume", rival(node)).await;
+    s.refused("ControllerUnpublishVolume", own_unpublish(node))
+        .await;
+    s.refused("ControllerUnpublishVolume", UNPUBLISH_ANY).await;
+    assert_eq!(runtime.claim(ID).expect("claim"), Some(first.clone()));
+    assert_eq!(read(), claimed, "retry and refusals must not write");
+
+    // Round 2: exact simulated release, then race again from unclaimed.
+    runtime.simulate_release(&first).expect("exact release");
+    assert_eq!(runtime.claim(ID).expect("claim"), None);
+    let released = read();
+    let (a, b) = tokio::join!(
+        s.call("ControllerPublishVolume", PUBLISH_A),
+        s.call("ControllerPublishVolume", PUBLISH_B),
+    );
+    let node2 = race_winner(&a, &b);
+    let second = runtime.claim(ID).expect("claim").expect("active");
+    assert_eq!(second.volume_id, ID);
+    assert_eq!(second.node_id, node2);
+    assert_eq!(second.generation, 2, "generation must not be reused");
+    if node2 == node {
+        assert_eq!(second.boot, first.boot);
+    }
+    let reclaimed = read();
+    assert!(reclaimed.starts_with(&released), "journal is append-only");
+    assert_eq!(
+        snaps(&reclaimed),
+        snaps(&released) + 1,
+        "one claim snapshot"
+    );
+    assert_eq!(
+        runtime
+            .simulate_release(&first)
+            .expect_err("stale release")
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+    assert_eq!(runtime.claim(ID).expect("claim"), Some(second.clone()));
+    assert_eq!(read(), reclaimed, "stale release must not write");
+    s.shutdown().await;
+    drop(runtime);
+
+    let runtime = FakeRuntime::reopen_journal(journal(&path, false)).expect("reopen");
+    assert_eq!(runtime.claim(ID).expect("claim"), Some(second.clone()));
+    assert_eq!(read(), reclaimed, "reopen must not write");
+    let s = Server::start(dir.path(), "c.sock", runtime.clone());
+    s.refused("ControllerPublishVolume", rival(node2)).await;
+    assert_eq!(read(), reclaimed, "refusal must not write");
+    runtime.simulate_release(&second).expect("exact release");
+    assert_eq!(runtime.claim(ID).expect("claim"), None);
+    s.ok("ControllerUnpublishVolume", own_unpublish(node2))
+        .await;
+    s.ok("DeleteVolume", DELETE).await;
+    s.shutdown().await;
+}
+
 /// gRPC `UNAVAILABLE`.
 const UNAVAILABLE: i32 = 14;
 
