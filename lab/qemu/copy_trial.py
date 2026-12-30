@@ -12,6 +12,7 @@ journal mutation, reopening or reconstruction, no privilege, no implicit
 detach. A later legitimate starting record is left to `trial._check()`.
 """
 
+import _thread
 import os
 import time
 import weakref
@@ -20,16 +21,31 @@ import copy_measure as cm
 import copy_ssh as cs
 import initial as ini
 
-# Per-process, single-threaded spent registry keyed by the exact original
-# BlankTrial (identity hash and equality). Values are one-element poison flags
-# holding no reference to the key, so finished trials can be collected. It
-# carries no authority, is never persisted or reset, and never writes into the
-# trial or its journal. Not thread-safe by design: callers stay single-threaded.
+# Per-process, single-threaded spent registry keyed by the trial's native
+# per-trial lock, created exactly once by BlankTrial.__init__ (initial.Trial).
+# Shallow aliases (copy.copy) share that lock, so they share one entry and one
+# poison flag, even after the first wrapper is collected (the alias keeps the
+# lock alive). Values hold no reference to the key. The lock is only used as an
+# identity key: never acquired, released or modified. Assumes a trusted,
+# single-threaded caller and no reconstruction (a deep copy or re-created lock
+# is a different trial). No authority, never persisted or reset, never writes
+# into the trial or its journal. Not thread-safe by design.
 _SPENT = weakref.WeakKeyDictionary()
 
 
 def _refuse():
     raise cm.MeasureError("measurement refused")
+
+
+def _key(trial):
+    # Exact native lock from the instance dict only; anything else fails closed.
+    try:
+        lock = vars(trial).get("_lock")
+    except Exception:
+        return None
+    if type(lock) is not _thread.LockType:
+        return None
+    return lock
 
 
 def _snapshot(trial):
@@ -74,7 +90,10 @@ def collect_trial(trial, samples, endpoints, detached_ready, intact, deadline, *
     """Return the redacted comparison text or raise a fixed MeasureError."""
     if type(trial) is not ini.BlankTrial:
         _refuse()
-    state = _SPENT.get(trial)
+    key = _key(trial)
+    if key is None:
+        _refuse()
+    state = _SPENT.get(key)
     if state is not None:
         # Replay, including a nested call from a live pair's callback: poison
         # the pending measurement and refuse before anything is spawned.
@@ -83,19 +102,19 @@ def collect_trial(trial, samples, endpoints, detached_ready, intact, deadline, *
     m = None
     try:
         m = _derive(trial, samples)
-        if m is not None:
+        if m is not None and _key(trial) is key:
             pins = _snapshot(trial)
             fields = cs._fields(m)
             # Spent before any callback or dispatch; never unspent.
             state = [False]
-            _SPENT[trial] = state
+            _SPENT[key] = state
     except Exception:
         m = None
     if m is None or state is None:
         _refuse()
 
     def pinned():
-        if state[0]:
+        if state[0] or _key(trial) is not key:
             return False
         cur = _snapshot(trial)
         if not (len(cur) == len(pins) and all(a is b for a, b in zip(cur, pins))
