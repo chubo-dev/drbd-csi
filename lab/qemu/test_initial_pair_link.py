@@ -97,7 +97,7 @@ class LinkTest(unittest.TestCase):
         self.assertEqual(e.cause, "link")
 
     def test_deadline(self):
-        link, h = self.link(1.0), object()
+        link, h = self.link(3.0), object()
 
         def body(fd):
             self.assertTrue(_readable(fd))
@@ -105,6 +105,47 @@ class LinkTest(unittest.TestCase):
         with self.assertRaises(M.PairError) as cm:
             self.run_with(link, body)
         self.assertIs(cm.exception.handle, h)
+        self.assertIn(cm.exception.cause, ("deadline", "link"))
+        self.assertReaped(link)
+
+    def test_fifo_loss_and_manifest_refusal(self):
+        r, w = os.pipe()
+        self.addCleanup(os.close, r)
+        with os.fdopen(w, "wb", buffering=0) as writer:
+            link = K.Link(r, time.monotonic() + 10.0)
+
+            def body(fd):
+                writer.close()
+                self.assertTrue(_readable(fd))
+                raise L.LaunchError("refused")
+            with self.assertRaisesRegex(L.LaunchError, "refused"):
+                self.run_with(link, body)
+            self.assertReaped(link)
+            self.assertFalse(link.cleanup_uncertain)
+
+    def test_interrupted_spawn_or_handshake(self):
+        for obj, attr in ((K.subprocess, "Popen"), (K.Link, "_ready")):
+            link = self.link()
+            with mock.patch.object(obj, attr, side_effect=KeyboardInterrupt):
+                with self.assertRaises(KeyboardInterrupt):
+                    self.run_with(link, lambda fd: self.fail("dispatched"))
+            self.assertEqual(link.cleanup_uncertain, attr == "Popen")
+            if attr == "_ready":
+                self.assertReaped(link)
+        self.assertEqual(self.calls, [])
+
+    def test_late_cleanup_never_returns_success(self):
+        link, h = self.link(), object()
+        cleanup = link._cleanup
+
+        def late():
+            bad = cleanup()
+            link.deadline = time.monotonic()
+            return bad
+        with mock.patch.object(link, "_cleanup", late), self.assertRaises(M.PairError) as cm:
+            self.run_with(link, lambda fd: (h, object()))
+        self.assertIs(cm.exception.handle, h)
+        self.assertEqual(cm.exception.cause, "deadline")
         self.assertReaped(link)
 
     def test_manifest_pair_error_and_interrupt_preserved(self):
@@ -135,6 +176,7 @@ class LinkTest(unittest.TestCase):
             with mock.patch.object(link, "_cleanup", interrupted), self.assertRaises(M.PairError) as cm:
                 self.run_with(link, body)
             self.assertIs(cm.exception.handle, h)
+            self.assertTrue(link.cleanup_uncertain)
             if fail:
                 self.assertIs(cm.exception, error)
             else:

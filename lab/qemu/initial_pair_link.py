@@ -41,13 +41,22 @@ _HELPER = (
 
 
 class Link:
-    """Link(transport_fd, deadline).run(root, plans, idents, knowns)."""
+    """Link(transport_fd, deadline).run(root, plans, idents, knowns).
+
+    On every exception inspect cleanup_uncertain, proc, pressure.pending
+    (if pressure exists) and any PairError.handle before departing. Quarantine
+    any uncertainty, including an interrupted spawn without a handle. Never
+    infer owner disposal from helper cleanup. Only the local helper may need
+    bounded reap after expiry. This cannot extend QMP or yield success.
+    """
 
     def __init__(self, transport_fd, deadline):
         self.transport, self.deadline = transport_fd, deadline
         self.proc = None
         self.pressure = None
         self._used = False
+        self.cleanup_uncertain = True
+        self._spawning = False
 
     def _check(self):
         t, d = self.transport, self.deadline
@@ -96,12 +105,14 @@ class Link:
             os.close(life_r)
             raise L.LaunchError("pipe")
         try:
+            self._spawning = True
             self.proc = subprocess.Popen(
                 [sys.executable, "-I", "-B", "-c", _HELPER, str(self.transport),
                  str(life_r), str(loss_w), repr(self.deadline)],
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL, env={}, close_fds=True,
                 pass_fds=(self.transport, life_r, loss_w))
+            self._spawning = False
         except (OSError, ValueError, subprocess.SubprocessError):
             raise L.LaunchError("helper")
         finally:
@@ -132,7 +143,7 @@ class Link:
 
     def _cleanup(self):
         """Close our fds and reap the helper. Return True if anything failed."""
-        bad = False
+        bad = self._spawning
         for name in ("_life", "_loss"):
             fd = getattr(self, name, None)
             setattr(self, name, None)
@@ -144,14 +155,14 @@ class Link:
         proc = self.proc
         if proc is not None:
             try:
-                proc.wait(REAP)
+                proc.wait(min(REAP, max(0.0, self.deadline - time.monotonic())))
                 return bad or proc.returncode != 0
             except BaseException:
                 pass
             try:
                 if proc.poll() is None:
                     proc.kill()
-                proc.wait(REAP)
+                proc.wait(REAP)  # Failure only. Reap even after deadline.
             except BaseException:
                 pass  # Keep the original Popen available for quarantine.
             bad = True
@@ -167,9 +178,19 @@ class Link:
         finally:
             # Even an interrupted cleanup cannot replace a manifest error.
             try:
-                bad = self._cleanup()
+                self.cleanup_uncertain = self._cleanup()
             except BaseException:
-                bad = True
-        if bad:
-            raise M.PairError("cleanup", result[0])
+                self.cleanup_uncertain = True
+        cause = None
+        try:
+            if self.cleanup_uncertain:
+                cause = "cleanup"
+            elif C._lost(self.transport):
+                cause = "transport"
+            elif not time.monotonic() < self.deadline:
+                cause = "deadline"
+        except BaseException:
+            cause = "final"
+        if cause:
+            raise M.PairError(cause, result[0])
         return result
