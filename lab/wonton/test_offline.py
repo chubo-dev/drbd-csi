@@ -127,12 +127,22 @@ class Success(Base):
         self.assertEqual(plan, {"namespace": NS, "epoch": EPOCH, "keys": list(KEYS)})
 
     def test_plan_persisted_before_first_create(self):
+        seen = []
+
         def create(key, rec):
-            self.assertEqual(self.files(), ["000-plan.json"])
+            seen.append(self.files())
             raise OSError("x")
 
         with self.assertRaises(Refused):
             offline.rehearse(self.root, NS, EPOCH, KEYS, create, self.compare())
+        # Assertions inside create would also be translated into Refused.
+        self.assertEqual(seen, [["000-plan.json"]])
+
+    def test_short_writes_complete_before_retirement(self):
+        write = os.write
+        with mock.patch.object(offline.os, "write", lambda fd, data: write(fd, data[:7])):
+            self.run_ok()
+        self.assertEqual(len(self.retired), 1)
 
     def test_receipt_persisted_before_next_create(self):
         svc = Service()
@@ -232,6 +242,20 @@ class Faults(Base):
                 svc = self.refuse(Service(mutate=lambda n, r: f(r) if n == 2 else r))
                 self.assert_stopped(svc, 2)
                 self.assertEqual(len(self.files()), 2)
+
+    def test_stalled_receipt_write_stops_before_next_create(self):
+        write = os.write
+        svc = Service()
+
+        def stalled(fd, data):
+            if svc.calls:
+                return 0
+            return write(fd, data)
+
+        with mock.patch.object(offline.os, "write", stalled):
+            self.refuse(svc)
+        self.assert_stopped(svc, 1)
+        self.assertFalse(hasattr(self, "got"))
 
     def test_failure_to_sync(self):
         with mock.patch.object(offline.os, "fsync", side_effect=OSError("disk")):
