@@ -143,8 +143,17 @@ epoch. The indexed entry must be the exact key with the receipt's
 `CreateIndex` and either identical indices, `Flags` and payload (`unchanged`)
 or a strictly higher `ModifyIndex` whose `Flags` equal the receipt's
 `ModifyIndex`, the one direct successor (`changed`, even with identical
-bytes). The plain read must equal the indexed entry in every field and the
-epoch must still match. It prints `changed` or `unchanged` only on full
+bytes). Because OpenGyoza assigns the applying Raft log index as
+`ModifyIndex`, a changed successor must also be strictly newer than every
+index the baseline observed: the epoch index and watched `ModifyIndex` for a
+single volume (its sequential reads all precede the wait), or every receipt
+and the epoch for the atomic snapshot watch. Equal or lower is refused after
+`observed`, before any confirmation request. The rule applies only to a
+changed entry across that time boundary: unchanged entries may legitimately
+share an index or be older than siblings. It is ordering only and cannot
+detect a complete restore whose indexes all exceed the baseline. The plain
+read must equal the indexed entry in every field and the epoch must still
+match. It prints `changed` or `unchanged` only on full
 success; any gap, drift, fault or failed flush stops without further requests,
 retry or rebase and exits nonzero. Six exchanges at most. The same limits
 apply: non-atomic positive reads, no ownership proof, no writer fencing, and a

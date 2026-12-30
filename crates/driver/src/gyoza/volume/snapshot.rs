@@ -112,10 +112,18 @@ pub fn watch_snapshot(
     if index != next.version.modify {
         return Err(Unavailable);
     }
+    // A changed successor was applied after the atomic baseline, so its Raft
+    // index must exceed every index that baseline already showed.
+    let baseline = receipts
+        .iter()
+        .map(|s| s.modify)
+        .chain([r.epoch_index])
+        .max()
+        .ok_or(Unavailable)?;
     let changed = if same(&next, r.create, r.modify, r.flags, &r.bytes) {
         false
     } else if next.version.create == r.create
-        && next.version.modify > r.modify
+        && next.version.modify > baseline
         && next.predecessor == r.modify
     {
         true
@@ -229,6 +237,89 @@ mod tests {
             Ok(reply)
         });
         (r, sent)
+    }
+
+    /// Snapshot with epoch index `e` and per-sibling modify indexes.
+    fn mixed(e: u64, sibs: &[(&str, u64)]) -> (Vec<u8>, Vec<String>) {
+        let mut v = format!("{}\n", sibs.len()).into_bytes();
+        let mut r = vec![entry("meta/epoch", e, e, 0, EPOCH_VALUE)];
+        for (n, m) in sibs {
+            v.extend(format!("{EPOCH} {e} {n} 10 {m} 15 6162\n").into_bytes());
+            r.push(entry(&format!("volumes/{n}"), 10, *m, 15, "AWFi"));
+        }
+        (v, r)
+    }
+
+    fn get_body(c: u64, m: u64, f: u64) -> Vec<u8> {
+        format!(
+            r#"[{{"LockIndex":0,"Key":"drbd-csi/{EPOCH}/volumes/a","Flags":{f},"Value":"AWFi","CreateIndex":{c},"ModifyIndex":{m}}}]"#
+        )
+        .into_bytes()
+    }
+
+    /// Drives `watch_snapshot`; returns outcome, txn count, get count and
+    /// the txn count when `observed` ran.
+    fn watch(
+        stdin: &[u8],
+        first: Vec<u8>,
+        confirm: Vec<u8>,
+        next: (u64, Vec<u8>),
+    ) -> (Result<bool, Unavailable>, usize, usize, Option<usize>) {
+        let txns = std::cell::Cell::new(0);
+        let mut gets = 0;
+        let mut at = None;
+        let mut replies = vec![first, confirm].into_iter();
+        let r = watch_snapshot(
+            stdin,
+            |_| {
+                txns.set(txns.get() + 1);
+                replies.next().ok_or(Unavailable)
+            },
+            |_| {
+                gets += 1;
+                Ok(next)
+            },
+            || {
+                at = Some(txns.get());
+                Ok(())
+            },
+        );
+        (r, txns.get(), gets, at)
+    }
+
+    #[test]
+    fn watch_refuses_changed_successor_predating_baseline() {
+        // a@20 watched; newer non-first siblings or epoch, 3+ siblings.
+        let cases = [
+            (7, vec![("a", 20), ("b", 40)], 30),
+            (7, vec![("a", 20), ("b", 40)], 40),
+            (7, vec![("a", 20), ("b", 25), ("c", 40)], 39),
+            (40, vec![("a", 20), ("b", 25), ("c", 30)], 40),
+            (7, vec![("a", 20), ("b", 25), ("c", u64::MAX)], u64::MAX),
+            (u64::MAX, vec![("a", 20), ("b", 25)], 30),
+        ];
+        for (i, (e, sibs, m)) in cases.into_iter().enumerate() {
+            let (stdin, res) = mixed(e, &sibs);
+            let ok = resp(&res, META);
+            let (r, txns, gets, at) = watch(&stdin, ok.clone(), ok, (m, get_body(10, m, 20)));
+            assert_eq!(r, Err(Unavailable), "case {i}");
+            assert_eq!((txns, gets, at), (1, 1, Some(1)), "case {i}");
+        }
+    }
+
+    #[test]
+    fn watch_controls_with_newer_siblings() {
+        let sibs = [("a", 20), ("b", 40), ("c", 30)];
+        let (stdin, res) = mixed(7, &sibs);
+        let ok = resp(&res, META);
+        // Unchanged older watched key stays valid.
+        let (r, txns, gets, _) = watch(&stdin, ok.clone(), ok.clone(), (20, get_body(10, 20, 15)));
+        assert_eq!((r, txns, gets), (Ok(false), 2, 1));
+        // Newer direct successor with identical bytes succeeds.
+        let mut moved = res.clone();
+        moved[1] = entry("volumes/a", 10, 41, 20, "AWFi");
+        let (r, txns, gets, _) = watch(&stdin, ok, resp(&moved, META), (41, get_body(10, 41, 20)));
+        assert_eq!((r, txns, gets), (Ok(true), 2, 1));
     }
 
     #[test]
