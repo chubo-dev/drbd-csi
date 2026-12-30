@@ -28,7 +28,7 @@ PAIRS = TO.PAIRS
 RUN = "1" * R.RUNLEN
 
 
-def _make(flag, fault, pairs):
+def _make(flag, fault, pairs, *, nested=False):
     """Test-only factory of the ORIGINAL inert plans (writable originals kept
     by the guardian). Under fault "stall" it blocks before creating anything."""
     if fault == "stall":
@@ -40,6 +40,9 @@ def _make(flag, fault, pairs):
     try:
         base_path = os.path.join(root, "base")
         fds.append(os.open(base_path, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_CLOEXEC, 0o600))
+        if nested:
+            root = os.path.join(root, "pair")
+            os.mkdir(root, 0o700)
         plans = []
         for i, (host, uuid) in enumerate(pairs):
             d = os.path.join(root, "vm%d" % i)
@@ -61,7 +64,7 @@ def _make(flag, fault, pairs):
         raise
 
 
-def _controller(directory, h0, u0, h1, u1, parent, deadline, sock, flag, lock, xsock):
+def _controller(directory, h0, u0, h1, u1, parent, deadline, sock, flag, lock, xsock, *extra):
     """Fixed trusted exchange controller: private lock, then the real R._run
     whose ORIGINAL factory receives the plans once and drives the fixture."""
     import test_initial_pair_experiment as TE
@@ -73,6 +76,10 @@ def _controller(directory, h0, u0, h1, u1, parent, deadline, sock, flag, lock, x
     t.d, t.events, t.spawned, t.h, t.obs = directory, [], [], None, None
     t.journal_at_factory, t.tweak = None, (lambda h, obs: None)
     held = []
+    link = None
+    if extra:
+        from initial_pair_admission import _Client
+        link = _Client(parent, deadline, extra[0], extra[1:])
 
     def factory(run_id, dl, p):
         open(flag, "w").close()
@@ -93,9 +100,14 @@ def _controller(directory, h0, u0, h1, u1, parent, deadline, sock, flag, lock, x
             def _plan(self, i, base):
                 return plans[i]
 
-        h = Helper()
-        h.setUp()
-        t.addCleanup(h.tearDown)
+        if link:
+            # No local FakeQemu or unobserved handles in this controller.
+            from types import SimpleNamespace
+            h = SimpleNamespace(plans=plans, acquire=link.acquire, intact=link.intact)
+        else:
+            h = Helper()
+            h.setUp()
+            t.addCleanup(h.tearDown)
         t.h = h
         t.obs = TE.S._PairObserver(h.plans, (("b", 1),) * 2, ("/i0", "/i1"), ("/k0", "/k1"),
                                    p, dl, h.acquire, h.intact,
@@ -106,7 +118,11 @@ def _controller(directory, h0, u0, h1, u1, parent, deadline, sock, flag, lock, x
 
     try:
         R._run(directory, pairs, parent, deadline, sock, factory, t.setup, t.inspect, t.create)
+        if link:
+            link.finish()
     finally:
+        if link:
+            link.close()
         t.doCleanups()
         G._close_all(held)  # retained through R._run, then closed
     sys.exit(0)

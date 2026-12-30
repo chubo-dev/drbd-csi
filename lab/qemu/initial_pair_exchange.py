@@ -93,9 +93,11 @@ class _Producer(threading.Thread):
     returning (plans, retained_original_fds); originals stay owned here until
     retire() after the controller was reaped."""
 
-    def __init__(self, sock, pairs, parent_fd, deadline, make):
+    def __init__(self, sock, pairs, parent_fd, deadline, make, serve=None):
         super().__init__(daemon=True)
-        self._sock, self._pairs, self._make = sock, pairs, make
+        if serve is not None and not callable(serve):
+            raise _Stop("xc-config")
+        self._sock, self._pairs, self._make, self._serve = sock, pairs, make, serve
         self._guard = _Guard(parent_fd, deadline)
         self._run_id, self.ok, self.error, self.retained = None, False, None, []
         self._lock = threading.Lock()
@@ -171,6 +173,11 @@ class _Producer(threading.Thread):
             self._guard()
         finally:
             _close_all(sent)  # copies only; originals stay retained
+        if self._serve is not None:
+            # Serve on a separate channel with retained originals. The
+            # controller requests only after checking all received rights.
+            self._guard()
+            self._serve(plans)
 
     def retire(self):
         with self._lock:

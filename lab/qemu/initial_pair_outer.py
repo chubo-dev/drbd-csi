@@ -4,8 +4,8 @@ DISABLED. Import-only: no launcher, manifest or production wiring. The
 private _launch starts the unchanged initial_containment owner (fresh
 session, armed watcher, own-group cutoff on every exit or loss) with the
 guardian replaced by this module's fixed entry, which drives the real
-initial_pair_rendezvous._supervise. The sole direct controller inherits only
-the same parent read fd and the private socket. A controller is started
+initial_pair_rendezvous._supervise. The sole direct controller inherits the parent read fd and
+private control socket plus the selected fixture channels. A controller is started
 only through the private inert test seam (fixed trusted test module and
 whitelisted fixture modes); without the seam the entry refuses, so there is
 no enabled path. One absolute deadline (< LIMIT) is used throughout, never
@@ -33,16 +33,18 @@ _ENTRY = ("import sys; sys.path.insert(0, sys.argv[1]); import initial_pair_oute
 # Fixed trusted test controller; never a user command or executable.
 _CTL = ("import sys; sys.path.insert(0, sys.argv[1]); import test_initial_pair_outer as T; "
         "T._controller(*sys.argv[2:])")
-# Fixed trusted exchange test controller (whitelisted "exchange" mode only).
+# Fixed trusted exchange test controller (exchange and admission modes only).
 _XCTL = ("import sys; sys.path.insert(0, sys.argv[1]); import test_initial_pair_exchange as T; "
          "T._controller(*sys.argv[2:])")
-_MODES = ("fixture", "block", "exchange")
+_MODES = ("fixture", "block", "exchange", "admission")
 _FAULTS = (None, "exit", "stall")
 
 
 def _check_seam(seam):
+    from initial_pair_admission import FAULTS
     if (type(seam) is not dict or set(seam) != {"mode", "flag", "lock", "fault"}
-            or seam["mode"] not in _MODES or seam["fault"] not in _FAULTS
+            or seam["mode"] not in _MODES
+            or seam["fault"] not in (FAULTS if seam["mode"] == "admission" else _FAULTS)
             or not all(type(seam[k]) is str and os.path.isabs(seam[k]) for k in ("flag", "lock"))):
         raise _Stop("outer-seam")
 
@@ -85,7 +87,7 @@ def _guardian_entry(cfg_json):
                                              cfg["deadline"], cfg.get("seam"))
         if _check_common(directory, pairs, parent, deadline, seam) != cfg["pin"]:
             raise _Stop("outer-parent")
-        if seam["mode"] == "exchange":
+        if seam["mode"] in ("exchange", "admission"):
             if seam["fault"] == "exit":
                 raise _Stop("outer-seam")
             return _exchange_entry(directory, pairs, parent, deadline, seam)
@@ -112,18 +114,24 @@ def _guardian_entry(cfg_json):
 
 
 def _exchange_entry(directory, pairs, parent, deadline, seam):
-    """Private exchange fixture: a separate socketpair whose child end is the
-    only extra fd passed; a bounded producer thread started after the ACK.
+    """Private exchange fixture: a separate socketpair for the plan transfer;
+    optional admission channel and QMP pipes for inert doubles. The bounded
+    producer thread starts after the ACK.
     Done only after clean producer completion AND original supervision."""
     import functools
     import socket
     import initial_pair_exchange as X
     import test_initial_pair_exchange as TX
-    make = functools.partial(TX._make, seam["flag"], seam["fault"])
+    from initial_pair_admission import _Admission
+    active = seam["mode"] == "admission"
+    link = _Admission(parent, deadline, seam) if active else None
+    make = functools.partial(TX._make, seam["flag"], seam["fault"], nested=active)
     xa, xb = socket.socketpair()
     prod = None
     try:
-        prod = X._Producer(xa, pairs, parent, deadline, make)
+        prod = X._Producer(xa, pairs, parent, deadline, make, serve=link.serve if link else None)
+        extra = link.pass_fds() if link else ()
+        args = [seam["fault"] or "", *map(str, extra)] if link else []
 
         def start(fd):
             try:
@@ -131,22 +139,32 @@ def _exchange_entry(directory, pairs, parent, deadline, seam):
                     [sys.executable, "-I", "-B", "-c", _XCTL, HERE, directory,
                      pairs[0][0], pairs[0][1], pairs[1][0], pairs[1][1],
                      str(parent), repr(deadline), str(fd), seam["flag"], seam["lock"],
-                     str(xb.fileno())],
-                    pass_fds=(fd, parent, xb.fileno()), close_fds=True, cwd="/", env={},
+                     str(xb.fileno()), *args],
+                    pass_fds=(fd, parent, xb.fileno(), *extra), close_fds=True, cwd="/", env={},
                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL)
             finally:
-                xb.close()  # close the extra child end promptly
+                xb.close()
+                if link:
+                    link.drop_views()
 
         R._supervise(directory, pairs, parent, deadline, start, _after_ack=prod.begin)
         prod.join(max(0.0, deadline - R.MARGIN - time.monotonic()))
         if prod.is_alive() or not prod.ok:
             raise _Stop("xc-producer")
+        if link:
+            link.guard()
         open(seam["flag"] + ".done", "x").close()
         return 0
     finally:
         xb.close()
         if prod is None or not prod.is_alive():
             xa.close()
+            if link:
+                link.close()
         if prod is not None:
+            if link and prod.is_alive():
+                # On controller failure EOF wakes the server. Give original
+                # handles the remaining bounded reap window before group cutoff.
+                prod.join(max(0., deadline - time.monotonic()))
             prod.retire()  # controller reaped (or guardian failing) by now
