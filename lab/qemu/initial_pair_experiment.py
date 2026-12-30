@@ -50,6 +50,7 @@ class _Experiment:
         self._ctl = PP._PairProvision(directory, pairs)
         self._trial = self._ctl._trial
         self._changed_boots = None
+        self._provision_pvs = None
 
     def _guard(self):
         if self._poisoned or os.getpid() != self._pid or self._ctl._trial is not self._trial:
@@ -65,6 +66,7 @@ class _Experiment:
 
     def _poison(self):
         self._changed_boots = None
+        self._provision_pvs = None
         self._poisoned = True
         try:
             self._ctl._poison()
