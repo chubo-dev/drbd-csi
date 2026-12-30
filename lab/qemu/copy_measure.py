@@ -182,9 +182,17 @@ def _fds_ok(fds):
     flat = [fd for p in fds for fd in p]
     if not all(type(fd) is int and fd >= 0 for fd in flat) or len(set(flat)) != 4:
         return False
+    # Different descriptor numbers can read from the same pipe. A stdout
+    # read could consume the only data and leave an aliased stderr at EOF.
+    seen = set()
     for fd in flat:
+        st = os.fstat(fd)
+        identity = (st.st_dev, st.st_ino)
+        if identity in seen:
+            return False
+        seen.add(identity)
         # Read-only inspection; flags are never changed here.
-        if (not stat.S_ISFIFO(os.fstat(fd).st_mode)
+        if (not stat.S_ISFIFO(st.st_mode)
                 or fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE != os.O_RDONLY
                 or os.get_blocking(fd)):
             return False
@@ -201,7 +209,7 @@ def collect_pipes(measurement, start, finish, detached, intact, deadline, *,
     """Run `measurement.collect` by concurrently draining two monitor pipe pairs.
 
     `start(argvs)` is called once and returns ((out0, err0), (out1, err1)):
-    four distinct, already nonblocking pipe read ends owned by the trusted
+    four independent pipes with already nonblocking read ends owned by the trusted
     caller. They are never closed or reconfigured here. All four
     are drained fairly with `select` until EOF or the fixed absolute
     `time.monotonic()` `deadline`. `finish()` is called once after EOF on all

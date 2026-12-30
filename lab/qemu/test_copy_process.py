@@ -1,5 +1,6 @@
 """Tests for copy_process.py with real inert host Python children (no guest)."""
 
+import fcntl
 import os
 import signal
 import subprocess
@@ -122,6 +123,18 @@ class Kids:
         return r() if callable(r) else r
 
 
+def alias_stderr(tc, start):
+    """Fault injection. Give the collector stdout twice, stdout first."""
+    def substitute(i, argv):
+        p = start(i, argv)
+        if i == 0:
+            tc.addCleanup(p.stderr.close)
+            fd = p.stdout.fileno()
+            p.stderr = os.fdopen(fcntl.fcntl(fd, fcntl.F_DUPFD, fd + 1), "rb")
+        return p
+    return substitute
+
+
 class CopyProcess(unittest.TestCase):
     def run_kids(self, k, m=None, deadline=5.0, joined=False):
         # Independent fallback: runs after the test body (and assert_clean),
@@ -164,6 +177,11 @@ class CopyProcess(unittest.TestCase):
         self.assertEqual(sum(c[0] == "ready" for c in k.calls), ready_calls)
         self.assert_clean(k)
         return m
+
+    def test_monitor_aliased_stderr(self):
+        k = Kids(asym(), err=("78", ""))
+        k.start_one = alias_stderr(self, k.start_one)
+        self.refused(k)
 
     def test_asymmetric_peaks_argv_and_order(self):
         h = asym()
@@ -530,6 +548,12 @@ class CopyChildren(unittest.TestCase):
         k = Kids(asym())
         k.start_detached = lambda i, argv: (
             k.calls.append(("spawn", i, argv)), object())[1]
+        self.refused(k, spawns=1)
+
+    def test_detached_aliased_stderr(self):
+        k = Kids(asym())
+        k.det_err = ("78", "")
+        k.start_detached = alias_stderr(self, k.start_detached)
         self.refused(k, spawns=1)
 
     def test_regular_file_instead_of_pipe(self):

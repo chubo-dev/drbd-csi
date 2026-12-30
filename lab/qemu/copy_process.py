@@ -133,7 +133,7 @@ def _detached_one(start_detached, i, argv, held, deadline, own):
     _need(p.stdin is None and not p.text_mode and p.returncode is None)
     _need(p.stdout is not None and p.stderr is not None)
     fo, fe = p.stdout.fileno(), p.stderr.fileno()
-    _need(fo != fe)
+    _need(fo != fe and not os.path.samestat(os.fstat(fo), os.fstat(fe)))
     for fd in (fo, fe):
         _need(stat.S_ISFIFO(os.fstat(fd).st_mode))
         _need(fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY)
