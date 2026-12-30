@@ -163,6 +163,17 @@ success and otherwise exits nonzero silently. It lists nothing and claims no
 absence, atomicity or completeness: an external authority must supply the
 complete current receipts, drain writers and fence restores.
 
+`verify-backend --backend=consul --port=N --watch-snapshot` takes the same
+set of one to four receipts. It runs the snapshot transaction, prints
+`observed`, then makes one consistent blocking `GET` of the first volume
+(`&index=MODIFY&wait=1s`). The result must be unchanged or the one direct
+same-incarnation successor. A second atomic `get`-only transaction must then
+hold the epoch, that exact candidate and every original sibling. Only then
+does it print `changed` or `unchanged`. A sibling or epoch that drifted during
+the wait refuses even when the first volume matches. It never retries,
+rebases, lists or writes. Siblings are confirmed, not watched, and it makes no
+claim about completeness, writer drain, restore or ownership.
+
 `verify-backend --backend=consul --port=N --snapshot-volumes` closes the
 torn-read gap of those sequential reads, which can match volume A before its
 update and B after its update although the pair never coexisted. Stdin uses

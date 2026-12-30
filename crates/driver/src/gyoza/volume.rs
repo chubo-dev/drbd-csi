@@ -16,7 +16,7 @@ use drbd_csi_store::Unavailable;
 use super::{MAX_VALUE, Observation, decode_entry};
 
 mod snapshot;
-pub use snapshot::{MAX_SNAPSHOT, verify_snapshot};
+pub use snapshot::{MAX_SNAPSHOT, verify_snapshot, watch_snapshot};
 
 /// Largest receipt line in bytes, including the trailing LF.
 pub const MAX_RECEIPT: usize = 17000;

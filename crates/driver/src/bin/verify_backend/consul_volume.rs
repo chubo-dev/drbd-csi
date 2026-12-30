@@ -11,7 +11,7 @@ use std::time::Instant;
 
 use drbd_csi::gyoza::{
     MAX_BODY, MAX_RECEIPT, MAX_RECEIPTS, verify_snapshot, verify_volume, verify_volumes,
-    watch_volume,
+    watch_snapshot, watch_volume,
 };
 use drbd_csi::wonton::bootstrap::Refused;
 use drbd_csi_store::Unavailable;
@@ -281,6 +281,72 @@ pub fn run_snapshot<C: Connect>(
     .map_err(|_| Refused)?;
     output
         .write_all(b"matched\n")
+        .and_then(|()| output.flush())
+        .map_err(|_| Refused)
+}
+
+/// Flag selecting [`run_watch_snapshot`].
+pub const WATCH_SNAPSHOT_FLAG: &str = "--watch-snapshot";
+
+/// Validates the exact `--backend=consul --port=N --watch-snapshot` form.
+pub fn parse_watch_snapshot(args: &[String]) -> Option<Result<u16, Refused>> {
+    match (args.first(), args.last()) {
+        (Some(s), Some(f)) if s == SELECTION && f == WATCH_SNAPSHOT_FLAG => {}
+        _ => return None,
+    }
+    Some(match args {
+        [_, port, _] => crate::parse_port(port),
+        _ => Err(Refused),
+    })
+}
+
+/// Reads at most the set cap + 1 bytes and runs [`watch_snapshot`] with the
+/// same transport limits as [`run_snapshot`] and [`run_watch_volume`], each
+/// exchange under its own absolute [`EXCHANGE_TIMEOUT`]. Flushes `observed`
+/// at the callback, then `changed` or `unchanged` only on full confirmation.
+pub fn run_watch_snapshot<C: Connect>(
+    connect: C,
+    port: u16,
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+) -> Result<(), Refused> {
+    let cap = 2 + MAX_RECEIPTS * MAX_RECEIPT;
+    let mut buf = Vec::with_capacity(cap + 1);
+    input
+        .take(cap as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|_| Refused)?;
+    let changed = watch_snapshot(
+        &buf,
+        |body| {
+            if body.len() > MAX_BODY || !get_only(body) {
+                return Err(Unavailable);
+            }
+            let deadline = Instant::now() + EXCHANGE_TIMEOUT;
+            http::send_wire(&connect, &txn_wire(port, body), deadline).map_err(|_| Unavailable)
+        },
+        |path| {
+            if !allowed_indexed(path) {
+                return Err(Unavailable);
+            }
+            let deadline = Instant::now() + EXCHANGE_TIMEOUT;
+            http::send_wire(&connect, &wire(port, path), deadline).map_err(|_| Unavailable)
+        },
+        || {
+            output
+                .write_all(b"observed\n")
+                .and_then(|()| output.flush())
+                .map_err(|_| Unavailable)
+        },
+    )
+    .map_err(|_| Refused)?;
+    let line: &[u8] = if changed {
+        b"changed\n"
+    } else {
+        b"unchanged\n"
+    };
+    output
+        .write_all(line)
         .and_then(|()| output.flush())
         .map_err(|_| Refused)
 }
@@ -813,6 +879,166 @@ mod tests {
             body.len()
         );
         assert_eq!(reqs, vec![want]);
+    }
+
+    fn drive_watch_snap(
+        stdin: &[u8],
+        replies: Vec<Vec<u8>>,
+    ) -> (Result<(), Refused>, String, Vec<String>) {
+        let script = Script::default();
+        script.replies.borrow_mut().extend(replies);
+        let mut out = Vec::new();
+        let r = run_watch_snapshot(
+            script.clone(),
+            8500,
+            &mut Cursor::new(stdin.to_vec()),
+            &mut out,
+        );
+        let reqs = script
+            .requests
+            .borrow()
+            .iter()
+            .map(|r| String::from_utf8(r.clone()).unwrap())
+            .collect();
+        (r, String::from_utf8(out).unwrap(), reqs)
+    }
+
+    /// Snapshot reply with volume `a` moved to its direct successor.
+    fn snap_next(names: &[&str]) -> Vec<u8> {
+        let s = String::from_utf8(snap_reply(names, SNAP_META)).unwrap();
+        s.replacen(
+            r#"volumes/a","Flags":15,"Value":"AWFi","CreateIndex":10,"ModifyIndex":20"#,
+            r#"volumes/a","Flags":20,"Value":"AWFi","CreateIndex":10,"ModifyIndex":30"#,
+            1,
+        )
+        .into_bytes()
+    }
+
+    fn a_next() -> Vec<u8> {
+        String::from_utf8(named_volume("a"))
+            .unwrap()
+            .replacen(
+                r#""ModifyIndex":20,"LockIndex":0,"Flags":15"#,
+                r#""ModifyIndex":30,"LockIndex":0,"Flags":20"#,
+                1,
+            )
+            .into_bytes()
+    }
+
+    fn assert_order(reqs: &[String], n: usize) {
+        assert_eq!(reqs.len(), n);
+        let wait = format!(
+            "GET /v1/kv/drbd-csi/{EPOCH}/volumes/a?consistent&index=20&wait=1s HTTP/1.0\r\n"
+        );
+        for (i, r) in reqs.iter().enumerate() {
+            if i == 1 {
+                assert!(r.starts_with(&wait), "{r}");
+            } else {
+                assert!(r.starts_with("PUT /v1/txn?consistent HTTP/1.0\r\n"), "{r}");
+            }
+        }
+        if n == 3 {
+            assert_eq!(reqs[0], reqs[2]);
+        }
+    }
+
+    #[test]
+    fn watch_snapshot_unchanged_and_changed_in_txn_get_txn_order() {
+        let names = ["a", "b"];
+        let snap = || snap_reply(&names, SNAP_META);
+        let (r, out, reqs) =
+            drive_watch_snap(&set_input(&names), vec![snap(), named_volume("a"), snap()]);
+        assert_eq!(r, Ok(()));
+        assert_eq!(out, "observed\nunchanged\n");
+        assert_order(&reqs, 3);
+        let (r, out, reqs) = drive_watch_snap(
+            &set_input(&names),
+            vec![snap(), a_next(), snap_next(&names)],
+        );
+        assert_eq!(r, Ok(()));
+        assert_eq!(out, "observed\nchanged\n");
+        assert_order(&reqs, 3);
+    }
+
+    #[test]
+    fn watch_snapshot_refuses_torn_or_bad_observations() {
+        let names = ["a", "b"];
+        let snap = || snap_reply(&names, SNAP_META);
+        let drifted = || {
+            String::from_utf8(snap())
+                .unwrap()
+                .replacen(
+                    r#"volumes/b","Flags":15,"Value":"AWFi","CreateIndex":10,"ModifyIndex":20"#,
+                    r#"volumes/b","Flags":15,"Value":"AWFi","CreateIndex":10,"ModifyIndex":21"#,
+                    1,
+                )
+                .into_bytes()
+        };
+        let epoch_drift = || {
+            String::from_utf8(snap())
+                .unwrap()
+                .replacen(
+                    r#""CreateIndex":7,"ModifyIndex":7"#,
+                    r#""CreateIndex":7,"ModifyIndex":8"#,
+                    1,
+                )
+                .into_bytes()
+        };
+        let gap = String::from_utf8(a_next())
+            .unwrap()
+            .replacen(r#""Flags":20"#, r#""Flags":19"#, 1)
+            .into_bytes();
+        let replaced = String::from_utf8(a_next())
+            .unwrap()
+            .replacen(r#""CreateIndex":10"#, r#""CreateIndex":11"#, 1)
+            .into_bytes();
+        let cases: Vec<(Vec<Vec<u8>>, &str, usize)> = vec![
+            // Sibling drift during the wait, first unchanged.
+            (vec![snap(), named_volume("a"), drifted()], "observed\n", 3),
+            // Sibling drift with the direct successor.
+            (vec![snap(), a_next(), String::from_utf8(drifted()).unwrap().replacen(
+                r#"volumes/a","Flags":15,"Value":"AWFi","CreateIndex":10,"ModifyIndex":20"#,
+                r#"volumes/a","Flags":20,"Value":"AWFi","CreateIndex":10,"ModifyIndex":30"#, 1).into_bytes()], "observed\n", 3),
+            // Candidate lost before confirmation.
+            (vec![snap(), a_next(), snap()], "observed\n", 3),
+            (vec![snap(), named_volume("a"), epoch_drift()], "observed\n", 3),
+            (vec![snap(), gap, snap_next(&names)], "observed\n", 2),
+            (vec![snap(), replaced, snap_next(&names)], "observed\n", 2),
+            (vec![snap(), reply("200 OK", "[]"), snap()], "observed\n", 2),
+            (vec![snap(), named_volume("a"), reply("500 Internal Server Error", "")], "observed\n", 3),
+            (vec![drifted(), named_volume("a"), snap()], "", 1),
+            (vec![], "", 1),
+        ];
+        for (replies, want, sent) in cases {
+            let (r, out, reqs) = drive_watch_snap(&set_input(&names), replies);
+            assert_eq!(r, Err(Refused));
+            assert_eq!(out, want);
+            assert_eq!(reqs.len(), sent);
+        }
+        // Bad input: nothing sent.
+        for bad in [
+            b"".to_vec(),
+            set_input(&["b", "a"]),
+            set_input(&["a", "b", "c", "d", "e"]),
+        ] {
+            let (r, out, reqs) = drive_watch_snap(&bad, vec![snap()]);
+            assert_eq!((r, out.as_str(), reqs.len()), (Err(Refused), "", 0));
+        }
+    }
+
+    #[test]
+    fn parse_watch_snapshot_exact_form() {
+        let a = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            parse_watch_snapshot(&a(&[SELECTION, "--port=8500", WATCH_SNAPSHOT_FLAG])),
+            Some(Ok(8500))
+        );
+        assert_eq!(
+            parse_watch_snapshot(&a(&[SELECTION, WATCH_SNAPSHOT_FLAG])),
+            Some(Err(Refused))
+        );
+        assert!(parse_watch_snapshot(&a(&[SELECTION, "--port=8500", SNAPSHOT_FLAG])).is_none());
+        assert!(parse_snapshot(&a(&[SELECTION, "--port=8500", WATCH_SNAPSHOT_FLAG])).is_none());
     }
 
     #[test]
