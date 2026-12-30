@@ -19,6 +19,7 @@ import initial_blank as B
 import initial_containment as C
 import initial_launch as L
 import initial_qmp
+from initial_pair_pressure import Pressure
 
 MANIFEST = "manifest.json"
 VERSION = 1
@@ -109,11 +110,26 @@ class _Ctl:
         self.dirs = {os.path.basename(p.directory):
                      _rid(os.stat(os.path.basename(p.directory), dir_fd=rfd,
                                   follow_symlinks=False)) for p in plans}
+        if not self._plan_dirs_ok():
+            raise OSError("plan dir_fd")
         self.files = {}
         self.step = 0
         self.busy = False
         self.fault = None
         self.pids = []
+
+    def _plan_dirs_ok(self):
+        if type(self.pressure) is Pressure and not self.pressure.bound(self.plans, self.parent):
+            return False
+        # The guest directory named in the manifest must be the very
+        # directory the plan holds open as dir_fd.
+        for p in self.plans:
+            d = p.dir_fd
+            if type(d) is not int or not 0 <= d < 1 << 31:
+                return False
+            if _rid(os.fstat(d)) != self.dirs.get(os.path.basename(p.directory)):
+                return False
+        return True
 
     def _matches(self, name, pin, data):
         def current():
@@ -144,6 +160,8 @@ class _Ctl:
                 if (not stat.S_ISDIR(entry.st_mode) or _rid(entry) != ident
                         or stat.S_IMODE(entry.st_mode) != 0o700 or entry.st_uid != os.geteuid()):
                     return False
+            if not self._plan_dirs_ok():
+                return False
             for n, (pin, data) in self.files.items():
                 if not self._matches(n, pin, data):
                     return False
@@ -153,7 +171,7 @@ class _Ctl:
 
     def _enter(self, kind, i):
         if self.busy:
-            self.fault = "reentry"
+            self.fault = self.fault or "reentry"
             return False
         if (self.fault is not None or type(i) is not int or self.step >= len(_ORDER)
                 or _ORDER[self.step] != (kind, i)):
@@ -167,7 +185,7 @@ class _Ctl:
             return False
         try:
             if not self.ok():
-                self.fault = "drift"
+                self.fault = self.fault or "drift"
                 return False
             try:
                 granted = self.pressure(i, self.deadline)
@@ -176,10 +194,10 @@ class _Ctl:
             if self.fault is not None:
                 return False
             if granted is not True:
-                self.fault = "pressure"
+                self.fault = self.fault or "pressure"
                 return False
             if not self.ok():
-                self.fault = "drift"
+                self.fault = self.fault or "drift"
                 return False
             if self.fault is not None:
                 return False
@@ -188,6 +206,9 @@ class _Ctl:
         except Exception:
             self.fault = self.fault or "admit"
             return False
+        except BaseException:
+            self.fault = self.fault or "interrupted"
+            raise
         finally:
             self.busy = False
 
@@ -196,19 +217,19 @@ class _Ctl:
             return False
         try:
             if type(pid) is not int or not 0 < pid < 1 << 63 or pid in self.pids:
-                self.fault = "pid"
+                self.fault = self.fault or "pid"
                 return False
             if not self.ok():
-                self.fault = "drift"
+                self.fault = self.fault or "drift"
                 return False
             name, data = _pid_name(i), b"%d\n" % pid
             try:
                 self.files[name] = _write_excl(self.rfd, name, data)
             except OSError:
-                self.fault = "record"
+                self.fault = self.fault or "record"
                 return False
             if not self.ok():
-                self.fault = "drift"
+                self.fault = self.fault or "drift"
                 return False
             self.pids.append(pid)
             if self.fault is not None:
@@ -218,6 +239,9 @@ class _Ctl:
         except Exception:
             self.fault = self.fault or "record"
             return False
+        except BaseException:
+            self.fault = self.fault or "interrupted"
+            raise
         finally:
             self.busy = False
 
@@ -233,6 +257,10 @@ def run(root, plans, idents, knowns, parent_fd, deadline, pressure, *, _launch=N
             or not all(B.config_ok(idents[i], knowns[i], 0) for i in (0, 1))
             or len(set(idents + knowns)) != 4):
         raise L.LaunchError("pins")
+    # Only scripted launchers may inject a mock. The real gate must sample
+    # these very directories and watch the same parent as the owner.
+    if _launch is None and type(pressure) is not Pressure:
+        raise L.LaunchError("pressure")
     if not callable(pressure):
         raise L.LaunchError("pressure")
     if type(deadline) is not float:
@@ -273,26 +301,54 @@ def run(root, plans, idents, knowns, parent_fd, deadline, pressure, *, _launch=N
             raise L.LaunchError("manifest")
         if not ctl.ok():
             raise L.LaunchError("drift")
+        # Neither pre-handle refusal proves that no owner was spawned.
+        # Quarantine on either outcome. No retry or signalling by PID.
+        failed = None
         try:
             handle = _launch(plans, idents, knowns, parent_fd, deadline)
         except Exception:
-            raise PairError("launch-uncertain", None)
-        if not isinstance(getattr(handle, "proc", None), subprocess.Popen) \
-                or not callable(getattr(handle, "consume", None)):
-            raise PairError("handle", handle)
+            failed = "launch-uncertain"
+        except BaseException:
+            failed = "launch-interrupted"
+        if failed:
+            raise PairError(failed, None)
+        # From here the handle is retained on every outcome. The error is
+        # raised outside any handler so no callback detail leaks via
+        # __cause__/__context__, and the first fault wins.
+        cause = None
+        disp = None
         try:
-            disp = handle.consume(ctl.admit, ctl.record)
+            if not isinstance(getattr(handle, "proc", None), subprocess.Popen) \
+                    or not callable(getattr(handle, "consume", None)):
+                cause = "handle"
+            else:
+                disp = handle.consume(ctl.admit, ctl.record)
         except Exception:
-            raise PairError("consume", handle)
-        if ctl.fault is not None:
-            raise PairError(ctl.fault, handle)
-        if ctl.step != len(_ORDER):
-            raise PairError("sequence", handle)
-        if type(disp) is not C.Disposal or disp.disposed is not True \
-                or disp.cause != "disposed":
-            raise PairError("disposal", handle)
-        if ctl.busy or not ctl.ok():
-            raise PairError("final", handle)
+            cause = "consume"
+        except BaseException:
+            cause = "interrupted"
+        try:
+            if ctl.fault is not None:
+                cause = ctl.fault
+            elif cause is not None:
+                pass
+            elif ctl.step != len(_ORDER):
+                cause = "sequence"
+            elif type(disp) is not C.Disposal or disp.disposed is not True \
+                    or disp.cause != "disposed":
+                cause = "disposal"
+            elif ctl.busy or not ctl.ok():
+                cause = "final"
+        except BaseException:
+            cause = cause or "final"
+        closing, rfd = rfd, None
+        try:
+            os.close(closing)
+        except BaseException:
+            cause = cause or "cleanup"
+        if cause is not None:
+            raise PairError(cause, handle)
         return handle, disp
     finally:
-        os.close(rfd)
+        if rfd is not None:
+            os.close(rfd)

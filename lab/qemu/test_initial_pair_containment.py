@@ -122,10 +122,46 @@ class PairContainment(unittest.TestCase):
         h, _ = self.start("stall", deadline=time.monotonic() + 1.0)
         self.assertFalse(self.finish(h).disposed)
 
+    def lose_parent(self):
+        # Remove from cleanup first so a reused fd number is never closed twice.
+        self.fds.remove(self.pw)
+        os.close(self.pw)
+
     def test_parent_lost(self):
         h, _ = self.start("stall")
-        os.close(self.pw)
+        self.lose_parent()
         self.assertFalse(self.finish(h).disposed)
+
+    def test_interrupt_retires_fds_once(self):
+        for exc in (KeyboardInterrupt, SystemExit):
+            h, _ = self.start("ok")
+            ctl, reader = h._ctl, h._obs._reader
+            seen = []
+
+            def admit(i, exc=exc):
+                if i == 1:
+                    raise exc("secret")
+                return True
+            with self.assertRaises(exc):
+                self.finish(h, admit=admit, record=lambda i, pid: seen.append(i) is None)
+            self.assertEqual(seen, [0])
+            self.assertIsNone(h._ctl)
+            self.assertIsNone(h._obs._reader)
+            self.assertTrue(h._obs._used)
+            for fd in (ctl, reader):
+                with self.assertRaises(OSError):
+                    os.fstat(fd)
+            self.assertEqual(h.consume(lambda i: True, lambda i, pid: True),
+                             C.Disposal(False, "consumed"))
+            self.assertIsNotNone(h.proc.poll())
+
+    def test_no_second_guest_after_refusal(self):
+        h, _ = self.start("ok")
+        seen = []
+        d = self.finish(h, admit=lambda i: i == 0,
+                        record=lambda i, pid: seen.append(i) is None)
+        self.assertEqual(d, C.Disposal(False, "callback"))
+        self.assertEqual(seen, [0])
 
     def test_second_plan_identity_drift(self):
         h, plans = self.start("ok")
@@ -162,7 +198,7 @@ class PairContainment(unittest.TestCase):
                          ((alias, b), time.monotonic() + BOUND)):
             with self.assertRaises(L.LaunchError):
                 P._launch(plans, ("/i0", "/i1"), ("/k0", "/k1"), self.pr, d, _guardian=["x"])
-        os.close(self.pw)
+        self.lose_parent()
         with self.assertRaises(L.LaunchError):
             P._launch((a, b), ("/i0", "/i1"), ("/k0", "/k1"), self.pr, time.monotonic() + BOUND, _guardian=["x"])
 

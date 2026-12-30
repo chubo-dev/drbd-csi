@@ -146,7 +146,10 @@ class PairLaunch:
         r, self._obs._reader = self._obs._reader, None
         self._obs._used = True
         if r is not None and self._obs._owns_reader(r):
-            os.close(r)
+            try:
+                os.close(r)
+            except OSError:
+                pass
         return C.Disposal(False, cause)
 
     def _check(self):
@@ -216,6 +219,14 @@ class PairLaunch:
             cause = self._serve(admit, record)
         except Exception:
             cause = "callback"
+        except BaseException:
+            # Interrupted service: retire owned receipt and control fds once,
+            # never ACK further or report success, then let it propagate.
+            try:
+                self._abandon("interrupted")
+            except BaseException:
+                pass  # The first interruption remains the reason to quarantine.
+            raise
         if cause is None and self._reentered:
             cause = "reentry"
         if cause is not None:
