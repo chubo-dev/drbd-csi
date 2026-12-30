@@ -135,7 +135,7 @@ class PairContainment(unittest.TestCase):
     def test_interrupt_retires_fds_once(self):
         for exc in (KeyboardInterrupt, SystemExit):
             h, _ = self.start("ok")
-            ctl, reader = h._ctl, h._obs._reader
+            ctl, reader, progress = h._ctl, h._obs._reader, h._prog
             seen = []
 
             def admit(i, exc=exc):
@@ -148,7 +148,7 @@ class PairContainment(unittest.TestCase):
             self.assertIsNone(h._ctl)
             self.assertIsNone(h._obs._reader)
             self.assertTrue(h._obs._used)
-            for fd in (ctl, reader):
+            for fd in (ctl, reader, progress):
                 with self.assertRaises(OSError):
                     os.fstat(fd)
             self.assertEqual(h.consume(lambda i: True, lambda i, pid: True),
@@ -188,6 +188,24 @@ class PairContainment(unittest.TestCase):
         self.assertEqual(result, C.Disposal(False, "reentry"))
         self.assertEqual(seen, [])
 
+    def test_spawn_failure_closes_both_pipes(self):
+        from unittest.mock import patch
+        pipe, ends = os.pipe, []
+
+        def track():
+            pair = pipe()
+            ends.extend(pair)
+            return pair
+
+        with patch.object(P.os, "pipe", track), patch.object(
+                P.subprocess, "Popen", side_effect=OSError("spawn")):
+            with self.assertRaisesRegex(OSError, "spawn"):
+                self.start("ok")
+        self.assertEqual(len(ends), 4)
+        for fd in ends:
+            with self.assertRaises(OSError):
+                os.fstat(fd)
+
     def test_refused_before_spawn(self):
         a, b = self.plan(1), self.plan(2)
         alias = L.Plan(**{**a.__dict__, "vm_fd": b.vm_fd})
@@ -213,7 +231,9 @@ import initial_pair_containment as pc
 import initial_pair_guardian as pg
 from test_initial_pair_guardian import PEER, SESSION
 
-def run(plans, *args):
+real_pair = pg.run_pair
+
+def run(plans, *args, **opts):
     cmd = [sys.executable, "-I", "-B", "-c"]
     peers = iter(plans)
     def spawn(argv, **kwargs):
@@ -221,10 +241,11 @@ def run(plans, *args):
         if argv != pg.L.argv(p):
             raise ValueError()
         return subprocess.Popen(cmd + [PEER, pg.HERE, p.uuid, p.host], **kwargs)
-    return pg.run_pair(plans, *args, _popen=spawn, _bind=lambda port: True,
-                       _session=cmd + [SESSION, pg.HERE])
+    return real_pair(plans, *args, **opts, _popen=spawn, _bind=lambda port: True,
+                     _session=cmd + [SESSION, pg.HERE])
 
-sys.exit(pc._pair_guardian_main(sys.argv[-1], _run=run))
+pg.run_pair = run
+sys.exit(pc._pair_guardian_main(sys.argv[-1]))
 """
 
 
@@ -238,14 +259,32 @@ class PairedScan(unittest.TestCase):
             with self.subTest(i=i):
                 src = INTEGRATED.replace("p.uuid, p.host",
                     f"('CANARY' if p is plans[{i}] else p.uuid), p.host")
-                self.exercise(src, "observer-node%d-handshake" % i, i + 1)
+                self.exercise(src, "observer-node%d-handshake" % i, i + 1,
+                              "opened-0" if i else None)
 
     def test_scan_failure(self):
         src = INTEGRATED.replace("def run(plans,",
             'SESSION = SESSION.replace("blank-v1", "CANARY")\ndef run(plans,')
-        self.exercise(src, "observer-scan", 2)
+        self.exercise(src, "observer-scan", 2, "authenticated-1")
 
-    def exercise(self, source, fault, count):
+    def test_cutoff_between_scans(self):
+        # The group deadline can kill the observer before it reports a fault.
+        # Stall immediately after the first successful scan, before the next.
+        inject = """
+mark = original._mark
+def stall(self, stage):
+    mark(self, stage)
+    if stage == b"E":
+        import time
+        time.sleep(60)
+original._mark = stall
+"""
+        src = INTEGRATED.replace("def run(plans,",
+            "SESSION = SESSION.replace('def observer(', " + repr(inject) +
+            " + 'def observer(')\ndef run(plans,")
+        self.exercise(src, None, 2, "scanned-0", cutoff=True)
+
+    def exercise(self, source, fault, count, progress=None, *, cutoff=False):
         import test_initial_launch as launch
 
         a, b = launch.Base(), launch.Base()
@@ -262,15 +301,23 @@ class PairedScan(unittest.TestCase):
         events = []
         seam = [sys.executable, "-I", "-B", "-c", source, P.HERE]
         h = P._launch(plans, ("/i0", "/i1"), ("/k0", "/k1"), a.r,
-                      time.monotonic() + 15, _guardian=seam)
+                      time.monotonic() + (8 if cutoff else 15), _guardian=seam)
+        reader = h._prog
         try:
             result = h.consume(lambda i: events.append(("A", i)) is None,
                                lambda i, pid: events.append(("R", i)) is None)
         finally:
             h.proc.wait(timeout=18)
         self.assertEqual(h.detail, fault)
-        self.assertEqual(result, C.Disposal(False, "protocol") if fault
-                         else C.Disposal(True, "disposed"))
+        self.assertEqual(h.progress, progress)
+        self.assertIsNone(h._prog)
+        with self.assertRaises(OSError):
+            os.fstat(reader)
+        if cutoff:
+            self.assertFalse(result.disposed)
+        else:
+            self.assertEqual(result, C.Disposal(False, "protocol") if fault
+                             else C.Disposal(True, "disposed"))
         self.assertEqual(events, [("A", 0), ("R", 0), ("A", 1), ("R", 1)][:2 * count])
         self.assertFalse(h.consume(None, None).disposed)
 
@@ -374,6 +421,83 @@ class FaultLabelTest(unittest.TestCase):
         self.assertIsNone(P._fault_code(paired("pins", (0, 0, 1), reaped=False), G))
         self.assertIsNone(P._fault_code(paired("done", (0, 0, 0), disposed=True), G))
         self.assertIsNone(P._fault_code(object(), G))
+
+
+class _FakeObs:
+    proc = None
+
+
+class ProgressTest(unittest.TestCase):
+    def test_writer_requires_unique_nonblocking_pipe(self):
+        import initial_pair_guardian as G
+        r, w = os.pipe()
+        self.addCleanup(os.close, r)
+        self.addCleanup(os.close, w)
+        self.assertFalse(G._progress_ok(w, ()))
+        os.set_blocking(w, False)
+        os.set_blocking(r, False)
+        self.assertFalse(G._progress_ok(r, ()))
+        self.assertFalse(G._progress_ok(w, (w,)))
+        self.assertTrue(G._progress_ok(w, (r,)))
+
+    def test_labels_exact_prefix_only(self):
+        self.assertEqual(P._progress_label(b"A"), "opened-0")
+        self.assertEqual(P._progress_label(b"ABCD"), "authenticated-1")
+        self.assertEqual(P._progress_label(b"ABCDE"), "scanned-0")
+        self.assertEqual(P._progress_label(b"ABCDEFG"), "sealed")
+        for bad in (b"", b"B", b"AC", b"ABCDEFGA", b"ABCDEFGH", b"\x00", None, "A"):
+            self.assertIsNone(P._progress_label(bad))
+
+    def _handle(self, data, close_writer=True):
+        r, w = os.pipe()
+        os.set_blocking(r, False)
+        if data:
+            os.write(w, data)
+        if close_writer:
+            os.close(w)
+            w = None
+        h = P.PairLaunch(_FakeObs(), None, None, _prog=(r, C._ident(r)))
+        return h, r, w
+
+    def _closed(self, fd):
+        with self.assertRaises(OSError):
+            os.fstat(fd)
+
+    def test_refusal_reads_once_and_closes(self):
+        h, r, _ = self._handle(b"ABCDE")
+        h._retire_progress(True)
+        self.assertEqual(h.progress, "scanned-0")
+        self._closed(r)
+        h._retire_progress(True)  # exactly once
+        self.assertEqual(h.progress, "scanned-0")
+
+    def test_success_never_exposes(self):
+        h, r, _ = self._handle(b"ABCDEFG")
+        h._retire_progress(False)
+        self.assertIsNone(h.progress)
+        self._closed(r)
+
+    def test_malformed_eof_and_eagain(self):
+        for data, close in ((b"ABX", True), (b"", True), (b"", False), (b"ABCDEFGA", True)):
+            h, r, w = self._handle(data, close)
+            h._retire_progress(True)  # EAGAIN with live writer must not block
+            self.assertIsNone(h.progress)
+            self._closed(r)
+            if w is not None:
+                os.close(w)
+
+    def test_recycled_fd_not_closed(self):
+        h, r, _ = self._handle(b"A")
+        h._prog_id = ("other",)
+        h._retire_progress(True)
+        self.assertIsNone(h.progress)
+        os.fstat(r)  # still open: not ours to close
+        os.close(r)
+
+    def test_no_progress_pipe_is_noop(self):
+        h = P.PairLaunch(_FakeObs(), None, None)
+        h._retire_progress(True)
+        self.assertIsNone(h.progress)
 
 
 if __name__ == "__main__":

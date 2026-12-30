@@ -232,7 +232,7 @@ import initial_ssh
 initial_ssh.SSH = "/inert/no-ssh"
 original = ps._PairObserver
 
-def observer(plans, *args):
+def observer(plans, *args, **opts):
     calls = iter(zip(plans, (blank.BOOT, blank.BOOT2)))
     def spawn(argv, **kwargs):
         p, boot = next(calls)
@@ -241,7 +241,7 @@ def observer(plans, *args):
         body = blank.script(ready=f"ready-v1 {identity}\n",
                             reply=f"blank-v1 {p.host} 2147483648\nend-v1 {identity}\n")
         return subprocess.Popen([sys.executable, "-I", "-B", "-c", body], **kwargs)
-    return original(plans, *args, _popen=spawn, _make_pins=lambda *a, **k: lambda p: True)
+    return original(plans, *args, **opts, _popen=spawn, _make_pins=lambda *a, **k: lambda p: True)
 
 ps._PairObserver = observer
 pg._observer_main(int(sys.argv[2]))

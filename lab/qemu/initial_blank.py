@@ -424,11 +424,22 @@ def _spawn(custody, argv):
     return p
 
 
-def _pair_scan(peers, custody_ok):
+def _mark(progress, stage):
+    """Best-effort lossy diagnostic: never alters the protocol outcome."""
+    if progress is None:
+        return
+    try:
+        progress(stage)
+    except Exception:
+        pass
+
+
+def _pair_scan(peers, custody_ok, *, _progress=None):
     """peers: ordered tuple of two (plan, s, custody, ident, known).
     custody_ok: no-arg callback that must return literal True (both original
     owners and source journal intact). Returns (boot0, boot1) bytes or
-    raises _Stop; any fault is permanent and poisons both custodies."""
+    raises _Stop; any fault is permanent and poisons both custodies.
+    `_progress` is an internal optional stage sink (b"C".."F"); not authority."""
     if (type(peers) is not tuple or len(peers) != 2 or not callable(custody_ok)
             or any(type(e) is not tuple or len(e) != 5 for e in peers)):
         raise _Stop("blank-config")
@@ -481,6 +492,7 @@ def _pair_scan(peers, custody_ok):
             _fresh(g[1])
             procs[i] = _spawn(cust[i], argv[i])
             boots.append(_ready(procs[i], g[i], *ids[i]))
+            _mark(_progress, b"CD"[i:i + 1])
             waiting.append(procs[i])
         if boots[0] == boots[1]:
             raise _Stop("blank-duplicate")
@@ -496,6 +508,7 @@ def _pair_scan(peers, custody_ok):
                 f.close()
             if code != 0:
                 raise _Stop("blank-exit")
+            _mark(_progress, b"EF"[i:i + 1])
         waiting[:] = []
         _fresh(g[0])
         _fresh(g[1])

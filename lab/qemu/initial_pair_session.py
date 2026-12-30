@@ -49,7 +49,10 @@ class _PeerSession(initial_qmp._Session):
 class _PairObserver:
     def __init__(self, plans, bases, idents, knowns, parent, deadline, acquire, intact,
                  *, _lsof=None, _files=None, _popen=None, _make_pins=L._make_pins,
-                 _verify=L._verify, _scan=B._pair_scan, _ready=R._ready_preboot):
+                 _verify=L._verify, _scan=B._pair_scan, _ready=R._ready_preboot,
+                 _progress=None):
+        # Optional validated nonblocking writer fd; lossy stage bytes only.
+        self._progress = _progress if type(_progress) is int else None
         self._plans, self._bases = plans, bases
         self._idents, self._knowns = idents, knowns
         self._parent, self._deadline = parent, deadline
@@ -73,6 +76,16 @@ class _PairObserver:
         self._until = None
         self._trail = None
         self.failure = 1
+
+    def _mark(self, stage):
+        """One nonblocking best-effort byte; no retry, never authority."""
+        fd = self._progress
+        if fd is None or type(stage) is not bytes or len(stage) != 1:
+            return
+        try:
+            os.write(fd, stage)
+        except OSError:
+            pass
 
     # ---- gates -------------------------------------------------------
     def _poison(self):
@@ -241,7 +254,9 @@ class _PairObserver:
         try:
             self._validate()
             self._open(0)
+            self._mark(b"A")
             self._open(1)
+            self._mark(b"B")
             B._fresh(self._sess[0])
             B._fresh(self._sess[1])
             self._all()
@@ -254,7 +269,10 @@ class _PairObserver:
 
             self._scanning = True
             self.phase = ("scan", None)
-            boots = self._scan(peers, custody_ok)
+            if self._progress is None:
+                boots = self._scan(peers, custody_ok)  # legacy two-argument seam
+            else:
+                boots = self._scan(peers, custody_ok, _progress=self._mark)
             self._scanning = False
             self.phase = ("cleanup", None)
             if (type(boots) is not tuple or len(boots) != 2
@@ -267,6 +285,7 @@ class _PairObserver:
             if not proven or self._poisoned:
                 raise _Stop("pair-helpers")
             self._silent()
+            self._mark(b"G")
             self.reaped = True
             return boots
         except BaseException as exc:

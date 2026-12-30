@@ -202,18 +202,58 @@ class _PairObserved(C.ObservedLaunch):
         return [self._parent] + [getattr(p, f) for p in self._plans for f in C._FIELDS]
 
 
+PROGRESS = b"ABCDEFG"
+PROGRESS_LABELS = ("opened-0", "opened-1", "authenticated-0", "authenticated-1",
+                   "scanned-0", "scanned-1", "sealed")
+
+
+def _progress_label(raw):
+    """Fixed label for a nonempty exact prefix of PROGRESS, else None.
+    Untrusted and possibly stale or truncated; never proof of anything."""
+    if type(raw) is not bytes or not 0 < len(raw) <= len(PROGRESS) \
+            or PROGRESS[:len(raw)] != raw:
+        return None
+    return PROGRESS_LABELS[len(raw) - 1]
+
+
 class PairLaunch:
     """Single-use handle. `proc` is the original owner Popen; the caller is
     its only waiter on every outcome."""
 
-    def __init__(self, observed, ctl, ctl_id):
+    def __init__(self, observed, ctl, ctl_id, *, _prog=None):
         self.proc = observed.proc
         self._obs = observed
         self._ctl = ctl
         self._ctl_id = ctl_id
+        self._prog, self._prog_id = _prog if _prog is not None else (None, None)
         self._used = False
         self._reentered = False
         self.detail = None  # optional fixed label; lossy, untrusted, refusal only
+        self.progress = None  # fixed stage label; stale/truncated, refusal only
+
+    def _retire_progress(self, read):
+        """Retire the pinned diagnostic reader exactly once. With `read`, one
+        nonblocking read of at most 8 bytes; never waits for EOF."""
+        fd, self._prog = self._prog, None
+        if fd is None:
+            return
+        try:
+            if C._ident(fd) != self._prog_id:
+                return  # possibly recycled: never read or close
+        except OSError:
+            return
+        try:
+            if read:
+                try:
+                    if not os.get_blocking(fd):
+                        self.progress = _progress_label(os.read(fd, 8))
+                except OSError:
+                    pass
+        finally:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
     def _close_ctl(self):
         c, self._ctl = self._ctl, None
@@ -301,6 +341,16 @@ class PairLaunch:
             self._reentered = True  # poisons an active consume even if caught
             return C.Disposal(False, "consumed")
         self._used, self._reentered = True, False
+        result = None
+        try:
+            result = self._consume(admit, record)
+            return result
+        finally:
+            # Only the outermost call owns the reader. Never report progress
+            # after success or let a nested consume retire it prematurely.
+            self._retire_progress(result is not None and result.disposed is False)
+
+    def _consume(self, admit, record):
         if not (callable(admit) and callable(record)):
             return self._abandon("callback")
         try:
@@ -364,17 +414,26 @@ def _launch(plans, idents, knowns, parent_fd, deadline, _guardian=None):
         raise L.LaunchError("pair config") from None
     ctl, g_ctl = socket.socketpair()
     ctl_fd, g_fd = ctl.detach(), g_ctl.detach()
-    r = w = None
+    r = w = pr = pw = None
     try:
         os.set_blocking(ctl_fd, False)
         if g_fd < 3 or g_fd in fds:
             raise L.LaunchError("bad control fd")
         cfg["control_fd"] = g_fd
-        cfg["fds"] = sorted(set(fds) | {g_fd})
         ctl_id = C._ident(ctl_fd)
         r, w = os.pipe()
         reader_id = C._ident(r)
         cfg["receipt_fd"] = w
+        # Separate anonymous diagnostic pipe, created only here; never
+        # caller-specified. Fail closed on any alias.
+        pr, pw = os.pipe()
+        os.set_blocking(pr, False)
+        os.set_blocking(pw, False)
+        if pw < 3 or pw in fds or len({pw, pr, g_fd, ctl_fd, r, w, parent_fd}) != 7:
+            raise L.LaunchError("bad progress fd")
+        prog_id = C._ident(pr)
+        cfg["progress_fd"] = pw
+        cfg["fds"] = sorted(set(fds) | {g_fd, pw})
         if time.monotonic() >= deadline or C._lost(parent_fd):
             raise L.LaunchError("deadline or parent before launch")
         proc = subprocess.Popen([sys.executable, "-I", "-B", "-c", C._OWNER, HERE,
@@ -383,16 +442,17 @@ def _launch(plans, idents, knowns, parent_fd, deadline, _guardian=None):
                                 cwd="/", env={}, stdin=subprocess.DEVNULL,
                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except BaseException:
-        for fd in (ctl_fd, r):
+        for fd in (ctl_fd, r, pr):
             if fd is not None:
                 os.close(fd)
         raise
     finally:
         os.close(g_fd)
-        if w is not None:
-            os.close(w)
+        for fd in (w, pw):
+            if fd is not None:
+                os.close(fd)
     obs = _PairObserved(proc, r, reader_id, plans, parent_fd, deadline, pins)
-    return PairLaunch(obs, ctl_fd, ctl_id)
+    return PairLaunch(obs, ctl_fd, ctl_id, _prog=(pr, prog_id))
 
 
 def _proxies(ctl, deadline, parent):
@@ -453,11 +513,18 @@ def _pair_guardian_main(cfg_json, *, _run=None):
     admit, record, state = _proxies(ctl, deadline, parent)
     try:
         import initial_pair_guardian as G
-        if _run is None:
-            _run = G.run_pair
         plans = tuple(L.Plan(**p) for p in cfg["plans"])
-        res = _run(plans, tuple(cfg["idents"]), tuple(cfg["knowns"]),
-                   parent, deadline, admit, record)
+        if _run is None:
+            # Real path only: private diagnostic writer, else plain loss.
+            prog = cfg.get("progress_fd")
+            if not G._progress_ok(prog, [rep, ctl, parent] + [getattr(p, f) for p in plans
+                                                             for f in C._FIELDS]):
+                prog = None
+            res = G.run_pair(plans, tuple(cfg["idents"]), tuple(cfg["knowns"]),
+                             parent, deadline, admit, record, _progress=prog)
+        else:
+            res = _run(plans, tuple(cfg["idents"]), tuple(cfg["knowns"]),
+                       parent, deadline, admit, record)
         code = _fault_code(res, G)
         if code is not None and not state["dead"] and not state["busy"] and not C._lost(parent):
             # Irrevocable refusal: one nonblocking best-effort invalid frame,

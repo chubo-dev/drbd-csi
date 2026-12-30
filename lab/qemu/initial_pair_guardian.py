@@ -65,6 +65,21 @@ def _asdict(p):
     return dataclasses.asdict(p) if dataclasses.is_dataclass(p) else dict(vars(p))
 
 
+def _progress_ok(fd, others):
+    """Diagnostic writer: int >= 3, distinct from every protocol fd, a FIFO
+    opened write-only and nonblocking. Anything else is simply not used."""
+    import fcntl
+    import stat
+    if type(fd) is not int or fd < 3 or fd in set(o for o in others if type(o) is int):
+        return False
+    try:
+        fl = fcntl.fcntl(fd, fcntl.F_GETFL)
+        return (stat.S_ISFIFO(os.fstat(fd).st_mode) and fl & os.O_ACCMODE == os.O_WRONLY
+                and bool(fl & os.O_NONBLOCK))
+    except OSError:
+        return False
+
+
 def _observer_main(cfg_fd):
     """Entry of the observer subprocess; config only from the private pipe."""
     code = 1
@@ -81,6 +96,11 @@ def _observer_main(cfg_fd):
         chan, parent, deadline = c["chan"], c["parent"], c["deadline"]
         plans = tuple(L.Plan(**p) for p in c["plans"])
         views = c["views"]
+        prog = c.get("progress")
+        if not _progress_ok(prog, [cfg_fd, chan, parent] + [x for v in views for x in v]
+                            + [p.get(f) for p in c["plans"] for f in
+                               ("dir_fd", "vm_fd", "data_fd", "seed_fd", "base_fd")]):
+            prog = None  # diagnostic loss only; protocol unchanged
 
         def acquire(i):
             os.write(chan, REQ[i])
@@ -100,7 +120,8 @@ def _observer_main(cfg_fd):
                     and time.monotonic() < deadline)
 
         obs = P._PairObserver(plans, tuple(tuple(b) for b in c["bases"]), tuple(c["idents"]),
-                              tuple(c["knowns"]), parent, deadline, acquire, intact)
+                              tuple(c["knowns"]), parent, deadline, acquire, intact,
+                              _progress=prog)
         try:
             obs.run()
         except Exception:
@@ -128,7 +149,7 @@ def _gate(parent_fd, deadline):
 def run_pair(plans, idents, knowns, parent_fd, deadline, admit, record, *,
              _popen=subprocess.Popen, _bind=L.bind_free, _session=None,
              _check=L._check_plan, _verify=L._verify, _opened=L._opened,
-             _obs=G._observer, _argv=L.argv):
+             _obs=G._observer, _argv=L.argv, _progress=None):
     """Raises LaunchError only before any spawn; otherwise returns Paired.
     `_session` is the observer argv prefix (config fd appended); the rest
     are test seams."""
@@ -165,7 +186,8 @@ def run_pair(plans, idents, knowns, parent_fd, deadline, admit, record, *,
             if _opened(obs[i]) != opened[i]:
                 raise L.LaunchError("observer identity")
         return _guard(plans, tuple(obs), bases, opened, idents, knowns, parent_fd, deadline,
-                      admit, record, _popen, _bind, _session, _verify, _opened, _argv)
+                      admit, record, _popen, _bind, _session, _verify, _opened, _argv,
+                      _progress)
     except OSError:
         raise L.LaunchError("observer identity") from None
     finally:
@@ -173,7 +195,7 @@ def run_pair(plans, idents, knowns, parent_fd, deadline, admit, record, *,
 
 
 def _guard(plans, obs, bases, opened, idents, knowns, parent_fd, deadline, admit, record,
-           _popen, _bind, _session, _verify, _opened, _argv):
+           _popen, _bind, _session, _verify, _opened, _argv, _progress=None):
     child_ends, ctl_ends, extra = [], [], []
     gs, os_ = socket.socketpair()
     chan = gs.fileno()
@@ -246,9 +268,18 @@ def _guard(plans, obs, bases, opened, idents, knowns, parent_fd, deadline, admit
         return None
 
     try:
-        cfg = json.dumps({"plans": [_asdict(o) for o in obs], "bases": [list(b) for b in bases],
-                          "idents": list(idents), "knowns": list(knowns), "parent": parent_fd,
-                          "deadline": deadline, "chan": os_.fileno(), "views": ctl_ends}).encode()
+        own = [parent_fd, cfg_r, cfg_w, os_.fileno(), chan] + [x for v in ctl_ends + child_ends
+                                                               for x in v]
+        for o in tuple(obs) + tuple(plans):
+            own += [getattr(o, f, None) for f in ("dir_fd", "vm_fd", "data_fd", "seed_fd",
+                                                  "base_fd")]
+        prog = _progress if _progress_ok(_progress, own) else None
+        body = {"plans": [_asdict(o) for o in obs], "bases": [list(b) for b in bases],
+                "idents": list(idents), "knowns": list(knowns), "parent": parent_fd,
+                "deadline": deadline, "chan": os_.fileno(), "views": ctl_ends}
+        if prog is not None:
+            body["progress"] = prog  # private; observer only, never QEMU or SSH
+        cfg = json.dumps(body).encode()
         os.set_blocking(cfg_w, False)
         if len(cfg) >= 1 << 16 or os.write(cfg_w, cfg) != len(cfg):
             raise ValueError("config")
@@ -258,6 +289,8 @@ def _guard(plans, obs, bases, opened, idents, knowns, parent_fd, deadline, admit
         fds = [parent_fd, cfg_r, os_.fileno()] + [x for v in ctl_ends for x in v]
         for o in obs:
             fds += [o.dir_fd, o.vm_fd, o.data_fd, o.seed_fd, o.base_fd]
+        if prog is not None:
+            fds.append(prog)
         cmd = list(_session) if _session is not None else [sys.executable, "-I", "-B", "-c",
                                                            _CODE, HERE]
         cause = _gate(parent_fd, deadline)
