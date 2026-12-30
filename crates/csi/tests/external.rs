@@ -469,6 +469,127 @@ async fn grpcurl_observes_claim_semantics_across_journal_reopen() {
     s.shutdown().await;
 }
 
+/// gRPC `UNAVAILABLE`.
+const UNAVAILABLE: i32 = 14;
+
+/// Exact Unavailable from the poisoned journal: exit 64 + 14, the status
+/// name, the fixture message and no reply body. Any other failure fails.
+fn assert_journal_failed(method: &str, out: &Output) {
+    assert_error(method, out, UNAVAILABLE, "Unavailable");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("Message: fixture journal failed"),
+        "{method} stderr: {stderr}"
+    );
+}
+
+/// Issue #17: a simulated release whose journal append actually fails must
+/// not look like a detach to an independent client, and must not let lab-b
+/// take over after restart. Fake release only.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires external grpcurl"]
+async fn grpcurl_failed_release_append_is_not_a_detach_across_restart() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("journal");
+    let read = || std::fs::read(&path).expect("read journal");
+
+    // Committed: volume created and published to lab-a.
+    let runtime = FakeRuntime::initialize_journal(journal(&path, true)).expect("init");
+    let s = Server::start(dir.path(), "a.sock", runtime.clone());
+    assert_created(&s.ok("CreateVolume", CREATE).await);
+    s.ok("ControllerPublishVolume", PUBLISH_A).await;
+    let saved: FakeClaim = runtime.claim(ID).expect("claim").expect("active");
+    assert_eq!(saved.node_id, "lab-a");
+    s.shutdown().await;
+    drop(runtime);
+    let committed = read();
+
+    // Read-only open description: any append actually fails.
+    let read_only = std::fs::File::open(&path).expect("read-only");
+    let runtime = FakeRuntime::reopen_journal(read_only).expect("reopen read-only");
+    assert_eq!(runtime.claim(ID).expect("claim"), Some(saved.clone()));
+    let s = Server::start(dir.path(), "ro.sock", runtime.clone());
+    s.refused("ControllerUnpublishVolume", UNPUBLISH_A).await;
+    s.refused("ControllerUnpublishVolume", UNPUBLISH_ANY).await;
+    s.refused("ControllerPublishVolume", PUBLISH_B).await;
+    s.refused("DeleteVolume", DELETE).await;
+    assert_eq!(runtime.claim(ID).expect("claim"), Some(saved.clone()));
+    assert_eq!(read(), committed, "refusals must not write");
+
+    // Exact evidence, but the append fails: Unavailable, never success.
+    let err = runtime
+        .simulate_release(&saved)
+        .expect_err("release must not succeed without a durable append");
+    assert_eq!(err.code(), tonic::Code::Unavailable, "release: {err:?}");
+    assert_eq!(err.message(), "fixture journal failed");
+    assert_eq!(read(), committed, "failed release must not change disk");
+
+    // Poisoned: in-memory state may have changed, so every RPC that touches
+    // the ledger, including reads, is Unavailable. No retry, no second write.
+    let poisoned = runtime.claim(ID).expect_err("poisoned claim read");
+    assert_eq!(poisoned.code(), tonic::Code::Unavailable, "{poisoned:?}");
+    assert_journal_failed(
+        "ValidateVolumeCapabilities",
+        &s.call("ValidateVolumeCapabilities", VALIDATE_BLOCK).await,
+    );
+    for (method, json) in [
+        ("ControllerPublishVolume", PUBLISH_A),
+        ("ControllerPublishVolume", PUBLISH_B),
+        ("ControllerUnpublishVolume", UNPUBLISH_A),
+        ("ControllerUnpublishVolume", UNPUBLISH_ANY),
+        ("DeleteVolume", DELETE),
+    ] {
+        assert_journal_failed(method, &s.call(method, json).await);
+    }
+    let again = runtime.simulate_release(&saved).expect_err("no retry");
+    assert_eq!(again.code(), tonic::Code::Unavailable, "{again:?}");
+    assert_eq!(read(), committed, "poisoned runtime must not write");
+    s.shutdown().await;
+    drop(runtime);
+    assert_eq!(read(), committed, "restart must see committed bytes");
+
+    // Restart read-write: the lab-a claim survives exactly (generation, boot).
+    let runtime = FakeRuntime::reopen_journal(journal(&path, false)).expect("reopen");
+    assert_eq!(runtime.claim(ID).expect("claim"), Some(saved.clone()));
+    let s = Server::start(dir.path(), "b.sock", runtime.clone());
+    s.ok("ControllerPublishVolume", PUBLISH_A).await;
+    assert_eq!(read(), committed, "retried publish A is a no-op");
+    s.refused("ControllerPublishVolume", PUBLISH_B).await;
+    s.refused("ControllerUnpublishVolume", UNPUBLISH_A).await;
+    s.refused("ControllerUnpublishVolume", UNPUBLISH_ANY).await;
+    s.refused("DeleteVolume", DELETE).await;
+    assert_eq!(runtime.claim(ID).expect("claim"), Some(saved.clone()));
+    assert_eq!(read(), committed, "refusals after restart must not write");
+
+    // Exact durable release, then lab-b acquires the next generation.
+    runtime.simulate_release(&saved).expect("exact release");
+    assert_eq!(runtime.claim(ID).expect("claim"), None);
+    s.ok("ControllerPublishVolume", PUBLISH_B).await;
+    let current = runtime.claim(ID).expect("claim").expect("active");
+    assert_eq!(current.node_id, "lab-b");
+    assert!(
+        current.generation > saved.generation,
+        "next generation: {current:?} after {saved:?}"
+    );
+    let err = runtime.simulate_release(&saved).expect_err("stale release");
+    assert_eq!(err.code(), tonic::Code::FailedPrecondition, "{err:?}");
+    s.ok("ControllerUnpublishVolume", UNPUBLISH_A).await;
+    s.refused("ControllerUnpublishVolume", UNPUBLISH_B).await;
+    s.refused("ControllerPublishVolume", PUBLISH_A).await;
+    assert_eq!(runtime.claim(ID).expect("claim"), Some(current.clone()));
+    s.shutdown().await;
+    drop(runtime);
+
+    // Final reopen: lab-b's claim persists; stale lab-a evidence stays inert.
+    let runtime = FakeRuntime::reopen_journal(journal(&path, false)).expect("final reopen");
+    assert_eq!(runtime.claim(ID).expect("claim"), Some(current.clone()));
+    assert!(
+        runtime.simulate_release(&saved).is_err(),
+        "stale after reopen"
+    );
+    assert_eq!(runtime.claim(ID).expect("claim"), Some(current));
+}
+
 fn assert_capacity(out: &str, bytes: &str) {
     assert!(
         out.contains(&format!("\"availableCapacity\": \"{bytes}\"")),
