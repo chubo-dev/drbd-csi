@@ -91,14 +91,14 @@ fn scan_zero<R: std::io::Read>(mut r: R, chunks: usize) -> Result<(), String> {
     const FAIL: &str = "whole-disk read failed";
     let mut buf = vec![0u8; CHUNK + ALIGN - 1];
     let off = (ALIGN - buf.as_ptr() as usize % ALIGN) % ALIGN;
-    let zero = vec![0u8; CHUNK];
     let chunk = &mut buf[off..off + CHUNK];
     for _ in 0..chunks {
         match r.read(chunk) {
             Ok(n) if n == CHUNK => {}
             _ => return Err(FAIL.into()),
         }
-        if chunk[..] != zero[..] {
+        // OR-fold every byte (vectorizable; no bcmp byte loop). Any set bit refuses.
+        if chunk.iter().copied().fold(0u8, |acc, byte| acc | byte) != 0 {
             return Err("device is not blank".into());
         }
     }
@@ -177,7 +177,8 @@ mod tests {
     }
 
     #[test]
-    fn whole_disk_reuses_zero_check() {
+    fn shared_lv_check_zero_predicate_is_distinct_and_unchanged() {
+        // Covers initialize::check_zero (LV path); whole-disk scan uses scan_zero.
         assert!(initialize::check_zero(&[0u8; 4][..], 4).is_ok());
         assert!(initialize::check_zero(&[0, 0, 0, 1u8][..], 4).is_err());
         assert!(initialize::check_zero(&[0u8; 3][..], 4).is_err());
@@ -256,6 +257,58 @@ mod tests {
         }
         let (r, _) = run(vec![Step::Poke(CHUNK, 0, 0x80)], 2);
         assert!(r.is_err());
+    }
+
+    const BLANK: &str = "device is not blank";
+
+    #[test]
+    fn scan_every_bit_refuses_at_edges() {
+        // Every bit at first byte and last byte of the last (second) chunk.
+        for bit in 0..8 {
+            let v = 1u8 << bit;
+            for at in [0, CHUNK - 1] {
+                let (r, calls) = run(vec![Step::Count(CHUNK), Step::Poke(CHUNK, at, v)], 2);
+                assert_eq!(r, Err(BLANK.into()), "bit {bit} at {at}");
+                assert_eq!(calls, vec![(0, CHUNK); 2]);
+            }
+            let (r, calls) = run(vec![Step::Poke(CHUNK, CHUNK - 1, v)], 1);
+            assert_eq!(r, Err(BLANK.into()), "tail bit {bit}");
+            assert_eq!(calls.len(), 1);
+        }
+    }
+
+    #[test]
+    fn scan_vector_alignment_boundaries_refuse() {
+        let mut pos = vec![CHUNK / 2, CHUNK - ALIGN, CHUNK - ALIGN - 1];
+        for b in [8, 16, 32, 64, ALIGN] {
+            pos.extend([b - 1, b, b + 1, CHUNK - b, CHUNK - b - 1]);
+        }
+        for at in pos {
+            for v in [0x01u8, 0x80] {
+                let (r, calls) = run(vec![Step::Poke(CHUNK, at, v)], 1);
+                assert_eq!(r, Err(BLANK.into()), "{at} {v}");
+                assert_eq!(calls.len(), 1);
+            }
+        }
+        // Second chunk, after a clean first chunk, at a vector boundary.
+        let (r, calls) = run(vec![Step::Count(CHUNK), Step::Poke(CHUNK, 64, 0x40)], 3);
+        assert_eq!(r, Err(BLANK.into()));
+        assert_eq!(calls.len(), 2);
+    }
+
+    #[test]
+    fn scan_odd_short_counts_fail() {
+        for n in [1, 3, 63, 65, ALIGN - 1, ALIGN + 1, CHUNK - 1] {
+            let (r, calls) = run(vec![Step::Count(n)], 2);
+            assert_eq!(r, Err("whole-disk read failed".into()), "{n}");
+            assert_eq!(calls.len(), 1);
+            let (r, calls) = run(vec![Step::Count(CHUNK), Step::Count(n)], 2);
+            assert_eq!(r, Err("whole-disk read failed".into()), "second {n}");
+            assert_eq!(calls.len(), 2);
+            let (r, calls) = run(vec![Step::Count(CHUNK), Step::Count(n)], 1);
+            assert_eq!(r, Err("whole-disk read failed".into()), "suffix {n}");
+            assert_eq!(calls.len(), 2);
+        }
     }
 
     #[test]
