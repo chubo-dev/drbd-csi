@@ -85,19 +85,182 @@ fn var_body(key: &str, create: u64, modify: u64, record: &[u8]) -> String {
 fn epoch_reply() -> Vec<u8> {
     let body = var_body("meta/epoch", 5, 5, &EPOCH);
     format!(
-        "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nVary: Accept-Encoding\r\nVary: Origin\r\nContent-Length: {}\r\n\r\n{body}",
+        "HTTP/1.0 200 OK\r\nContent-Type: application/json\r\nVary: Accept-Encoding\r\nVary: Origin\r\nX-Nomad-Index: 5\r\nContent-Length: {}\r\n\r\n{body}",
         body.len()
     )
     .into_bytes()
 }
 
-/// Large record reply framed only by EOF.
+/// Large record reply framed only by EOF, indexed at its `ModifyIndex`.
 fn eof_reply(key: &str, create: u64, modify: u64, record: &[u8]) -> Vec<u8> {
-    format!(
-        "HTTP/1.0 200 OK\r\nVary: Accept-Encoding\r\nVary: Origin\r\n\r\n{}",
-        var_body(key, create, modify, record)
+    indexed_reply(
+        &format!("X-Nomad-Index: {modify}\r\n"),
+        &var_body(key, create, modify, record),
     )
-    .into_bytes()
+}
+
+/// EOF-framed 200 reply with caller-chosen index header lines.
+fn indexed_reply(headers: &str, body: &str) -> Vec<u8> {
+    format!("HTTP/1.0 200 OK\r\nVary: Accept-Encoding\r\nVary: Origin\r\n{headers}\r\n{body}")
+        .into_bytes()
+}
+
+/// Invalid or contradictory headers for a known positive revision.
+fn bad_index_headers(index: u64) -> Vec<String> {
+    let bad = [
+        "0".to_owned(),
+        format!("+{index}"),
+        format!("-{index}"),
+        format!("0{index}"),
+        format!("{index}x"),
+        format!("{index} {index}"),
+        String::new(),
+        "18446744073709551616".to_owned(),
+        (index + 1).to_string(),
+        (index - 1).to_string(),
+        format!("{index}\r\nX-Nomad-Index: {index}"),
+        format!("{index}\r\nx-nomad-index: {}", index + 1),
+        format!("\u{a0}{index}"),
+    ];
+    let mut headers = vec![String::new(), format!("X-Consul-Index: {index}\r\n")];
+    headers.extend(
+        bad.into_iter()
+            .map(|value| format!("X-Nomad-Index: {value}\r\n")),
+    );
+    headers
+}
+
+/// Epoch reply at index 5 with the given index header lines.
+fn epoch_with(headers: &str) -> Vec<u8> {
+    indexed_reply(headers, &var_body("meta/epoch", 5, 5, &EPOCH))
+}
+
+/// Replies for `run`/`run_checkpoint` on manifest slot `("a", 1, 5, "x")`
+/// with the fault at position `at` (0 first epoch, 1 slot, 2 final epoch).
+fn faulted(at: usize, headers: &str) -> Vec<Vec<u8>> {
+    let mut v = vec![
+        epoch_reply(),
+        indexed_reply("X-Nomad-Index: 5\r\n", &var_body("a", 1, 5, b"x")),
+        epoch_reply(),
+    ];
+    v[at] = if at == 1 {
+        indexed_reply(headers, &var_body("a", 1, 5, b"x"))
+    } else {
+        epoch_with(headers)
+    };
+    v
+}
+
+#[test]
+fn nomad_index_accepts_case_and_ows_with_differing_key_indices() {
+    let rec = big();
+    let m = mock(vec![
+        epoch_with("x-nomad-index:\t5 \r\nX-Consul-Index: 77\r\n"),
+        eof_reply("a/b", 7, 9, &rec),
+        epoch_with("X-NOMAD-INDEX: 5\r\n"),
+    ]);
+    let g = gen_line(NS, &EPOCH);
+    let stdin = format!("{}{g}{g}", manifest_line(&[("a/b", 7, 9, &rec)]));
+    let (r, out, left) = go(&m, &stdin);
+    assert_eq!(r, Ok(()));
+    assert_eq!(out, "current\ncurrent\n");
+    assert_eq!(left, 0);
+    assert_eq!(m.0.borrow().connects, 3);
+}
+
+#[test]
+fn nomad_index_faults_refuse_run_at_every_position() {
+    let g = gen_line(NS, &EPOCH);
+    let stdin = format!("{}{g}{g}", manifest_line(&[("a", 1, 5, b"x")]));
+    for at in 0..3 {
+        for h in bad_index_headers(5) {
+            let m = mock(faulted(at, &h));
+            let (r, out, _) = go(&m, &stdin);
+            assert_eq!(r, Err(Refused), "{at} {h:?}");
+            // Stops at the faulty read: no further GET.
+            assert_eq!(m.0.borrow().connects, at + 1, "{at} {h:?}");
+            // The final prompt follows the entire successful scan.
+            assert_eq!(out, "current\n", "{at} {h:?}");
+        }
+    }
+}
+
+#[test]
+fn nomad_index_faults_refuse_checkpoint_at_every_position() {
+    let man = manifest_line(&[("a", 1, 5, b"x")]);
+    let a = att(&ID, &HOLD);
+    let stdin = format!("{man}{a}{man}{a}{man}");
+    for at in 0..3 {
+        for h in bad_index_headers(5) {
+            let m = mock(faulted(at, &h));
+            let (r, out, _) = go_cp(&m, &stdin);
+            assert_eq!(out, "checkpoint\n");
+            assert_eq!(r, Err(Refused), "{at} {h:?}");
+            assert_eq!(m.0.borrow().connects, at + 1, "{at} {h:?}");
+        }
+    }
+}
+
+#[test]
+fn nomad_index_faults_refuse_seed_checkpoint_at_every_position() {
+    let (seeds, man) = seed_lines();
+    let a = att(&ID, &HOLD);
+    let stdin = format!("{seeds}{man}{a}{man}{a}{man}");
+    for (at, index) in [5, 9, 7, 5].into_iter().enumerate() {
+        for h in bad_index_headers(index) {
+            let mut v = vec![
+                epoch_reply(),
+                eof_reply("a", 6, 9, b"x"),
+                eof_reply("b", 7, 7, b""),
+                epoch_reply(),
+            ];
+            v[at] = match at {
+                1 => indexed_reply(&h, &var_body("a", 6, 9, b"x")),
+                2 => indexed_reply(&h, &var_body("b", 7, 7, b"")),
+                _ => epoch_with(&h),
+            };
+            let m = mock(v);
+            let (r, out, _) = go_seed(&m, &stdin);
+            assert_eq!(out, "checkpoint\n");
+            assert_eq!(r, Err(Refused), "{at} {h:?}");
+            assert_eq!(m.0.borrow().connects, at + 1, "{at} {h:?}");
+        }
+    }
+}
+
+#[test]
+fn nomad_index_bad_bodies_refuse_without_panic() {
+    let ok = var_body("a", 1, 5, b"x");
+    let bodies = [
+        ok.replace("\"ModifyIndex\":5,", ""),
+        ok.replace("\"ModifyIndex\":5,", "\"ModifyIndex\":5,\"ModifyIndex\":5,"),
+        ok.replace("\"ModifyIndex\":5,", "\"ModifyIndex\":\"5\","),
+        ok.replace("\"ModifyIndex\":5,", "\"ModifyIndex\":-5,"),
+        ok.replace("\"ModifyIndex\":5,", "\"ModifyIndex\":5.0,"),
+        ok.replace(
+            "\"ModifyIndex\":5,",
+            "\"ModifyIndex\":18446744073709551616,",
+        ),
+        ok.replace("\"ModifyIndex\":5,", "\"modifyindex\":5,"),
+        "[]".to_owned(),
+        "null".to_owned(),
+        String::new(),
+        "\u{0}\u{ff}".to_owned(),
+        ok[..ok.len() - 1].to_owned(),
+    ];
+    let g = gen_line(NS, &EPOCH);
+    let stdin = format!("{}{g}{g}", manifest_line(&[("a", 1, 5, b"x")]));
+    for b in bodies {
+        let m = mock(vec![
+            epoch_reply(),
+            indexed_reply("X-Nomad-Index: 5\r\n", &b),
+            epoch_reply(),
+        ]);
+        let (r, out, _) = go(&m, &stdin);
+        assert_eq!(r, Err(Refused), "{b:.80}");
+        assert_eq!(out, "current\n");
+        assert_eq!(m.0.borrow().connects, 2);
+    }
 }
 
 fn big() -> Vec<u8> {
