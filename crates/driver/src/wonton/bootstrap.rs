@@ -190,6 +190,64 @@ pub fn verify_checkpoint(
     })
 }
 
+/// [`verify_checkpoint`] preceded by a comparison against independent
+/// original seed receipts, for the bounded serial bootstrap profile only.
+///
+/// The trusted provider reserved a never-used namespace and epoch, predeclared
+/// every key before any provisioning, created each slot empty with a separate
+/// serial CAS create, and retained these positive receipts outside the restore
+/// domain. `seeds` must carry the same generation, `epoch_index`, slot count,
+/// key order and `created` indices as `manifest`; every seed must be empty
+/// with `created == modified`, strictly increasing and after `epoch_index`;
+/// and every changed current slot must have a `modified` greater than the last
+/// seed creation (no update before the whole set existed). Any mismatch
+/// refuses before `current` is called or any request is sent. Then
+/// [`verify_checkpoint`] runs unchanged. Nothing is inferred about omitted
+/// keys: history omitted from both the receipts and the inventory remains
+/// undetectable. Success grants no authority.
+pub fn verify_seed_checkpoint(
+    selection: &str,
+    transport: &impl Transport,
+    seeds: &Manifest,
+    manifest: &Manifest,
+    current: impl FnMut() -> Result<Checkpoint, Refused>,
+) -> Result<(), Refused> {
+    check_seeds(seeds, manifest)?;
+    verify_checkpoint(selection, transport, manifest, current)
+}
+
+fn check_seeds(seeds: &Manifest, manifest: &Manifest) -> Result<(), Refused> {
+    let seed_epoch = validate(seeds)?;
+    let epoch_index = validate(manifest)?;
+    if seeds.generation != manifest.generation
+        || seed_epoch != epoch_index
+        || seeds.slots.len() != manifest.slots.len()
+    {
+        return Err(Refused);
+    }
+    let mut last = epoch_index.get();
+    for (seed, pin) in seeds.slots.iter().zip(&manifest.slots) {
+        if seed.key != pin.key
+            || seed.created != pin.created
+            || seed.created != seed.modified
+            || !seed.record.is_empty()
+            || seed.created <= last
+        {
+            return Err(Refused);
+        }
+        last = seed.created;
+    }
+    // `last` is now the final seed creation.
+    if manifest
+        .slots
+        .iter()
+        .any(|pin| pin.modified != pin.created && pin.modified <= last)
+    {
+        return Err(Refused);
+    }
+    Ok(())
+}
+
 fn validate(manifest: &Manifest) -> Result<NonZeroU64, Refused> {
     let generation = &manifest.generation;
     if !valid_namespace(&generation.namespace) || generation.epoch == [0; 16] {

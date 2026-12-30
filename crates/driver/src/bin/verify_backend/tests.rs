@@ -434,6 +434,185 @@ fn full_mock() -> Mock {
     ])
 }
 
+fn go_seed(mock: &Mock, stdin: &str) -> (Result<(), Refused>, String, usize) {
+    let transport = HttpTransport::new(mock.clone(), PORT);
+    let mut input = Cursor::new(stdin.as_bytes().to_vec());
+    let mut out = Vec::new();
+    let r = run_seed_checkpoint(BACKEND_SELECTION, &transport, &mut input, &mut out);
+    let left = stdin.len() - input.position() as usize;
+    (r, String::from_utf8(out).unwrap_or_default(), left)
+}
+
+fn seed_mock(b_modify: u64) -> Mock {
+    mock(vec![
+        epoch_reply(),
+        eof_reply("a", 6, 9, b"x"),
+        eof_reply("b", 7, b_modify, b""),
+        epoch_reply(),
+    ])
+}
+
+/// Seeds `a`, `b` created serially after epoch index 5; `a` updated after
+/// the whole set existed, `b` untouched.
+fn seed_lines() -> (String, String) {
+    (
+        manifest_line(&[("a", 6, 6, b""), ("b", 7, 7, b"")]),
+        manifest_line(&[("a", 6, 9, b"x"), ("b", 7, 7, b"")]),
+    )
+}
+
+#[test]
+fn seed_checkpoint_matches_with_exact_prompts_and_wire() {
+    let (seeds, man) = seed_lines();
+    let a = att(&ID, &HOLD);
+    let m = seed_mock(7);
+    let (r, out, left) = go_seed(&m, &format!("{seeds}{man}{a}{man}{a}{man}"));
+    assert_eq!(r, Ok(()));
+    assert_eq!(out, "checkpoint\ncheckpoint\n");
+    assert_eq!(left, 0);
+    let log = m.0.borrow();
+    assert_eq!(log.connects, 4);
+    assert_eq!(
+        log.written,
+        vec![wire("meta/epoch"), wire("a"), wire("b"), wire("meta/epoch")]
+    );
+}
+
+#[test]
+fn seed_mismatch_refuses_before_prompt_or_get() {
+    let (good_seeds, good_man) = seed_lines();
+    let cases = [
+        // Truncated receipts with a complete current inventory.
+        (manifest_line(&[("a", 6, 6, b"")]), good_man.clone()),
+        // Extra seed.
+        (
+            manifest_line(&[("a", 6, 6, b""), ("b", 7, 7, b""), ("c", 8, 8, b"")]),
+            good_man.clone(),
+        ),
+        // Reordered.
+        (
+            manifest_line(&[("b", 7, 7, b""), ("a", 6, 6, b"")]),
+            good_man.clone(),
+        ),
+        // Stale created index.
+        (
+            manifest_line(&[("a", 6, 6, b""), ("b", 8, 8, b"")]),
+            good_man.clone(),
+        ),
+        // Pre-epoch seed, current agreeing.
+        (
+            manifest_line(&[("a", 5, 5, b""), ("b", 7, 7, b"")]),
+            manifest_line(&[("a", 5, 9, b"x"), ("b", 7, 7, b"")]),
+        ),
+        // Not strictly increasing.
+        (
+            manifest_line(&[("a", 7, 7, b""), ("b", 7, 7, b"")]),
+            manifest_line(&[("a", 7, 9, b"x"), ("b", 7, 7, b"")]),
+        ),
+        // Seed already modified (same-byte update is not a seed).
+        (
+            manifest_line(&[("a", 6, 8, b""), ("b", 7, 7, b"")]),
+            good_man.clone(),
+        ),
+        // Non-empty seed.
+        (
+            manifest_line(&[("a", 6, 6, b"x"), ("b", 7, 7, b"")]),
+            good_man.clone(),
+        ),
+        // Recreated current slot.
+        (
+            good_seeds.clone(),
+            manifest_line(&[("a", 8, 9, b"x"), ("b", 7, 7, b"")]),
+        ),
+        // Update overlapping provisioning.
+        (
+            good_seeds.clone(),
+            manifest_line(&[("a", 6, 7, b"x"), ("b", 7, 7, b"")]),
+        ),
+        // Different epoch index.
+        (
+            good_seeds.replace("\"epoch_index\":5", "\"epoch_index\":4"),
+            good_man.clone(),
+        ),
+        // Different generation.
+        (
+            good_seeds.replace(&hex(&EPOCH), &hex(&[8; 16])),
+            good_man.clone(),
+        ),
+        // Malformed or missing seed line.
+        ("{}\n".to_owned(), good_man.clone()),
+        (String::new(), String::new()),
+    ];
+    let a = att(&ID, &HOLD);
+    for (seeds, man) in cases {
+        let m = seed_mock(7);
+        let (r, out, _) = go_seed(&m, &format!("{seeds}{man}{a}{man}{a}{man}"));
+        assert_eq!(r, Err(Refused), "{seeds:.80} {man:.80}");
+        assert_eq!(out, "");
+        assert_eq!(m.0.borrow().connects, 0);
+    }
+}
+
+#[test]
+fn seed_checkpoint_refuses_changed_live_state_and_hold_loss() {
+    let (seeds, man) = seed_lines();
+    let a = att(&ID, &HOLD);
+    // Untouched seed changed live at the same bytes.
+    let m = seed_mock(8);
+    let (r, out, _) = go_seed(&m, &format!("{seeds}{man}{a}{man}{a}{man}"));
+    assert_eq!(r, Err(Refused));
+    assert_eq!(out, "checkpoint\n");
+    assert_eq!(m.0.borrow().connects, 3);
+    // Hold lost after all reads.
+    let m = seed_mock(7);
+    let lost = att(&ID, &[0x33; 16]);
+    let (r, out, _) = go_seed(&m, &format!("{seeds}{man}{a}{man}{lost}{man}"));
+    assert_eq!(r, Err(Refused));
+    assert_eq!(out, "checkpoint\ncheckpoint\n");
+    assert_eq!(m.0.borrow().connects, 4);
+    // 404 on a slot.
+    let m = mock(vec![
+        epoch_reply(),
+        b"HTTP/1.0 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_vec(),
+        eof_reply("b", 7, 7, b""),
+        epoch_reply(),
+    ]);
+    let (r, out, _) = go_seed(&m, &format!("{seeds}{man}{a}{man}{a}{man}"));
+    assert_eq!(r, Err(Refused));
+    assert_eq!(out, "checkpoint\n");
+    assert_eq!(m.0.borrow().connects, 2);
+}
+
+#[test]
+fn seed_checkpoint_argument_is_exact_and_final() {
+    let seed = |a: &[&str]| {
+        parse_seed(&a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>())
+            .map(|r| r.ok().map(|(s, p)| (s.to_owned(), p)))
+    };
+    assert_eq!(
+        seed(&["--backend=wonton", "--port=4646", "--seed-checkpoint"]),
+        Some(Some(("--backend=wonton".to_owned(), 4646)))
+    );
+    assert_eq!(seed(&["--backend=wonton", "--port=4646"]), None);
+    assert_eq!(
+        seed(&["--backend=wonton", "--port=4646", "--checkpoint"]),
+        None
+    );
+    assert_eq!(
+        seed(&["--backend=consul", "--port=4646", "--seed-checkpoint"]),
+        Some(None)
+    );
+    for bad in [
+        &["--seed-checkpoint", "--backend=wonton", "--port=4646"][..],
+        &["--backend=wonton", "--port=4646", "--seed-checkpoint="],
+        &["--backend=wonton", "--seed-checkpoint"],
+    ] {
+        assert_eq!(seed(bad), None, "{bad:?}");
+    }
+    let args = ["--backend=wonton", "--port=4646", "--seed-checkpoint"].map(str::to_owned);
+    assert!(parse_mode(&args).is_err());
+}
+
 #[test]
 fn checkpoint_matches_with_exact_prompts_and_wire() {
     let man = manifest_line(&[("a", 1, 2, b"x")]);
