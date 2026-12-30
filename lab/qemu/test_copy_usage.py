@@ -17,14 +17,17 @@ MT = 8 * MiB
 LEFT = "csi12345678"
 
 
-def side(peer, phases, data, meta, mapped=None, budget=cu.BUDGET, name=LEFT):
-    """phases: list of (phase, progress); data/meta: per-sample (before, after)."""
+def side(peer, phases, data, meta, mapped=None, budget=cu.BUDGET, name=LEFT,
+         dt=DT, lvm=None):
+    """phases: list of (phase, progress); data/meta: per-sample (before, after).
+    lvm: optional per-sample (data_used, meta_used) overriding the LVM pair."""
     lines = []
     for i, ((ph, d), (db, da), (mb, ma)) in enumerate(zip(phases, data, meta), 1):
         oos = E - d
         sent, recv = (d, 0) if peer == 1 else (0, d)
+        du, mu = (da, ma) if lvm is None else lvm[i - 1]
         lines.append(
-            f"sample {i} data_total={DT} data_used={da} meta_total={MT} meta_used={ma} Held"
+            f"sample {i} data_total={dt} data_used={du} meta_total={MT} meta_used={mu} Held"
             f" kernel_data_before={db} kernel_meta_before={mb}"
             f" kernel_data_after={da} kernel_meta_after={ma}"
             f" copy {name} peer={peer} phase={ph} quorum=true effective_sectors={E}"
@@ -63,6 +66,21 @@ def tgt_side(**kw):
     meta = [(1 * MiB, 1 * MiB), (1 * MiB, 1 * MiB + 4096), (1 * MiB + 4096, 2 * MiB),
             (2 * MiB, 2 * MiB)]
     return side(0, phases, data, meta, **kw)
+
+
+HELD_DT = 320 * MiB  # 128 MiB mapped + 128 MiB charge + 64 MiB reserve
+HELD_PHASES = [("Joined", 0), ("SyncTarget", 1), ("SyncTarget", 2),
+               ("Established", E), ("Established", E), ("Established", E)]
+CHUNK = 64 * 1024
+
+
+def held_tgt(dt=HELD_DT, data=None, meta=None, lvm=None):
+    """Six-sample target at the fixed Held free-space boundary by default."""
+    if data is None:
+        data = [(0, 0), (0, CHUNK), (CHUNK, 128 * MiB)] + [(128 * MiB, 128 * MiB)] * 3
+    if meta is None:
+        meta = [(MiB, MiB)] * 6
+    return side(0, HELD_PHASES, data, meta, dt=dt, lvm=lvm)
 
 
 class NoRead(io.BytesIO):
@@ -165,6 +183,54 @@ class CopyUsage(unittest.TestCase):
         t = out.splitlines()[1]
         self.assertIn(f"data_growth={4 * MiB} ", t)
         self.assertIn(f"window_data_growth={4 * MiB - 64 * 1024} ", t)
+
+    def test_held_impossible_reproduction(self):
+        # Issue #10: consistent data_total of 128 MiB at 128 MiB mapped.
+        self.refused(src_side() + tgt_side(dt=128 * MiB))
+        self.refused(src_side(dt=128 * MiB) + tgt_side())
+
+    def test_held_free_space_boundary(self):
+        # Equality passes in both dimensions.
+        code, _, err = run(src_side(dt=256 * MiB) + held_tgt())
+        self.assertEqual((code, err), (0, ""))
+        meta = [(4 * MiB, 4 * MiB)] * 6
+        code, _, err = run(src_side() + held_tgt(meta=meta))
+        self.assertEqual((code, err), (0, ""))
+        # One chunk short on either peer.
+        self.refused(src_side(dt=256 * MiB - CHUNK) + held_tgt())
+        self.refused(src_side() + held_tgt(dt=HELD_DT - CHUNK))
+
+    def test_held_single_reading_short(self):
+        dt = HELD_DT - CHUNK
+        low = [(CHUNK, CHUNK)] * 6
+        ok_lvm = [(CHUNK, MiB)] * 6
+        # Control: all readings fit at the reduced total.
+        code, _, _ = run(src_side() + held_tgt(dt=dt, data=low, lvm=ok_lvm))
+        self.assertEqual(code, 0)
+        # Exactly one kernel bracket (before or after) one chunk short; LVM fits.
+        for s in range(6):
+            for b in range(2):
+                data = list(low)
+                pair = list(data[s])
+                pair[b] = 128 * MiB
+                data[s] = tuple(pair)
+                self.refused(src_side() + held_tgt(dt=dt, data=data, lvm=ok_lvm))
+        # LVM pair alone one chunk / one block short; kernel readings fit.
+        for s in range(6):
+            lvm = list(ok_lvm)
+            lvm[s] = (128 * MiB, MiB)
+            self.refused(src_side() + held_tgt(dt=dt, data=low, lvm=lvm))
+            lvm[s] = (CHUNK, 4 * MiB + 4096)
+            self.refused(src_side() + held_tgt(data=low, lvm=lvm))
+        # Kernel metadata alone one block short.
+        meta = [(4 * MiB, 4 * MiB)] * 5 + [(4 * MiB, 4 * MiB + 4096)]
+        self.refused(src_side() + held_tgt(meta=meta, lvm=[(0, 4 * MiB)] * 6))
+
+    def test_held_used_counters_not_compared(self):
+        # Kernel and rounded LVM used differ but each fits independently.
+        lvm = [(0, 0), (4 * MiB, 4 * MiB), (CHUNK, 2 * MiB)] + [(128 * MiB, 4 * MiB)] * 3
+        code, _, err = run(src_side() + held_tgt(lvm=lvm))
+        self.assertEqual((code, err), (0, ""))
 
     def test_sparse_target(self):
         phases = [("Joined", 0), ("SyncTarget", 10), ("Established", E)]

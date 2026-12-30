@@ -32,6 +32,11 @@ BUDGET = 128 * 1024 * 1024
 META_GROWTH = 1024 * 1024
 META_ABS = 4 * 1024 * 1024
 META_TOTAL = 8 * 1024 * 1024
+MIB = 1024 * 1024
+DATA_CHARGE = 128 * MIB
+DATA_RESERVE = 64 * MIB
+META_CHARGE = 1 * MIB
+META_RESERVE = 3 * MIB
 U64_MAX = (1 << 64) - 1
 ERROR = "copy usage comparison refused"
 
@@ -120,6 +125,14 @@ def check_copy(prev, p, peer):
     need(p["oos"] <= prev["oos"] and d >= qd)
 
 
+def held_fits(dt, du, mt, mu):
+    """One reading's free space covers one charge plus reserves (create.rs
+    POLICY: 128 MiB + 64 MiB data, 1 MiB + 3 MiB metadata)."""
+    return (du <= dt and mu <= mt
+            and dt - du >= DATA_CHARGE + DATA_RESERVE
+            and mt - mu >= META_CHARGE + META_RESERVE)
+
+
 def validate_monitor(lines, peer, left):
     """Validate one side's sample lines plus its `usage` line (no mapping).
 
@@ -137,9 +150,14 @@ def validate_monitor(lines, peer, left):
         need(p["i"] == idx)
         need((p["dt"], p["mt"]) == geom)
         need(p["du"] <= p["dt"] and p["mu"] <= p["mt"])
+        # Held: the LVM pair and each kernel read must each independently
+        # leave room for the one fixed charge plus policy reserves (equality
+        # passes). Used counters are never compared with each other.
+        need(held_fits(p["dt"], p["du"], p["mt"], p["mu"]))
         for k in (p["kb"], p["ka"]):
             need(k[0] % DATA_ALIGN == 0 and k[1] % META_ALIGN == 0)
             need(k[0] <= p["dt"] and k[1] <= p["mt"])
+            need(held_fits(p["dt"], k[0], p["mt"], k[1]))
         check_copy(prev, p, peer)
         prev = p
 

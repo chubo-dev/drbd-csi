@@ -7,7 +7,8 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import copy_measure as cm  # noqa: E402
 import copy_usage as cu  # noqa: E402
-from test_copy_usage import E, MiB, side, src_side, tgt_side  # noqa: E402
+from test_copy_usage import (  # noqa: E402
+    CHUNK, E, HELD_DT, MiB, held_tgt, side, src_side, tgt_side)
 
 RUN = "0123456789abcdef0123456789abcdef"
 HOSTS = ("csi12345678", "csi87654321")
@@ -105,6 +106,28 @@ class CopyMeasure(unittest.TestCase):
                 MADE[i][3], MADE[i][4], HOSTS[i], HOSTS[0], HOSTS[1], MADE[i][5],
                 INIT[i], PLAN[:-1])))
         self.assertEqual(len(h.calls), 3)
+
+    def test_held_free_space_boundary(self):
+        h = Harness(src=src_side(dt=256 * MiB), tgt=held_tgt())
+        out = make().collect(h.observe, h.detached, h.intact)
+        self.assertEqual(out, cu.compare(enc(h.src + h.tgt), LEFT))
+        self.assertEqual(len(h.calls), 3)
+
+    def test_held_insufficient_refused_before_detached(self):
+        low = [(CHUNK, CHUNK)] * 6
+        cases = (
+            (src_side(dt=256 * MiB - CHUNK), held_tgt()),
+            (src_side(), held_tgt(dt=HELD_DT - CHUNK)),
+            (src_side(), tgt_side(dt=128 * MiB)),
+            (src_side(), held_tgt(dt=HELD_DT - CHUNK, lvm=[(CHUNK, MiB)] * 6,
+                                  data=low[:5] + [(CHUNK, 128 * MiB)])),
+            (src_side(), held_tgt(data=low, lvm=[(CHUNK, MiB)] * 5
+                                  + [(CHUNK, 4 * MiB + 4096)])),
+        )
+        for src, tgt in cases:
+            h = Harness(src=src, tgt=tgt)
+            self.refuse(make(), h)
+            self.assertEqual([c[0] for c in h.calls], ["observe"])
 
     def test_sparse(self):
         h = self.same_count()
