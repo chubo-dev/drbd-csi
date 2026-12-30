@@ -1247,6 +1247,113 @@ async fn grpcurl_stale_create_reply_refused_after_recreate_with_active_writer() 
     s.shutdown().await;
 }
 
+/// A committed ControllerPublishVolume reply held across same-name volume
+/// replacement: the replacement's writer collides on boot, node and
+/// generation, differing only in the immutable volume ID. The late reply
+/// must be refused, and old-ID evidence must not touch the replacement
+/// across a journal reopen. Simulated claims only; no real release,
+/// freshness or fencing claim.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires external grpcurl"]
+async fn grpcurl_stale_publish_refused_after_same_name_replacement() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("journal");
+    let read = || std::fs::read(&path).expect("read journal");
+
+    let runtime = FakeRuntime::initialize_journal(journal(&path, true)).expect("init");
+    let s1 = Server::start(dir.path(), "a.sock", runtime.clone());
+    let s2 = Server::start(dir.path(), "b.sock", runtime.clone());
+    assert_created(&s1.ok("CreateVolume", CREATE).await);
+    let pause = runtime.arm_publish().expect("arm publish");
+    let reached = pause.reached;
+    let release = pause.release;
+
+    // The held deadline exceeds BOUND so only the release ends it.
+    let (held, (old, new, before)) = tokio::join!(
+        s1.call_within("ControllerPublishVolume", PUBLISH_A, "60"),
+        async {
+            let id = tokio::time::timeout(BOUND, reached)
+                .await
+                .expect("pause reached within bound")
+                .expect("committed id");
+            assert_eq!(id, ID);
+            let old = runtime.claim(ID).expect("claim").expect("active");
+            assert_eq!(old.node_id, "lab-a");
+
+            s2.refused("DeleteVolume", DELETE).await;
+            assert_eq!(runtime.claim(ID).expect("claim"), Some(old.clone()));
+            runtime.simulate_release(&old).expect("exact release");
+            s2.ok("DeleteVolume", DELETE).await;
+            assert_eq!(runtime.claim(ID).expect("claim"), None);
+
+            assert_eq!(volume_id(&s2.ok("CreateVolume", CREATE).await), ID2);
+            s2.ok("ControllerPublishVolume", PUBLISH_2_A).await;
+            let new = runtime.claim(ID2).expect("claim").expect("active");
+            assert_ne!(new.volume_id, old.volume_id);
+            assert_eq!(new.boot, old.boot, "same boot");
+            assert_eq!(new.node_id, old.node_id, "same node");
+            assert_eq!(new.generation, old.generation, "same generation");
+            assert_eq!(
+                FakeClaim {
+                    volume_id: ID2.to_owned(),
+                    ..old.clone()
+                },
+                new
+            );
+
+            let before = read();
+            release.send(()).expect("held publish still waiting");
+            (old, new, before)
+        }
+    );
+    assert_error(
+        "ControllerPublishVolume",
+        &held,
+        FAILED_PRECONDITION,
+        "FailedPrecondition",
+    );
+    assert!(
+        !deadline_reply(held.status.code(), &held.stderr),
+        "stale publish must not end in a deadline"
+    );
+    assert_eq!(read(), before, "stale reply must not mutate the journal");
+    assert_eq!(runtime.claim(ID).expect("claim"), None);
+    assert_eq!(runtime.claim(ID2).expect("claim"), Some(new.clone()));
+    s1.shutdown().await;
+    s2.shutdown().await;
+    drop(runtime);
+
+    let runtime = FakeRuntime::reopen_journal(journal(&path, false)).expect("reopen");
+    assert_eq!(read(), before, "reopen must not mutate the journal");
+    assert_eq!(runtime.claim(ID).expect("claim"), None);
+    assert_eq!(runtime.claim(ID2).expect("claim"), Some(new.clone()));
+    let s = Server::start(dir.path(), "c.sock", runtime.clone());
+
+    let out = s.call("ControllerPublishVolume", PUBLISH_A).await;
+    assert_error("ControllerPublishVolume", &out, NOT_FOUND, "NotFound");
+    assert_eq!(
+        runtime
+            .simulate_release(&old)
+            .expect_err("old evidence must not release the replacement")
+            .code(),
+        tonic::Code::FailedPrecondition
+    );
+    let out = s.call("ControllerUnpublishVolume", UNPUBLISH_A).await;
+    assert_json("ControllerUnpublishVolume", &out, EMPTY);
+    s.refused("ControllerUnpublishVolume", UNPUBLISH_2_A).await;
+    s.refused("DeleteVolume", DELETE_2).await;
+    assert_eq!(runtime.claim(ID2).expect("claim"), Some(new.clone()));
+    assert_capacity(&s.ok("GetCapacity", CAPACITY_LAB).await, "134217728");
+    assert_eq!(read(), before, "refusals must not mutate the journal");
+
+    runtime.simulate_release(&new).expect("exact release");
+    assert_eq!(runtime.claim(ID2).expect("claim"), None);
+    s.ok("ControllerUnpublishVolume", UNPUBLISH_2_A).await;
+    s.ok("DeleteVolume", DELETE_2).await;
+    assert_capacity(&s.ok("GetCapacity", CAPACITY_LAB).await, "268435456");
+    s.shutdown().await;
+}
+
 fn assert_refused(runtime: &FakeRuntime, evidence: &FakeClaim) {
     assert_eq!(
         runtime
