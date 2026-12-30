@@ -2671,6 +2671,41 @@ mod tests {
         }
     }
 
+    #[test]
+    fn transfer_brackets_each_sample_with_one_dump() {
+        use kernel::fake::*;
+        let st = [
+            big_line(400, 100),
+            big_line(410, 101),
+            big_line(420, 102),
+            big_line(405, 100),
+        ];
+        let w: Vec<_> = st.iter().cloned().map(big_st).collect();
+        let f = Rc::new(RefCell::new(big_layout(st.to_vec())));
+        let mut r = rig(vec![big_fits(), big_fits()]);
+        let (res, lines, seen, dumps) = go_transfer(&mut r, 2, f.clone(), None, false);
+        assert_eq!(res, Ok(false));
+        assert_eq!(dumps, 2);
+        // Each dump follows its pre guard read and precedes the post read.
+        assert_eq!(seen, [1, 3]);
+        assert_eq!(f.borrow().status_calls, 4);
+        assert_eq!(lines.len(), 3);
+        for (i, l) in lines[..2].iter().enumerate() {
+            let (b, a) = (&w[2 * i], &w[2 * i + 1]);
+            assert!(l.starts_with(&format!("sample {}", i + 1)));
+            assert!(l.ends_with(&format!(
+                "Held kernel_data_before={} kernel_meta_before={} kernel_data_after={} kernel_meta_after={} transfer k={}",
+                b.data_used, b.meta_used, a.data_used, a.meta_used, i + 1
+            )));
+        }
+        assert_ne!(w[0].data_used, w[1].data_used, "distinct before/after");
+        // Peak after the drop is retained in the unchanged summary.
+        assert!(lines[2].contains(&format!(
+            "data_peak={} data_last={}",
+            w[2].data_used, w[3].data_used
+        )));
+    }
+
     /// Cross-language conformance (Linux, unprivileged, simulated only): the
     /// real producer lines (source history for node 0, sparser target history
     /// for node 1) plus the real Bare detached formatter, fed to
@@ -2737,41 +2772,6 @@ mod tests {
         assert!(wrote.is_ok(), "stdin write failed");
         let status = status.expect("checker timed out or wait failed");
         assert_eq!(status.code(), Some(0), "wire conformance failed");
-    }
-
-    #[test]
-    fn transfer_brackets_each_sample_with_one_dump() {
-        use kernel::fake::*;
-        let st = [
-            big_line(400, 100),
-            big_line(410, 101),
-            big_line(420, 102),
-            big_line(405, 100),
-        ];
-        let w: Vec<_> = st.iter().cloned().map(big_st).collect();
-        let f = Rc::new(RefCell::new(big_layout(st.to_vec())));
-        let mut r = rig(vec![big_fits(), big_fits()]);
-        let (res, lines, seen, dumps) = go_transfer(&mut r, 2, f.clone(), None, false);
-        assert_eq!(res, Ok(false));
-        assert_eq!(dumps, 2);
-        // Each dump follows its pre guard read and precedes the post read.
-        assert_eq!(seen, [1, 3]);
-        assert_eq!(f.borrow().status_calls, 4);
-        assert_eq!(lines.len(), 3);
-        for (i, l) in lines[..2].iter().enumerate() {
-            let (b, a) = (&w[2 * i], &w[2 * i + 1]);
-            assert!(l.starts_with(&format!("sample {}", i + 1)));
-            assert!(l.ends_with(&format!(
-                "Held kernel_data_before={} kernel_meta_before={} kernel_data_after={} kernel_meta_after={} transfer k={}",
-                b.data_used, b.meta_used, a.data_used, a.meta_used, i + 1
-            )));
-        }
-        assert_ne!(w[0].data_used, w[1].data_used, "distinct before/after");
-        // Peak after the drop is retained in the unchanged summary.
-        assert!(lines[2].contains(&format!(
-            "data_peak={} data_last={}",
-            w[2].data_used, w[3].data_used
-        )));
     }
 
     #[test]

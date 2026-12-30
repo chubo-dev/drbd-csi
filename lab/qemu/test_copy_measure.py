@@ -129,6 +129,23 @@ class CopyMeasure(unittest.TestCase):
             self.refuse(make(), h)
             self.assertEqual([c[0] for c in h.calls], ["observe"])
 
+    def test_last_joined_dip_cannot_hide_copy_growth(self):
+        phases = [("Joined", 0), ("Joined", 0), ("SyncTarget", 1),
+                  ("Established", E), ("Established", E), ("Established", E)]
+        for extra in (0, 4096):
+            # Lifetime starts at 2 MiB. The copy starts at 1 MiB and
+            # peaks on the post guard of the first Established sample.
+            high = (2 * MiB, 2 * MiB)
+            meta = [high, (MiB, MiB), high, (2 * MiB, 2 * MiB + extra), high, high]
+            h = Harness(tgt=side(0, phases, [(CHUNK, CHUNK)] * 6, meta))
+            if extra:
+                self.refuse(make(), h)
+                self.assertEqual([c[0] for c in h.calls], ["observe"])
+            else:
+                result = make().collect(h.observe, h.detached, h.intact)
+                self.assertIn("window_meta_growth=1048576", result)
+                self.assertEqual(len(h.calls), 3)
+
     def test_sparse(self):
         h = self.same_count()
         out = make().collect(h.observe, h.detached, h.intact)

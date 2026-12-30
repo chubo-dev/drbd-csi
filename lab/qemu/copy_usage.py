@@ -185,6 +185,10 @@ def validate_monitor(lines, peer, left):
     _, dfirst, dpeak, _, mfirst, mpeak, _ = expect[:7]
     need(dpeak <= BUDGET)
     need(mpeak <= META_ABS and mpeak - mfirst <= META_GROWTH)
+    # Match Observation::window even when usage dipped before the last
+    # Joined reading. Lifetime growth alone can hide a copy overrun.
+    need(expect[10] - expect[9] <= BUDGET)
+    need(expect[13] - expect[12] <= META_GROWTH)
     return expect
 
 
