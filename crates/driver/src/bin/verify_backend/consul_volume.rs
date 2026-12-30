@@ -330,7 +330,7 @@ pub fn run_watch_snapshot<C: Connect>(
                 return Err(Unavailable);
             }
             let deadline = Instant::now() + EXCHANGE_TIMEOUT;
-            http::send_wire(&connect, &wire(port, path), deadline).map_err(|_| Unavailable)
+            http::send_indexed(&connect, &wire(port, path), deadline).map_err(|_| Unavailable)
         },
         || {
             output
@@ -925,6 +925,23 @@ mod tests {
             .into_bytes()
     }
 
+    /// Inserts raw header lines right after the status line.
+    fn with_headers(reply: Vec<u8>, lines: &[&str]) -> Vec<u8> {
+        let s = String::from_utf8(reply).unwrap();
+        let (status, rest) = s.split_once("\r\n").unwrap();
+        let mut out = format!("{status}\r\n");
+        for l in lines {
+            out.push_str(l);
+            out.push_str("\r\n");
+        }
+        out.push_str(rest);
+        out.into_bytes()
+    }
+
+    fn idx(reply: Vec<u8>, n: u64) -> Vec<u8> {
+        with_headers(reply, &[&format!("X-Consul-Index: {n}")])
+    }
+
     fn assert_order(reqs: &[String], n: usize) {
         assert_eq!(reqs.len(), n);
         let wait = format!(
@@ -946,18 +963,114 @@ mod tests {
     fn watch_snapshot_unchanged_and_changed_in_txn_get_txn_order() {
         let names = ["a", "b"];
         let snap = || snap_reply(&names, SNAP_META);
-        let (r, out, reqs) =
-            drive_watch_snap(&set_input(&names), vec![snap(), named_volume("a"), snap()]);
+        let (r, out, reqs) = drive_watch_snap(
+            &set_input(&names),
+            vec![snap(), idx(named_volume("a"), 20), snap()],
+        );
         assert_eq!(r, Ok(()));
         assert_eq!(out, "observed\nunchanged\n");
         assert_order(&reqs, 3);
         let (r, out, reqs) = drive_watch_snap(
             &set_input(&names),
-            vec![snap(), a_next(), snap_next(&names)],
+            vec![snap(), idx(a_next(), 30), snap_next(&names)],
         );
         assert_eq!(r, Ok(()));
         assert_eq!(out, "observed\nchanged\n");
         assert_order(&reqs, 3);
+        // Mixed-case name and OWS around the value are accepted.
+        let (r, out, _) = drive_watch_snap(
+            &set_input(&names),
+            vec![
+                snap(),
+                with_headers(named_volume("a"), &["x-CONSUL-index:\t 20 \t"]),
+                snap(),
+            ],
+        );
+        assert_eq!((r, out.as_str()), (Ok(()), "observed\nunchanged\n"));
+    }
+
+    /// Upper boundary: `u64::MAX` is accepted as an index by the transport and
+    /// confirms when it equals the decoded candidate modify index.
+    #[test]
+    fn watch_snapshot_accepts_max_index_boundary() {
+        let names = ["a", "b"];
+        let max = u64::MAX.to_string();
+        let lift = |v: Vec<u8>| {
+            String::from_utf8(v)
+                .unwrap()
+                .replace(r#""ModifyIndex":30"#, &format!(r#""ModifyIndex":{max}"#))
+                .into_bytes()
+        };
+        // The txn reply is unframed-length sensitive; rebuild it via reply().
+        let snap_max = {
+            let s = String::from_utf8(snap_next(&names)).unwrap();
+            let body = s.split_once("\r\n\r\n").unwrap().1.to_string();
+            reply(
+                "200 OK",
+                &String::from_utf8(lift(body.into_bytes())).unwrap(),
+            )
+        };
+        let get_max = {
+            let s = String::from_utf8(a_next()).unwrap();
+            let body = s.split_once("\r\n\r\n").unwrap().1.to_string();
+            reply(
+                "200 OK",
+                &String::from_utf8(lift(body.into_bytes())).unwrap(),
+            )
+        };
+        let (r, out, reqs) = drive_watch_snap(
+            &set_input(&names),
+            vec![
+                snap_reply(&names, SNAP_META),
+                idx(get_max, u64::MAX),
+                snap_max,
+            ],
+        );
+        assert_eq!((r, out.as_str()), (Ok(()), "observed\nchanged\n"));
+        assert_order(&reqs, 3);
+    }
+
+    /// Valid equal body with a bad blocking index refuses after `observed`
+    /// with no confirming txn and no retry: exactly two requests.
+    #[test]
+    fn watch_snapshot_refuses_bad_blocking_index() {
+        let names = ["a", "b"];
+        let snap = || snap_reply(&names, SNAP_META);
+        let over = "X-Consul-Index: 18446744073709551616";
+        let bad: Vec<(Vec<u8>, Vec<&str>)> = [
+            (false, vec!["X-Consul-Index: 19"]),
+            (false, vec!["X-Consul-Index: 21"]),
+            (false, vec![]),
+            (false, vec!["X-Consul-Index: abc"]),
+            (false, vec!["X-Consul-Index:"]),
+            (false, vec!["X-Consul-Index: 20", "X-Consul-Index: 20"]),
+            (false, vec!["X-Consul-Index: 20", "x-consul-INDEX: 20"]),
+            (false, vec!["X-Consul-Index: 20", "X-Consul-Index: 30"]),
+            (false, vec!["X-Consul-Index: 0"]),
+            (false, vec!["X-Consul-Index: +20"]),
+            (false, vec!["X-Consul-Index: -20"]),
+            (false, vec!["X-Consul-Index: 020"]),
+            (false, vec!["X-Consul-Index: 2 0"]),
+            (false, vec!["X-Consul-Index: 20\u{a0}"]),
+            (false, vec![over]),
+            // Changed body, index of the old modify.
+            (true, vec!["X-Consul-Index: 20"]),
+            (true, vec!["X-Consul-Index: 31"]),
+        ]
+        .into_iter()
+        .map(|(next, h)| (if next { a_next() } else { named_volume("a") }, h))
+        .collect();
+        for (body, headers) in bad {
+            let get = with_headers(body, &headers);
+            let confirm = snap();
+            let (r, out, reqs) = drive_watch_snap(
+                &set_input(&names),
+                vec![snap(), get, confirm.clone(), snap(), confirm],
+            );
+            assert_eq!(r, Err(Refused), "{headers:?}");
+            assert_eq!(out, "observed\n", "{headers:?}");
+            assert_order(&reqs, 2);
+        }
     }
 
     #[test]
@@ -994,18 +1107,18 @@ mod tests {
             .into_bytes();
         let cases: Vec<(Vec<Vec<u8>>, &str, usize)> = vec![
             // Sibling drift during the wait, first unchanged.
-            (vec![snap(), named_volume("a"), drifted()], "observed\n", 3),
+            (vec![snap(), idx(named_volume("a"), 20), drifted()], "observed\n", 3),
             // Sibling drift with the direct successor.
-            (vec![snap(), a_next(), String::from_utf8(drifted()).unwrap().replacen(
+            (vec![snap(), idx(a_next(), 30), String::from_utf8(drifted()).unwrap().replacen(
                 r#"volumes/a","Flags":15,"Value":"AWFi","CreateIndex":10,"ModifyIndex":20"#,
                 r#"volumes/a","Flags":20,"Value":"AWFi","CreateIndex":10,"ModifyIndex":30"#, 1).into_bytes()], "observed\n", 3),
             // Candidate lost before confirmation.
-            (vec![snap(), a_next(), snap()], "observed\n", 3),
-            (vec![snap(), named_volume("a"), epoch_drift()], "observed\n", 3),
-            (vec![snap(), gap, snap_next(&names)], "observed\n", 2),
-            (vec![snap(), replaced, snap_next(&names)], "observed\n", 2),
-            (vec![snap(), reply("200 OK", "[]"), snap()], "observed\n", 2),
-            (vec![snap(), named_volume("a"), reply("500 Internal Server Error", "")], "observed\n", 3),
+            (vec![snap(), idx(a_next(), 30), snap()], "observed\n", 3),
+            (vec![snap(), idx(named_volume("a"), 20), epoch_drift()], "observed\n", 3),
+            (vec![snap(), idx(gap, 30), snap_next(&names)], "observed\n", 2),
+            (vec![snap(), idx(replaced, 30), snap_next(&names)], "observed\n", 2),
+            (vec![snap(), idx(reply("200 OK", "[]"), 20), snap()], "observed\n", 2),
+            (vec![snap(), idx(named_volume("a"), 20), reply("500 Internal Server Error", "")], "observed\n", 3),
             (vec![drifted(), named_volume("a"), snap()], "", 1),
             (vec![], "", 1),
         ];

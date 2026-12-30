@@ -86,13 +86,16 @@ pub fn verify_snapshot(
 /// more atomic `get`-only transaction that must hold the epoch, that exact
 /// candidate and every original sibling unchanged. The candidate must be
 /// identical or the one direct same-incarnation successor. Returns only
-/// whether the first volume changed. Any failure stops at once: no retry,
+/// whether the first volume changed. `get` returns the blocking index (the
+/// pinned server sets it to exactly the entry's `ModifyIndex` for an
+/// existing single key) with the body; it must equal the decoded candidate's
+/// modify index, or nothing is confirmed. Any failure stops at once: no retry,
 /// rebase or listing. Siblings are confirmed, not watched; no completeness,
 /// writer drain, restore or ownership claim.
 pub fn watch_snapshot(
     input: &[u8],
     mut txn: impl FnMut(&[u8]) -> Result<Vec<u8>, Unavailable>,
-    get: impl FnOnce(&str) -> Result<Vec<u8>, Unavailable>,
+    get: impl FnOnce(&str) -> Result<(u64, Vec<u8>), Unavailable>,
     observed: impl FnOnce() -> Result<(), Unavailable>,
 ) -> Result<bool, Unavailable> {
     let receipts = parse_set(input).ok_or(Unavailable)?;
@@ -104,7 +107,11 @@ pub fn watch_snapshot(
     let r = &receipts[0];
     let key = format!("{ROOT}/{}/volumes/{}", r.epoch, r.name);
     let path = format!("/v1/kv/{key}?consistent&index={}&wait=1s", r.modify);
-    let next = decode_entry(&key, &get(&path)?).ok_or(Unavailable)?;
+    let (index, body) = get(&path)?;
+    let next = decode_entry(&key, &body).ok_or(Unavailable)?;
+    if index != next.version.modify {
+        return Err(Unavailable);
+    }
     let changed = if same(&next, r.create, r.modify, r.flags, &r.bytes) {
         false
     } else if next.version.create == r.create
