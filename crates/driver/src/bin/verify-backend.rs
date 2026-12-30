@@ -1,12 +1,15 @@
 //! Read-only `--backend=wonton` verification against a loopback OpenWonton.
 //!
 //! Usage: `verify-backend --backend=wonton --port=N
-//! [--checkpoint|--seed-checkpoint|--retire-checkpoint]`, `N` canonical
+//! [--checkpoint|--seed-checkpoint|--retire-checkpoint|--retire-seeded-checkpoint]`, `N` canonical
 //! decimal in 1024..=65535. `--checkpoint` selects the explicit checkpoint
 //! comparison; `--seed-checkpoint` first compares an independent original
 //! seed receipt manifest (first stdin line) with the current manifest;
 //! `--retire-checkpoint` (Unix only) additionally retires the locked local
-//! `wonton.checkpoint` once and prints `retired` instead of `matched`. Protocol and limits are documented in
+//! `wonton.checkpoint` once and prints `retired` instead of `matched`;
+//! `--retire-seeded-checkpoint` (Unix only) does the same with a file whose
+//! first line is the retained original seed manifest, compared mandatorily
+//! inside the same locked run. Protocol and limits are documented in
 //! `docs/design/store.md`. Prints `matched` and exits 0 only on success;
 //! every other outcome is an opaque nonzero exit.
 //!
@@ -40,13 +43,24 @@ mod retire;
 #[cfg(unix)]
 const RETIRE_FLAG: &str = "--retire-checkpoint";
 
-/// Validates the retirement form, returning selection and port.
+/// Optional exact final argument selecting one-shot seeded retirement: the
+/// locked `wonton.checkpoint` holds the original seed manifest line first,
+/// and the seed comparison is mandatory within the same locked run.
 #[cfg(unix)]
-fn parse_retire(args: &[String]) -> Option<Result<(&str, u16), Refused>> {
-    match args {
-        [head @ .., last] if head.len() == 2 && last == RETIRE_FLAG => Some(parse_args(head)),
-        _ => None,
-    }
+const RETIRE_SEEDED_FLAG: &str = "--retire-seeded-checkpoint";
+
+/// Validates the retirement forms, returning profile, selection and port.
+/// The profile comes only from the exact flag, never from file contents.
+#[cfg(unix)]
+fn parse_retire(args: &[String]) -> Option<Result<(retire::Profile, &str, u16), Refused>> {
+    let profile = match args {
+        [head @ .., last] if head.len() == 2 && last == RETIRE_FLAG => retire::Profile::Legacy,
+        [head @ .., last] if head.len() == 2 && last == RETIRE_SEEDED_FLAG => {
+            retire::Profile::Seeded
+        }
+        _ => return None,
+    };
+    Some(parse_args(&args[..2]).map(|(s, p)| (profile, s, p)))
 }
 
 fn parse_port(arg: &str) -> Result<u16, Refused> {
@@ -256,10 +270,11 @@ fn main() -> ExitCode {
     }
     #[cfg(unix)]
     if let Some(parsed) = parse_retire(&args) {
-        let outcome = parsed.and_then(|(selection, port)| {
+        let outcome = parsed.and_then(|(profile, selection, port)| {
             let transport = http::HttpTransport::new(http::Loopback { port }, port);
             let mut stdout = io::stdout();
             retire::run_retire(
+                profile,
                 selection,
                 &transport,
                 std::path::Path::new("."),
