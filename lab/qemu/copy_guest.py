@@ -2,7 +2,9 @@
 
 Import-only, disabled experiment; live execution has not been performed.
 Standard library only, so it can stand alone in the guest. There is no main,
-no exec, no filesystem access, no pin installation and no shell.
+no exec, no network and no shell. The only filesystem access is the
+import-only pin handoff (`install_pins`, `dispatch_pinned`) in a preverified
+private per-guest directory; a pin file grants no storage authority.
 
 `dispatch(original, expected, execute)` is for a future isolated forced-command
 wrapper. `expected` is one side's immutable pin pair `(monitor, pair)` of
@@ -17,8 +19,10 @@ pins, a clean environment, original custody and phase ordering. Matching grants
 no storage authority. Failures are opaque and never retried.
 """
 
+import os
 import re
 import shlex
+import stat
 
 BINARY = "/root/guest_inventory"
 PREFIX = "exec " + BINARY + " "
@@ -96,6 +100,128 @@ def _pins_ok(mon, pair):
     if len(set(boots)) != 4 or len(set(ids)) != 6:
         return False
     return f[11 + 7 * i] == boot and f[12 + 7 * i:15 + 7 * i] == [vg, pool, lv]
+
+
+PIN_FILE = "copy-pins"
+_MAX_PIN_FILE = 2 * MAX_COMMAND + 2
+
+
+def _private_dir(directory):
+    """Open a preverified private per-guest directory (trusted immutable
+    parent, no untrusted writers) and return its fd, or raise."""
+    if type(directory) is not str or not directory.startswith("/"):
+        _refuse()
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+                 | os.O_CLOEXEC)
+    try:
+        st = os.fstat(fd)
+        if (not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid()
+                or st.st_mode & 0o077):
+            _refuse()
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _encode(pins):
+    if (type(pins) is not tuple or len(pins) != 2
+            or not all(type(p) is str for p in pins) or pins[0] == pins[1]):
+        return None
+    if not _pins_ok(_words(pins[0]), _words(pins[1])):
+        return None
+    if _words(pins[0])[0] != "monitor-copy":
+        return None
+    return (pins[0] + "\n" + pins[1] + "\n").encode("ascii")
+
+
+def install_pins(directory, pins):
+    """Create the fixed exclusive 0600 pin file once (never replaced or
+    deleted) holding canonical ASCII monitor LF detached LF, then fsync the
+    file and the directory. Raises GuestRefused on any failure."""
+    ok = False
+    try:
+        data = _encode(pins)
+        if data is not None:
+            dfd = _private_dir(directory)
+            try:
+                fd = os.open(PIN_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                             | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600,
+                             dir_fd=dfd)
+                try:
+                    st = os.fstat(fd)
+                    if (stat.S_ISREG(st.st_mode) and st.st_nlink == 1
+                            and st.st_uid == os.geteuid()
+                            and stat.S_IMODE(st.st_mode) == 0o600):
+                        view = memoryview(data)
+                        while view:
+                            n = os.write(fd, view)
+                            if n <= 0:
+                                raise OSError()
+                            view = view[n:]
+                        os.fsync(fd)
+                        ok = True
+                finally:
+                    os.close(fd)
+                if ok:
+                    os.fsync(dfd)
+            finally:
+                os.close(dfd)
+    except Exception:
+        ok = False
+    if not ok:
+        _refuse()
+
+
+def _load(directory):
+    dfd = _private_dir(directory)
+    try:
+        fd = os.open(PIN_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                     | os.O_CLOEXEC, dir_fd=dfd)
+    finally:
+        os.close(dfd)
+    try:
+        st = os.fstat(fd)
+        if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1
+                or st.st_uid != os.geteuid()
+                or stat.S_IMODE(st.st_mode) != 0o600
+                or not 0 < st.st_size <= _MAX_PIN_FILE):
+            return None
+        data = b""
+        while len(data) <= _MAX_PIN_FILE:
+            chunk = os.read(fd, _MAX_PIN_FILE + 1 - len(data))
+            if not chunk:
+                break
+            data += chunk
+    finally:
+        os.close(fd)
+    if len(data) != st.st_size:
+        return None
+    text = data.decode("ascii")
+    parts = text.split("\n")
+    if len(parts) != 3 or parts[2] != "":
+        return None
+    pins = (parts[0], parts[1])
+    if _encode(pins) != data:
+        return None
+    return pins
+
+
+def dispatch_pinned(directory, original, execute):
+    """dispatch() against pins read from the private per-guest directory.
+    Pins never come from SSH_ORIGINAL_COMMAND. Any failure, including an
+    executor exception, raises a fixed unchained GuestRefused."""
+    ok = False
+    try:
+        pins = _load(directory)
+        if pins is not None:
+            out = dispatch(original, pins, execute)
+            ok = True
+    except Exception:
+        ok = False
+    if not ok:
+        _refuse()
+    return out
 
 
 def dispatch(original, expected, execute):

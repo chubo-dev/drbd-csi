@@ -13,6 +13,7 @@ detach. A later legitimate starting record is left to `trial._check()`.
 """
 
 import _thread
+import math
 import os
 import time
 import weakref
@@ -20,6 +21,7 @@ import weakref
 import copy_measure as cm
 import copy_ssh as cs
 import initial as ini
+import initial_ssh as issh
 
 # Per-process, single-threaded spent registry keyed by the trial's native
 # per-trial lock, created exactly once by BlankTrial.__init__ (initial.Trial).
@@ -88,6 +90,26 @@ def _derive(trial, samples):
 def collect_trial(trial, samples, endpoints, detached_ready, intact, deadline, *,
                   on_joined=None):
     """Return the redacted comparison text or raise a fixed MeasureError."""
+    return _collect(trial, samples, endpoints, detached_ready, intact, deadline,
+                    on_joined, None)
+
+
+def collect_pinned_trial(trial, samples, endpoints, detached_ready, intact,
+                         deadline, install, *, on_joined=None):
+    """Like collect_trial, but first deliver each side's independent
+    copy_ssh.commands(m, i) pins through the mandatory trusted controller
+    callback install(i, pins, deadline), side 0 then side 1, before any child
+    starts. install must return exactly True; it is never retried. The install
+    channel is separate from SSH_ORIGINAL_COMMAND. Live authenticated delivery
+    and original identity remain external trusted prerequisites."""
+    if not callable(install):
+        _refuse()
+    return _collect(trial, samples, endpoints, detached_ready, intact, deadline,
+                    on_joined, install)
+
+
+def _collect(trial, samples, endpoints, detached_ready, intact, deadline,
+             on_joined, install):
     if type(trial) is not ini.BlankTrial:
         _refuse()
     key = _key(trial)
@@ -128,6 +150,37 @@ def collect_trial(trial, samples, endpoints, detached_ready, intact, deadline, *
             return pinned() and intact() is True and pinned()
         except Exception:
             return False
+
+    if install is not None:
+        # Spent already: any failure below stops permanently, before children.
+        ok = False
+        try:
+            ok = (issh.endpoints_ok(endpoints) and type(deadline) is float
+                  and math.isfinite(deadline) and time.monotonic() < deadline)
+            if ok:
+                eps = (tuple(endpoints[0]), tuple(endpoints[1]))
+                cmds = (cs.commands(m, 0), cs.commands(m, 1))
+
+                def held():
+                    return (guarded() and endpoints == eps
+                            and time.monotonic() < deadline)
+
+                for i in (0, 1):
+                    if not held():
+                        ok = False
+                        break
+                    if install(i, cmds[i], deadline) is not True:
+                        ok = False
+                        break
+                    if not held():
+                        ok = False
+                        break
+                ok = ok and held() and not state[0]
+        except Exception:
+            ok = False
+        if not ok:
+            state[0] = True
+            _refuse()
 
     try:
         out = cs.collect_ssh(m, endpoints, detached_ready, guarded, deadline,
