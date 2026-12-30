@@ -72,7 +72,7 @@ class CopyPinned(unittest.TestCase):
         os.chmod(d, 0o700)
         return d
 
-    def install(self, i, pins, deadline):
+    def install(self, i, pins, deadline, held):
         self.events.append(("install", i))
         self.installed.append((i, pins))
         cg.install_pins(self.roots[i], pins)
@@ -118,14 +118,14 @@ class CopyPinned(unittest.TestCase):
         CopyProcess.assert_clean(self, k)
 
     def test_wrong_side_delivery(self):
-        def swapped(i, pins, deadline):
+        def swapped(i, pins, deadline, held):
             self.events.append(("install", i))
             cg.install_pins(self.roots[1 - i], pins)
             return True
         self.refused(Kids(asym()), install=swapped)
 
     def test_second_install_loss(self):
-        def lose(i, pins, deadline):
+        def lose(i, pins, deadline, held):
             self.events.append(("install", i))
             if i == 1:
                 return None
@@ -138,7 +138,7 @@ class CopyPinned(unittest.TestCase):
         for res in (1, "True", RuntimeError("secret")):
             self.setUp()
 
-            def bad(i, pins, deadline, res=res):
+            def bad(i, pins, deadline, held, res=res):
                 self.events.append(("install", i))
                 if isinstance(res, Exception):
                     raise res
@@ -154,7 +154,7 @@ class CopyPinned(unittest.TestCase):
         self.assertEqual(self.events, [])
 
     def test_reentry_from_install(self):
-        def nested(i, pins, deadline):
+        def nested(i, pins, deadline, held):
             self.events.append(("install", i))
             with self.assertRaises(cm.MeasureError):
                 ct.collect_pinned_trial(self.t, SAMPLES_SRC, EPS, None,

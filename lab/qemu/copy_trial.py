@@ -98,9 +98,9 @@ def collect_pinned_trial(trial, samples, endpoints, detached_ready, intact,
                          deadline, install, *, on_joined=None):
     """Like collect_trial, but first deliver each side's independent
     copy_ssh.commands(m, i) pins through the mandatory trusted controller
-    callback install(i, pins, deadline), side 0 then side 1, before any child
-    starts. install must return exactly True; it is never retried. The install
-    channel is separate from SSH_ORIGINAL_COMMAND. Live authenticated delivery
+    callback install(i, pins, deadline, held), side 0 then side 1, before any child
+    starts. Poll held before dispatch and during transfer. The callback
+    must return exactly True and is never retried. The install channel is separate from SSH_ORIGINAL_COMMAND. Live authenticated delivery
     and original identity remain external trusted prerequisites."""
     if not callable(install):
         _refuse()
@@ -169,7 +169,7 @@ def _collect(trial, samples, endpoints, detached_ready, intact, deadline,
                     if not held():
                         ok = False
                         break
-                    if install(i, cmds[i], deadline) is not True:
+                    if install(i, cmds[i], deadline, held) is not True:
                         ok = False
                         break
                     if not held():

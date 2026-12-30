@@ -4,6 +4,7 @@ pipe children standing in for ssh (running copy_guest.receive on stdin), then
 pinned SSH measurement routed through dispatch_pinned to inert Kids. No SSH,
 network, guest, storage or live run."""
 
+import hashlib
 import io
 import os
 import subprocess
@@ -36,13 +37,16 @@ import sys, time
 sys.path.insert(0, sys.argv[1])
 import copy_guest as cg
 root, sel, mode = sys.argv[2], sys.argv[3], sys.argv[4]
+if mode == "unsolicited":
+    sys.stdout.buffer.write(b"installed-v1\n")
+    sys.exit(0)
 if mode == "hang":
     time.sleep(60)
 out = cg.receive(root, sel, sys.stdin.buffer)
 if mode == "lost":
     sys.exit(0)
 if mode == "badack":
-    out = b"installed-v2\n"
+    out = cg.install_ack(b"other run")
 if mode == "extra":
     out += b"x"
 sys.stdout.buffer.write(out)
@@ -163,6 +167,22 @@ class CopyInstall(unittest.TestCase):
             self.run_install(Kids(asym()))
         self.assertEqual(len(self.events), n)
 
+    def test_unsolicited_fixed_ack_without_read(self):
+        self.check_fail_side("unsolicited")
+        self.assertFalse(os.path.exists(self.pin(0)))
+
+    def test_trial_drift_after_spawn_before_send(self):
+        real = InstallRouter.__call__
+
+        def drift(router, cmd, **kw):
+            child = real(router, cmd, **kw)
+            self.t._poisoned = True
+            return child
+
+        with mock.patch.object(InstallRouter, "__call__", drift):
+            self.check_fail_side("ok")
+        self.assertFalse(os.path.exists(self.pin(0)))
+
     def test_wrong_ack(self):
         self.check_fail_side("badack")
         self.assertTrue(os.path.exists(self.pin(0)))  # left for disposal
@@ -235,7 +255,8 @@ class Receive(unittest.TestCase):
 
     def test_ok_then_no_second_install(self):
         self.assertEqual(cg.receive(self.root, ci.SELECTOR,
-                                    io.BytesIO(self.data)), ci.ACK)
+                                    io.BytesIO(self.data)),
+                         b"installed-v2 " + hashlib.sha256(self.data).hexdigest().encode() + b"\n")
         self.bad(ci.SELECTOR, self.data)
 
     def test_malformed(self):

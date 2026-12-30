@@ -19,6 +19,7 @@ pins, a clean environment, original custody and phase ordering. Matching grants
 no storage authority. Failures are opaque and never retried.
 """
 
+import hashlib
 import os
 import re
 import shlex
@@ -208,14 +209,18 @@ def _load(directory):
 
 
 INSTALL_SELECTOR = "exec /root/copy-install"
-INSTALL_ACK = b"installed-v1\n"
+
+
+def install_ack(data):
+    """Bind the receipt to both commands, including the fresh run and side."""
+    return b"installed-v2 " + hashlib.sha256(data).hexdigest().encode("ascii") + b"\n"
 
 
 def receive(directory, original, stream):
     """Import-only guest install receiver. Requires the exact constant
     selector, then reads at most one bounded canonical ASCII pin file (monitor
     LF detached LF) from the binary stream through EOF, installs it once with
-    install_pins, rereads the same pins, and returns the fixed ack bytes for
+    install_pins, rereads the same pins, and returns the content-bound ack bytes for
     the caller to write. Never executes, evaluates or prints anything. Any
     failure raises a fixed unchained GuestRefused."""
     ok = False
@@ -240,7 +245,7 @@ def receive(directory, original, stream):
         ok = False
     if not ok:
         _refuse()
-    return INSTALL_ACK
+    return install_ack(data)
 
 
 def dispatch_pinned(directory, original, execute):
