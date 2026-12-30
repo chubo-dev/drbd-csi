@@ -190,10 +190,11 @@ stable key, reset tokens yield `Gap` and `node_uid` is on persistent storage.
 
 `verify-backend --backend=wonton --port=N` runs the read-only
 `wonton::bootstrap::verify_backend` check against an OpenWonton server on
-`127.0.0.1:N` (canonical decimal, 1024..=65535). Only the optional final argument
-`--checkpoint` described below is also accepted. It never writes and does not use the scratch prefix.
+`127.0.0.1:N` (canonical decimal, 1024..=65535). The optional final argument selects one of
+`--checkpoint`, `--seed-checkpoint` or, on Unix, `--retire-checkpoint`.
+No mode writes to the service or uses the scratch prefix.
 
-Without `--checkpoint`, stdin carries three LF-terminated JSON lines from a trusted supervisor:
+Without an optional argument, stdin carries three LF-terminated JSON lines from a trusted supervisor:
 
 1. Manifest, at most 36 MiB including the LF:
    `{"generation":G,"epoch_index":u64,"slots":[{"key":str,"created":u64,"modified":u64,"record":hex}]}`
@@ -264,6 +265,35 @@ fenced and drained, or refuses. Writers must mark the state dirty, outside the
 restore domain, before any write, and every restore must still provision a
 fresh namespace and epoch. An untrusted or stale provider remains an external
 blocker. This mode is not a provider and enables no writes.
+
+#### Seed receipt comparison (`--seed-checkpoint`)
+
+`verify-backend --backend=wonton --port=N --seed-checkpoint` is a stricter
+`--checkpoint` for a bounded serial bootstrap profile only. The trusted
+external provider reserves a never-used namespace and epoch, predeclares every
+key before any provisioning, creates each slot empty with a separate serial
+CAS create, and retains the original positive seed receipts outside the
+restore domain. Stdin carries first the complete original seed manifest, then
+the current comparison manifest (both in the manifest format above), then
+exactly the `--checkpoint` prompts and answers.
+
+Before any prompt or GET, `verify_seed_checkpoint` validates both manifests
+and requires identical generation, `epoch_index`, slot count, ordered keys and
+`created` indices. Every seed must be empty with `created == modified`,
+created strictly increasing after `epoch_index`, and every changed current
+slot must have `modified` greater than the last seed creation. Updated record
+bytes are not otherwise restricted. Omitted, extra, reordered, stale,
+pre-epoch, malformed, recreated or overlapping seeds cause refusal. A
+same-byte update cannot serve as a seed. The `--checkpoint` comparison then runs unchanged, so
+hold loss, 403/404 or changed live state refuse without retry. Success prints
+`matched` and grants no authority or local retirement.
+
+This closes the case where a truncated manifest and equally truncated current
+answers would match, but only relative to the receipts. History omitted from
+both the trusted receipts and the inventory remains undetectable. Independent
+complete history, the current generation, external and internal writer drain
+and a fresh restore namespace remain essential. Listing or a 404 is never
+authority.
 
 #### Local checkpoint retirement (`--retire-checkpoint`)
 

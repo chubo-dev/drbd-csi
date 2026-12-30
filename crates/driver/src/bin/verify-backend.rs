@@ -1,8 +1,10 @@
 //! Read-only `--backend=wonton` verification against a loopback OpenWonton.
 //!
 //! Usage: `verify-backend --backend=wonton --port=N
-//! [--checkpoint|--retire-checkpoint]`, `N` canonical decimal in
-//! 1024..=65535. `--checkpoint` selects the explicit checkpoint comparison;
+//! [--checkpoint|--seed-checkpoint|--retire-checkpoint]`, `N` canonical
+//! decimal in 1024..=65535. `--checkpoint` selects the explicit checkpoint
+//! comparison; `--seed-checkpoint` first compares an independent original
+//! seed receipt manifest (first stdin line) with the current manifest;
 //! `--retire-checkpoint` (Unix only) additionally retires the locked local
 //! `wonton.checkpoint` once and prints `retired` instead of `matched`. Protocol and limits are documented in
 //! `docs/design/store.md`. Prints `matched` and exits 0 only on success;
@@ -17,7 +19,9 @@ use std::io::{self, BufRead, Write};
 use std::process::ExitCode;
 
 use drbd_csi::wonton::Transport;
-use drbd_csi::wonton::bootstrap::{BACKEND_SELECTION, Refused, verify_backend, verify_checkpoint};
+use drbd_csi::wonton::bootstrap::{
+    BACKEND_SELECTION, Refused, verify_backend, verify_checkpoint, verify_seed_checkpoint,
+};
 
 #[path = "verify_backend/consul.rs"]
 mod consul;
@@ -98,6 +102,40 @@ fn run_checkpoint(
 ) -> Result<(), Refused> {
     let manifest = input::read_manifest(input)?;
     verify_checkpoint(selection, transport, &manifest, || {
+        output
+            .write_all(b"checkpoint\n")
+            .and_then(|()| output.flush())
+            .map_err(|_| Refused)?;
+        input::read_checkpoint(input)
+    })
+}
+
+/// Optional exact final argument selecting seed receipt plus checkpoint
+/// comparison.
+const SEED_CHECKPOINT_FLAG: &str = "--seed-checkpoint";
+
+/// Validates the seed checkpoint form, returning selection and port.
+fn parse_seed(args: &[String]) -> Option<Result<(&str, u16), Refused>> {
+    match args {
+        [head @ .., last] if head.len() == 2 && last == SEED_CHECKPOINT_FLAG => {
+            Some(parse_args(head))
+        }
+        _ => None,
+    }
+}
+
+/// Reads the original seed manifest, then the current manifest, then runs
+/// the seed checkpoint comparison with the same on-demand prompts as
+/// [`run_checkpoint`]. Seed mismatch refuses before any prompt or request.
+fn run_seed_checkpoint(
+    selection: &str,
+    transport: &impl Transport,
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+) -> Result<(), Refused> {
+    let seeds = input::read_manifest(input)?;
+    let manifest = input::read_manifest(input)?;
+    verify_seed_checkpoint(selection, transport, &seeds, &manifest, || {
         output
             .write_all(b"checkpoint\n")
             .and_then(|()| output.flush())
@@ -202,6 +240,21 @@ fn main() -> ExitCode {
             )?;
             stdout
                 .write_all(b"retired\n")
+                .and_then(|()| stdout.flush())
+                .map_err(|_| Refused)
+        });
+        return match outcome {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(Refused) => ExitCode::FAILURE,
+        };
+    }
+    if let Some(parsed) = parse_seed(&args) {
+        let outcome = parsed.and_then(|(selection, port)| {
+            let transport = http::HttpTransport::new(http::Loopback { port }, port);
+            let mut stdout = io::stdout();
+            run_seed_checkpoint(selection, &transport, &mut io::stdin().lock(), &mut stdout)?;
+            stdout
+                .write_all(b"matched\n")
                 .and_then(|()| stdout.flush())
                 .map_err(|_| Refused)
         });
