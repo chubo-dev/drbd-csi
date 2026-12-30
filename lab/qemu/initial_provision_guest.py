@@ -1,8 +1,8 @@
 #!/usr/bin/python3 -IB
 """Disabled guest counterpart of the issue 12 provision RPC (initial_pair_rpc).
 
-Not installed or wired anywhere. A future trusted launcher may install a
-pinned copy as /root/initial-provision. Requires a trusted forced command,
+A future trusted launcher may install separately pinned identical copies as
+/root/initial-provision and /root/initial-observer. Requires a trusted forced command,
 an isolated immutable payload and config, exclusive device custody and a
 parent-loss watchdog with one fixed cutoff across all operations. The
 subprocess timeout only bounds a single wait, never extends that cutoff.
@@ -78,6 +78,19 @@ class Guest:
         r = subprocess.run(list(argv), stdin=subprocess.DEVNULL, capture_output=True,
                            env=dict(ENV), cwd=self.p(cwd), timeout=120, shell=False)
         return r.returncode, r.stdout, r.stderr
+
+    def schedule_reboot(self):
+        """Real guest only; never called by tests. Scheduled is not rebooted."""
+        os.sync()
+        subprocess.Popen(["/usr/bin/python3", "-I", "-B", "-c", REBOOT], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, cwd="/",
+                         env={"PATH": ENV["PATH"], "LC_ALL": "C"}, close_fds=True,
+                         start_new_session=True, shell=False)
+
+
+REBOOT = ("import os, time\ntime.sleep(2)\n"
+          "os.execve('/sbin/reboot', ['/sbin/reboot'], "
+          "{'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LC_ALL': 'C'})\n")
 
 
 def cmd(g, argv, cwd="/root"):
@@ -457,7 +470,107 @@ def handle(g, stdin, stdout):
     stdout.flush()
 
 
+OBSERVER = "/root/initial-observer"
+_MODES = {"reboot": ("reboot\n", "armed-v1"), "postboot": ("identify\n", "observed-v1")}
+OBS_ATTEMPT = "/root/initial-observe-attempt-"
+ARMED = "/root/initial-armed"
+
+
+def evidence(g, f, host, uuid):
+    """Full durable record of this exact trial after create and deactivation.
+    Returns (original boot, ids, current boot); performs no storage effect."""
+    need(plan(g) == f)
+    privdir(g, "/root/lifecycle")
+    oboot = privread(g, "/root/lifecycle/boot")[:-1]
+    need(_BOOT.match(oboot) and oboot[14] == "4" and oboot[19] in "89ab")
+    j = " ".join(f)
+    need(privread(g, "/root/initial-attempt-scan") == "attempt-v1 scan %s %s\n" % (j, oboot))
+    need(privread(g, "/root/initial-scanned") == "scanned-v1 %s %s\n" % (j, oboot))
+    # The private LVM filter and guest identity must hold before any report.
+    boot = identity(g, host, uuid)
+    quiet(g)
+    ids = pool(g, trial=True)
+    for o in _OPS:
+        need(privread(g, "/root/initial-attempt-" + o) == "attempt-v1 %s %s %s\n" % (o, j, oboot))
+        need(privread(g, "/root/initial-done-" + o)
+             == "done-v1 %s %s %s\n" % (o, j, " ".join(ids[:3])))
+    intent = canonical(f, host, ids[1:3], oboot)
+    for path, want in (("identity", "%s %s\n" % tuple(ids[1:3])), ("oracle", ids[3] + "\n"),
+                       ("intent", intent), ("intent.copy", intent),
+                       ("create-observed", "observed-v1 %s %s" % (ids[3], intent))):
+        need(privread(g, "/root/lifecycle/" + path) == want)
+    need(identity(g, host, uuid) == boot)
+    quiet(g)
+    return oboot, ids, boot
+
+
+def observe(g, mode, stdin, stdout):
+    """One planned reboot arm, then one changed-boot observation, per trial.
+    Proves neither authority nor binding. Any fault is terminal: dispose."""
+    need(mode in _MODES)
+    want_req, tag = _MODES[mode]
+    f = plan(g)
+    _, side, left, right, uuid = f
+    host = (left, right)[int(side)]
+    snap = evidence(g, f, host, uuid)
+    oboot, ids, boot = snap
+    bind = "%s %s %s\n" % (" ".join(f), oboot, " ".join(ids))
+    rec = {OBS_ATTEMPT + "reboot": "observe-v1 reboot " + bind, ARMED: "armed-v1 " + bind,
+           OBS_ATTEMPT + "postboot": "observe-v1 postboot " + bind}
+
+    def markers(present):
+        for path, text in rec.items():
+            if path in present:
+                need(privread(g, path) == text)
+            else:
+                need(absent(g, path))
+
+    if mode == "reboot":
+        need(boot == oboot)
+        markers(())
+    else:
+        need(boot != oboot)
+        markers((OBS_ATTEMPT + "reboot", ARMED))
+    mine = OBS_ATTEMPT + mode
+    exclusive(g, mine, rec[mine])
+    done = (OBS_ATTEMPT + "reboot",) if mode == "reboot" else tuple(rec)
+    markers(done)
+    stdout.write(("ready-v1 %s %s %s\n" % (host, uuid, boot)).encode("ascii"))
+    stdout.flush()
+    data = b""
+    while True:
+        ch = stdin.read(MAX + 1 - len(data))
+        if not ch:
+            break
+        data += ch
+        need(len(data) <= MAX)
+    need(data == want_req.encode("ascii"))
+    need(evidence(g, f, host, uuid) == snap)
+    markers(done)
+    if mode == "reboot":
+        exclusive(g, ARMED, rec[ARMED])
+        done = done + (ARMED,)
+        need(evidence(g, f, host, uuid) == snap)
+        markers(done)
+        try:
+            g.schedule_reboot()
+        except OSError:
+            # The durable arm is spent even if the child could not start.
+            raise Fail() from None
+    stdout.write(("%s %s %s %s\n" % (tag, host, uuid, boot)).encode("ascii"))
+    stdout.flush()
+
+
 def main():
+    if sys.argv[0] == OBSERVER:
+        if (len(sys.argv) != 2 or sys.argv[1] not in _MODES or not sys.flags.isolated
+                or not sys.flags.dont_write_bytecode or "SSH_ORIGINAL_COMMAND" in os.environ):
+            return 1
+        try:
+            observe(Guest(), sys.argv[1], sys.stdin.buffer, sys.stdout.buffer)
+        except BaseException:
+            return 1
+        return 0
     command = os.environ.get("SSH_ORIGINAL_COMMAND")
     if (len(sys.argv) != 1 or not sys.flags.isolated or
             command not in ("exec /root/initial-provision", SCAN_COMMAND)):
