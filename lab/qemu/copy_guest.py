@@ -207,6 +207,42 @@ def _load(directory):
     return pins
 
 
+INSTALL_SELECTOR = "exec /root/copy-install"
+INSTALL_ACK = b"installed-v1\n"
+
+
+def receive(directory, original, stream):
+    """Import-only guest install receiver. Requires the exact constant
+    selector, then reads at most one bounded canonical ASCII pin file (monitor
+    LF detached LF) from the binary stream through EOF, installs it once with
+    install_pins, rereads the same pins, and returns the fixed ack bytes for
+    the caller to write. Never executes, evaluates or prints anything. Any
+    failure raises a fixed unchained GuestRefused."""
+    ok = False
+    try:
+        if type(original) is str and original == INSTALL_SELECTOR:
+            data = b""
+            while len(data) <= _MAX_PIN_FILE:
+                chunk = stream.read(_MAX_PIN_FILE + 1 - len(data))
+                if type(chunk) is not bytes:
+                    raise OSError()
+                if not chunk:
+                    break
+                data += chunk
+            if 0 < len(data) <= _MAX_PIN_FILE:
+                parts = data.decode("ascii").split("\n")
+                if len(parts) == 3 and parts[2] == "":
+                    pins = (parts[0], parts[1])
+                    if _encode(pins) == data:
+                        install_pins(directory, pins)
+                        ok = _load(directory) == pins
+    except Exception:
+        ok = False
+    if not ok:
+        _refuse()
+    return INSTALL_ACK
+
+
 def dispatch_pinned(directory, original, execute):
     """dispatch() against pins read from the private per-guest directory.
     Pins never come from SSH_ORIGINAL_COMMAND. Any failure, including an
