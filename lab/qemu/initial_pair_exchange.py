@@ -89,8 +89,9 @@ def _close_all(fds):
 # ---------------------------------------------------------------- producer
 
 class _Producer(threading.Thread):
-    """Guardian-side bounded producer. make(pairs) is the test-only factory
-    returning (plans, retained_original_fds); originals stay owned here until
+    """Guardian-side bounded producer. make(run_id, pairs, guard) is the
+    test-only factory (seeding via initial_pair_seed.stage) returning
+    (plans, retained_original_fds); originals stay owned here until
     retire() after the controller was reaped."""
 
     def __init__(self, sock, pairs, parent_fd, deadline, make, serve=None):
@@ -137,7 +138,9 @@ class _Producer(threading.Thread):
         if buf != want:
             raise _Stop("xc-request")
         self._guard()
-        plans, retained = self._make(self._pairs)
+        # Verified run (exact request + EOF), ordered pairs and the one guard:
+        # the trusted factory seeds both initial-plans before any disk.
+        plans, retained = self._make(self._run_id, self._pairs, self._guard)
         with self._lock:
             if self._retired:
                 _close_all(retained)

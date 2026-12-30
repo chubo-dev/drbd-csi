@@ -6,8 +6,9 @@ pinned copy as /root/initial-provision. Requires a trusted forced command,
 an isolated immutable payload and config, exclusive device custody and a
 parent-loss watchdog with one fixed cutoff across all operations. The
 subprocess timeout only bounds a single wait, never extends that cutoff.
-The controller must seed initial-plan before disk creation and its trusted
-scanner must write initial-scanned only after a full blank scan on this boot.
+The controller seeds initial-plan before disk creation (initial_pair_seed);
+this stage itself writes initial-scanned only after a full blank scan on
+this boot.
 Any interruption or uncertainty requires disposal of the entire pair.
 Protocol: write `ready-v1 HOST UUID BOOT`, read one request line through EOF,
 perform exactly one stage once, reply one `result-v1` line. Any ambiguity

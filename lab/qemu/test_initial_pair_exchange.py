@@ -2,7 +2,7 @@
 wire contract, and the real outer chain (O._launch -> containment owner ->
 fixed guardian entry with real _supervise -> original controller running the
 real _Experiment) for the one-shot transfer. Private temporary dirs, regular
-empty files, FakeQemu/inert children only. No VM, disk, network or ssh."""
+files, FakeQemu/inert children only. No VM, disk, network or ssh."""
 
 import array
 import fcntl
@@ -20,6 +20,7 @@ import initial_guardian as G
 import initial_launch as L
 import initial_pair_exchange as X
 import initial_pair_rendezvous as R
+import initial_pair_seed as S
 import initial_qmp
 import test_initial_pair_outer as TO
 
@@ -28,13 +29,20 @@ PAIRS = TO.PAIRS
 RUN = "1" * R.RUNLEN
 
 
-def _make(flag, fault, pairs, *, nested=False):
+def _make(flag, fault, run_id, pairs, guard, *, nested=False):
     """Test-only factory of the ORIGINAL inert plans (writable originals kept
-    by the guardian). Under fault "stall" it blocks before creating anything."""
+    by the guardian). Under fault "stall" it blocks before creating anything.
+    Both initial-plans are staged and verified (S.stage) before any file."""
     if fault == "stall":
         open(flag + ".xstall", "x").close()
         while True:
             time.sleep(1)
+    staging = os.path.realpath(tempfile.mkdtemp(dir=os.path.dirname(flag)))
+    return S.stage(staging, run_id, pairs, guard,
+                   lambda seeds: _build(flag, pairs, seeds, nested))
+
+
+def _build(flag, pairs, seeds, nested):
     root = os.path.realpath(tempfile.mkdtemp(dir=os.path.dirname(flag)))
     fds = []
     try:
@@ -49,11 +57,18 @@ def _make(flag, fault, pairs, *, nested=False):
             os.mkdir(d, 0o700)
             dfd = os.open(d, os.O_RDONLY | os.O_CLOEXEC)
             fds.append(dfd)
-            files = []
-            for name in L.FILES:
-                files.append(os.open(name, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_CLOEXEC,
-                                     0o600, dir_fd=dfd))
-                fds.append(files[-1])
+            files = {}
+            # seed first, populated from the staged plan, before data exists
+            for name in (L.FILES[2], L.FILES[0], L.FILES[1]):
+                files[name] = os.open(name, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_CLOEXEC,
+                                      0o600, dir_fd=dfd)
+                fds.append(files[name])
+                if name == L.FILES[2]:
+                    data = seeds[i]
+                    if os.write(files[name], data) != len(data):
+                        raise _Stop("seed-write")
+                    os.fsync(files[name])
+            files = [files[n] for n in L.FILES]
             plans.append(L.Plan(directory=d, dir_fd=dfd, vm_fd=files[0], data_fd=files[1],
                                 seed_fd=files[2], host=host, uuid=uuid,
                                 mac="52:54:00:00:00:0%d" % i, port=2200 + i, base_fd=fds[0],
@@ -155,7 +170,7 @@ class WireTest(unittest.TestCase):
         self.a, self.b = socket.socketpair()
         self.addCleanup(self.a.close)
         self.addCleanup(self.b.close)
-        self.plans, self.orig = _make(self.flag, None, PAIRS)
+        self.plans, self.orig = _make(self.flag, None, RUN, PAIRS, lambda: None)
         self.addCleanup(G._close_all, self.orig)
         self.before = _open_fds()
 
@@ -200,7 +215,7 @@ class WireTest(unittest.TestCase):
         return fds, X._canon(meta)
 
     def test_producer_round_trip(self):
-        prod = X._Producer(self.a, PAIRS, self.pr, self.deadline, lambda p: (self.plans, []))
+        prod = X._Producer(self.a, PAIRS, self.pr, self.deadline, lambda r, p, g: (self.plans, []))
         prod.begin(RUN)
         plans, fds = self.receive()
         try:
@@ -217,8 +232,39 @@ class WireTest(unittest.TestCase):
         with self.assertRaises(_Stop):
             prod.begin(RUN)  # one-shot
 
+    def test_producer_seeds_both_sides_from_verified_run(self):
+        calls = []
+
+        def make(run_id, pairs, guard):
+            calls.append(run_id)
+            self.assertIs(guard, prod._guard)
+            return _make(self.flag, None, run_id, pairs, guard)
+
+        prod = X._Producer(self.a, PAIRS, self.pr, self.deadline, make)
+        prod.begin(RUN)
+        plans, fds = self.receive()
+        try:
+            prod.join(2)
+            self.assertTrue(prod.ok)
+            self.assertEqual(calls, [RUN])
+            for got, want in zip(plans, S.lines(RUN, PAIRS)):
+                self.assertEqual(os.pread(got.seed_fd, 4096, 0), want)
+        finally:
+            G._close_all(fds)
+            prod.retire()
+
+    def test_foreign_run_never_reaches_factory(self):
+        calls = []
+        prod = X._Producer(self.a, PAIRS, self.pr, self.deadline,
+                           lambda r, p, g: calls.append(r))
+        prod.begin(RUN)
+        self.refuse("xc-rights", run="2" * R.RUNLEN)
+        prod.join(2)
+        self.assertFalse(prod.ok)
+        self.assertEqual(calls, [])
+
     def test_foreign_run_refused_by_producer(self):
-        prod = X._Producer(self.a, PAIRS, self.pr, self.deadline, lambda p: (self.plans, []))
+        prod = X._Producer(self.a, PAIRS, self.pr, self.deadline, lambda r, p, g: (self.plans, []))
         prod.begin(RUN)
         self.refuse("xc-rights", run="2" * R.RUNLEN)
         prod.join(2)
