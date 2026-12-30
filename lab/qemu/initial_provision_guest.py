@@ -178,6 +178,25 @@ def plan(g):
     return f[1:]
 
 
+WITNESS_PREFIX = len("observed-v1 ") + 38 + 1
+
+
+def canonical(f, host, pins, boot):
+    """Exact run-bound v4 wire of guest_inventory/intent.rs::canonical_for.
+
+    The plan's run is the sole attempt identity; v3 is never accepted. The
+    line plus its mandatory observed-v1 witness must fit the 512-byte bound.
+    """
+    run, side, left, right = f[:4]
+    line = (f"drbd-csi-intent v4 run={run} left={left} right={right} host={host} "
+            f"vg={pins[0]} pool={pins[1]} boot={boot} op=create name=trial "
+            f"size=134217728 token=7 incarnation=42 volume=1 node={side} generation=1 "
+            "data=134217728 meta=1048576 extent=4194304 chunk=65536 "
+            "data_reserve=67108864 meta_reserve=3145728\n")
+    need(len(line) + WITNESS_PREFIX <= MAX)
+    return line
+
+
 def identity(g, host, uuid):
     need(g.euid() == 0)
     for path, want in (("/sys/class/dmi/id/sys_vendor", "QEMU"),
@@ -326,6 +345,8 @@ def handle(g, stdin, stdout):
     run, side, left, right, uuid = f
     host = (left, right)[int(side)]
     boot = identity(g, host, uuid)
+    # Refuse names whose v4 witness could not fit, before any stage effect.
+    canonical(f, host, ("A" * 38, "A" * 38), boot)
     stdout.write(("ready-v1 %s %s %s\n" % (host, uuid, boot)).encode("ascii"))
     stdout.flush()
     op, pins = request(g, stdin, f, boot)
@@ -359,20 +380,15 @@ def handle(g, stdin, stdout):
         exclusive(g, "/root/lifecycle/identity", "%s %s\n" % tuple(pins))
         exclusive(g, "/root/lifecycle/boot", boot + "\n")
         need(identity(g, host, uuid) == boot)
-        out = cmd(g, ("./guest_inventory", "apply-create-pair", pins[0], pins[1],
+        want = canonical(f, host, pins, boot)
+        out = cmd(g, ("./guest_inventory", "apply-create-pair", "--run", run, pins[0], pins[1],
                       host, left, right))
         need(out == "Created\n")
         intent = privread(g, "/root/lifecycle/intent")
-        # Exact v3 wire from guest_inventory/intent.rs::canonical_for.
-        need(intent == (
-            f"drbd-csi-intent v3 left={left} right={right} host={host} "
-            f"vg={pins[0]} pool={pins[1]} boot={boot} op=create name=trial "
-            f"size=134217728 token=7 incarnation=42 volume=1 node={side} generation=1 "
-            "data=134217728 meta=1048576 extent=4194304 chunk=65536 "
-            "data_reserve=67108864 meta_reserve=3145728\n"))
+        need(intent == want)
         ids = pool(g, trial=True)
         need(ids[:3] == prev)
-        need(privread(g, "/root/lifecycle/create-observed", 2 * MAX)
+        need(privread(g, "/root/lifecycle/create-observed")
              == "observed-v1 %s %s" % (ids[3], intent))
         exclusive(g, "/root/lifecycle/oracle", ids[3] + "\n")
         exclusive(g, "/root/lifecycle/intent.copy", intent)

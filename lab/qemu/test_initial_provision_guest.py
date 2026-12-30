@@ -16,10 +16,14 @@ BOOT = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
 PV, VG, POOL, LV = ("PvPvPv-aaaa-bbbb-cccc-dddd-eeee-PvPvPv", "VgVgVg-aaaa-bbbb-cccc-dddd-eeee-VgVgVg",
                     "PlPlPl-aaaa-bbbb-cccc-dddd-eeee-PlPlPl", "LvLvLv-aaaa-bbbb-cccc-dddd-eeee-LvLvLv")
 TAG = "drbdcsi." + "0" * 31 + "7." + "0" * 30 + "2a"
-INTENT = (f"drbd-csi-intent v3 left=csi1 right=csi2 host=csi1 vg={VG} pool={POOL} "
-          f"boot={BOOT} op=create name=trial size=134217728 token=7 incarnation=42 "
-          "volume=1 node=0 generation=1 data=134217728 meta=1048576 extent=4194304 "
-          "chunk=65536 data_reserve=67108864 meta_reserve=3145728\n")
+TAIL = (f"host=csi1 vg={VG} pool={POOL} "
+        f"boot={BOOT} op=create name=trial size=134217728 token=7 incarnation=42 "
+        "volume=1 node=0 generation=1 data=134217728 meta=1048576 extent=4194304 "
+        "chunk=65536 data_reserve=67108864 meta_reserve=3145728\n")
+INTENT = f"drbd-csi-intent v4 run={RUN} left=csi1 right=csi2 " + TAIL
+V3 = "drbd-csi-intent v3 left=csi1 right=csi2 " + TAIL
+OTHER = INTENT.replace(RUN, "f" * 32)
+LV2 = "LvLvLv-ffff-bbbb-cccc-dddd-eeee-LvLvLv"
 PLAN = "plan-v1 %s 0 csi1 csi2 %s\n" % (RUN, UUID)
 SCAN = "scanned-v1 %s 0 csi1 csi2 %s %s\n" % (RUN, UUID, BOOT)
 POOLROW = "  csilab:pool:%s:%s:805306368:8388608:65536:thin-pool::\n" % (VG, POOL)
@@ -39,6 +43,8 @@ class Fake(P.Guest):
     def __init__(self, root):
         self.root, self.owner, self.calls = root, os.getuid(), []
         self.state, self.override = "blank", {}
+        self.intent = self.observed = INTENT
+        self.lv, self.created = LV, None
 
     def euid(self):
         return 0
@@ -60,10 +66,13 @@ class Fake(P.Guest):
         if argv[:2] == ("./guest_inventory", "apply-create-pair"):
             self.state = "trial"
             d = self.p("/root/lifecycle/")
-            for n, t in (("intent", INTENT), ("create-observed", "observed-v1 %s %s" % (LV, INTENT))):
+            for n, t in (("intent", self.intent),
+                         ("create-observed", "observed-v1 %s %s" % (LV, self.observed))):
                 with open(d + n, "w") as f:
                     f.write(t)
                 os.chmod(d + n, 0o600)
+            if self.created is not None:  # lost reply after the real effect
+                return self.created
             return ok("Created\n")
         if argv == P.VGCHANGE:
             self.state = "off"
@@ -79,7 +88,7 @@ class Fake(P.Guest):
         if argv == P.LVS:
             if s == "vg":
                 return ok("")
-            return ok(POOLROW + (TRIALROW if s in ("trial", "off") else ""))
+            return ok(POOLROW + (TRIALROW.replace(LV, self.lv) if s in ("trial", "off") else ""))
         raise AssertionError(argv)
 
 
@@ -130,12 +139,64 @@ class T(unittest.TestCase):
         self.assertEqual(self.full(), (True, res("create", " " + LV)))
         effects = [c for c in self.g.calls if c[0] in ("vgcreate", "lvcreate", "vgchange", "./guest_inventory")]
         self.assertEqual(effects, [P.VGCREATE, P.LVCREATE,
-                                   ("./guest_inventory", "apply-create-pair", VG, POOL, "csi1", "csi1", "csi2"),
+                                   ("./guest_inventory", "apply-create-pair", "--run", RUN,
+                                    VG, POOL, "csi1", "csi1", "csi2"),
                                    P.VGCHANGE])
         def rd(n):
             return Path(self.d, "root/lifecycle", n).read_text()
         self.assertEqual((rd("identity"), rd("boot"), rd("oracle"), rd("intent.copy")),
                          ("%s %s\n" % (VG, POOL), BOOT + "\n", LV + "\n", INTENT))
+
+    def refused_create(self, **attrs):
+        self.assertEqual(self.call(req("setup")), (True, res("setup")))
+        self.assertEqual(self.call(req("inspect")), (True, res("inspect")))
+        for k, v in attrs.items():
+            setattr(self.g, k, v)
+        ok, out = self.call(req("create", " %s %s" % (VG, POOL)))
+        self.assertFalse(ok)
+        self.assertNotIn(b"result-v1", out)
+        self.assertNotIn(P.VGCHANGE, self.g.calls)
+        root = Path(self.d, "root")
+        self.assertTrue((root / "initial-attempt-create").exists())  # spent
+        self.assertFalse((root / "initial-done-create").exists())
+        self.assertFalse((root / "lifecycle/oracle").exists())
+        self.assertFalse((root / "lifecycle/intent.copy").exists())
+        # Restore a perfect guest: the spent attempt still refuses any retry.
+        self.g.intent = self.g.observed = INTENT
+        self.g.lv, self.g.created = LV, None
+        n = len(self.g.calls)
+        self.assertFalse(self.call(req("create", " %s %s" % (VG, POOL)))[0])
+        self.assertFalse(any(c[0] == "./guest_inventory" for c in self.g.calls[n:]))
+
+    def test_create_rejects_legacy_v3(self):
+        self.refused_create(intent=V3, observed=V3)
+
+    def test_create_rejects_other_run_forged_witness(self):
+        self.refused_create(intent=OTHER, observed=OTHER)
+
+    def test_create_rejects_witness_not_wrapping_intent(self):
+        self.refused_create(observed=OTHER)
+
+    def test_create_rejects_lv_swap_after_create(self):
+        self.refused_create(lv=LV2)
+
+    def test_create_rejects_lost_reply(self):
+        self.refused_create(created=(255, b"", b""))
+
+    def test_canonical_v4_and_witness_bound(self):
+        f = [RUN, "0", "csi1", "csi2", UUID]
+        self.assertEqual(P.canonical(f, "csi1", (VG, POOL), BOOT), INTENT)
+        self.assertLessEqual(len(INTENT) + P.WITNESS_PREFIX, P.MAX)
+        big = "csi" + "9" * 16
+        P.canonical([RUN, "1", "csi" + "8" * 16, big, UUID], big, (VG, POOL), BOOT)
+        with mock.patch.object(P, "MAX", len(INTENT) + P.WITNESS_PREFIX - 1):
+            with self.assertRaises(P.Fail):
+                P.canonical(f, "csi1", (VG, POOL), BOOT)
+
+    def test_unfit_names_refused_before_ready(self):
+        with mock.patch.object(P, "MAX", 100):
+            self.assertEqual(self.call(req("setup")), (False, b""))
+        self.assertEqual(self.g.calls, [])
 
     def test_replay_never_repeats_effects(self):
         self.assertTrue(self.full()[0])

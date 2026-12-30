@@ -8,8 +8,10 @@ authorizes storage, never returns authority.
 Future trusted guest duties (metadata.md, not implemented here): `setup`
 runs only the gated pool setup and reports the independently saved PV, VG
 and pool UUIDs; `inspect` re-reads an independent LVM inventory and must
-match setup; `create` runs apply-create-pair once with the durable VG POOL,
-requires the exact v3 intent and create-observed witness, reports the LV
+match setup; `create` runs apply-create-pair once with a leading `--run RUN`
+(the controller's predesignated BlankTrial.run) and the durable VG POOL,
+requires the exact run-bound v4 intent and its create-observed witness
+(v3 never accepted; no wire change here), reports the LV
 UUID from an independent report, keeps the original pins and deactivates
 the VG before replying.
 """
