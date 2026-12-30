@@ -108,7 +108,7 @@ pub fn run_watch_volume<C: Connect>(
             let wire = wire(port, path);
             sent += 1;
             let deadline = Instant::now() + EXCHANGE_TIMEOUT;
-            http::send_wire(&connect, &wire, deadline).map_err(|_| Unavailable)
+            http::send_indexed(&connect, &wire, deadline).map_err(|_| Unavailable)
         },
         || {
             output
@@ -161,7 +161,7 @@ pub fn run_volume<C: Connect>(
         }
         sent += 1;
         let deadline = Instant::now() + EXCHANGE_TIMEOUT;
-        http::send_wire(&connect, &wire, deadline).map_err(|_| Unavailable)
+        http::send_indexed(&connect, &wire, deadline).map_err(|_| Unavailable)
     })
     .map_err(|_| Refused)?;
     output
@@ -209,7 +209,7 @@ pub fn run_volumes<C: Connect>(
         }
         sent += 1;
         let deadline = Instant::now() + EXCHANGE_TIMEOUT;
-        http::send_wire(&connect, &wire, deadline).map_err(|_| Unavailable)
+        http::send_indexed(&connect, &wire, deadline).map_err(|_| Unavailable)
     })
     .map_err(|_| Refused)?;
     output
@@ -422,7 +422,17 @@ mod tests {
     }
 
     /// `AQARIjNEVWZ3iJmqu8zd7v8=` is `\x01` + the raw epoch; `AWFi` is `\x01ab`.
-    fn epoch() -> Vec<u8> {
+    /// Pinned OpenGyoza single-key `GET`: `X-Consul-Index` is the entry's
+    /// own `ModifyIndex`.
+    fn kv(index: u64, body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.0 200 OK\r\nX-Consul-Index: {index}\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+
+    fn epoch_bare() -> Vec<u8> {
         reply(
             "200 OK",
             &format!(
@@ -431,13 +441,99 @@ mod tests {
         )
     }
 
-    fn volume() -> Vec<u8> {
+    fn volume_bare() -> Vec<u8> {
         reply(
             "200 OK",
             &format!(
                 r#"[{{"Key":"drbd-csi/{EPOCH}/volumes/pv-1","CreateIndex":10,"ModifyIndex":20,"LockIndex":0,"Flags":15,"Value":"AWFi"}}]"#
             ),
         )
+    }
+
+    fn epoch() -> Vec<u8> {
+        with_headers(epoch_bare(), &["X-Consul-Index: 7"])
+    }
+
+    fn volume() -> Vec<u8> {
+        with_headers(volume_bare(), &["X-Consul-Index: 20"])
+    }
+
+    /// Every malformed or drifted index for an entry whose `ModifyIndex` is `m`.
+    fn bad_indices(m: u64) -> Vec<Vec<String>> {
+        vec![
+            vec![],
+            vec![format!("X-Consul-Index: {}", m - 1)],
+            vec![format!("X-Consul-Index: {}", m + 1)],
+            vec![
+                format!("X-Consul-Index: {m}"),
+                format!("X-Consul-Index: {m}"),
+            ],
+            vec!["X-Consul-Index: abc".to_owned()],
+            vec!["X-Consul-Index:".to_owned()],
+            vec![format!("X-Consul-Index: 0{m}")],
+        ]
+    }
+
+    fn hdr(reply: Vec<u8>, lines: &[String]) -> Vec<u8> {
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        with_headers(reply, &refs)
+    }
+
+    #[test]
+    fn volume_refuses_bad_index_at_each_get() {
+        for i in 0..3 {
+            let m = if i == 1 { 20 } else { 7 };
+            for bad in bad_indices(m) {
+                let mut r = vec![epoch(), volume(), epoch()];
+                r[i] = hdr(if i == 1 { volume_bare() } else { epoch_bare() }, &bad);
+                let (res, out, reqs) = drive(&receipt(), r);
+                assert!(res.is_err(), "get {i} {bad:?}");
+                assert_eq!(out, "");
+                assert_eq!(reqs.len(), i + 1, "no request after drift");
+            }
+        }
+    }
+
+    #[test]
+    fn volumes_refuses_bad_index_at_each_get() {
+        let names = ["a", "b", "c"];
+        for i in 0..5 {
+            let m = if i == 0 || i == 4 { 7 } else { 20 };
+            for bad in bad_indices(m) {
+                let mut r = set_replies(&names);
+                let s = String::from_utf8(r[i].clone()).unwrap();
+                let bare = s.replacen(&format!("X-Consul-Index: {m}\r\n"), "", 1);
+                r[i] = hdr(bare.into_bytes(), &bad);
+                let (res, out, reqs) = drive_set(&set_input(&names), r);
+                assert!(res.is_err(), "get {i} {bad:?}");
+                assert_eq!(out, "");
+                assert_eq!(reqs.len(), i + 1, "no request after drift");
+            }
+        }
+    }
+
+    #[test]
+    fn watch_refuses_bad_index_at_each_get() {
+        // Unchanged sequence: epoch 7, volume 20, epoch 7, wait 20, vol 20, epoch 7.
+        let ms = [7, 20, 7, 20, 20, 7];
+        for (i, m) in ms.into_iter().enumerate() {
+            for bad in bad_indices(m) {
+                let mut r = vec![epoch(), volume(), epoch(), volume(), volume(), epoch()];
+                r[i] = hdr(if m == 20 { volume_bare() } else { epoch_bare() }, &bad);
+                let (res, out, reqs) = watch(&receipt(), r);
+                assert!(res.is_err(), "get {i} {bad:?}");
+                let expect = if i >= 3 { "observed\n" } else { "" };
+                assert_eq!(out, expect);
+                assert_eq!(reqs.len(), i + 1, "no request after drift");
+            }
+        }
+    }
+
+    #[test]
+    fn unrelated_keys_with_different_indices_are_accepted() {
+        let (res, out, _) = drive(&receipt(), vec![epoch(), volume(), epoch()]);
+        assert!(res.is_ok());
+        assert_eq!(out, "matched\n");
     }
 
     fn receipt() -> Vec<u8> {
@@ -537,7 +633,7 @@ mod tests {
 
     fn set_replies(names: &[&str]) -> Vec<Vec<u8>> {
         let mut r = vec![epoch()];
-        r.extend(names.iter().map(|n| named_volume(n)));
+        r.extend(names.iter().map(|n| idx(named_volume(n), 20)));
         r.push(epoch());
         r
     }
@@ -594,7 +690,7 @@ mod tests {
             cases.push((set_input(&names), denied, at + 1));
             let mut drift = set_replies(&names);
             drift[at] = if at == 0 || at == names.len() + 1 {
-                named_volume("a")
+                idx(named_volume("a"), 20)
             } else {
                 epoch()
             };
@@ -621,8 +717,8 @@ mod tests {
     }
 
     fn next_volume() -> Vec<u8> {
-        reply(
-            "200 OK",
+        kv(
+            30,
             &format!(
                 r#"[{{"Key":"drbd-csi/{EPOCH}/volumes/pv-1","CreateIndex":10,"ModifyIndex":30,"LockIndex":0,"Flags":20,"Value":"AWFi"}}]"#
             ),
