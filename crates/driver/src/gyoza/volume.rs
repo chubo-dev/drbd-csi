@@ -125,28 +125,43 @@ fn same(o: &Observation, create: u64, modify: u64, flags: u64, bytes: &[u8]) -> 
         && o.bytes == bytes
 }
 
+/// One indexed reply: the single `X-Consul-Index` value and the body.
+type Indexed = Result<(u64, Vec<u8>), Unavailable>;
+
+/// Decodes the single entry for `key` and requires that its own decoded
+/// `ModifyIndex` equals the reply's `X-Consul-Index`. Pinned OpenGyoza
+/// `KVS.Get` on an existing single key always sets the reply index to that
+/// entry's `ModifyIndex`, including plain consistent reads. No cross-key
+/// ordering is implied (the epoch index may be lower than a volume's).
+fn indexed_entry(key: &str, reply: (u64, Vec<u8>)) -> Result<Observation, Unavailable> {
+    let (index, body) = reply;
+    decode_entry(key, &body)
+        .filter(|o| o.version.modify == index)
+        .ok_or(Unavailable)
+}
+
 /// Parses one bounded receipt line (exactly one LF-terminated line), then
 /// sends exactly three consistent `GET` paths to `get` in order: epoch,
-/// volume, epoch. `get` returns the body of a successful exchange only.
+/// volume, epoch. `get` returns the index and body of a successful exchange
+/// only; each entry's `ModifyIndex` must equal that index.
 /// Stops at the first mismatch or failure without further requests.
 pub fn verify_volume(
     input: &[u8],
-    mut get: impl FnMut(&str) -> Result<Vec<u8>, Unavailable>,
+    mut get: impl FnMut(&str) -> Indexed,
 ) -> Result<(), Unavailable> {
     let r = parse(input).ok_or(Unavailable)?;
     let epoch_key = format!("{ROOT}/{}/meta/epoch", r.epoch);
     let volume_key = format!("{ROOT}/{}/volumes/{}", r.epoch, r.name);
     let epoch_path = format!("/v1/kv/{epoch_key}?consistent");
     let volume_path = format!("/v1/kv/{volume_key}?consistent");
-    let check_epoch = |body: Vec<u8>| {
-        decode_entry(&epoch_key, &body)
+    let check_epoch = |reply: (u64, Vec<u8>)| {
+        Some(indexed_entry(&epoch_key, reply)?)
             .filter(|o| same(o, r.epoch_index, r.epoch_index, 0, &r.epoch_raw))
             .map(drop)
             .ok_or(Unavailable)
     };
     check_epoch(get(&epoch_path)?)?;
-    let body = get(&volume_path)?;
-    decode_entry(&volume_key, &body)
+    Some(indexed_entry(&volume_key, get(&volume_path)?)?)
         .filter(|o| same(o, r.create, r.modify, r.flags, &r.bytes))
         .ok_or(Unavailable)?;
     check_epoch(get(&epoch_path)?)
@@ -197,14 +212,14 @@ fn parse_set(input: &[u8]) -> Option<Vec<Receipt>> {
 /// claim. Stops at the first mismatch or failure; never retries.
 pub fn verify_volumes(
     input: &[u8],
-    mut get: impl FnMut(&str) -> Result<Vec<u8>, Unavailable>,
+    mut get: impl FnMut(&str) -> Indexed,
 ) -> Result<(), Unavailable> {
     let receipts = parse_set(input).ok_or(Unavailable)?;
     let head = &receipts[0];
     let epoch_key = format!("{ROOT}/{}/meta/epoch", head.epoch);
     let epoch_path = format!("/v1/kv/{epoch_key}?consistent");
-    let check_epoch = |body: Vec<u8>| {
-        decode_entry(&epoch_key, &body)
+    let check_epoch = |reply: (u64, Vec<u8>)| {
+        Some(indexed_entry(&epoch_key, reply)?)
             .filter(|o| same(o, head.epoch_index, head.epoch_index, 0, &head.epoch_raw))
             .map(drop)
             .ok_or(Unavailable)
@@ -212,8 +227,8 @@ pub fn verify_volumes(
     check_epoch(get(&epoch_path)?)?;
     for r in &receipts {
         let key = format!("{ROOT}/{}/volumes/{}", r.epoch, r.name);
-        let body = get(&format!("/v1/kv/{key}?consistent"))?;
-        decode_entry(&key, &body)
+        let reply = get(&format!("/v1/kv/{key}?consistent"))?;
+        Some(indexed_entry(&key, reply)?)
             .filter(|o| same(o, r.create, r.modify, r.flags, &r.bytes))
             .ok_or(Unavailable)?;
     }
@@ -233,7 +248,7 @@ pub fn verify_volumes(
 /// match a stale receipt, and nothing proves ownership or fences writers.
 pub fn watch_volume(
     input: &[u8],
-    mut get: impl FnMut(&str) -> Result<Vec<u8>, Unavailable>,
+    mut get: impl FnMut(&str) -> Indexed,
     observed: impl FnOnce() -> Result<(), Unavailable>,
 ) -> Result<bool, Unavailable> {
     verify_volume(input, &mut get)?;
@@ -244,7 +259,7 @@ pub fn watch_volume(
     let volume_key = format!("{ROOT}/{}/volumes/{}", r.epoch, r.name);
     let volume_path = format!("/v1/kv/{volume_key}?consistent");
     let wait_path = format!("{volume_path}&index={}&wait=1s", r.modify);
-    let next = decode_entry(&volume_key, &get(&wait_path)?).ok_or(Unavailable)?;
+    let next = indexed_entry(&volume_key, get(&wait_path)?)?;
     let changed = if same(&next, r.create, r.modify, r.flags, &r.bytes) {
         false
     } else if next.version.create == r.create
@@ -255,7 +270,7 @@ pub fn watch_volume(
     } else {
         return Err(Unavailable);
     };
-    decode_entry(&volume_key, &get(&volume_path)?)
+    Some(indexed_entry(&volume_key, get(&volume_path)?)?)
         .filter(|o| {
             same(
                 o,
@@ -266,10 +281,26 @@ pub fn watch_volume(
             )
         })
         .ok_or(Unavailable)?;
-    decode_entry(&epoch_key, &get(&format!("/v1/kv/{epoch_key}?consistent"))?)
-        .filter(|o| same(o, r.epoch_index, r.epoch_index, 0, &r.epoch_raw))
-        .ok_or(Unavailable)?;
+    Some(indexed_entry(
+        &epoch_key,
+        get(&format!("/v1/kv/{epoch_key}?consistent"))?,
+    )?)
+    .filter(|o| same(o, r.epoch_index, r.epoch_index, 0, &r.epoch_raw))
+    .ok_or(Unavailable)?;
     Ok(changed)
+}
+
+// Keep malformed fixtures intact and supply a valid header so the decoder
+// itself must reject the body. Valid fixtures use their own key index.
+#[cfg(test)]
+fn auto(reply: Result<Vec<u8>, Unavailable>) -> Indexed {
+    reply.map(|body| {
+        let index = serde_json::from_slice::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|v| v[0]["ModifyIndex"].as_u64())
+            .unwrap_or(1);
+        (index, body)
+    })
 }
 
 #[cfg(test)]
@@ -350,6 +381,14 @@ mod watch_tests {
         replies: Vec<Reply>,
         flush: Result<(), Unavailable>,
     ) -> (Result<bool, Unavailable>, Vec<String>, Option<usize>) {
+        drive_indexed(input, replies.into_iter().map(auto).collect(), flush)
+    }
+
+    fn drive_indexed(
+        input: &[u8],
+        replies: Vec<Indexed>,
+        flush: Result<(), Unavailable>,
+    ) -> (Result<bool, Unavailable>, Vec<String>, Option<usize>) {
         let mut q: VecDeque<_> = replies.into();
         let paths = std::cell::RefCell::new(Vec::new());
         let mut at = None;
@@ -365,6 +404,62 @@ mod watch_tests {
             },
         );
         (r, paths.into_inner(), at)
+    }
+
+    fn unchanged_seq() -> Vec<Indexed> {
+        vec![
+            ep(),
+            vol(10, 20, 15, b"ab"),
+            ep(),
+            vol(10, 20, 15, b"ab"),
+            vol(10, 20, 15, b"ab"),
+            ep(),
+        ]
+        .into_iter()
+        .map(auto)
+        .collect()
+    }
+
+    fn changed_seq() -> Vec<Indexed> {
+        vec![
+            ep(),
+            vol(10, 20, 15, b"ab"),
+            ep(),
+            vol(10, 30, 20, b"cd"),
+            vol(10, 30, 20, b"cd"),
+            ep(),
+        ]
+        .into_iter()
+        .map(auto)
+        .collect()
+    }
+
+    #[test]
+    fn indexed_positives_unchanged_and_changed() {
+        let (r, p, at) = drive_indexed(&receipt(), unchanged_seq(), Ok(()));
+        assert!(matches!(r, Ok(false)));
+        assert_eq!((p.len(), at), (6, Some(3)));
+        let (r, p, at) = drive_indexed(&receipt(), changed_seq(), Ok(()));
+        assert!(matches!(r, Ok(true)));
+        assert_eq!((p.len(), at), (6, Some(3)));
+    }
+
+    #[test]
+    fn index_drift_at_any_phase_stops_at_once() {
+        for seq in [unchanged_seq, changed_seq] {
+            for i in 0..6 {
+                for delta in [1i64, -1] {
+                    let mut replies = seq();
+                    if let Ok((idx, _)) = &mut replies[i] {
+                        *idx = idx.wrapping_add_signed(delta);
+                    }
+                    let (r, p, at) = drive_indexed(&receipt(), replies, Ok(()));
+                    assert!(r.is_err(), "phase {i} delta {delta}");
+                    assert_eq!(p.len(), i + 1, "no request after drift");
+                    assert_eq!(at, (i >= 3).then_some(3));
+                }
+            }
+        }
     }
 
     fn prefix() -> Vec<Reply> {
@@ -559,6 +654,10 @@ mod tests {
     }
 
     fn drive(input: &[u8], replies: Vec<Result<Vec<u8>, Unavailable>>) -> (bool, Vec<String>) {
+        drive_indexed(input, replies.into_iter().map(auto).collect())
+    }
+
+    fn drive_indexed(input: &[u8], replies: Vec<Indexed>) -> (bool, Vec<String>) {
         let mut q: VecDeque<_> = replies.into();
         let mut paths = Vec::new();
         let ok = verify_volume(input, |p| {
@@ -597,6 +696,10 @@ mod tests {
     }
 
     fn drive_set(input: &[u8], replies: Vec<Result<Vec<u8>, Unavailable>>) -> (bool, Vec<String>) {
+        drive_set_indexed(input, replies.into_iter().map(auto).collect())
+    }
+
+    fn drive_set_indexed(input: &[u8], replies: Vec<Indexed>) -> (bool, Vec<String>) {
         let mut q: VecDeque<_> = replies.into();
         let mut paths = Vec::new();
         let ok = verify_volumes(input, |p| {
@@ -615,6 +718,61 @@ mod tests {
     }
 
     const EIGHT: [&str; 8] = ["a", "b", "c", "d", "e", "f", "g", "h"];
+
+    fn single_seq() -> Vec<Indexed> {
+        vec![
+            Ok(epoch_body(7)),
+            Ok(vol_body(10, 20, 15, b"ab")),
+            Ok(epoch_body(7)),
+        ]
+        .into_iter()
+        .map(auto)
+        .collect()
+    }
+
+    #[test]
+    fn unrelated_keys_with_different_indices_match() {
+        // Epoch 7, volume 20: no cross-key ordering is required.
+        let (ok, p) = drive_indexed(&line(10, 20, 15, b"ab"), single_seq());
+        assert!(ok);
+        assert_eq!(p.len(), 3);
+        let (ok, p) = drive_set_indexed(
+            &set(&EIGHT),
+            good_replies(&EIGHT).into_iter().map(auto).collect(),
+        );
+        assert!(ok);
+        assert_eq!(p.len(), 10);
+    }
+
+    #[test]
+    fn single_index_drift_stops_at_once() {
+        for i in 0..3 {
+            for delta in [1i64, -1] {
+                let mut r = single_seq();
+                if let Ok((idx, _)) = &mut r[i] {
+                    *idx = idx.wrapping_add_signed(delta);
+                }
+                let (ok, p) = drive_indexed(&line(10, 20, 15, b"ab"), r);
+                assert!(!ok, "phase {i} delta {delta}");
+                assert_eq!(p.len(), i + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn set_index_drift_stops_at_once() {
+        for i in 0..10 {
+            for delta in [1i64, -1] {
+                let mut r: Vec<Indexed> = good_replies(&EIGHT).into_iter().map(auto).collect();
+                if let Ok((idx, _)) = &mut r[i] {
+                    *idx = idx.wrapping_add_signed(delta);
+                }
+                let (ok, p) = drive_set_indexed(&set(&EIGHT), r);
+                assert!(!ok, "phase {i} delta {delta}");
+                assert_eq!(p.len(), i + 1);
+            }
+        }
+    }
 
     #[test]
     fn set_matches_two_and_max_with_exact_order() {

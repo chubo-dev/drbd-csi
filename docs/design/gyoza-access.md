@@ -163,6 +163,19 @@ success and otherwise exits nonzero silently. It lists nothing and claims no
 absence, atomicity or completeness: an external authority must supply the
 complete current receipts, drain writers and fence restores.
 
+Every `GET` sent by `--verify-volume`, `--verify-volumes` and `--watch-volume`
+(epoch, ordinary volume, blocking and confirming reads) must carry exactly one
+canonical `X-Consul-Index` header, parsed by the same `http::send_indexed` rule
+as the snapshot watch, equal to that key's own decoded `ModifyIndex`. This
+relies on the pinned OpenGyoza `KVS.Get` setting `reply.Index` to the existing
+single key's `ModifyIndex` for every read, including plain consistent ones
+(`agent/consul/kvs_endpoint.go:145`). There is no cross-key ordering: the epoch
+index may be lower than a volume's. An absent, duplicate, malformed, lower or
+higher index refuses at once with no further request, even when the body and
+receipts match; `observed` appears only if it was already flushed. The check
+adds no authority or completeness claim, and after a gap a new complete,
+independent inventory is still required.
+
 `verify-backend --backend=consul --port=N --watch-snapshot` takes the same
 set of one to four receipts. It runs the snapshot transaction, prints
 `observed`, then makes one consistent blocking `GET` of the first volume
