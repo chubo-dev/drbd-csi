@@ -6,23 +6,31 @@ on stdin, the real producer output for node 0 (peer=1: 5 samples, usage
 summary, Bare detached line) then node 1 (peer=0, same shape, substantially
 sparser usage history). Feeds them to `copy_measure.Measurement.collect`
 through the test Harness, then (after all strict checks) through
-`copy_process.collect_children` with inert host Python children from
-test_copy_process.Kids that only echo the validated rows. No arguments, no
+`copy_trial.collect_trial` on an original prepared BlankTrial, with the real
+SSH command construction routed (copy_ssh._Popen patched to the inert
+test_copy_ssh.Router) to host Python children from test_copy_process.Kids
+that only echo the validated rows. No SSH dispatch, no arguments, no
 shell, no guest, no devices. Exit 0 only if every check passes. Failure messages never echo
 input lines or values.
 """
 
 import os
+import shlex
 import sys
-import tempfile
 import time
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import copy_measure as cm  # noqa: E402
-import copy_process as cp  # noqa: E402
+import copy_ssh as cs  # noqa: E402
+import copy_trial as ct  # noqa: E402
 import copy_usage as cu  # noqa: E402
-from test_copy_measure import LEFT, Harness, enc, make  # noqa: E402
+import initial_ssh as issh  # noqa: E402
+from test_copy_measure import (  # noqa: E402
+    HOSTS, INIT, LEFT, MADE, Harness, enc, make)
 from test_copy_process import CopyProcess, Kids  # noqa: E402
+from test_copy_ssh import EPS, Router  # noqa: E402
+from test_copy_trial import CopyTrial  # noqa: E402
 
 CHUNK = 65536
 BUDGET = 128 * 1024 * 1024
@@ -161,6 +169,8 @@ def main():
     process_run(src, tgt, out, "process path", ok=True)
     process_run(src, tgt[:-2] + [bad, tgt[-1]], None, "process wrong window",
                 ok=False)
+    process_run(src, tgt, None, "process swapped detached", ok=False,
+                swap=True)
     return 0
 
 
@@ -172,28 +182,63 @@ def split_head(side, name):
     return enc(side[:1]), enc(side[1:6])
 
 
-def process_run(src, tgt, expect, what, ok):
+def expected_words(t, i, mode):
+    # Independent of copy_measure: guest_inventory.rs argument order.
+    _, host, _, vg, pool, lv = MADE[i]
+    head = ["exec", "/root/guest_inventory", mode]
+    if mode == "monitor-copy":
+        return head + [vg, pool, host, "5"]
+    plan = t._bound[1]
+    check(type(plan) is str and plan.endswith("\n")
+          and "\n" not in plan[:-1], "bound plan framing")
+    return head + ["--run", t.run, vg, pool, host, HOSTS[0], HOSTS[1], lv,
+                   INIT[i], plan[:-1]]
+
+
+def verify_cmds(t, cmds, modes, what):
+    check(len(cmds) == len(modes), what + ": wrong ssh command count")
+    for cmd, (i, mode) in zip(cmds, modes):
+        check(type(cmd) is tuple and len(cmd) > 1, what + ": command shape")
+        check(cmd[:-1] == issh._ssh_prefix(EPS[i]), what + ": ssh prefix")
+        try:
+            words = shlex.split(cmd[-1])
+        except ValueError:
+            fail(what + ": unquotable command")
+        check(words == expected_words(t, i, mode), what + ": " + mode + " argv")
+
+
+def process_run(src, tgt, expect, what, ok, swap=False):
+    # Original prepared BlankTrial (fresh journal per case) through
+    # collect_trial and the real SSH argument construction. Only
+    # copy_ssh._Popen is patched, to the inert Router: no SSH dispatch.
     sh, st = split_head(src, what + " source")
     th, tt = split_head(tgt, what + " target")
     h = Harness(src=list(src), tgt=list(tgt))
-    m = make(samples=5)
-    with tempfile.TemporaryDirectory() as d:
-        gate = os.path.join(d, "gate")
+    tc = CopyTrial("test_success_both_monitors_and_detached")
+    tc.setUp()
+    try:
+        tc.ready()
+        t = tc.t
+        gate = os.path.join(tc.mkdir("gate"), "gate")
         check(not os.path.exists(gate), what + ": gate pre-exists")
         k = Kids(h, heads=((sh, th), (st, tt)), gate=gate)
+        if swap:
+            k.det_out = (enc([tgt[-1]]), enc([src[-1]]))
+        r = Router(tc, k)
         got, refused_ = None, False
         try:
             try:
-                # Detached children echo the actual last Rust line per side.
-                got = cp.collect_children(
-                    m, k.start_one, k.detached_ready, k.start_detached,
-                    k.intact, time.monotonic() + 3, on_joined=k.on_joined)
-            except cm.MeasureError:
+                with mock.patch.object(cs, "_Popen", r):
+                    got = ct.collect_trial(
+                        t, 5, EPS, k.detached_ready, tc.intact,
+                        time.monotonic() + 5.0, on_joined=k.on_joined)
+            except cm.MeasureError as e:
                 refused_ = True
+                check(str(e) == "measurement refused" and e.__cause__ is None,
+                      what + ": refusal not fixed")
             # Checks run before the independent fallback, so cleanup by the
             # fallback never masks a leak in the code under test.
-            check(m._state == "dead", what + ": measurement not consumed")
-            n = 4 if ok else 2
+            n = 4 if ok else (3 if swap else 2)
             check(len(k.procs) == n, what + ": wrong child count")
             for p in k.procs:
                 check(p.returncode is not None, what + ": child not reaped")
@@ -202,6 +247,8 @@ def process_run(src, tgt, expect, what, ok):
             kinds = [c[0] for c in k.calls]
             check([p.returncode for p in k.procs] == [0] * n,
                   what + ": nonzero exit")
+            mons = [(0, "monitor-copy"), (1, "monitor-copy")]
+            pair = [(0, "check-allocation-pair"), (1, "check-allocation-pair")]
             if ok:
                 check(not refused_, what + ": refused")
                 check(kinds == ["start", "start", "joined", "ready",
@@ -211,12 +258,26 @@ def process_run(src, tgt, expect, what, ok):
                       what + ": index order")
                 check(len(k.dprocs) == 2, what + ": detached children")
                 check(got == expect, what + ": result differs from synchronous")
+                verify_cmds(t, r.cmds, mons + pair, what)
+                t._check()
+            elif swap:
+                check(refused_ and got is None, what + ": not refused")
+                check(kinds == ["start", "start", "joined", "ready", "spawn"],
+                      what + ": second probe not stopped")
+                check(len(k.dprocs) == 1, what + ": detached children")
+                verify_cmds(t, r.cmds, mons + pair[:1], what)
             else:
                 check(refused_ and got is None, what + ": not refused")
                 check(kinds == ["start", "start", "joined"],
                       what + ": wrong refusal stage")
+                check(not k.dprocs, what + ": detached probe ran")
+                verify_cmds(t, r.cmds, mons, what)
+            msg = "" if got is None else got
+            check(t.run not in msg and tc.d not in msg, what + ": leaked path")
         finally:
             CopyProcess.fallback(k)
+    finally:
+        tc.doCleanups()
 
 
 if __name__ == "__main__":
