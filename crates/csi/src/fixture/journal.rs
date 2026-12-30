@@ -308,7 +308,9 @@ fn dummy_name(taken: &Ledger) -> Option<String> {
 
 /// Number of further creates (at most `limit`) whose canonical snapshot
 /// lines fit cumulatively in `remaining` journal bytes, conservatively
-/// charging each a maximum-length name. Builds a private projection with
+/// charging each a maximum-length name, plus the worst immediate release
+/// cost of all current-boot active claims on each resulting projection (so
+/// a create never consumes an active writer's exact release bytes). Builds a private projection with
 /// copies of the snapshot fields only (no hooks, no journal); no file IO and
 /// no mutation of `ledger`. Stops at the first nonfit; overflow or an
 /// unrepresentable snapshot counts as a nonfit (fail closed).
@@ -326,9 +328,14 @@ pub(super) fn creates_that_fit(ledger: &Ledger, limit: usize, remaining: u64) ->
         p.last_id = seq;
         p.by_id.insert(volume.volume_id.clone(), name.clone());
         p.by_name.insert(name, volume);
-        let fits = snapshot(&p)
-            .and_then(|s| total.checked_add(u64::try_from(s.len()).ok()?))
-            .filter(|t| *t <= remaining);
+        // Charge the cumulative creates plus the worst immediate release of
+        // existing current-boot writers on this resulting projection; the
+        // hypothetical releases are not accumulated across iterations.
+        let fits = snap_len(&p).and_then(|s| total.checked_add(s)).filter(|t| {
+            release_cost(&p)
+                .and_then(|w| t.checked_add(w))
+                .is_some_and(|c| c <= remaining)
+        });
         match fits {
             Some(t) => total = t,
             None => return n,
@@ -383,25 +390,59 @@ pub(super) fn claim_cycle_fits(
     let Some(publish) = snap_len(&p) else {
         return false;
     };
+    if !p.is_current(owner) {
+        return false;
+    }
+    release_cost(&p)
+        .and_then(|w| publish.checked_add(w))
+        .is_some_and(|t| t <= remaining)
+}
+
+/// Worst cumulative bytes of immediately releasing ALL current-boot active
+/// claims in `p`: zero if none, the max over both orders if two, `None`
+/// (fail closed) on overflow, an unrepresentable snapshot or more
+/// releasable claims than [`SLOTS`]. Claims stranded on an earlier boot are
+/// never budgeted for release. Pure projection; no IO, no mutation.
+fn release_cost(p: &Ledger) -> Option<u64> {
     let releasable: Vec<&String> = p
         .claims
         .iter()
         .filter(|(_, c)| c.node.is_some_and(|o| p.is_current(o)))
         .map(|(id, _)| id)
         .collect();
-    // The proposed claim must itself be releasable, within the slot bound.
-    if releasable.len() > SLOTS || !releasable.iter().any(|id| id.as_str() == volume_id) {
-        return false;
-    }
-    let worst = match releasable.as_slice() {
-        [a] => release_bytes(&p, &[a]),
-        [a, b] => release_bytes(&p, &[a, b])
-            .zip(release_bytes(&p, &[b, a]))
+    match releasable.as_slice() {
+        [] => Some(0),
+        [a] => release_bytes(p, &[a]),
+        [a, b] => release_bytes(p, &[a, b])
+            .zip(release_bytes(p, &[b, a]))
             .map(|(x, y)| x.max(y)),
         _ => None,
-    };
-    worst
-        .and_then(|w| publish.checked_add(w))
+    }
+}
+
+/// Whether any claim in `ledger` other than `except` is a live
+/// current-boot writer whose immediate release must stay budgeted.
+pub(super) fn has_other_releasable(ledger: &Ledger, except: &str) -> bool {
+    ledger
+        .claims
+        .iter()
+        .any(|(id, c)| id != except && c.node.is_some_and(|o| ledger.is_current(o)))
+}
+
+/// Whether deleting `volume_id` fits in `remaining` journal bytes (equality
+/// fits) together with the worst immediate release cost of every remaining
+/// current-boot active claim on the resulting snapshot. Projects the exact
+/// post-delete snapshot (keeping `last_id`) over a private copy; no IO, no
+/// mutation. Overflow or an unrepresentable snapshot is a nonfit.
+pub(super) fn delete_cycle_fits(ledger: &Ledger, volume_id: &str, remaining: u64) -> bool {
+    let mut p = projection(ledger);
+    if let Some(name) = p.by_id.remove(volume_id) {
+        p.by_name.remove(&name);
+    }
+    p.claims.remove(volume_id);
+    snap_len(&p)
+        .zip(release_cost(&p))
+        .and_then(|(s, w)| s.checked_add(w))
         .is_some_and(|t| t <= remaining)
 }
 
@@ -548,9 +589,64 @@ mod tests {
                 node: Some((0, NODES[0].1)),
             },
         );
-        let need = snapshot(&p).expect("snap").len() as u64;
+        // The live current-boot writer's immediate release on the resulting
+        // projection is charged too (issue 17).
+        let create = snapshot(&p).expect("snap").len() as u64;
+        p.claims.get_mut(V1).expect("claim").node = None;
+        let release = snapshot(&p).expect("snap").len() as u64;
+        let need = create + release;
         assert_eq!(creates_that_fit(&l, 1, need), 1);
         assert_eq!(creates_that_fit(&l, 1, need - 1), 0);
+        // Stranded (earlier-boot) claim: never budgeted for release.
+        l.boots[0] = 1;
+        p.boots[0] = 1;
+        p.claims.get_mut(V1).expect("claim").node = Some((0, NODES[0].1));
+        let stranded = snapshot(&p).expect("snap").len() as u64;
+        assert_eq!(creates_that_fit(&l, 1, stranded), 1);
+        assert_eq!(creates_that_fit(&l, 1, stranded - 1), 0);
+    }
+
+    #[test]
+    fn release_cost_and_delete_preflight_are_exact() {
+        let mut l = with_volumes(&["a", "b"]);
+        assert_eq!(release_cost(&l), Some(0));
+        assert!(!has_other_releasable(&l, V2));
+        l.claims.insert(
+            V1.to_owned(),
+            ClaimState {
+                generation: 3,
+                node: Some((0, NODES[0].1)),
+            },
+        );
+        assert!(has_other_releasable(&l, V2));
+        assert!(!has_other_releasable(&l, V1));
+        // Post-delete snapshot of V2 plus V1's immediate release.
+        let mut p = projection(&l);
+        let n = p.by_id.remove(V2).expect("v2");
+        p.by_name.remove(&n);
+        let del = snapshot(&p).expect("snap").len() as u64;
+        p.claims.get_mut(V1).expect("claim").node = None;
+        let rel = snapshot(&p).expect("snap").len() as u64;
+        assert!(delete_cycle_fits(&l, V2, del + rel));
+        assert!(!delete_cycle_fits(&l, V2, del + rel - 1));
+        // Two writers: the max over both release orders.
+        l.claims.insert(
+            V2.to_owned(),
+            ClaimState {
+                generation: 1234567,
+                node: Some((1, NODES[1].1)),
+            },
+        );
+        let q = projection(&l);
+        let a = String::from(V1);
+        let b = String::from(V2);
+        let worst = release_bytes(&q, &[&a, &b])
+            .expect("ab")
+            .max(release_bytes(&q, &[&b, &a]).expect("ba"));
+        assert_eq!(release_cost(&l), Some(worst));
+        // Stranded claims are not releasable.
+        l.boots[1] = 1;
+        assert_eq!(release_cost(&l), release_bytes(&projection(&l), &[&a]));
     }
 
     fn with_volumes(names: &[&str]) -> Ledger {
