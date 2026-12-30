@@ -43,6 +43,13 @@ class _PeerSession(initial_qmp._Session):
         super().check()
         if self._i == 1 and not ctl._scanning:
             B._fresh(ctl._sess[0])
+        hook = getattr(self, "_hook", None)
+        if hook is not None:
+            # Private changed-boot continuation only; installed while
+            # ctl._scanning so the sibling freshness above cannot recurse.
+            if not ctl._scanning:
+                raise _Stop("pair-custody")
+            hook()
         ctl._all()
 
 

@@ -182,8 +182,13 @@ def _inspect(plan, s, custody, ident, known, diag, *, reset_pair=False, post_rea
     return boot1, boot2
 
 
-def _once(s, custody, argv, host, uuid, request, tag, prev, diag):
-    """One spawn, same custody/reap/poison rules as initial_blank.inspect."""
+def _once(s, custody, argv, host, uuid, request, tag, prev, diag, *, expected_boot=None):
+    """One spawn, same custody/reap/poison rules as initial_blank.inspect.
+    Optional expected_boot (ASCII bytes) must equal the arm ready boot before
+    any request byte is sent."""
+    if expected_boot is not None and (type(expected_boot) is not bytes
+                                      or not B._BOOT.match(expected_boot)):
+        raise _Stop("reboot-config")
     diag["step"] = "before"
     if custody.sealed or custody.poisoned:
         raise _Stop("reboot-custody")
@@ -199,7 +204,8 @@ def _once(s, custody, argv, host, uuid, request, tag, prev, diag):
         raise _Stop("reboot-spawn")
     _mark(diag, "%s-spawn" % diag.get("phase"))
     try:
-        boot, code = _converse(p, s, host, uuid, request, tag, prev, diag)
+        boot, code = _converse(p, s, host, uuid, request, tag, prev, diag,
+                               expected_boot=expected_boot)
     except BaseException as e:
         # First failure is recorded before teardown; teardown is only noted.
         _fail(diag, e.cause if isinstance(e, _Stop) else "reboot-internal")
@@ -216,7 +222,7 @@ def _once(s, custody, argv, host, uuid, request, tag, prev, diag):
     return boot
 
 
-def _converse(p, s, host, uuid, request, tag, prev, diag):
+def _converse(p, s, host, uuid, request, tag, prev, diag, *, expected_boot=None):
     fi, fo, fe = p.stdin.fileno(), p.stdout.fileno(), p.stderr.fileno()
     for fd in (fi, fo, fe):
         os.set_blocking(fd, False)
@@ -246,6 +252,8 @@ def _converse(p, s, host, uuid, request, tag, prev, diag):
     if not line.startswith(head) or not B._BOOT.match(boot):
         raise _Stop("reboot-mismatch")
     if prev is not None and boot == prev:
+        raise _Stop("reboot-stale")
+    if expected_boot is not None and boot != expected_boot:
         raise _Stop("reboot-stale")
     diag["step"] = "validated"
     if not _is_ready(diag):
