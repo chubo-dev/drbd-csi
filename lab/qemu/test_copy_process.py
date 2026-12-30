@@ -1,6 +1,7 @@
 """Tests for copy_process.py with real inert host Python children (no guest)."""
 
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -27,13 +28,19 @@ if gate:
     while not os.path.exists(gate) and time.monotonic() < end:
         time.sleep(0.01)
 o.write(bytes.fromhex(tail)); o.flush()
+if mode == "early":
+    os.close(1)
+if mode == "open":
+    time.sleep(60)
 time.sleep(float(delay))
 if err:
     sys.stderr.buffer.write(bytes.fromhex(err)); sys.stderr.flush()
 if mode == "hang":
     os.close(1); os.close(2); time.sleep(60)
-sys.exit(int(rc))
+os._exit(int(rc))
 """
+# Modes: "early" closes stdout before delayed stderr; "open" hangs with both
+# pipes open; "hang" hangs after EOF on both pipes.
 
 
 def asym():
@@ -74,7 +81,8 @@ class Kids:
 
     def detached_ready(self):
         self.calls.append(("ready",))
-        return self.ready_ret
+        r = self.ready_ret
+        return r() if callable(r) else r
 
     def detached(self, i, argv):
         self.calls.append(("detached", i, argv))
@@ -90,10 +98,26 @@ class Kids:
 
 class CopyProcess(unittest.TestCase):
     def run_kids(self, k, m=None, deadline=5.0, joined=False):
+        # Independent fallback: runs after the test body (and assert_clean),
+        # so it never masks a cleanup failure in the code under test.
+        self.addCleanup(self.fallback, k)
         return cp.collect_processes(
             m or make(), k.start_one, k.detached_ready, k.detached, k.intact,
             time.monotonic() + deadline,
             on_joined=k.on_joined if joined else None)
+
+    @staticmethod
+    def fallback(k):
+        procs = [p for p in k.procs if type(p) is subprocess.Popen]
+        for p in procs:
+            for f in (p.stdin, p.stdout, p.stderr):
+                if f is not None:
+                    f.close()
+        for p in procs:
+            if p.poll() is None:
+                subprocess.Popen.kill(p)
+        for p in procs:
+            p.wait(timeout=cp.KILL_WAIT)
 
     def assert_clean(self, k):
         for p in k.procs:
@@ -195,8 +219,100 @@ class CopyProcess(unittest.TestCase):
 
     def test_eof_but_hung_child_hits_deadline(self):
         k = Kids(asym(), mode=("", "hang"))
+        self.refused(k, deadline=2.0)
+        self.assertEqual([p.returncode for p in k.procs], [0, -signal.SIGKILL])
+
+    def test_open_pipes_hit_deadline(self):
+        k = Kids(asym(), mode=("", "open"))
         self.refused(k, deadline=1.0)
-        self.assertNotEqual(k.procs[1].returncode, 0)
+        self.assertEqual(k.procs[1].returncode, -signal.SIGKILL)
+
+    def test_stdout_eof_before_delayed_stderr(self):
+        self.refused(Kids(asym(), mode=("", "early"), delay=(0, 0.3),
+                          err=("", b"late".hex())))
+
+    def test_eof_before_joined(self):
+        # No first sample on either pipe. EOF must never trigger the notice.
+        k = Kids(asym(), heads=((b"", b""), (b"", b"")))
+        self.refused(k, joined=True)
+        self.assertNotIn(("joined",), k.calls)
+
+    def test_joined_raises(self):
+        def boom():
+            raise RuntimeError("joined /secret")
+        with tempfile.TemporaryDirectory() as d:
+            k = self.staged(fixtures.CopyMeasure.same_count(), d)
+            k.joined_ret = boom
+            self.refused(k, joined=True)
+        self.assertEqual(sum(c[0] == "joined" for c in k.calls), 1)
+
+    def test_detached_ready_raises(self):
+        def boom():
+            raise RuntimeError("ready /secret")
+        k = Kids(asym(), ready=boom)
+        self.refused(k, ready_calls=1)
+        self.assertEqual([c[0] for c in k.calls], ["start", "start", "ready"])
+        self.assertEqual([p.returncode for p in k.procs], [0, 0])
+
+    def test_interrupt_in_detached(self):
+        k = Kids(asym())
+        m = make()
+
+        def det(i, argv):
+            k.calls.append(("detached", i, argv))
+            raise KeyboardInterrupt
+        k.detached = det
+        with self.assertRaises(KeyboardInterrupt):
+            self.run_kids(k, m)
+        self.assertEqual(m._state, "dead")
+        self.assertEqual([c[0] for c in k.calls],
+                         ["start", "start", "ready", "detached"])
+        self.assert_clean(k)
+
+    def test_start_returns_non_popen(self):
+        k = Kids(asym())
+        real = k.start_one
+
+        def start(i, argv):
+            if i == 0:
+                return real(i, argv)
+            k.calls.append(("start", i, argv))
+            return object()
+        k.start_one = start
+        self.refused(k)
+        self.assertEqual([c[1] for c in k.calls], [0, 1])
+        self.assertEqual(len(k.procs), 1)
+
+    def test_start_returns_same_popen(self):
+        # Avoid a race between BrokenPipe and kill on the refused transfer.
+        k = Kids(asym(), heads=((b"", b""), (b"", b"")), mode=("hang", ""))
+        real = k.start_one
+
+        def start(i, argv):
+            if i == 0:
+                return real(i, argv)
+            k.calls.append(("start", i, argv))
+            return k.procs[0]
+        k.start_one = start
+        self.refused(k)
+        self.assertEqual(len(k.procs), 1)
+        self.assertEqual(k.procs[0].returncode, -signal.SIGKILL)
+
+    def test_start_returns_text_mode(self):
+        k = Kids(asym(), mode=("hang", ""))
+
+        def start(i, argv):
+            k.calls.append(("start", i, argv))
+            p = subprocess.Popen(
+                [sys.executable, "-I", "-B", "-c", "import time; time.sleep(60)"],
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, close_fds=True, text=True)
+            k.procs.append(p)
+            return p
+        k.start_one = start
+        self.refused(k)
+        self.assertEqual(len(k.procs), 1)
+        self.assertEqual(k.procs[0].returncode, -signal.SIGKILL)
 
     @staticmethod
     def staged(h, d):
@@ -221,36 +337,54 @@ class CopyProcess(unittest.TestCase):
 
         def reenter():
             inner = Kids(h)
+            holder["inner"] = inner
             try:
                 self.run_kids(inner, holder["m"])
             except cm.MeasureError:
-                pass
-            holder["inner"] = inner
+                holder["refused"] = True
+            holder["state"] = holder["m"]._state
             return True
         k.joined_ret = reenter
         m = make()
         holder["m"] = m
         with self.assertRaises(cm.MeasureError):
             self.run_kids(k, m, joined=True)
+        self.assertTrue(holder.get("refused"))
         self.assertEqual(holder["inner"].calls, [])
+        self.assertEqual(holder["state"], "dead")  # poisoned on reentry
+        self.assertEqual(m._state, "dead")
         self.assertFalse(any(c[0] in ("ready", "detached") for c in k.calls))
         self.assert_clean(k)
+        late = Kids(h)
+        with self.assertRaises(cm.MeasureError):
+            self.run_kids(late, m)
+        self.assertEqual(late.calls, [])
 
     def test_malformed_monitor_report(self):
         h = asym()
         bad = (enc(h.src[:-1]), enc(h.tgt[:-1])[:-1] + b"x\n")
         self.refused(Kids(h, heads=(bad, (b"", b""))))
 
-    def test_malformed_detached_report_stops_second(self):
-        h = asym()
-        h.det[0] = (0, b"bad\n", b"")
-        k = Kids(h)
-        m = make()
-        with self.assertRaises(cm.MeasureError):
-            self.run_kids(k, m)
-        self.assertEqual([c[1] for c in k.calls if c[0] == "detached"], [0])
-        self.assertEqual(m._state, "dead")
-        self.assert_clean(k)
+    def test_malformed_detached_report(self):
+        for bad in (0, 1):
+            with self.subTest(index=bad):
+                h = asym()
+                h.det[bad] = (0, b"bad\n", b"")
+                k = Kids(h)
+                m = make()
+                with self.assertRaises(cm.MeasureError) as cx:
+                    self.run_kids(k, m)
+                self.assertEqual(str(cx.exception), "measurement refused")
+                self.assertIsNone(cx.exception.__cause__)
+                self.assertIsNone(cx.exception.__context__)
+                self.assertEqual(
+                    [c[0] for c in k.calls],
+                    ["start", "start", "ready"] + ["detached"] * (bad + 1))
+                self.assertEqual([c[1] for c in k.calls if c[0] == "detached"],
+                                 list(range(bad + 1)))
+                self.assertEqual(m._state, "dead")
+                self.assertEqual([p.returncode for p in k.procs], [0, 0])
+                self.assert_clean(k)
 
     def test_detached_ready_failures(self):
         for r in (False, 1, "True", None):
