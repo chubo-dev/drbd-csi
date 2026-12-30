@@ -87,6 +87,23 @@ pub(crate) fn send_wire(
     exchange_body(&mut stream, wire, deadline)
 }
 
+/// [`send_wire`] that also requires exactly one canonical positive decimal
+/// `X-Consul-Index` header, returned with the body. Same deadline, cap,
+/// status and framing rules; for the blocking watch `GET` only.
+pub(crate) fn send_indexed(
+    connect: &impl Connect,
+    wire: &[u8],
+    deadline: Instant,
+) -> Result<(u64, Vec<u8>), TransportFailure> {
+    let mut stream = connect
+        .connect(remaining(deadline)?)
+        .map_err(|_| TransportFailure)?;
+    let raw = exchange_raw(&mut stream, wire, deadline)?;
+    let (body, index) = parse_reply(&raw, true)?;
+    remaining(deadline)?;
+    Ok((index.ok_or(TransportFailure)?, body))
+}
+
 fn remaining(deadline: Instant) -> Result<Duration, TransportFailure> {
     let left = deadline.saturating_duration_since(Instant::now());
     if left.is_zero() {
@@ -155,6 +172,18 @@ pub(crate) fn exchange_body(
     wire: &[u8],
     deadline: Instant,
 ) -> Result<Vec<u8>, TransportFailure> {
+    let raw = exchange_raw(stream, wire, deadline)?;
+    let body = parse_body(&raw)?;
+    remaining(deadline)?;
+    Ok(body)
+}
+
+/// Writes `wire` and reads the raw bounded reply until EOF before `deadline`.
+fn exchange_raw(
+    stream: &mut impl Stream,
+    wire: &[u8],
+    deadline: Instant,
+) -> Result<Vec<u8>, TransportFailure> {
     let mut sent = 0;
     while sent < wire.len() {
         stream
@@ -192,9 +221,7 @@ pub(crate) fn exchange_body(
         }
     }
     remaining(deadline)?;
-    let body = parse_body(&buf)?;
-    remaining(deadline)?;
-    Ok(body)
+    Ok(buf)
 }
 
 /// Parses one complete, EOF-terminated reply.
@@ -205,6 +232,22 @@ pub fn parse(raw: &[u8]) -> Result<Reply, TransportFailure> {
 
 /// [`parse`] returning the raw validated 200 body.
 pub(crate) fn parse_body(raw: &[u8]) -> Result<Vec<u8>, TransportFailure> {
+    parse_reply(raw, false).map(|(body, _)| body)
+}
+
+/// Canonical positive ASCII decimal `u64`: no sign, padding or leading zero.
+fn canonical_index(value: &str) -> Option<u64> {
+    let b = value.as_bytes();
+    if b.is_empty() || b[0] == b'0' || !b.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    value.parse::<u64>().ok()
+}
+
+/// Shared parser. With `indexed`, every `X-Consul-Index` header must be a
+/// [`canonical_index`] and appear at most once; otherwise it is ignored.
+fn parse_reply(raw: &[u8], indexed: bool) -> Result<(Vec<u8>, Option<u64>), TransportFailure> {
+    let mut index = None;
     let head_len = raw
         .windows(4)
         .take(MAX_HEADER_BYTES - 3)
@@ -248,6 +291,12 @@ pub(crate) fn parse_body(raw: &[u8]) -> Result<Vec<u8>, TransportFailure> {
                 }
                 length = Some(value.parse::<usize>().map_err(|_| TransportFailure)?);
             }
+            "x-consul-index" if indexed => {
+                if index.is_some() {
+                    return Err(TransportFailure);
+                }
+                index = Some(canonical_index(value).ok_or(TransportFailure)?);
+            }
             _ => {}
         }
     }
@@ -257,7 +306,7 @@ pub(crate) fn parse_body(raw: &[u8]) -> Result<Vec<u8>, TransportFailure> {
     {
         return Err(TransportFailure);
     }
-    Ok(body.to_vec())
+    Ok((body.to_vec(), index))
 }
 
 fn token(c: u8) -> bool {

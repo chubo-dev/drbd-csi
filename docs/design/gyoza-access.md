@@ -173,6 +173,17 @@ does it print `changed` or `unchanged`. A sibling or epoch that drifted during
 the wait refuses even when the first volume matches. It never retries,
 rebases, lists or writes. Siblings are confirmed, not watched, and it makes no
 claim about completeness, writer drain, restore or ownership.
+The blocking `GET` reply must also carry exactly one `X-Consul-Index` header
+(name case-insensitive, HTTP OWS trimmed, canonical positive ASCII decimal
+`u64`: no sign, padding, leading zero, overflow or zero) equal to the decoded
+candidate's `ModifyIndex`; otherwise it refuses after `observed` without the
+confirming transaction. This relies on the pinned server setting the blocking
+index of an existing single key to exactly that entry's `ModifyIndex`
+(`agent/consul/kvs_endpoint.go` `KVS.Get`, surfaced by `setMeta`), so a
+reversed or inconsistent index is caught even when the body and both atomic
+confirmations agree. Other transports keep their previous header policy. A
+gap or refusal needs a fresh, externally supplied snapshot; there is no
+fallback or automatic retry, and the index proves nothing beyond that key.
 
 `verify-backend --backend=consul --port=N --snapshot-volumes` closes the
 torn-read gap of those sequential reads, which can match volume A before its
