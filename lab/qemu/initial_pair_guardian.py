@@ -101,12 +101,18 @@ def _observer_main(cfg_fd):
 
         obs = P._PairObserver(plans, tuple(tuple(b) for b in c["bases"]), tuple(c["idents"]),
                               tuple(c["knowns"]), parent, deadline, acquire, intact)
-        obs.run()
+        try:
+            obs.run()
+        except Exception:
+            if type(obs.failure) is int and obs.failure in P.OBSERVER_EXITS:
+                code = obs.failure
+            raise
         if obs.reaped is True:
             os.write(chan, OK)
             code = 0
     except BaseException:
-        code = 1
+        if code == 0:
+            code = 1
     finally:
         os._exit(code)
 

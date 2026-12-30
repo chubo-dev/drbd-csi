@@ -231,6 +231,21 @@ sys.exit(pc._pair_guardian_main(sys.argv[-1], _run=run))
 @unittest.skipUnless(C._shared_clock(), "shared monotonic clock required")
 class PairedScan(unittest.TestCase):
     def test_contained_scan(self):
+        self.exercise(INTEGRATED, None, 2)
+
+    def test_first_and_second_handshake_failure(self):
+        for i in (0, 1):
+            with self.subTest(i=i):
+                src = INTEGRATED.replace("p.uuid, p.host",
+                    f"('CANARY' if p is plans[{i}] else p.uuid), p.host")
+                self.exercise(src, "observer-node%d-handshake" % i, i + 1)
+
+    def test_scan_failure(self):
+        src = INTEGRATED.replace("def run(plans,",
+            'SESSION = SESSION.replace("blank-v1", "CANARY")\ndef run(plans,')
+        self.exercise(src, "observer-scan", 2)
+
+    def exercise(self, source, fault, count):
         import test_initial_launch as launch
 
         a, b = launch.Base(), launch.Base()
@@ -245,7 +260,7 @@ class PairedScan(unittest.TestCase):
                         uuid="3f2c1a4e-9b7d-4c21-8e5f-0a1b2c3d4e60",
                         port=1024 if a.port != 1024 else 1025))
         events = []
-        seam = [sys.executable, "-I", "-B", "-c", INTEGRATED, P.HERE]
+        seam = [sys.executable, "-I", "-B", "-c", source, P.HERE]
         h = P._launch(plans, ("/i0", "/i1"), ("/k0", "/k1"), a.r,
                       time.monotonic() + 15, _guardian=seam)
         try:
@@ -253,8 +268,66 @@ class PairedScan(unittest.TestCase):
                                lambda i, pid: events.append(("R", i)) is None)
         finally:
             h.proc.wait(timeout=18)
-        self.assertEqual(result, C.Disposal(True, "disposed"))
-        self.assertEqual(events, [("A", 0), ("R", 0), ("A", 1), ("R", 1)])
+        self.assertEqual(h.detail, fault)
+        self.assertEqual(result, C.Disposal(False, "protocol") if fault
+                         else C.Disposal(True, "disposed"))
+        self.assertEqual(events, [("A", 0), ("R", 0), ("A", 1), ("R", 1)][:2 * count])
+        self.assertFalse(h.consume(None, None).disposed)
+
+
+class FaultLabelTest(unittest.TestCase):
+    """Refusal labels: fixed map, exact token + EOF only, never success."""
+
+    def _pair(self, payload, close=True):
+        import socket
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        if payload:
+            a.sendall(payload)
+        if close:
+            a.shutdown(socket.SHUT_WR)
+        b.setblocking(False)
+        return b.fileno()
+
+    def test_map_fixed_and_unique(self):
+        toks = [t for t, _ in P.FAULTS.values()]
+        self.assertEqual(len(toks), len(set(toks)))
+        self.assertTrue(all(len(t) == 2 and t[:1] == b"!" for t in toks))
+        self.assertTrue(all(40 <= c <= 73 for c in P.FAULTS))
+        self.assertFalse(set(toks) & set(P.STEPS))
+
+    def test_exact_token_then_eof(self):
+        fd = self._pair(b"")
+        self.assertEqual(P._read_token(fd, b"!P"), "guardian-pins")
+
+    def test_unknown_trailing_incomplete_refused(self):
+        self.assertIsNone(P._read_token(self._pair(b""), b"!?"))
+        self.assertIsNone(P._read_token(self._pair(b"x"), b"!P"))
+        self.assertEqual(P._read_token(self._pair(b"", close=False), b"!P"), "guardian-pins")
+
+    def test_eof_never_success_on_data(self):
+        dl = time.monotonic() + 2
+        self.assertIs(P._eof(self._pair(b""), dl, self._pair(b"", False)), True)
+        self.assertEqual(P._eof(self._pair(b"!P!X"), dl, self._pair(b"", False)), b"!P!")
+
+    def test_fault_code_gates(self):
+        import initial_pair_guardian as G
+
+        def paired(cause, exits, reaped=True, disposed=False):
+            return G.Paired(cause, False, exits, reaped, False, disposed, None)
+        self.assertEqual(P._fault_code(paired("observer-lost", (-15, None, 47)), G), 47)
+        self.assertEqual(P._fault_code(paired("gate", (-15, None, 42)), G), 65)
+        self.assertEqual(P._fault_code(paired("pins", (0, 0, 1)), G), 61)
+        self.assertEqual(P._fault_code(paired("observer-exit", (0, 0, 45)), G), 45)
+        self.assertEqual(P._fault_code(paired("observer-lost", (0, 0, 53)), G), 53)
+        self.assertIsNone(P._fault_code(paired("observer-exit", (0, 0, 1)), G))
+        self.assertIsNone(P._fault_code(paired("observer-exit", (0, 0, 61)), G))
+        self.assertIsNone(P._fault_code(paired("internal", (0, 0, 45)), G))
+        self.assertIsNone(P._fault_code(paired("parent-lost", (0, 0, 40)), G))
+        self.assertIsNone(P._fault_code(paired("pins", (0, 0, 1), reaped=False), G))
+        self.assertIsNone(P._fault_code(paired("done", (0, 0, 0), disposed=True), G))
+        self.assertIsNone(P._fault_code(object(), G))
 
 
 if __name__ == "__main__":

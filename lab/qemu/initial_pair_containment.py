@@ -24,6 +24,71 @@ HERE = C.HERE
 OK = b"K"
 PIDLEN = 8
 STEPS = (b"A0", b"R0", b"A1", b"R1")
+
+# Best-effort, lossy, untrusted refusal labels: one invalid two-byte control
+# frame per fixed code. Never a step, never authority, never success.
+_NODE_FAULTS = ("pins", "handshake", "ready-event", "ready-mismatch",
+                "child-eof", "ready-expiry", "child-exit")
+FAULTS = {
+    40: (b"!L", "observer-parent-lost"),
+    41: (b"!S", "observer-scan"),
+    42: (b"!Q", "observer-acquire"),
+    43: (b"!B", "observer-scan-cleanup"),
+    51: (b"!D", "observer-plan-drift"),
+    59: (b"!C", "observer-custody"),
+    60: (b"!X", "guardian-child-exit"),
+    61: (b"!P", "guardian-pins"),
+    62: (b"!N", "guardian-observer-spawn"),
+    63: (b"!G", "guardian-deadline"),
+    64: (b"!F", "guardian-spawn"),
+    65: (b"!A", "guardian-gate"),
+}
+for _n, _base, _tag in ((0, 44, b"abcdefg"), (1, 52, b"hijklmn")):
+    for _k, _name in enumerate(_NODE_FAULTS):
+        FAULTS[_base + _k] = (b"!" + _tag[_k:_k + 1], "observer-node%d-%s" % (_n, _name))
+for _n, _tag in enumerate((b"opqr", b"stuv")):
+    for _k, _name in enumerate(("nic-check", "after-nic", "after-open", "handshake-frame")):
+        FAULTS[66 + 4 * _n + _k] = (b"!" + _tag[_k:_k + 1], "observer-node%d-%s" % (_n, _name))
+del _n, _base, _tag, _k, _name
+_TOKENS = {tok: label for tok, label in FAULTS.values()}
+_GUARD_CODES = {"child-exit": 60, "pins": 61, "observer-spawn": 62,
+                "deadline": 63, "spawn": 64, "gate": 65}  # parent loss: never send
+
+
+def _fault_code(res, guardian):
+    """Fixed code for an irrevocable refusal with a real reaped Paired
+    result and an exact known cause; otherwise None (send nothing)."""
+    try:
+        if type(res) is not guardian.Paired or res.reaped is not True or res.disposed is not False:
+            return None
+        ex = res.exits
+        # _stop_both reports None for a child never started. In particular
+        # a first boot failure precedes the second acquisition.
+        if (type(ex) is not tuple or len(ex) != 3
+                or any(e is not None and type(e) is not int for e in ex)):
+            return None
+        code = _GUARD_CODES.get(res.cause)
+        if code is None and res.cause in ("observer-lost", "observer-exit") \
+                and ex[2] in FAULTS and ex[2] not in _GUARD_CODES.values():
+            code = ex[2]
+        return code if code in FAULTS else None
+    except Exception:
+        return None
+
+
+def _read_token(fd, head):
+    """Classify the refused prefix only. Suppress known trailing data.
+    Do not race a future close or wait for EOF. Even an exact prefix
+    irrevocably abandons the receipt and cannot authorize a callback."""
+    label = _TOKENS.get(head)
+    if label is None:
+        return None
+    try:
+        return label if os.read(fd, 1) == b"" else None
+    except BlockingIOError:
+        return label
+    except OSError:
+        return None
 _PAIR_GUARD = ("import sys; sys.path.insert(0, sys.argv[1]); "
                "import initial_pair_containment as p; sys.exit(p._pair_guardian_main(sys.argv[2]))")
 
@@ -78,13 +143,15 @@ def _write_all(fd, data, deadline, parent):
 
 
 def _eof(fd, deadline, parent):
-    """True only for a clean EOF with no trailing byte."""
+    """True only for a clean EOF with no trailing byte. Otherwise False, or
+    the (at most 3) trailing bytes read; never success."""
     if not _wait_fd(fd, deadline, parent):
         return False
     try:
-        return os.read(fd, 1) == b""
+        got = os.read(fd, 3)
     except OSError:
         return False
+    return True if got == b"" else got
 
 
 def _pin_fds(plans, parent_fd):
@@ -131,6 +198,7 @@ class PairLaunch:
         self._ctl_id = ctl_id
         self._used = False
         self._reentered = False
+        self.detail = None  # optional fixed label; lossy, untrusted, refusal only
 
     def _close_ctl(self):
         c, self._ctl = self._ctl, None
@@ -182,6 +250,8 @@ class PairLaunch:
         for step in STEPS:
             head = _read_exact(ctl, 2, dl, parent)
             if head != step:
+                if head is not None:
+                    self.detail = _read_token(ctl, head)
                 return "protocol"
             i = int(step[1:2])
             pid = None
@@ -204,7 +274,10 @@ class PairLaunch:
                 return cause
             if not _write_all(ctl, OK, dl, parent):
                 return "protocol"
-        if not _eof(ctl, dl, parent):
+        tail = _eof(ctl, dl, parent)
+        if tail is not True:
+            if type(tail) is bytes and len(tail) == 2:
+                self.detail = _read_token(ctl, tail)
             return "protocol"
         return None
 
@@ -370,6 +443,15 @@ def _pair_guardian_main(cfg_json, *, _run=None):
         plans = tuple(L.Plan(**p) for p in cfg["plans"])
         res = _run(plans, tuple(cfg["idents"]), tuple(cfg["knowns"]),
                    parent, deadline, admit, record)
+        code = _fault_code(res, G)
+        if code is not None and not state["dead"] and not state["busy"] and not C._lost(parent):
+            # Irrevocable refusal: one nonblocking best-effort invalid frame,
+            # no wait or retry, and this path always exits failure.
+            try:
+                os.write(ctl, FAULTS[code][0])
+            except OSError:
+                pass
+            return 1
     except L.LaunchError:
         return 2
     except Exception:

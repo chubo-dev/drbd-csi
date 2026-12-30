@@ -67,6 +67,12 @@ class _PairObserver:
         self._used = False
         self._poisoned = False
         self.reaped = False
+        # In-memory diagnostics only: (kind, node) and the original preboot
+        # cutoff. Never authority, never written anywhere but an exit code.
+        self.phase = None
+        self._until = None
+        self._trail = None
+        self.failure = 1
 
     # ---- gates -------------------------------------------------------
     def _poison(self):
@@ -199,7 +205,9 @@ class _PairObserver:
         return v
 
     def _open(self, i):
+        self.phase = ("acquire", i)
         plan, base, view = self._plans[i], self._bases[i], self._take(i)
+        self.phase = ("handshake", i)
         custody = G._Custody(self._popen_seam) if self._popen_seam else G._Custody()
         self._cust[i] = custody
         lsof, files = self._lsof, self._files
@@ -210,9 +218,17 @@ class _PairObserver:
         s = _PeerSession(self, i, view, self._parent, pins, self._deadline)
         self._sess[i] = s
         s.handshake(plan.host, plan.uuid)
-        self._ready(plan, s, min(self._deadline, time.monotonic() + R.PREBOOT))
+        until = min(self._deadline, time.monotonic() + R.PREBOOT)
+        self._until = until
+        self.phase = ("ready", i)
+        if self._ready is R._ready_preboot:
+            self._trail = R._Trail(until)
+            self._ready(plan, s, until, {"trail": self._trail})
+        else:
+            self._ready(plan, s, until)
         B._fresh(s)
         self._all()
+        self.phase = ("opened", i)
 
     # ---- entry -------------------------------------------------------
     def run(self):
@@ -236,8 +252,10 @@ class _PairObserver:
                 return True
 
             self._scanning = True
+            self.phase = ("scan", None)
             boots = self._scan(peers, custody_ok)
             self._scanning = False
+            self.phase = ("cleanup", None)
             if (type(boots) is not tuple or len(boots) != 2
                     or any(type(b) is not bytes or not b for b in boots) or boots[0] == boots[1]):
                 raise _Stop("pair-result")
@@ -250,7 +268,9 @@ class _PairObserver:
             self._silent()
             self.reaped = True
             return boots
-        except BaseException:
+        except BaseException as exc:
+            # Classify at refusal, before helper cleanup can cross the cutoff.
+            self.failure = exit_code(self, exc)
             self._poison()
             self._seal()
             self.reaped = False
@@ -270,3 +290,65 @@ class _PairObserver:
             except Exception:
                 ok = False
         return ok and None not in self._cust
+
+
+# Fixed observer exit codes (40..59 and 66..73). 0 stays the verified success, 1 the
+# generic/unknown failure. Value-free, lossy and never authority.
+EXIT_PARENT, EXIT_SCAN, EXIT_ACQUIRE = 40, 41, 42
+_NODE_BASE = (44, 52)
+# offsets: pins, handshake mismatch, readiness event, readiness mismatch
+# (UUID/name/status after NIC recheck), child EOF, readiness expiry, child exit
+_K_PINS, _K_HS, _K_EVENT, _K_MISMATCH, _K_EOF, _K_EXPIRY, _K_EXIT = range(7)
+OBSERVER_EXITS = frozenset({EXIT_PARENT, EXIT_SCAN, EXIT_ACQUIRE}
+                           | {b + k for b in _NODE_BASE for k in range(7)}
+                           | {43, 51, 59} | set(range(66, 74)))
+
+
+def exit_code(obs, exc):
+    """Map only exact known _Stop causes at a known phase; else 1. Uses the
+    original preboot cutoff and the clock only; no further I/O."""
+    try:
+        if type(exc) is not _Stop or len(exc.args) != 1 or type(exc.args[0]) is not str:
+            return 1
+        cause, ph = exc.args[0], getattr(obs, "phase", None)
+        if cause == "parent-lost":
+            return EXIT_PARENT
+        if type(ph) is not tuple or len(ph) != 2:
+            return 1
+        kind, i = ph
+        if kind == "cleanup":
+            return 43
+        if cause == "pair-drift":
+            return 51
+        if cause == "pair-custody":
+            return 59
+        if kind == "scan":
+            return EXIT_SCAN
+        if kind == "acquire":
+            return EXIT_ACQUIRE if cause == "pair-acquire" else 1
+        if kind not in ("handshake", "ready") or i not in (0, 1):
+            return 1
+        k = None
+        if cause == "pins":
+            k = _K_PINS
+        elif cause == "child-eof":
+            k = _K_EOF
+        elif cause == "child-exit":
+            k = _K_EXIT
+        elif kind == "handshake":
+            if cause in ("greeting", "protocol", "event", "unsolicited"):
+                return 69 + 4 * i
+            k = _K_HS if cause == "mismatch" else None
+        elif cause == "mismatch":
+            k = _K_MISMATCH
+        elif cause in ("event", "protocol", "unsolicited"):
+            u = getattr(obs, "_until", None)
+            k = _K_EXPIRY if type(u) is float and time.monotonic() >= u else _K_EVENT
+            trail = getattr(obs, "_trail", None)
+            if k == _K_EVENT and trail and trail.rows:
+                offset = {"nic": 0, "nic-checked": 1, "port-open": 2}.get(trail.rows[-1][0])
+                if offset is not None:
+                    return 66 + 4 * i + offset
+        return 1 if k is None else _NODE_BASE[i] + k
+    except Exception:
+        return 1

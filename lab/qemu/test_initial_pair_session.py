@@ -302,5 +302,32 @@ class PairTest(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
 
+class ExitCodeTest(unittest.TestCase):
+    """Fixed observer exit codes: exact known causes at known phases only."""
+
+    def test_map(self):
+        import types
+        import initial_pair_session as S
+        Stop = S._Stop
+
+        def code(phase, cause, until=None):
+            return S.exit_code(types.SimpleNamespace(phase=phase, _until=until), Stop(cause))
+        far, past = time.monotonic() + 60, time.monotonic() - 1
+        self.assertEqual(code(("handshake", 0), "mismatch"), 45)
+        self.assertEqual(code(("handshake", 1), "pins"), 52)
+        self.assertEqual(code(("ready", 0), "event", far), 46)
+        self.assertEqual(code(("ready", 0), "event", past), 49)
+        self.assertEqual(code(("ready", 0), "mismatch", far), 47)
+        self.assertEqual(code(("ready", 1), "child-eof", far), 56)
+        self.assertEqual(code(("scan", None), "anything"), 41)
+        self.assertEqual(code(("acquire", 1), "pair-acquire"), 42)
+        self.assertEqual(code(None, "parent-lost"), 40)
+        self.assertEqual(code(("ready", 0), "secret-canary"), 1)
+        self.assertEqual(code(None, "mismatch"), 1)
+        self.assertEqual(S.exit_code(types.SimpleNamespace(phase=("ready", 0)),
+                                     RuntimeError("event")), 1)
+        self.assertTrue(all(40 <= c < 60 or 66 <= c <= 73 for c in S.OBSERVER_EXITS))
+
+
 if __name__ == "__main__":
     unittest.main()
