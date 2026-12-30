@@ -15,6 +15,9 @@ use drbd_csi_store::Unavailable;
 
 use super::{MAX_VALUE, Observation, decode_entry};
 
+mod snapshot;
+pub use snapshot::{MAX_SNAPSHOT, verify_snapshot};
+
 /// Largest receipt line in bytes, including the trailing LF.
 pub const MAX_RECEIPT: usize = 17000;
 
@@ -152,6 +155,40 @@ pub fn verify_volume(
 /// Largest receipt set accepted by [`verify_volumes`].
 pub const MAX_RECEIPTS: usize = 8;
 
+/// Validates a whole receipt set before any request: a count line `N\n`
+/// (canonical `1..=8`) and exactly `N` receipt lines with strictly
+/// increasing unique names sharing one epoch and epoch index.
+fn parse_set(input: &[u8]) -> Option<Vec<Receipt>> {
+    if input.len() > 2 + MAX_RECEIPTS * MAX_RECEIPT {
+        return None;
+    }
+    let (n, mut rest) = match input {
+        [c @ b'1'..=b'8', b'\n', rest @ ..] => (usize::from(c - b'0'), rest),
+        _ => return None,
+    };
+    let mut receipts: Vec<Receipt> = Vec::with_capacity(n);
+    for _ in 0..n {
+        let end = rest.iter().position(|b| *b == b'\n')?;
+        let (line, tail) = rest.split_at(end + 1);
+        let r = parse(line)?;
+        if receipts
+            .first()
+            .is_some_and(|f| f.epoch != r.epoch || f.epoch_index != r.epoch_index)
+        {
+            return None;
+        }
+        if receipts
+            .last()
+            .is_some_and(|p| p.name.as_bytes() >= r.name.as_bytes())
+        {
+            return None;
+        }
+        receipts.push(r);
+        rest = tail;
+    }
+    rest.is_empty().then_some(receipts)
+}
+
 /// Parses a count line `N\n` (canonical `1..=8`) followed by exactly `N`
 /// receipt lines, all validated before any request: strictly increasing
 /// unique names (bytewise) sharing one epoch and epoch index. Then sends
@@ -162,37 +199,7 @@ pub fn verify_volumes(
     input: &[u8],
     mut get: impl FnMut(&str) -> Result<Vec<u8>, Unavailable>,
 ) -> Result<(), Unavailable> {
-    if input.len() > 2 + MAX_RECEIPTS * MAX_RECEIPT {
-        return Err(Unavailable);
-    }
-    let (n, rest) = match input {
-        [c @ b'1'..=b'8', b'\n', rest @ ..] => (usize::from(c - b'0'), rest),
-        _ => return Err(Unavailable),
-    };
-    let mut receipts: Vec<Receipt> = Vec::with_capacity(n);
-    let mut rest = rest;
-    for _ in 0..n {
-        let end = rest.iter().position(|b| *b == b'\n').ok_or(Unavailable)?;
-        let (line, tail) = rest.split_at(end + 1);
-        let r = parse(line).ok_or(Unavailable)?;
-        if receipts
-            .first()
-            .is_some_and(|f| f.epoch != r.epoch || f.epoch_index != r.epoch_index)
-        {
-            return Err(Unavailable);
-        }
-        if receipts
-            .last()
-            .is_some_and(|p| p.name.as_bytes() >= r.name.as_bytes())
-        {
-            return Err(Unavailable);
-        }
-        receipts.push(r);
-        rest = tail;
-    }
-    if !rest.is_empty() {
-        return Err(Unavailable);
-    }
+    let receipts = parse_set(input).ok_or(Unavailable)?;
     let head = &receipts[0];
     let epoch_key = format!("{ROOT}/{}/meta/epoch", head.epoch);
     let epoch_path = format!("/v1/kv/{epoch_key}?consistent");

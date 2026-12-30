@@ -163,6 +163,25 @@ success and otherwise exits nonzero silently. It lists nothing and claims no
 absence, atomicity or completeness: an external authority must supply the
 complete current receipts, drain writers and fence restores.
 
+`verify-backend --backend=consul --port=N --snapshot-volumes` closes the
+torn-read gap of those sequential reads, which can match volume A before its
+update and B after its update although the pair never coexisted. Stdin uses
+the same validated receipt set but at most four volumes, refused before any
+I/O so the request and response fit the 64 KiB transport with base64 values.
+`gyoza::verify_snapshot` builds one JSON array of only
+`{"KV":{"Verb":"get","Key":...}}` operations, epoch first then each volume
+key in order, with no values or other verbs. The caller sends it once as
+`PUT /v1/txn?consistent` over the loopback HTTP/1.0 exchange (Content-Length,
+`application/json`, connection close) within one absolute exchange timeout;
+upstream routes get-only transactions to the read-only path. The response must
+be a strict object with exactly the ordered non-null `Results` entries,
+`Errors` null, `Index` 0, `LastContact` 0, `KnownLeader` true and
+`ConsistencyLevel` empty (pinned defaults; verified against a live isolated
+service by the supervisor), each entry matching its receipt. No retries,
+fallback, redirects, credentials or writes. It prints `matched` only on full
+success and otherwise exits nonzero silently. It proves no completeness,
+ownership or restore fencing.
+
 ## Stale sessions, restore and fencing
 
 - A stale session (one that is invalidated, destroyed or replaced) causes
