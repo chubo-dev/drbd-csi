@@ -19,10 +19,15 @@ UUIDS = TP.UUIDS
 BOOTS = TP.BOOTS
 
 
-def double(i, log, **kw):
-    body = TP.double(i, log, **kw)
-    # Same inert double, renamed onto Trial-valid hosts.
-    return body.replace(TP.HOSTS[i], HOSTS[i])
+def double(i, log, side=None, **kw):
+    want = "scan-v1 @RUN@ %d %s %s %s %s\n" % (
+        i if side is None else side, HOSTS[0], HOSTS[1], UUIDS[i], kw.get("boot") or BOOTS[i])
+    return TP.double(i, log, request=want.encode("ascii"), **kw).replace(TP.HOSTS[i], HOSTS[i])
+
+
+def diagnostic(i, log):
+    """Original read-only diagnostic double (expects the bare scan line)."""
+    return TP.double(i, log).replace(TP.HOSTS[i], HOSTS[i])
 
 
 class ProvisionTest(unittest.TestCase):
@@ -38,6 +43,7 @@ class ProvisionTest(unittest.TestCase):
         self.addCleanup(self._close)
         self.source_before_factory = None
         self.acquired = 0
+        self.run_in_body = None
 
     def _close(self):
         try:
@@ -59,7 +65,8 @@ class ProvisionTest(unittest.TestCase):
             self.acquired += 1
             self.source_before_factory = self.files()
             self.assertEqual(run_id, self.ctl._trial.run)
-            bs = bodies or [double(0, self.order), double(1, self.order)]
+            bs = [b.replace("@RUN@", self.run_in_body or run_id)
+                  for b in (bodies or [double(0, self.order), double(1, self.order)])]
             fx = [Fixture(self, bs[0]), Fixture(self, bs[1])]
             deadline = time.monotonic() + 10.0
             for i, f in enumerate(fx):
@@ -103,6 +110,37 @@ class ProvisionTest(unittest.TestCase):
             self.assertTrue(f.custody.poisoned)
             self.assertIsNone(f.marker())
             self.assertEqual(f.custody.outstanding, 0)
+
+    def test_scan_uses_run_bound_command(self):
+        self.go()
+        for f in self.fx:
+            self.assertEqual(f.argvs[0][0][-1], "exec /root/initial-scan")
+
+    def test_wrong_run_request_zero_setup(self):
+        self.run_in_body = "f" * 32
+        self.refused()
+        self.assertEqual(self.scans(), [])
+        self.assertEqual(self.events, [])
+
+    def test_side_swap_request_zero_setup(self):
+        bodies = [double(0, self.order, side=1), double(1, self.order)]
+        self.refused(acquire=self.acquire_with(bodies))
+        self.assertEqual(self.events, [])
+
+    def test_diagnostic_guest_refuses_bound_request(self):
+        self.refused(acquire=self.acquire_with([diagnostic(0, self.order), diagnostic(1, self.order)]))
+        self.assertEqual(self.scans(), [])
+        self.assertEqual(self.events, [])
+
+    def test_lost_reply_after_receipt_no_retry(self):
+        # Guest recorded the scan (receipt) but the reply is lost.
+        bodies = [double(0, self.order, reply=""), double(1, self.order)]
+        self.refused(acquire=self.acquire_with(bodies))
+        self.assertEqual(self.scans(), ["0"])
+        self.assertEqual(self.events, [])
+        with self.assertRaises(initial_qmp._Stop):
+            self.go()
+        self.assertEqual(self.acquired, 1)
 
     def test_success_sequence(self):
         self.go()

@@ -55,11 +55,15 @@ class ExperimentTest(unittest.TestCase):
         self.spawned.append(i)
         plan = self.h.plans[i]
         ident = f"{plan.host} {plan.uuid} {BOOTS[i]}"
-        body = blank.script(ready=f"ready-v1 {ident}\n",
+        self.assertEqual(argv[-1], "exec /root/initial-scan")
+        left, right = (p.host for p in self.h.plans)
+        request = f"scan-v1 {self.scan_run} {i} {left} {right} {plan.uuid} {BOOTS[i]}\n"
+        body = blank.script(request=request.encode("ascii"), ready=f"ready-v1 {ident}\n",
                             reply=f"blank-v1 {plan.host} 2147483648\nend-v1 {ident}\n")
         return subprocess.Popen([sys.executable, "-I", "-B", "-c", body], **kw)
 
     def factory(self, run_id, deadline, parent):
+        self.scan_run = run_id
         self.journal_at_factory = self.files()
         class Helper(TS.PairTest):
             def _plan(self, i, base):

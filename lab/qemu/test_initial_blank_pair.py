@@ -16,7 +16,8 @@ HOSTS = ("fixture-a", "fixture-b")
 BOOTS = ("0123abcd-0123-4abc-8def-0123456789ab", "0123abcd-0123-4abc-8def-0123456789ac")
 
 
-def double(i, log, boot=None, ready_sleep=0.0, extra="", code=0, reply=None):
+def double(i, log, boot=None, ready_sleep=0.0, extra="", code=0, reply=None,
+           request=b"scan\n"):
     """Holds at ready until stdin EOF; records the scan in `log` (test-only)."""
     h, u, b = HOSTS[i], UUIDS[i], boot or BOOTS[i]
     ready = "ready-v1 %s %s %s\n" % (h, u, b)
@@ -30,11 +31,11 @@ w.write(%r.encode()); w.flush()
 if %r:
     time.sleep(0.3); w.write(%r.encode()); w.flush()
 data = sys.stdin.buffer.read()
-if data != b"scan\n": sys.exit(4)
+if data != %r: sys.exit(4)
 with open(%r, "a") as f: f.write("%d\n")
 w.write(%r.encode()); w.flush()
 sys.exit(%r)
-''' % (ready_sleep, ready, bool(extra), extra, log, i, reply, code)
+''' % (ready_sleep, ready, bool(extra), extra, request, log, i, reply, code)
 
 
 class PairTest(unittest.TestCase):

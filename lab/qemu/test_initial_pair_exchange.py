@@ -108,6 +108,7 @@ def _controller(directory, h0, u0, h1, u1, parent, deadline, sock, flag, lock, x
             h = Helper()
             h.setUp()
             t.addCleanup(h.tearDown)
+        t.scan_run = run_id
         t.h = h
         t.obs = TE.S._PairObserver(h.plans, (("b", 1),) * 2, ("/i0", "/i1"), ("/k0", "/k1"),
                                    p, dl, h.acquire, h.intact,

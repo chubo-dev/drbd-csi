@@ -237,14 +237,22 @@ def _ready(p, s, host, uuid):
     return boot
 
 
-def _scan(p, s, host, uuid, boot):
-    """Phase 2 only: one scan request, exact reply, EOFs and reap code."""
+def _scan(p, s, host, uuid, boot, *, _request=None):
+    """Phase 2 only: one scan request, exact reply, EOFs and reap code.
+    `_request` (private, _PairProvision only) replaces the diagnostic
+    request with the exact run-bound scan-v1 line built from trusted pins."""
     fi, fo, fe = p.stdin.fileno(), p.stdout.fileno(), p.stderr.fileno()
     # Fresh checks and no unsolicited bytes before the single request.
     _fresh(s)
     if select.select([fo, fe], [], [], 0)[0]:
         raise _Stop("blank-unsolicited")
-    data = b"scan\n"
+    if _request is None:
+        data = b"scan\n"
+    elif (type(_request) is bytes and _request.endswith(b"\n") and b"\n" not in _request[:-1]
+            and _request.startswith(b"scan-v1 ") and _request.endswith(b" " + uuid + b" " + boot + b"\n")):
+        data = _request
+    else:
+        raise _Stop("blank-config")
     while data:
         rl, wl = _tick(s, [fo, fe], [fi])
         if fo in rl or fe in rl:
@@ -448,7 +456,24 @@ def _pair_scan(peers, custody_ok, *, _progress=None):
     return _pair_core(peers, custody_ok, body, _progress)
 
 
-def _pair_core(peers, custody_ok, body, _progress=None):
+_RUN = re.compile(r"[0-9a-f]{32}\Z")
+REMOTE_SCAN = "exec /root/initial-scan"
+
+
+def _bound(plans, bind):
+    """Run-bound requests for _PairProvision only, or None for diagnostics."""
+    if bind is None:
+        return None
+    if (type(bind) is not tuple or len(bind) != 2 or type(bind[0]) is not str
+            or not _RUN.match(bind[0]) or not bind[0].strip("0")
+            or bind[1] != (plans[0].host, plans[1].host)):
+        raise _Stop("blank-config")
+    left, right = bind[1]
+    return [("scan-v1 %s %d %s %s %s " % (bind[0], i, left, right, pl.uuid)).encode("ascii")
+            for i, pl in enumerate(plans)]
+
+
+def _pair_core(peers, custody_ok, body, _progress=None, *, _bind=None):
     """Shared ordered ready/scan/reap protocol. After both validated ready
     lines, with both children held, calls body(step, boots, guard) exactly
     once; step(i) drives the exact i-th held child (0 then 1, once each) and
@@ -498,7 +523,9 @@ def _pair_core(peers, custody_ok, body, _progress=None):
         g = [_Guard(sess[0], sess[1], waiting, external),
              _Guard(sess[1], sess[0], waiting, external)]
         ids = [(pl.host.encode("ascii"), pl.uuid.encode("ascii")) for pl in plans]
-        argv = [initial_ssh._ssh_prefix((pl.port, e[3], e[4])) + (REMOTE_BLANK,)
+        heads = _bound(plans, _bind)
+        remote = REMOTE_BLANK if heads is None else REMOTE_SCAN
+        argv = [initial_ssh._ssh_prefix((pl.port, e[3], e[4])) + (remote,)
                 for pl, e in zip(plans, peers)]
         boots = []
         # Hold both at their ready lines before either scan.
@@ -539,7 +566,8 @@ def _pair_core(peers, custody_ok, body, _progress=None):
                 waiting[:] = [p for p in procs if p is not None and p is not procs[i]]
                 _fresh(g[0])
                 _fresh(g[1])
-                code = _scan(procs[i], g[i], ids[i][0], ids[i][1], boots[i])
+                req = None if heads is None else heads[i] + boots[i] + b"\n"
+                code = _scan(procs[i], g[i], ids[i][0], ids[i][1], boots[i], _request=req)
                 p, procs[i] = procs[i], None
                 cust[i].outstanding -= 1  # positive reap through the original Popen
                 for f in (p.stdout, p.stderr):

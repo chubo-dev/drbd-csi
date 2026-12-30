@@ -26,6 +26,11 @@ OTHER = INTENT.replace(RUN, "f" * 32)
 LV2 = "LvLvLv-ffff-bbbb-cccc-dddd-eeee-LvLvLv"
 PLAN = "plan-v1 %s 0 csi1 csi2 %s\n" % (RUN, UUID)
 SCAN = "scanned-v1 %s 0 csi1 csi2 %s %s\n" % (RUN, UUID, BOOT)
+ATTEMPT = "attempt-v1 scan %s 0 csi1 csi2 %s %s\n" % (RUN, UUID, BOOT)
+SCANREQ = ("scan-v1 %s 0 csi1 csi2 %s %s\n" % (RUN, UUID, BOOT)).encode()
+CHECK = ("./guest_inventory", "check-blank", "csi1")
+SCANOK = ("ready-v1 csi1 %s %s\nblank-v1 csi1 2147483648\nend-v1 csi1 %s %s\n"
+          % (UUID, BOOT, UUID, BOOT)).encode()
 POOLROW = "  csilab:pool:%s:%s:805306368:8388608:65536:thin-pool::\n" % (VG, POOL)
 TRIALROW = "  csilab:trial:%s:%s:134217728:::thin:%s:pool\n" % (VG, LV, TAG)
 
@@ -114,6 +119,7 @@ class T(unittest.TestCase):
         os.chmod(self.d + "/run/drbd-csi/lvm", 0o700)
         self.priv("/run/drbd-csi/lvm/lvm.conf", P.CONFIG)
         self.priv("/root/initial-plan", PLAN)
+        self.priv("/root/initial-attempt-scan", ATTEMPT)
         self.priv("/root/initial-scanned", SCAN)
         self.g = Fake(self.d)
 
@@ -134,6 +140,85 @@ class T(unittest.TestCase):
         self.assertEqual(self.call(req("setup")), (True, res("setup")))
         self.assertEqual(self.call(req("inspect")), (True, res("inspect")))
         return self.call(req("create", " %s %s" % (VG, POOL)))
+
+    def scan(self, data=SCANREQ, out="blank-v1 csi1 2147483648\n"):
+        for n in ("initial-attempt-scan", "initial-scanned"):
+            if os.path.exists(self.d + "/root/" + n):
+                os.unlink(self.d + "/root/" + n)
+        self.g.override[CHECK] = (0, out.encode(), b"")
+        return self.scan_again(data)
+
+    def scan_again(self, data=SCANREQ):
+        o = io.BytesIO()
+        try:
+            P.scan_handle(self.g, io.BytesIO(data), o)
+            return True, o.getvalue()
+        except P.Fail:
+            return False, o.getvalue()
+
+    def checks(self):
+        return [c for c in self.g.calls if c == CHECK]
+
+    def test_scan_persists_receipt_then_full_provision(self):
+        self.assertEqual(self.scan(), (True, SCANOK))
+        self.assertEqual(Path(self.d, "root/initial-attempt-scan").read_text(), ATTEMPT)
+        self.assertEqual(Path(self.d, "root/initial-scanned").read_text(), SCAN)
+        self.assertEqual(len(self.checks()), 1)
+        self.assertEqual(self.full(), (True, res("create", " " + LV)))
+
+    def test_scan_replay_refused_without_check(self):
+        self.assertTrue(self.scan()[0])
+        self.assertEqual(self.scan_again()[0], False)
+        self.assertEqual(len(self.checks()), 1)
+
+    def test_scan_bad_requests_zero_effects(self):
+        for data in (SCANREQ[:-1], SCANREQ + b"x", b"scan\n", SCANREQ.replace(b" 0 ", b" 1 "),
+                     SCANREQ.replace(RUN.encode(), b"f" * 32), SCANREQ.replace(BOOT.encode()[:8], b"c" * 8)):
+            self.assertEqual(self.scan(data), (False, SCANOK.split(b"\n")[0] + b"\n"))
+            self.assertFalse(os.path.exists(self.d + "/root/initial-attempt-scan"))
+        self.assertEqual(self.checks(), [])
+
+    def test_scan_wrong_output_keeps_attempt_no_receipt(self):
+        ok, out = self.scan(out="blank-v1 csi1 1\n")
+        self.assertFalse(ok)
+        self.assertNotIn(b"blank-v1", out)
+        self.assertTrue(os.path.exists(self.d + "/root/initial-attempt-scan"))
+        self.assertFalse(os.path.exists(self.d + "/root/initial-scanned"))
+        self.assertFalse(self.call(req("setup"))[0])
+        self.assertFalse(self.scan_again()[0])
+        self.assertEqual(len(self.checks()), 1)
+
+    def test_scan_loss_before_fsync_receipt(self):
+        # Interrupted after the attempt fsync, before the receipt: no setup, no retry.
+        self.g.override[CHECK] = (0, b"blank-v1 csi1 2147483648\n", b"")
+        os.unlink(self.d + "/root/initial-scanned")
+        os.unlink(self.d + "/root/initial-attempt-scan")
+        real = P.exclusive
+        def cut(g, path, data):
+            if path == "/root/initial-scanned":
+                raise P.Fail()
+            return real(g, path, data)
+        P.exclusive = cut
+        try:
+            self.assertFalse(self.scan_again()[0])
+        finally:
+            P.exclusive = real
+        self.assertFalse(self.call(req("setup"))[0])
+        self.assertFalse(self.scan_again()[0])
+        self.assertEqual(len(self.checks()), 1)
+
+    def test_scan_existing_evidence_refused(self):
+        for n in ("initial-attempt-setup", "initial-done-setup"):
+            self.priv("/root/" + n, "x")
+            self.assertEqual(self.scan()[0], False)
+            os.unlink(self.d + "/root/" + n)
+        os.mkdir(self.d + "/root/lifecycle", 0o700)
+        self.assertEqual(self.scan()[0], False)
+        self.assertEqual(self.checks(), [])
+
+    def test_provision_requires_scan_attempt(self):
+        os.unlink(self.d + "/root/initial-attempt-scan")
+        self.assertFalse(self.call(req("setup"))[0])
 
     def test_success_exact_wire_and_commands(self):
         self.assertEqual(self.full(), (True, res("create", " " + LV)))

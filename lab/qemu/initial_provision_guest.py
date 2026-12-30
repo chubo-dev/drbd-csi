@@ -340,6 +340,56 @@ def stage(g, op, f, boot):
     return prev
 
 
+SCAN_COMMAND = "exec /root/initial-scan"
+SCAN_SIZE = "2147483648"
+
+
+def pristine(g):
+    """No scan or stage evidence and no lifecycle exist yet."""
+    for path in (["/root/initial-attempt-scan", "/root/initial-scanned", "/root/lifecycle"]
+                 + ["/root/initial-%s-%s" % (k, o) for o in _OPS for k in ("attempt", "done")]):
+        need(absent(g, path))
+
+
+def scan_handle(g, stdin, stdout):
+    """Run-bound single blank scan; persists the receipt handle() requires.
+    Never retried: any fault leaves the attempt and requires disposal."""
+    f = plan(g)
+    run, side, left, right, uuid = f
+    host = (left, right)[int(side)]
+    boot = identity(g, host, uuid)
+    quiet(g)
+    pristine(g)
+    stdout.write(("ready-v1 %s %s %s\n" % (host, uuid, boot)).encode("ascii"))
+    stdout.flush()
+    data = b""
+    while True:
+        ch = stdin.read(MAX + 1 - len(data))
+        if not ch:
+            break
+        data += ch
+        need(len(data) <= MAX)
+    need(data == ("scan-v1 %s %s\n" % (" ".join(f), boot)).encode("ascii"))
+    need(plan(g) == f and identity(g, host, uuid) == boot)
+    quiet(g)
+    pristine(g)
+    attempt = "attempt-v1 scan %s %s\n" % (" ".join(f), boot)
+    exclusive(g, "/root/initial-attempt-scan", attempt)
+    need(plan(g) == f and identity(g, host, uuid) == boot)
+    quiet(g)
+    out = cmd(g, ("./guest_inventory", "check-blank", host))
+    need(out == "blank-v1 %s %s\n" % (host, SCAN_SIZE))
+    need(plan(g) == f and identity(g, host, uuid) == boot)
+    quiet(g)
+    need(privread(g, "/root/initial-attempt-scan") == attempt)
+    exclusive(g, "/root/initial-scanned", "scanned-v1 %s %s\n" % (" ".join(f), boot))
+    need(plan(g) == f and identity(g, host, uuid) == boot)
+    quiet(g)
+    stdout.write(("blank-v1 %s %s\nend-v1 %s %s %s\n"
+                  % (host, SCAN_SIZE, host, uuid, boot)).encode("ascii"))
+    stdout.flush()
+
+
 def handle(g, stdin, stdout):
     f = plan(g)
     run, side, left, right, uuid = f
@@ -351,6 +401,8 @@ def handle(g, stdin, stdout):
     stdout.flush()
     op, pins = request(g, stdin, f, boot)
     need(plan(g) == f)
+    need(privread(g, "/root/initial-attempt-scan") ==
+         "attempt-v1 scan %s %s\n" % (" ".join(f), boot))
     need(privread(g, "/root/initial-scanned") ==
          "scanned-v1 %s %s\n" % (" ".join(f), boot))
     need(identity(g, host, uuid) == boot)
@@ -405,11 +457,13 @@ def handle(g, stdin, stdout):
 
 
 def main():
+    command = os.environ.get("SSH_ORIGINAL_COMMAND")
     if (len(sys.argv) != 1 or not sys.flags.isolated or
-            os.environ.get("SSH_ORIGINAL_COMMAND") != "exec /root/initial-provision"):
+            command not in ("exec /root/initial-provision", SCAN_COMMAND)):
         return 1
     try:
-        handle(Guest(), sys.stdin.buffer, sys.stdout.buffer)
+        (scan_handle if command == SCAN_COMMAND else handle)(
+            Guest(), sys.stdin.buffer, sys.stdout.buffer)
     except BaseException:
         return 1
     return 0

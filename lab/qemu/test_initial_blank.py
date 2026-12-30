@@ -24,7 +24,8 @@ IDENT, KNOWN = "/fixture/id", "/fixture/known"
 READY = "ready-v1 %s %s %s\n" % (HOST, UUID, BOOT)
 REPLY = "blank-v1 %s 2147483648\nend-v1 %s %s %s\n" % (HOST, HOST, UUID, BOOT)
 
-def script(ready=READY, reply=REPLY, err="", code=0, pre_sleep=0, extra="", expect=True):
+def script(ready=READY, reply=REPLY, err="", code=0, pre_sleep=0, extra="", expect=True,
+           request=b"scan\n"):
     return r'''
 import sys, time
 time.sleep(%r)
@@ -33,10 +34,10 @@ w.write(%r.encode()); w.flush()
 if %r: sys.stderr.write(%r); sys.stderr.flush()
 if %r: w.write(%r.encode()); w.flush()
 data = sys.stdin.buffer.read() if %r else b"scan\n"
-if data != b"scan\n": sys.exit(4)
+if data != %r: sys.exit(4)
 w.write(%r.encode()); w.flush()
 sys.exit(%r)
-''' % (pre_sleep, ready, bool(err), err, bool(extra), extra, expect, reply, code)
+''' % (pre_sleep, ready, bool(err), err, bool(extra), extra, expect, request, reply, code)
 
 
 class _Proc:

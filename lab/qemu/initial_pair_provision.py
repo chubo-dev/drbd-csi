@@ -157,7 +157,7 @@ class _PairProvision:
                 self._trial.provision_blank(inspect_disk, scan, setup_w, inspect_w, create_w)
                 g()
 
-            B._pair_core(peers, external, body)
+            B._pair_core(peers, external, body, _bind=(self._run, (hosts[0], hosts[1])))
             self._check()
         except BaseException as e:
             self._poison(peers)
