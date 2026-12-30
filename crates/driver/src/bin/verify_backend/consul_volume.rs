@@ -9,7 +9,10 @@
 use std::io::{BufRead, Read, Write};
 use std::time::Instant;
 
-use drbd_csi::gyoza::{MAX_RECEIPT, MAX_RECEIPTS, verify_volume, verify_volumes, watch_volume};
+use drbd_csi::gyoza::{
+    MAX_BODY, MAX_RECEIPT, MAX_RECEIPTS, verify_snapshot, verify_volume, verify_volumes,
+    watch_volume,
+};
 use drbd_csi::wonton::bootstrap::Refused;
 use drbd_csi_store::Unavailable;
 
@@ -207,6 +210,73 @@ pub fn run_volumes<C: Connect>(
         sent += 1;
         let deadline = Instant::now() + EXCHANGE_TIMEOUT;
         http::send_wire(&connect, &wire, deadline).map_err(|_| Unavailable)
+    })
+    .map_err(|_| Refused)?;
+    output
+        .write_all(b"matched\n")
+        .and_then(|()| output.flush())
+        .map_err(|_| Refused)
+}
+
+/// Exact final argument selecting the single-transaction set check.
+pub const SNAPSHOT_FLAG: &str = "--snapshot-volumes";
+
+/// Validates the exact `--backend=consul --port=N --snapshot-volumes` form.
+pub fn parse_snapshot(args: &[String]) -> Option<Result<u16, Refused>> {
+    match (args.first(), args.last()) {
+        (Some(s), Some(f)) if s == SELECTION && f == SNAPSHOT_FLAG => {}
+        _ => return None,
+    }
+    Some(match args {
+        [_, port, _] => crate::parse_port(port),
+        _ => Err(Refused),
+    })
+}
+
+/// Body must be a `get`-only operation array: every `"Verb":` names `get`.
+fn get_only(body: &[u8]) -> bool {
+    let s = match std::str::from_utf8(body) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    s.starts_with(r#"[{"KV":{"Verb":"get","Key":"drbd-csi/"#)
+        && s.ends_with("\"}}]")
+        && s.match_indices("\"Verb\":")
+            .all(|(i, m)| s[i + m.len()..].starts_with("\"get\""))
+        && !s.contains("\"Value\"")
+}
+
+fn txn_wire(port: u16, body: &[u8]) -> Vec<u8> {
+    let mut w = format!(
+        "PUT /v1/txn?consistent HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    w.extend_from_slice(body);
+    w
+}
+
+/// Reads at most the set cap + 1 bytes, runs [`verify_snapshot`] over one
+/// exchange bounded by one absolute [`EXCHANGE_TIMEOUT`] and flushes
+/// `matched` only on full success. Every failure is an opaque refusal.
+pub fn run_snapshot<C: Connect>(
+    connect: C,
+    port: u16,
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+) -> Result<(), Refused> {
+    let cap = 2 + MAX_RECEIPTS * MAX_RECEIPT;
+    let mut buf = Vec::with_capacity(cap + 1);
+    input
+        .take(cap as u64 + 1)
+        .read_to_end(&mut buf)
+        .map_err(|_| Refused)?;
+    verify_snapshot(&buf, |body| {
+        if body.len() > MAX_BODY || !get_only(body) {
+            return Err(Unavailable);
+        }
+        let deadline = Instant::now() + EXCHANGE_TIMEOUT;
+        http::send_wire(&connect, &txn_wire(port, body), deadline).map_err(|_| Unavailable)
     })
     .map_err(|_| Refused)?;
     output
@@ -687,5 +757,121 @@ mod tests {
         ] {
             assert_eq!(parse(&bad), Some(Err(Refused)));
         }
+    }
+
+    fn snap_reply(names: &[&str], meta: &str) -> Vec<u8> {
+        let mut r = vec![format!(
+            r#"{{"KV":{{"LockIndex":0,"Key":"drbd-csi/{EPOCH}/meta/epoch","Flags":0,"Value":"AQARIjNEVWZ3iJmqu8zd7v8=","CreateIndex":7,"ModifyIndex":7}}}}"#
+        )];
+        r.extend(names.iter().map(|n| {
+            format!(
+                r#"{{"KV":{{"LockIndex":0,"Key":"drbd-csi/{EPOCH}/volumes/{n}","Flags":15,"Value":"AWFi","CreateIndex":10,"ModifyIndex":20}}}}"#
+            )
+        }));
+        reply(
+            "200 OK",
+            &format!(r#"{{"Results":[{}],{meta}}}"#, r.join(",")),
+        )
+    }
+
+    const SNAP_META: &str =
+        r#""Errors":null,"Index":0,"LastContact":0,"KnownLeader":true,"ConsistencyLevel":"""#;
+
+    fn drive_snap(
+        stdin: &[u8],
+        replies: Vec<Vec<u8>>,
+    ) -> (Result<(), Refused>, String, Vec<String>) {
+        let script = Script::default();
+        script.replies.borrow_mut().extend(replies);
+        let mut out = Vec::new();
+        let r = run_snapshot(
+            script.clone(),
+            8500,
+            &mut Cursor::new(stdin.to_vec()),
+            &mut out,
+        );
+        let reqs = script
+            .requests
+            .borrow()
+            .iter()
+            .map(|r| String::from_utf8(r.clone()).unwrap())
+            .collect();
+        (r, String::from_utf8(out).unwrap(), reqs)
+    }
+
+    #[test]
+    fn snapshot_matched_with_one_exact_txn() {
+        let names = ["a", "b"];
+        let (r, out, reqs) = drive_snap(&set_input(&names), vec![snap_reply(&names, SNAP_META)]);
+        assert_eq!(r, Ok(()));
+        assert_eq!(out, "matched\n");
+        let body = format!(
+            r#"[{{"KV":{{"Verb":"get","Key":"drbd-csi/{EPOCH}/meta/epoch"}}}},{{"KV":{{"Verb":"get","Key":"drbd-csi/{EPOCH}/volumes/a"}}}},{{"KV":{{"Verb":"get","Key":"drbd-csi/{EPOCH}/volumes/b"}}}}]"#
+        );
+        let want = format!(
+            "PUT /v1/txn?consistent HTTP/1.0\r\nHost: 127.0.0.1:8500\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        assert_eq!(reqs, vec![want]);
+    }
+
+    #[test]
+    fn snapshot_refusals_are_silent_and_single() {
+        let names = ["a", "b"];
+        for (stdin, replies, n) in [
+            (
+                set_input(&NAMES[..5]),
+                vec![snap_reply(&NAMES[..5], SNAP_META)],
+                0,
+            ),
+            (
+                set_input(&["b", "a"]),
+                vec![snap_reply(&names, SNAP_META)],
+                0,
+            ),
+            (set_input(&names), vec![reply("409 Conflict", "")], 1),
+            (
+                set_input(&names),
+                vec![snap_reply(&names[..1], SNAP_META)],
+                1,
+            ),
+            (
+                set_input(&names),
+                vec![snap_reply(&["b", "a"], SNAP_META)],
+                1,
+            ),
+            (
+                set_input(&names),
+                vec![snap_reply(&names, &SNAP_META.replace("true", "false"))],
+                1,
+            ),
+            (set_input(&names), vec![], 1),
+        ] {
+            let (r, out, reqs) = drive_snap(&stdin, replies);
+            assert_eq!(r, Err(Refused));
+            assert!(out.is_empty());
+            assert_eq!(reqs.len(), n);
+        }
+    }
+
+    #[test]
+    fn snapshot_body_is_get_only() {
+        assert!(get_only(br#"[{"KV":{"Verb":"get","Key":"drbd-csi/a"}}]"#));
+        for b in [
+            &br#"[{"KV":{"Verb":"set","Key":"drbd-csi/a","Value":"AA=="}}]"#[..],
+            br#"[{"KV":{"Verb":"get","Key":"drbd-csi/a"}},{"KV":{"Verb":"delete","Key":"drbd-csi/a"}}]"#,
+            br#"[{"KV":{"Verb":"get","Key":"other/a"}}]"#,
+        ] {
+            assert!(!get_only(b));
+        }
+        let a = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            parse_snapshot(&a(&[SELECTION, "--port=8500", SNAPSHOT_FLAG])),
+            Some(Ok(8500))
+        );
+        assert_eq!(
+            parse_snapshot(&a(&[SELECTION, "--port=8500", VOLUMES_FLAG])),
+            None
+        );
     }
 }
