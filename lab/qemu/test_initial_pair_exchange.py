@@ -5,6 +5,7 @@ real _Experiment) for the one-shot transfer. Private temporary dirs, regular
 files, FakeQemu/inert children only. No VM, disk, network or ssh."""
 
 import array
+import errno
 import fcntl
 import json
 import os
@@ -269,6 +270,15 @@ class WireTest(unittest.TestCase):
         self.refuse("xc-rights", run="2" * R.RUNLEN)
         prod.join(2)
         self.assertFalse(prod.ok)
+
+    def test_rejection_during_request_never_reads_rights(self):
+        for method, code in (("sendall", errno.EPIPE), ("shutdown", errno.ENOTCONN)):
+            with self.subTest(method=method), \
+                    mock.patch.object(socket.socket, method, side_effect=OSError(code, "closed")) as fail, \
+                    mock.patch.object(X, "_recv") as receive:
+                self.refuse("xc-rights", run="2" * R.RUNLEN)
+                fail.assert_called_once()
+                receive.assert_not_called()
 
     def test_foreign_run_in_metadata(self):
         self.send(*self.valid(lambda f, m: m.update(run="2" * R.RUNLEN)))

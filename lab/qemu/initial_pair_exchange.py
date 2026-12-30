@@ -240,8 +240,13 @@ def _receive(sock_fd, run_id, pairs, parent_fd, deadline):
     try:
         guard()
         sock.settimeout(_left(deadline))
-        sock.sendall(run_id.encode("ascii"))
-        sock.shutdown(socket.SHUT_WR)
+        try:
+            sock.sendall(run_id.encode("ascii"))
+            sock.shutdown(socket.SHUT_WR)
+        except OSError:
+            # The producer may reject the run and close before our half-close.
+            # No rights can be accepted after an incomplete request.
+            raise _Stop("xc-rights") from None
         sock.setblocking(True)
         while not guard.wait(sock):
             pass
