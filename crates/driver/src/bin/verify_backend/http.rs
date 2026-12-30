@@ -70,8 +70,42 @@ impl<C: Connect> Transport for HttpTransport<C> {
     fn send(&self, request: &Request) -> Result<Reply, TransportFailure> {
         let wire = encode(request, self.port).ok_or(TransportFailure)?;
         let deadline = Instant::now() + EXCHANGE_TIMEOUT;
-        send_wire(&self.connect, &wire, deadline).map(|body| Reply::new(200, body))
+        let mut stream = self
+            .connect
+            .connect(remaining(deadline)?)
+            .map_err(|_| TransportFailure)?;
+        let raw = exchange_raw(&mut stream, &wire, deadline)?;
+        let (body, index) = parse_reply(&raw, IndexPolicy::Nomad)?;
+        let index = index.ok_or(TransportFailure)?;
+        if modify_index(&body)? != index {
+            return Err(TransportFailure);
+        }
+        remaining(deadline)?;
+        Ok(Reply::new(200, body))
     }
+}
+
+/// Private projection of a positive variable body's `ModifyIndex`. Derived
+/// deserialization rejects duplicates; strict body checks stay downstream.
+#[derive(serde::Deserialize)]
+struct ModifyIndexOnly {
+    #[serde(rename = "ModifyIndex")]
+    modify_index: u64,
+}
+
+/// `ModifyIndex` of a variable body; absent, malformed or duplicate refuses.
+fn modify_index(body: &[u8]) -> Result<u64, TransportFailure> {
+    serde_json::from_slice::<ModifyIndexOnly>(body)
+        .map(|p| p.modify_index)
+        .map_err(|_| TransportFailure)
+}
+
+/// Which index header, if any, the shared parser must require.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IndexPolicy {
+    None,
+    Consul,
+    Nomad,
 }
 
 /// Connects within `deadline` and performs one exchange, returning the
@@ -89,7 +123,7 @@ pub(crate) fn send_wire(
 
 /// [`send_wire`] that also requires exactly one canonical positive decimal
 /// `X-Consul-Index` header, returned with the body. Same deadline, cap,
-/// status and framing rules; for the blocking watch `GET` only.
+/// status and framing rules; for indexed OpenGyoza single-key reads.
 pub(crate) fn send_indexed(
     connect: &impl Connect,
     wire: &[u8],
@@ -99,7 +133,7 @@ pub(crate) fn send_indexed(
         .connect(remaining(deadline)?)
         .map_err(|_| TransportFailure)?;
     let raw = exchange_raw(&mut stream, wire, deadline)?;
-    let (body, index) = parse_reply(&raw, true)?;
+    let (body, index) = parse_reply(&raw, IndexPolicy::Consul)?;
     remaining(deadline)?;
     Ok((index.ok_or(TransportFailure)?, body))
 }
@@ -232,7 +266,7 @@ pub fn parse(raw: &[u8]) -> Result<Reply, TransportFailure> {
 
 /// [`parse`] returning the raw validated 200 body.
 pub(crate) fn parse_body(raw: &[u8]) -> Result<Vec<u8>, TransportFailure> {
-    parse_reply(raw, false).map(|(body, _)| body)
+    parse_reply(raw, IndexPolicy::None).map(|(body, _)| body)
 }
 
 /// Canonical positive ASCII decimal `u64`: no sign, padding or leading zero.
@@ -244,9 +278,13 @@ fn canonical_index(value: &str) -> Option<u64> {
     value.parse::<u64>().ok()
 }
 
-/// Shared parser. With `indexed`, every `X-Consul-Index` header must be a
-/// [`canonical_index`] and appear at most once; otherwise it is ignored.
-fn parse_reply(raw: &[u8], indexed: bool) -> Result<(Vec<u8>, Option<u64>), TransportFailure> {
+/// Shared parser. The header selected by `policy` (`X-Consul-Index` or
+/// `X-Nomad-Index`) must be a [`canonical_index`] and appear at most once;
+/// the other one, and both under [`IndexPolicy::None`], are ignored.
+fn parse_reply(
+    raw: &[u8],
+    policy: IndexPolicy,
+) -> Result<(Vec<u8>, Option<u64>), TransportFailure> {
     let mut index = None;
     let head_len = raw
         .windows(4)
@@ -291,7 +329,13 @@ fn parse_reply(raw: &[u8], indexed: bool) -> Result<(Vec<u8>, Option<u64>), Tran
                 }
                 length = Some(value.parse::<usize>().map_err(|_| TransportFailure)?);
             }
-            "x-consul-index" if indexed => {
+            "x-consul-index" if policy == IndexPolicy::Consul => {
+                if index.is_some() {
+                    return Err(TransportFailure);
+                }
+                index = Some(canonical_index(value).ok_or(TransportFailure)?);
+            }
+            "x-nomad-index" if policy == IndexPolicy::Nomad => {
                 if index.is_some() {
                     return Err(TransportFailure);
                 }

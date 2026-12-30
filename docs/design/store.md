@@ -220,6 +220,18 @@ control-character headers are refused. Only HTTP/1.0 may omit `Content-Length`. 
 read to clean EOF, as OpenWonton does for 8 KiB records. Repeated `Vary`
 headers are allowed.
 
+Every reply, in all four OpenWonton modes including retirement, must carry
+exactly one case-insensitive `X-Nomad-Index` header. After trimming HTTP
+optional whitespace its value must be a canonical positive decimal `u64`
+(no sign, padding, leading zero or overflow), and it must equal the body's
+`ModifyIndex`, a single, present unsigned integer. OpenWonton sets this
+header from the existing key's `ModifyIndex`. A missing, duplicate (even
+equal), malformed or mismatched index refuses immediately, with no further
+read, later prompt, success or retirement. `X-Consul-Index` is not a substitute.
+The header grants no authority and is not compared across keys; the external
+complete seed history, restore fence and writer drain assumptions still
+apply.
+
 It prints `matched` and exits 0 only on success. Any refusal exits nonzero
 without a reason. Success grants no authority and is not durable fencing. The
 manifest is not an authority: the stdin provider alone must ensure that the
