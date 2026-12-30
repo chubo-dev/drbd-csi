@@ -92,11 +92,14 @@ def _run(cmd, data, check, deadline):
         _need(cp._exit_wait(p, check, deadline) == 0)
         check()
         cp._close(p)
+        p = None
         return True
     except Exception:
+        return False
+    finally:
+        # Interrupts propagate after bounded cleanup, as for monitor children.
         if p is not None:
             cp._cleanup([p])
-        return False
 
 
 def collect(trial, samples, endpoints, detached_ready, intact, deadline, *,

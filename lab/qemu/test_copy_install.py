@@ -171,6 +171,38 @@ class CopyInstall(unittest.TestCase):
         self.check_fail_side("unsolicited")
         self.assertFalse(os.path.exists(self.pin(0)))
 
+    def test_interrupt_reaps_installer_and_spends_trial(self):
+        for side in (0, 1):
+            for interrupt in (KeyboardInterrupt, SystemExit):
+                with self.subTest(side=side, interrupt=interrupt):
+                    self.setUp()
+                    router = InstallRouter(self, self.roots, {side: "hang"})
+
+                    def intact():
+                        if len(router.procs) > side:
+                            raise interrupt
+                        return True
+
+                    try:
+                        with mock.patch.object(ci, "_Popen", router), \
+                                mock.patch.object(cs, "_Popen") as monitor:
+                            with self.assertRaises(interrupt):
+                                ci.collect(self.t, SAMPLES_SRC, EPS, None, intact,
+                                           time.monotonic() + 5.0)
+                            self.assertEqual(self.events,
+                                             [("install", i) for i in range(side + 1)])
+                            for child in router.procs:
+                                self.assertIsNotNone(child.returncode)
+                                for pipe in (child.stdin, child.stdout, child.stderr):
+                                    self.assertTrue(pipe.closed)
+                            with self.assertRaises(cm.MeasureError):
+                                ci.collect(self.t, SAMPLES_SRC, EPS, None, lambda: True,
+                                           time.monotonic() + 5.0)
+                            self.assertEqual(len(router.procs), side + 1)
+                            monitor.assert_not_called()
+                    finally:
+                        ci.cp._cleanup(router.procs)
+
     def test_trial_drift_after_spawn_before_send(self):
         real = InstallRouter.__call__
 
