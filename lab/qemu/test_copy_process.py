@@ -526,6 +526,10 @@ class CopyProcess(unittest.TestCase):
         def boom():
             raise RuntimeError("ready /secret")
         k = Kids(asym(), ready=boom)
+        # Both monitors must have exited before the deadline starts so the
+        # ready callback (the injection target) is reached under load.
+        stage(self, k)
+        self.assertEqual(len(k.staged["start"]), 2)
         self.refused(k, ready_calls=1)
         self.assertEqual([c[0] for c in k.calls], ["start", "start", "ready"])
         self.assertEqual([p.returncode for p in k.procs], [0, 0])

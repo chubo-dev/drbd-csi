@@ -30,10 +30,93 @@ import initial_ssh as issh  # noqa: E402
 from test_copy_measure import HOSTS, INIT, LEFT, MADE, SAMPLES_SRC, enc  # noqa: E402
 from test_copy_pinned import PinnedRouter  # noqa: E402
 from test_copy_process import (  # noqa: E402
-    CopyProcess, Kids, asym, reap, stage)
+    CopyProcess, Kids, asym, await_ack, reap, stage)
 from test_copy_ssh import EPS  # noqa: E402
 
 BOUND = tuple(MADE[i] + (INIT[i],) for i in range(2))
+
+# Exact kwargs copy_install._run passes to _Popen; a prestarted installer is
+# only equivalent to a dispatch-time spawn if dispatch asserts these.
+INSTALL_KW = dict(stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                  stderr=subprocess.PIPE, env=cs.ENV, close_fds=True,
+                  shell=False)
+
+# Fixture preamble for prestarted installers: pop the trailing ready and gate
+# fds, import the guest module (interpreter startup and import are the load
+# that must stay outside the measured deadline), ack ready, then block inert
+# on the gate. Only a released gate byte proceeds to the unchanged body; EOF
+# (fixture teardown) exits without touching stdin, stdout or the root.
+GATE = r"""
+import os, sys
+_gate, _ready = int(sys.argv.pop()), int(sys.argv.pop())
+sys.path.insert(0, sys.argv[1])
+import %s
+os.write(_ready, b"1"); os.close(_ready)
+if os.read(_gate, 1) != b"1":
+    os._exit(0)
+os.close(_gate)
+"""
+
+
+class Staged:
+    """Installer children prestarted before the collector deadline, each
+    acked ready after import and held inert on a gate until its dispatch."""
+
+    def __init__(self):
+        self.procs, self.gates, self.all = {}, {}, []
+
+    def start(self, tc, argvs, body, module, cutoff=5.0):
+        # Cleanup registered BEFORE the first spawn; any partial start,
+        # missing/broken ack or interrupt reaps everything staged so far.
+        tc.addCleanup(self.close)
+        script = GATE % module + body
+        end = time.monotonic() + cutoff
+        readies = []
+        try:
+            for i in sorted(argvs):
+                r, w = os.pipe()
+                readies.append(r)
+                try:
+                    gr, gw = os.pipe()
+                except BaseException:
+                    os.close(w)
+                    raise
+                self.gates[i] = gw
+                try:
+                    p = subprocess.Popen(
+                        (sys.executable, "-I", "-B", "-c", script) + argvs[i]
+                        + (str(w), str(gr)), pass_fds=(w, gr), **INSTALL_KW)
+                finally:
+                    os.close(w)
+                    os.close(gr)
+                self.all.append(p)
+                self.procs[i] = p
+            for r in readies:
+                await_ack(r, end)
+        except BaseException:
+            self.close()
+            raise
+        finally:
+            for r in readies:
+                os.close(r)
+
+    def release(self, tc, i, kw):
+        """Dispatch: require the production kwargs, then open side i's gate."""
+        tc.assertEqual(kw, INSTALL_KW)
+        p = self.procs.pop(i)
+        gw = self.gates.pop(i)
+        try:
+            os.write(gw, b"1")
+        finally:
+            os.close(gw)
+        return p
+
+    def close(self):
+        self.procs = {}
+        gates, self.gates = self.gates, {}
+        for gw in gates.values():
+            os.close(gw)
+        reap(self.all)
 
 # Inert child: argv = here, root, selector, mode. Never touches the network.
 CHILD = r"""
@@ -128,24 +211,38 @@ class RoutePinnedRouter(PinnedRouter):
 class InstallRouter:
     """Checks the exact ssh command and kwargs, then runs an inert child."""
 
-    def __init__(self, tc, roots, modes):
+    def __init__(self, tc, roots, modes, staged=None):
         self.tc, self.roots, self.modes = tc, roots, modes
+        self.staged = staged
         self.procs = []
+
+    @staticmethod
+    def child_mode(mode):
+        return "hang" if mode == "custody" else mode
+
+    def stage(self):
+        """Prestart both sides' installers (selector fixed by ci.SELECTOR)
+        before the deadline; dispatch only opens the gate."""
+        self.staged = Staged()
+        self.staged.start(self.tc, {
+            i: (HERE, self.roots[i], ci.SELECTOR,
+                self.child_mode(self.modes.get(i, "ok"))) for i in (0, 1)},
+            CHILD, "copy_guest")
 
     def __call__(self, cmd, **kw):
         i = [e[0] for e in EPS].index(int(cmd[cmd.index("-p") + 1]))
         self.tc.assertEqual(cmd, issh._ssh_prefix(EPS[i]) + (ci.SELECTOR,))
-        self.tc.assertEqual(kw, dict(
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, env=cs.ENV, close_fds=True, shell=False))
+        self.tc.assertEqual(kw, INSTALL_KW)
         self.tc.events.append(("install", i))
         mode = self.modes.get(i, "ok")
         if mode == "custody":
-            self.tc.custody = False
-            mode = "hang"
-        p = subprocess.Popen(
-            (sys.executable, "-I", "-B", "-c", CHILD, HERE, self.roots[i], cmd[-1],
-             mode), **kw)
+            self.tc.custody = False  # lost at the actual dispatch
+        if self.staged is not None:
+            p = self.staged.release(self.tc, i, kw)
+        else:
+            p = subprocess.Popen(
+                (sys.executable, "-I", "-B", "-c", CHILD, HERE, self.roots[i],
+                 cmd[-1], self.child_mode(mode)), **kw)
         self.procs.append(p)
         return p
 
@@ -179,6 +276,9 @@ class CopyInstall(unittest.TestCase):
     def run_install(self, k, modes=None, timeout=5.0):
         self.addCleanup(CopyProcess.fallback, k)
         ir = InstallRouter(self, self.roots, modes or {})
+        # Installer interpreter startup happens here, outside the deadline;
+        # the real receive/ack/exit path still runs inside it after dispatch.
+        ir.stage()
         pr = PinnedRouter(self, k, self.roots)
         with mock.patch.object(ci, "_Popen", ir), \
                 mock.patch.object(cs, "_Popen", pr):
@@ -205,6 +305,9 @@ class CopyInstall(unittest.TestCase):
     def test_success_installs_then_monitors_and_probes(self):
         h = asym()
         k = Kids(h)
+        # Monitor and detached fixtures staged at their target phase before
+        # the unchanged 5s deadline (fallback reaper registered first).
+        stage(self, k, detached=True)
         out, ir, pr = self.run_install(k)
         self.assertEqual(out, cu.compare(enc(h.src + h.tgt), LEFT))
         self.assertEqual(self.events[:2], [("install", 0), ("install", 1)])
@@ -496,17 +599,31 @@ def mark(tc, label, i):
 class BoundInstallRouter:
     def __init__(self, tc, roots, pins, modes):
         self.tc, self.roots, self.pins, self.modes = tc, roots, pins, modes
+        self.staged = None
         self.procs = []
+
+    def argv(self, i, sel):
+        return (HERE, self.roots[i], sel, self.pins[i], HOSTS[i], INIT[i],
+                self.modes.get(i, "ok"))
+
+    def stage(self):
+        """Prestart both bound installers before the deadline. Pins paths
+        are fixed argv; the child reads them only after its gate opens."""
+        self.staged = Staged()
+        self.staged.start(self.tc, {i: self.argv(i, ci.SELECTOR)
+                                    for i in (0, 1)}, BOUND_CHILD, "copy_bound")
 
     def __call__(self, cmd, **kw):
         i = [e[0] for e in EPS].index(int(cmd[cmd.index("-p") + 1]))
         self.tc.assertEqual(cmd, issh._ssh_prefix(EPS[i]) + (ci.SELECTOR,))
         self.tc.events.append(("install", i))
         mark(self.tc, "install-spawn", i)
-        p = subprocess.Popen(
-            (sys.executable, "-I", "-B", "-c", BOUND_CHILD, HERE, self.roots[i],
-             cmd[-1], self.pins[i], HOSTS[i], INIT[i], self.modes.get(i, "ok")),
-            **kw)
+        if self.staged is not None:
+            p = self.staged.release(self.tc, i, kw)
+        else:
+            p = subprocess.Popen(
+                (sys.executable, "-I", "-B", "-c", BOUND_CHILD)
+                + self.argv(i, cmd[-1]), **kw)
         self.procs.append(p)
         return p
 
@@ -562,6 +679,9 @@ class CopyBoundRoute(unittest.TestCase):
         # Independent installer reaper: runs even if the poll assertion
         # below fails; never replaces that assertion.
         self.addCleanup(reap, ir.procs)
+        # Installer interpreter startup and import staged outside the
+        # budget; receive, observer checks, pin write and ack stay inside.
+        ir.stage()
         pr = self.pr = BoundPinnedRouter(self, k, self.roots, self.opins, before)
         with mock.patch.object(ci, "_Popen", ir), \
                 mock.patch.object(cs, "_Popen", pr):

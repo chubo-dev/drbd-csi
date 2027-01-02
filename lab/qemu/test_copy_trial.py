@@ -84,10 +84,18 @@ class CopyTrial(unittest.TestCase):
         self.ready()
         h = asym()
         k = Kids(h)
+        # Inert monitor and detached fixtures are staged at their measured
+        # phase before run_trial takes its unchanged 5s absolute deadline;
+        # the fallback reaper is registered before any staging spawn. The
+        # actual collect_trial call path still claims each child in order.
+        process.stage(self, k, detached=True)
         out, r = self.run_trial(k)
         self.assertEqual(out, cu.compare(enc(h.src + h.tgt), LEFT))
         self.assertEqual([c[0] for c in k.calls],
                          ["start", "start", "ready", "spawn", "spawn"])
+        # Every staged child was claimed by the caller; none left unused.
+        self.assertEqual(k.procs, k.staged["start"] + k.staged["spawn"])
+        self.assertEqual(k.staged_all, k.procs)
         plan = self.t._bound[1][:-1]
         self.assertTrue(r.cmds[2][-1].endswith(plan + "'"))
         self.assertIn(INIT[1], r.cmds[3][-1])
