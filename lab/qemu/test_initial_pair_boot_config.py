@@ -7,12 +7,18 @@ import io
 import json
 import os
 import shlex
+import shutil
+import stat
 import struct
 import sys
+import tempfile
+import types
 import unittest
 from unittest import mock
 
 import initial_pair_boot_config as B
+import initial_provision_guest as P
+import test_initial_provision_guest as TG
 import initial_pair_iso as I
 import initial_pair_loader as L
 import initial_pair_nocloud as N
@@ -66,11 +72,15 @@ class RenderTest(unittest.TestCase):
         self.assertLess(setup.index("apk add"), setup.index("rc-update add local"))
         self.assertIn("drbd-lts-virt", setup)
         local = files[B.LOCAL][1].decode()
-        order = [local.index(s) for s in ("rm -f /run/initial-ready", "uname -r", "modprobe drbd",
-                                          "sha256sum -c", "sshd -t", "/usr/sbin/sshd -f",
-                                          ": > /run/initial-ready")]
+        order = [local.index(s) for s in ("rm -f /run/initial-ready", "uname -r",
+                                          "[ ! -e /proc/drbd ]\n", "[ ! -e /sys/module/drbd ]\n",
+                                          "sha256sum -c", shlex.quote(B.LVM_HELPER), "sshd -t",
+                                          "/usr/sbin/sshd -f", ": > /run/initial-ready")]
         self.assertEqual(order, sorted(order))
         self.assertTrue(local.startswith("#!/bin/sh\nset -eu\n"))
+        self.assertNotIn("modprobe", local)
+        self.assertNotIn("modprobe", setup)
+        self.assertEqual(local.count(shlex.quote(B.LVM_HELPER)), 1)
 
     def test_setup_installs_once_before_endpoint(self):
         _, files = user_files(B.render_user(b"wrapper", KEYS[0], PREREQ))
@@ -112,7 +122,7 @@ class RenderTest(unittest.TestCase):
         local = files[B.LOCAL][1].decode()
         lines = local.replace(shlex.quote(B.ENDPOINT_CHECK), "ENDPOINT_SOURCE").splitlines()
         checks = [(i, [B.ENDPOINT_CHECK if x == "ENDPOINT_SOURCE" else x for x in shlex.split(l)]) for i, l in enumerate(lines)
-                  if l.startswith(B.PYTHON + " -I -B -c ")]
+                  if l.startswith(B.PYTHON + " -I -B -c ") and "ENDPOINT_SOURCE" in l]
         return lines, checks
 
     def test_endpoint_checks_gate_readiness_in_rendered_order(self):
@@ -262,6 +272,306 @@ class RenderTest(unittest.TestCase):
                 B.check_user(data, b"w", KEYS[0], PREREQ)
         with self.assertRaises(_Stop):
             B.check_user(user, b"w", KEYS[1], PREREQ)
+
+
+def lvm_source():
+    """The EXACT private-config helper source extracted from rendered local.d."""
+    _, files = user_files(B.render_user(b"wrapper", KEYS[0], PREREQ))
+    local = files[B.LOCAL][1].decode().replace(shlex.quote(B.LVM_HELPER), "LVM_SOURCE")
+    rows = [shlex.split(l) for l in local.splitlines()
+            if l.startswith(B.PYTHON + " -I -B -c ") and l.endswith("LVM_SOURCE")]
+    rows = [[B.LVM_HELPER if x == "LVM_SOURCE" else x for x in r] for r in rows]
+    assert len(rows) == 1 and len(rows[0]) == 5 and rows[0][:4] == [B.PYTHON, "-I", "-B", "-c"]
+    return rows[0][4]
+
+
+def lvm_ns(source, owner=None):
+    """Define (not run) the helper; substitute only the required owner uid."""
+    ns = {"__name__": "initial_lvm_helper_test"}
+    exec(compile(source, "<lvm-helper>", "exec"), ns)
+    assert ns["U"] == 0
+    ns["U"] = os.getuid() if owner is None else owner
+    return ns
+
+
+def snapshot(root):
+    out = {}
+    for base, dirs, names in os.walk(root):
+        for n in dirs + names:
+            p = os.path.join(base, n)
+            st = os.lstat(p)
+            if stat.S_ISLNK(st.st_mode):
+                body = os.readlink(p)
+            elif stat.S_ISREG(st.st_mode):
+                with open(p, "rb") as f:
+                    body = f.read()
+            else:
+                body = None
+            out[os.path.relpath(p, root)] = (st.st_mode, body)
+    return out
+
+
+class LvmHelperTest(unittest.TestCase):
+    """Executes the exact rendered helper against a temporary fake root only."""
+
+    def setUp(self):
+        self.src = lvm_source()
+        self.ns = lvm_ns(self.src)
+        self.root()
+
+    def root(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d)
+        os.mkdir(self.d + "/run", 0o755)
+        self.dir = self.d + "/run/drbd-csi"
+        self.lvm = self.dir + "/lvm"
+        self.conf = self.lvm + "/lvm.conf"
+
+    def test_exact_source_embeds_provision_config(self):
+        self.assertEqual(self.src, B.LVM_HELPER)
+        self.assertEqual(self.ns["C"], P.CONFIG)
+        self.assertEqual(B.LVM_DIR, P.ENV["LVM_SYSTEM_DIR"])
+        self.assertNotIn("modprobe", self.src)
+        self.assertNotIn("rmtree", self.src)
+        self.assertNotIn("unlink", self.src)
+
+    def test_fresh_install_exact_private_config(self):
+        for pre in (False, True):  # absent parent is created; private parent accepted
+            with self.subTest(pre=pre):
+                self.root()
+                if pre:
+                    os.mkdir(self.dir, 0o700)
+                with mock.patch.object(os, "fsync", wraps=os.fsync) as sync:
+                    self.ns["main"](self.d)
+                self.assertEqual(sync.call_count, 3)  # file, lvm dir, parent dir
+                with open(self.conf, "rb") as f:
+                    self.assertEqual(f.read(), P.CONFIG.encode("ascii"))
+                for p, m in ((self.dir, 0o700), (self.lvm, 0o700), (self.conf, 0o600)):
+                    st = os.lstat(p)
+                    self.assertEqual((stat.S_IMODE(st.st_mode), st.st_uid), (m, os.getuid()))
+                self.assertEqual(os.listdir(self.lvm), ["lvm.conf"])
+
+    def _conflicts(self):
+        d = self
+
+        def lvm_dir():
+            os.mkdir(d.dir, 0o700)
+            os.mkdir(d.lvm, 0o700)
+
+        def lvm_conf_exact():
+            lvm_dir()
+            with open(d.conf, "w") as f:
+                f.write(P.CONFIG)
+            os.chmod(d.conf, 0o600)
+
+        def parent_symlink():
+            os.mkdir(d.d + "/other", 0o700)
+            os.symlink(d.d + "/other", d.dir)
+
+        def child_symlink():
+            os.mkdir(d.dir, 0o700)
+            os.mkdir(d.d + "/other", 0o700)
+            os.symlink(d.d + "/other", d.lvm)
+
+        def dangling_child():
+            os.mkdir(d.dir, 0o700)
+            os.symlink(d.d + "/missing", d.lvm)
+
+        def parent_mode():
+            os.mkdir(d.dir, 0o700)
+            os.chmod(d.dir, 0o755)
+
+        def parent_file():
+            with open(d.dir, "w") as f:
+                f.write("x")
+
+        def run_symlink():
+            os.rmdir(d.d + "/run")
+            os.mkdir(d.d + "/realrun", 0o755)
+            os.symlink(d.d + "/realrun", d.d + "/run")
+
+        return (lvm_dir, lvm_conf_exact, parent_symlink, child_symlink, dangling_child,
+                parent_mode, parent_file, run_symlink)
+
+    def test_conflicts_refuse_without_adoption_overwrite_or_delete(self):
+        for prepare in self._conflicts():
+            with self.subTest(prepare.__name__):
+                self.root()
+                prepare()
+                before = snapshot(self.d)
+                with self.assertRaises((AssertionError, OSError)):
+                    self.ns["main"](self.d)
+                self.assertEqual(snapshot(self.d), before)
+
+    def test_non_root_owner_refuses(self):
+        with self.assertRaises(AssertionError):
+            lvm_ns(self.src, owner=os.getuid() + 1)["main"](self.d)
+        self.assertEqual(os.listdir(self.d + "/run"), [])
+        real = os.lstat
+        for target in ("/run", "/run/drbd-csi", "/run/drbd-csi/lvm", "/run/drbd-csi/lvm/lvm.conf"):
+            with self.subTest(target):
+                self.root()
+                path = self.d + target
+
+                def fake(p, path=path):
+                    st = real(p)
+                    if p != path:
+                        return st
+                    return types.SimpleNamespace(st_mode=st.st_mode, st_uid=os.getuid() + 1,
+                                                 st_nlink=st.st_nlink, st_size=st.st_size)
+                with mock.patch.object(os, "lstat", side_effect=fake):
+                    with self.assertRaises(AssertionError):
+                        self.ns["main"](self.d)
+                if target.startswith("/run/drbd-csi/lvm"):
+                    # Partial artifacts are left for fixture disposal; never adopted.
+                    self.assertTrue(os.path.isdir(self.lvm))
+                    with self.assertRaises(OSError):
+                        self.ns["main"](self.d)
+
+    def test_writable_run_refuses_before_create(self):
+        for mode in (0o775, 0o777):
+            with self.subTest(mode=mode):
+                self.root()
+                os.chmod(self.d + "/run", mode)
+                with self.assertRaises(AssertionError):
+                    self.ns["main"](self.d)
+                self.assertEqual(os.listdir(self.d + "/run"), [])
+
+    def test_created_file_wrong_owner_or_mode_refuses(self):
+        real = os.fstat
+        for field in ("st_uid", "st_mode"):
+            with self.subTest(field):
+                self.root()
+
+                def fake(fd, field=field):
+                    st = real(fd)
+                    v = {"st_mode": st.st_mode, "st_uid": st.st_uid, "st_nlink": st.st_nlink,
+                         "st_size": st.st_size}
+                    v[field] = os.getuid() + 1 if field == "st_uid" else st.st_mode | 0o044
+                    return types.SimpleNamespace(**v)
+                with mock.patch.object(os, "fstat", side_effect=fake), \
+                        mock.patch.object(os, "write", wraps=os.write) as write:
+                    with self.assertRaises(AssertionError):
+                        self.ns["main"](self.d)
+                self.assertEqual(write.call_count, 0)
+                self.assertTrue(os.path.lexists(self.conf))  # not deleted automatically
+
+    def test_write_and_sync_failures_refuse_once(self):
+        real = os.write
+        cases = [("short", dict(write=lambda fd, b: real(fd, b[:-1]))),
+                 ("write-error", dict(write=OSError(5, "EIO"))),
+                 ("file-sync", dict(fsync=OSError(5, "EIO"))),
+                 ("dir-sync", dict(fsync=[None, OSError(5, "EIO")]))]
+        for name, c in cases:
+            with self.subTest(name):
+                self.root()
+                w = c.get("write", real)
+                with mock.patch.object(os, "write", side_effect=w) as write, \
+                        mock.patch.object(os, "fsync", side_effect=c.get("fsync")):
+                    with self.assertRaises((AssertionError, OSError)):
+                        self.ns["main"](self.d)
+                self.assertEqual(write.call_count, 1)  # no retry
+                self.assertTrue(os.path.lexists(self.conf))  # partial artifact kept
+                with self.assertRaises(OSError):  # never adopted on a second run
+                    self.ns["main"](self.d)
+
+    def test_top_level_fails_closed_with_one_redacted_line(self):
+        code = compile(self.src, "<lvm-helper>", "exec")
+        for argv, lstat_effect in ((["-c", "extra"], AssertionError("unreached")),
+                                   (["-c"], FileNotFoundError(2, "secret", "/run/secret"))):
+            with self.subTest(argv=argv):
+                err = io.StringIO()
+                with mock.patch.object(sys, "argv", argv), \
+                        mock.patch.object(sys, "stderr", err), \
+                        mock.patch.object(os, "lstat", side_effect=lstat_effect) as lstat, \
+                        mock.patch.object(os, "mkdir", side_effect=AssertionError("unreached")) as mkdir, \
+                        mock.patch.object(os, "open", side_effect=AssertionError("unreached")):
+                    with self.assertRaises(SystemExit) as cm:
+                        exec(code, {"__name__": "__main__"})
+                self.assertEqual(cm.exception.code, 1)
+                self.assertEqual(err.getvalue(), "initial-lvm-config-failed\n")
+                self.assertEqual(lstat.called, len(argv) == 1)
+                self.assertFalse(mkdir.called)
+
+
+class LvmCallerTest(unittest.TestCase):
+    """Actual initial_provision_guest scan/setup caller on the existing Fake/T
+    fixture, with its preseeded private config replaced by the rendered helper."""
+
+    priv = TG.T.priv
+    call = TG.T.call
+    scan = TG.T.scan
+    scan_again = TG.T.scan_again
+
+    def setUp(self):
+        TG.T.setUp(self)
+        shutil.rmtree(self.d + "/run/drbd-csi")
+        self.ns = lvm_ns(lvm_source())
+        self.conf = self.d + "/run/drbd-csi/lvm/lvm.conf"
+
+    def install(self):
+        shutil.rmtree(self.d + "/run/drbd-csi", ignore_errors=True)
+        self.ns["main"](self.d)
+
+    def refused_before_run(self):
+        self.g.calls.clear()
+        self.assertEqual(self.call(TG.req("setup")), (False, b""))
+        self.assertEqual(self.scan_again(), (False, b""))
+        self.assertEqual(self.g.calls, [])
+
+    def test_rendered_config_passes_actual_identity_scan_and_setup(self):
+        self.install()
+        self.assertEqual(P.identity(self.g, "csi1", TG.UUID), TG.BOOT)
+        self.assertEqual(self.scan(), (True, TG.SCANOK))
+        self.assertEqual(self.call(TG.req("setup")), (True, TG.res("setup")))
+
+    def test_missing_config_refuses_before_any_run(self):
+        self.refused_before_run()
+
+    def test_loaded_module_refuses_actual_caller(self):
+        for path, directory in (("/proc/drbd", False), ("/sys/module/drbd", True)):
+            with self.subTest(path):
+                self.install()
+                os.makedirs(os.path.dirname(self.d + path), exist_ok=True)
+                if directory:
+                    os.mkdir(self.d + path)
+                else:
+                    open(self.d + path, "w").close()
+                with self.assertRaises(P.Fail):
+                    P.identity(self.g, "csi1", TG.UUID)
+                self.refused_before_run()
+                (os.rmdir if directory else os.unlink)(self.d + path)
+
+    def _rewrite(self, text):
+        fd = os.open(self.conf, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW)
+        try:
+            os.write(fd, text.encode("ascii"))
+        finally:
+            os.close(fd)
+
+    def test_changed_or_malformed_config_refuses_before_any_run(self):
+        lvm = os.path.dirname(self.conf)
+
+        def symlinked():
+            os.rename(self.conf, lvm + "/real")
+            os.symlink(lvm + "/real", self.conf)
+        alters = [("content", lambda: self._rewrite(P.CONFIG.replace("monitoring = 0",
+                                                                     "monitoring = 1"))),
+                  ("malformed", lambda: self._rewrite(P.CONFIG[:-1])),
+                  ("empty", lambda: self._rewrite("")),
+                  ("file-mode", lambda: os.chmod(self.conf, 0o644)),
+                  ("dir-mode", lambda: os.chmod(lvm, 0o755)),
+                  ("missing", lambda: os.unlink(self.conf)),
+                  ("symlink", symlinked)]
+        for name, alter in alters:
+            with self.subTest(name):
+                self.install()
+                alter()
+                self.refused_before_run()
+        with self.subTest("provision-config-changed"):
+            self.install()
+            with mock.patch.object(P, "CONFIG", P.CONFIG + "# changed\n"):
+                self.refused_before_run()
 
 
 class StageBootTest(TN.NoCloudTest):

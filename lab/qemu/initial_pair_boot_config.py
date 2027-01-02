@@ -16,8 +16,12 @@ then creates a guest-local host key,
 disables and stops the stock sshd (any failure terminates), enables OpenRC
 local and execs the fixed local.d
 script. That script (also run on every reboot) clears readiness, requires the
-exact kernel release and a loadable drbd module, verifies the pinned hashes,
-syntax-checks sshd, requires no TCP LISTEN in /proc/net/tcp or tcp6, starts
+exact kernel release, requires /proc/drbd and /sys/module/drbd ABSENT (no
+module is loaded at boot: initial_provision_guest.unused requires both absent
+through scan and provisioning; actual module loading/ABI proof remains a later
+stage), verifies the pinned hashes, privately installs the exact
+initial_provision_guest.CONFIG as a fresh /run/drbd-csi/lvm/lvm.conf (tmpfs,
+exclusive create, never adopted or overwritten), syntax-checks sshd, requires no TCP LISTEN in /proc/net/tcp or tcp6, starts
 the sole sshd on 2222 (public key only, ForceCommand the existing wrapper),
 requires the sole listener be IPv4 0.0.0.0:2222 held by the pidfile sshd,
 and only then writes /run/initial-ready (tmpfs, so never stale across
@@ -35,6 +39,7 @@ import json
 import re
 import struct
 
+import initial_provision_guest
 import initial_qmp
 
 _Stop = initial_qmp._Stop
@@ -237,21 +242,93 @@ def _check(mode):
     return "%s -I -B -c %s %s" % (PYTHON, shlex.quote(ENDPOINT_CHECK), mode)
 
 
+LVM_DIR = initial_provision_guest.ENV["LVM_SYSTEM_DIR"]
+LVM_CONFIG = initial_provision_guest.CONFIG
+if not (LVM_DIR == "/run/drbd-csi/lvm" and type(LVM_CONFIG) is str and LVM_CONFIG
+        and LVM_CONFIG.isascii() and LVM_CONFIG.endswith("\n")
+        and len(LVM_CONFIG) <= initial_provision_guest.MAX):
+    raise _Stop("boot-lvm-config")
+
+# Fixed, self-contained guest helper rendered into the local.d script, with the
+# EXACT initial_provision_guest.CONFIG embedded at render time (trusted local
+# repo code). /run must be a real root-owned directory; /run/drbd-csi is
+# created only if absent, then must be a real root-owned 0700 directory;
+# /run/drbd-csi/lvm is created EXCLUSIVELY 0700 and lvm.conf EXCLUSIVELY
+# (O_EXCL|O_NOFOLLOW) 0600 with the exact bytes; the file and both directories
+# are fsynced. An existing lvm directory or file, a symlink, wrong owner/mode,
+# a short write or a sync failure refuses: nothing is adopted, overwritten,
+# deleted or retried. /run is tmpfs, so each boot starts fresh. Any failure
+# prints one fixed line and exits 1 (readiness stays absent; dispose fixture).
+# U is the required owner (root); tests substitute their own uid only.
+LVM_HELPER = (
+    "import os,stat,sys\n"
+    "C=%r\n"
+    "U=0\n"
+    "def dr(p,m):\n"
+    " st=os.lstat(p)\n"
+    " assert stat.S_ISDIR(st.st_mode) and st.st_uid==U\n"
+    " assert not st.st_mode&0o022\n"
+    " assert m is None or stat.S_IMODE(st.st_mode)==m\n"
+    "def sy(p):\n"
+    " d=os.open(p,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW|os.O_CLOEXEC)\n"
+    " try:os.fsync(d)\n"
+    " finally:os.close(d)\n"
+    "def main(r):\n"
+    " dr(r+'/run',None)\n"
+    " d=r+'/run/drbd-csi'\n"
+    " try:os.mkdir(d,0o700)\n"
+    " except FileExistsError:pass\n"
+    " dr(d,0o700)\n"
+    " l=d+'/lvm'\n"
+    " os.mkdir(l,0o700)\n"
+    " dr(l,0o700)\n"
+    " p=l+'/lvm.conf';b=C.encode('ascii')\n"
+    " f=os.open(p,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)\n"
+    " try:\n"
+    "  st=os.fstat(f)\n"
+    "  assert stat.S_ISREG(st.st_mode) and st.st_uid==U and st.st_nlink==1\n"
+    "  assert stat.S_IMODE(st.st_mode)==0o600 and st.st_size==0\n"
+    "  assert os.write(f,b)==len(b)\n"
+    "  os.fsync(f)\n"
+    " finally:os.close(f)\n"
+    " st=os.lstat(p)\n"
+    " assert stat.S_ISREG(st.st_mode) and st.st_uid==U and st.st_nlink==1\n"
+    " assert stat.S_IMODE(st.st_mode)==0o600 and st.st_size==len(b)\n"
+    " sy(l);sy(d)\n"
+    "if __name__=='__main__':\n"
+    " try:\n"
+    "  assert len(sys.argv)==1\n"
+    "  main('')\n"
+    " except BaseException:\n"
+    "  sys.stderr.write('initial-lvm-config-failed\\n')\n"
+    "  sys.exit(1)\n"
+) % (LVM_CONFIG,)
+
+
+def _lvm():
+    import shlex
+    return "%s -I -B -c %s" % (PYTHON, shlex.quote(LVM_HELPER))
+
+
 def _local(kernel):
-    # Post-start failure leaves readiness absent; the guest must be disposed,
-    # never retried. No claim of continuous exclusion is made.
+    # No module load at boot: DRBD must stay absent for the provision
+    # guest's identity/unused gate. Any failure leaves readiness absent; a
+    # post-start or partial-config failure requires disposal, never retry.
+    # No claim of continuous exclusion or original sshd-process proof.
     return ("#!/bin/sh\n"
             "set -eu\n"
             "/bin/rm -f %s\n"
             "[ \"$(/bin/uname -r)\" = \"%s\" ]\n"
-            "/sbin/modprobe drbd\n"
+            "[ ! -e /proc/drbd ]\n"
+            "[ ! -e /sys/module/drbd ]\n"
             "cd /\n"
             "/usr/bin/sha256sum -c -s %s\n"
+            "%s\n"
             "/usr/sbin/sshd -t -f %s\n"
             "%s\n"
             "/usr/sbin/sshd -f %s\n"
             "%s\n"
-            ": > %s\n") % (READY, kernel, SUMS, SSHD_CONFIG, _check("pre"),
+            ": > %s\n") % (READY, kernel, SUMS, _lvm(), SSHD_CONFIG, _check("pre"),
                            SSHD_CONFIG, _check("post"), READY)
 
 
