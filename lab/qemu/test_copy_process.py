@@ -2,6 +2,7 @@
 
 import fcntl
 import os
+import select
 import signal
 import subprocess
 import sys
@@ -22,6 +23,12 @@ from test_copy_measure import (  # noqa: E402
 CHILD = r"""
 import os, sys, time
 head, tail, err, delay, rc, mode, gate = sys.argv[1:8]
+ack = sys.argv[8] if len(sys.argv) > 8 else ""
+def acked():
+    # Fixture phase barrier: target phase reached (pipes at EOF, or about
+    # to exit). One byte then close. No effect without an ack fd.
+    if ack:
+        os.write(int(ack), b"1"); os.close(int(ack))
 o = sys.stdout.buffer
 o.write(bytes.fromhex(head)); o.flush()
 if gate:
@@ -34,17 +41,59 @@ if mode == "early":
 if mode == "open":
     time.sleep(60)
 if mode == "late":
-    os.close(1); os.close(2); time.sleep(float(delay)); os._exit(int(rc))
+    os.close(1); os.close(2); acked(); time.sleep(float(delay)); os._exit(int(rc))
 time.sleep(float(delay))
 if err:
     sys.stderr.buffer.write(bytes.fromhex(err)); sys.stderr.flush()
 if mode == "hang":
-    os.close(1); os.close(2); time.sleep(60)
+    os.close(1); os.close(2); acked(); time.sleep(60)
+acked()
 os._exit(int(rc))
 """
 # Modes: "early" closes stdout before delayed stderr; "open" hangs with both
-# pipes open; "hang" hangs after EOF on both pipes; "late" closes both pipes
-# then exits with rc after delay.
+# pipes open (never acks); "hang" hangs after EOF on both pipes; "late"
+# closes both pipes then exits with rc after delay.
+
+
+def await_ack(fd, end):
+    """Wait for one fixture ack byte on fd until the absolute end. Timeout,
+    EOF or a wrong byte fails the test; never blocks past end."""
+    while True:
+        left = end - time.monotonic()
+        if left <= 0:
+            raise AssertionError("fixture ack timed out")
+        r, _, _ = select.select([fd], [], [], left)
+        if r:
+            if os.read(fd, 1) != b"1":
+                raise AssertionError("fixture ack broken")
+            return
+
+
+def reap(procs):
+    """Close every fixture pipe, kill each live child, then reap all.
+    Idempotent; a reap timeout on one child does not skip the others."""
+    for p in procs:
+        for f in (p.stdin, p.stdout, p.stderr):
+            if f is not None:
+                f.close()
+    for p in procs:
+        if p.poll() is None:
+            subprocess.Popen.kill(p)
+    late = None
+    for p in procs:
+        try:
+            p.wait(timeout=cp.KILL_WAIT)
+        except subprocess.TimeoutExpired as e:
+            late = late or e
+    if late is not None:
+        raise late
+
+
+def stage(tc, k, **kw):
+    """Register the independent fallback reaper BEFORE any staging spawn,
+    then run the phase barrier; callers must not call k.prestart directly."""
+    tc.addCleanup(CopyProcess.fallback, k)
+    k.prestart(**kw)
 
 
 def asym():
@@ -66,28 +115,89 @@ class Kids:
         self.calls, self.procs, self.joined_ret = [], [], True
         self.dprocs = []
         self.lose_on_wait = None
+        self.lost_at = None
+        # Children spawned by prestart(), keyed by call kind, and every
+        # staged child (claimed or not) for the fallback reaper.
+        self.staged, self.staged_all = {}, []
 
     def _track(self, p):
         # Deterministic post-EOF custody loss: the first exit wait on
-        # procs[lose_on_wait] (only reached after EOF) marks custody lost.
+        # procs[lose_on_wait] (only reached after EOF) marks custody lost
+        # and records that boundary for timing.
         if len(self.procs) - 1 == self.lose_on_wait:
             orig = p.wait
 
             def wait(timeout=None):
+                if self.lost_at is None:
+                    self.lost_at = time.monotonic()
                 self.alive_until = 0
                 return orig(timeout=timeout)
             p.wait = wait
+
+    def _popen(self, args, ack_w=None):
+        kw = {} if ack_w is None else {"pass_fds": (ack_w,)}
+        return subprocess.Popen(
+            [sys.executable, "-I", "-B", "-c", CHILD, *args,
+             "" if ack_w is None else str(ack_w)],
+            stdin=self.stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            close_fds=True, **kw)
+
+    def _monitor_args(self, i):
+        return (self.heads[0][i].hex(), self.heads[1][i].hex(), self.err[i],
+                str(self.delay[i]), str(self.rc[i]), self.mode[i], self.gate or "")
+
+    def _detached_args(self, i):
+        out = self.det_out[i]
+        if out is None:
+            out = enc([(self.h.src, self.h.tgt)[i][-1]])
+        return (out.hex(), "", self.det_err[i], str(self.det_delay[i]),
+                str(self.det_rc[i]), self.det_mode[i], "")
+
+    def prestart(self, cutoff=5.0, detached=False):
+        """Fixture phase barrier before the collector deadline starts: spawn
+        the inert children and wait, within one fixed cutoff, until each
+        acknowledges its target phase. Interpreter startup then no longer
+        consumes the deadline under test. A missing or broken ack fails the
+        test; staged children stay recorded for the fallback reaper. Not for
+        gated children (they cannot reach their phase before on_joined)."""
+        assert not self.gate
+        end = time.monotonic() + cutoff
+        kinds = [("start", self._monitor_args)]
+        if detached:
+            kinds.append(("spawn", self._detached_args))
+        fds = []
+        try:
+            for kind, args in kinds:
+                got = []
+                for i in (0, 1):
+                    r, w = os.pipe()
+                    fds.append(r)
+                    try:
+                        p = self._popen(args(i), w)
+                    finally:
+                        os.close(w)
+                    self.staged_all.append(p)
+                    got.append(p)
+                self.staged[kind] = got
+            for r in fds:
+                await_ack(r, end)
+        except BaseException:
+            # Partial spawn, missing/broken ack or interrupt: kill and reap
+            # every child staged so far before propagating, so no child
+            # outlives a failed phase barrier even without a test cleanup.
+            self.staged = {}
+            reap(self.staged_all)
+            raise
+        finally:
+            for r in fds:
+                os.close(r)
 
     def start_one(self, i, argv):
         self.calls.append(("start", i, argv))
         if self.fail_at == i:
             raise OSError("spawn failed /secret")
-        p = subprocess.Popen(
-            [sys.executable, "-I", "-B", "-c", CHILD,
-             self.heads[0][i].hex(), self.heads[1][i].hex(), self.err[i],
-             str(self.delay[i]), str(self.rc[i]), self.mode[i], self.gate or ""],
-            stdin=self.stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            close_fds=True)
+        st = self.staged.get("start")
+        p = st[i] if st else self._popen(self._monitor_args(i))
         self.procs.append(p)
         self._track(p)
         return p
@@ -118,15 +228,8 @@ class Kids:
             raise OSError("spawn failed /secret")
         if self.det_lost_at == i:
             self.alive_until = 0
-        out = self.det_out[i]
-        if out is None:
-            out = enc([(self.h.src, self.h.tgt)[i][-1]])
-        p = subprocess.Popen(
-            [sys.executable, "-I", "-B", "-c", CHILD, out.hex(), "",
-             self.det_err[i], str(self.det_delay[i]), str(self.det_rc[i]),
-             self.det_mode[i], ""],
-            stdin=self.stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            close_fds=True)
+        st = self.staged.get("spawn")
+        p = st[i] if st else self._popen(self._detached_args(i))
         self.procs.append(p)
         self.dprocs.append(p)
         self._track(p)
@@ -157,23 +260,16 @@ class CopyProcess(unittest.TestCase):
         # Independent fallback: runs after the test body (and assert_clean),
         # so it never masks a cleanup failure in the code under test.
         self.addCleanup(self.fallback, k)
+        self.deadline_at = time.monotonic() + deadline
         return cp.collect_processes(
             m or make(), k.start_one, k.detached_ready, k.detached, k.intact,
-            time.monotonic() + deadline,
-            on_joined=k.on_joined if joined else None)
+            self.deadline_at, on_joined=k.on_joined if joined else None)
 
     @staticmethod
     def fallback(k):
         procs = [p for p in k.procs if type(p) is subprocess.Popen]
-        for p in procs:
-            for f in (p.stdin, p.stdout, p.stderr):
-                if f is not None:
-                    f.close()
-        for p in procs:
-            if p.poll() is None:
-                subprocess.Popen.kill(p)
-        for p in procs:
-            p.wait(timeout=cp.KILL_WAIT)
+        procs += [p for p in getattr(k, "staged_all", ()) if p not in procs]
+        reap(procs)
 
     def assert_clean(self, k):
         for p in k.procs:
@@ -185,7 +281,8 @@ class CopyProcess(unittest.TestCase):
         t0 = time.monotonic()
         with self.assertRaises(cm.MeasureError) as cx:
             self.run_kids(k, m, deadline, joined)
-        self.assertLess(time.monotonic() - t0, deadline + cp.KILL_WAIT + 1)
+        self.refused_at = time.monotonic()
+        self.assertLess(self.refused_at - t0, deadline + cp.KILL_WAIT + 1)
         self.assertEqual(str(cx.exception), "measurement refused")
         self.assertIsNone(cx.exception.__cause__)
         self.assertIsNone(cx.exception.__context__)
@@ -282,22 +379,115 @@ class CopyProcess(unittest.TestCase):
         self.refused(Kids(asym(), delay=(0, 0.3), err=("", b"late".hex())))
 
     def test_eof_but_hung_child_hits_deadline(self):
+        # Both children are staged at their target phase first (child 0
+        # about to exit 0, child 1 hung after EOF), so interpreter startup
+        # cannot consume the unextended 2s deadline. Refusal must come from
+        # that deadline in the exit wait on child 1, which is then killed.
         k = Kids(asym(), mode=("", "hang"))
+        stage(self, k)
+        t0 = time.monotonic()
         self.refused(k, deadline=2.0)
+        self.assertGreaterEqual(self.refused_at - t0, 2.0)
         self.assertEqual([p.returncode for p in k.procs], [0, -signal.SIGKILL])
 
     def test_custody_lost_in_exit_wait_refuses_promptly(self):
         # Pipes at EOF, child live, custody lost during the exit wait:
         # refuse within slices, not at the 5s cutoff; no detached_ready.
+        # Children are staged first and promptness is timed from the actual
+        # custody-loss boundary (first exit wait on the hung child), not
+        # from process start.
         for i in (0, 1):
             with self.subTest(i=i):
                 k = Kids(asym(), mode=tuple("hang" if j == i else ""
                                             for j in (0, 1)))
                 k.lose_on_wait = i
-                t0 = time.monotonic()
+                stage(self, k)
                 self.refused(k, deadline=5.0)
-                self.assertLess(time.monotonic() - t0, 2.5)
+                self.assertIsNotNone(k.lost_at)
+                self.assertLess(k.lost_at, self.deadline_at)
+                self.assertLess(self.refused_at - k.lost_at, 2.5)
                 self.assertEqual(k.procs[i].returncode, -signal.SIGKILL)
+
+    def test_startup_crossing_deadline_fails_closed(self):
+        # Real spawn inside the deadline; the start then crosses the fixed
+        # cutoff. Refuse before the second start and reap the owned child.
+        k = Kids(asym(), mode=("hang", "hang"))
+        start = k.start_one
+
+        def slow(i, argv):
+            p = start(i, argv)
+            time.sleep(1.0 + cm.WAIT)
+            return p
+        k.start_one = slow
+        self.refused(k, deadline=1.0)
+        self.assertEqual(len(k.procs), 1)
+        self.assertEqual(k.procs[0].returncode, -signal.SIGKILL)
+
+    def test_fixture_ack_missing_is_bounded(self):
+        # Adverse handshake: a child that never reaches its phase ("open")
+        # fails staging at the cutoff instead of blocking; fallback reaps.
+        k = Kids(asym(), mode=("open", ""))
+        t0 = time.monotonic()
+        with self.assertRaisesRegex(AssertionError, "fixture ack timed out"):
+            stage(self, k, cutoff=0.5)
+        self.assertLess(time.monotonic() - t0, 0.5 + cp.KILL_WAIT + 1)
+        self.assertEqual(len(k.staged_all), 2)
+        self.assertEqual(k.staged, {})
+        # Reaped by prestart itself before the assertion propagated.
+        for p in k.staged_all:
+            self.assertIsNotNone(p.returncode)
+            self.assertTrue(p.stdout.closed and p.stderr.closed)
+
+    def test_partial_prestart_reaps_staged_children(self):
+        # Adverse staging: the third real spawn (first detached) fails or is
+        # interrupted after two monitor children are live. Every staged child
+        # is killed/reaped and every ack pipe closed before propagation.
+        for exc in (OSError("spawn failed"), KeyboardInterrupt()):
+            with self.subTest(exc=type(exc).__name__):
+                k = Kids(asym(), mode=("hang", "hang"))
+                orig = k._popen
+
+                def popen(args, ack_w=None):
+                    if len(k.staged_all) == 2:
+                        raise exc
+                    return orig(args, ack_w)
+                k._popen = popen
+                before = set(os.listdir("/dev/fd"))
+                with self.assertRaises(type(exc)):
+                    stage(self, k, detached=True)
+                after = set(os.listdir("/dev/fd"))
+                self.assertEqual(len(k.staged_all), 2)
+                self.assertEqual(k.staged, {})
+                for p in k.staged_all:
+                    self.assertIsNotNone(p.returncode)
+                    self.assertTrue(p.stdout.closed and p.stderr.closed)
+                # No ack pipe end or child pipe left open by staging.
+                self.assertLessEqual(after, before)
+
+    def test_fixture_ack_broken(self):
+        # Adverse handshake: a real child that dies without acking, and a
+        # wrong ack byte, both fail rather than pass as acknowledged.
+        r, w = os.pipe()
+        try:
+            p = subprocess.Popen([sys.executable, "-I", "-c", "import os; os._exit(0)"],
+                                 pass_fds=(w,), close_fds=True)
+            os.close(w)
+            w = None
+            self.addCleanup(p.wait, cp.KILL_WAIT)
+            with self.assertRaisesRegex(AssertionError, "fixture ack broken"):
+                await_ack(r, time.monotonic() + 5.0)
+        finally:
+            os.close(r)
+            if w is not None:
+                os.close(w)
+        r, w = os.pipe()
+        try:
+            os.write(w, b"0")
+            with self.assertRaisesRegex(AssertionError, "fixture ack broken"):
+                await_ack(r, time.monotonic() + 5.0)
+        finally:
+            os.close(r)
+            os.close(w)
 
     def test_delayed_zero_exit_crosses_slices(self):
         d = 3 * cm.WAIT
@@ -500,7 +690,8 @@ class CopyChildren(unittest.TestCase):
         t0 = time.monotonic()
         with self.assertRaises(cm.MeasureError) as cx:
             self.run_kids(k, m, deadline)
-        self.assertLess(time.monotonic() - t0, deadline + 2 * cp.KILL_WAIT + 1)
+        self.refused_at = time.monotonic()
+        self.assertLess(self.refused_at - t0, deadline + 2 * cp.KILL_WAIT + 1)
         self.assertEqual(str(cx.exception), "measurement refused")
         self.assertIsNone(cx.exception.__cause__)
         self.assertIsNone(cx.exception.__context__)
@@ -569,14 +760,19 @@ class CopyChildren(unittest.TestCase):
 
     def test_custody_lost_in_detached_exit_wait(self):
         # Probe 0 loss withholds probe 1; probe 1 loss (last child) refuses.
+        # Monitor and detached children are staged at their phase first, and
+        # promptness is timed from the actual custody-loss boundary (first
+        # exit wait on the hung probe), not from interpreter startup.
         for i in (0, 1):
             with self.subTest(i=i):
                 k = Kids(asym())
                 k.det_mode = tuple("hang" if j == i else "" for j in (0, 1))
                 k.lose_on_wait = 2 + i
-                t0 = time.monotonic()
+                stage(self, k, detached=True)
                 self.refused(k, spawns=i + 1, deadline=5.0)
-                self.assertLess(time.monotonic() - t0, 2.5)
+                self.assertIsNotNone(k.lost_at)
+                self.assertLess(self.refused_at - k.lost_at, 2.5)
+                self.assertEqual(len(k.dprocs), i + 1)
                 self.assertEqual(k.dprocs[i].returncode, -signal.SIGKILL)
 
     def test_detached_delayed_zero_exit_crosses_slices(self):

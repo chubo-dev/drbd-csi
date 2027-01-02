@@ -29,7 +29,8 @@ import initial_probe as ip  # noqa: E402
 import initial_ssh as issh  # noqa: E402
 from test_copy_measure import HOSTS, INIT, LEFT, MADE, SAMPLES_SRC, enc  # noqa: E402
 from test_copy_pinned import PinnedRouter  # noqa: E402
-from test_copy_process import CopyProcess, Kids, asym  # noqa: E402
+from test_copy_process import (  # noqa: E402
+    CopyProcess, Kids, asym, reap, stage)
 from test_copy_ssh import EPS  # noqa: E402
 
 BOUND = tuple(MADE[i] + (INIT[i],) for i in range(2))
@@ -485,6 +486,13 @@ def write_pins(path, obj):
     os.chmod(path, 0o600)
 
 
+def mark(tc, label, i):
+    """Record a phase timestamp for the bound-caller budget split."""
+    marks = getattr(tc, "marks", None)
+    if marks is not None:
+        marks.append((label, i, time.monotonic()))
+
+
 class BoundInstallRouter:
     def __init__(self, tc, roots, pins, modes):
         self.tc, self.roots, self.pins, self.modes = tc, roots, pins, modes
@@ -494,6 +502,7 @@ class BoundInstallRouter:
         i = [e[0] for e in EPS].index(int(cmd[cmd.index("-p") + 1]))
         self.tc.assertEqual(cmd, issh._ssh_prefix(EPS[i]) + (ci.SELECTOR,))
         self.tc.events.append(("install", i))
+        mark(self.tc, "install-spawn", i)
         p = subprocess.Popen(
             (sys.executable, "-I", "-B", "-c", BOUND_CHILD, HERE, self.roots[i],
              cmd[-1], self.pins[i], HOSTS[i], INIT[i], self.modes.get(i, "ok")),
@@ -512,11 +521,13 @@ class BoundPinnedRouter(PinnedRouter):
         i = [e[0] for e in EPS].index(int(cmd[cmd.index("-p") + 1]))
         self.tc.assertEqual(cmd[:-1], issh._ssh_prefix(EPS[i]))
         self.tc.events.append(("child", i))
+        mark(self.tc, "route", i)
         if self.before is not None:
             self.before(i)
 
         def execute(argv):
             self.execs.append((i, argv))
+            mark(self.tc, "exec-" + argv[1], i)
             a = ("guest_inventory",) + argv[1:]
             if argv[1] == "monitor-copy":
                 return self.k.start_one(i, a)
@@ -543,17 +554,21 @@ class CopyBoundRoute(unittest.TestCase):
             p = os.path.join(self.mkdir("obs%d" % i), "initial-pins")
             write_pins(p, observer_obj(self.t, self.plan, i))
             self.opins.append(p)
+        self.marks = []
 
     def run_bound(self, k, modes=None, before=None, timeout=5.0):
         self.addCleanup(CopyProcess.fallback, k)
         ir = BoundInstallRouter(self, self.roots, self.opins, modes or {})
+        # Independent installer reaper: runs even if the poll assertion
+        # below fails; never replaces that assertion.
+        self.addCleanup(reap, ir.procs)
         pr = self.pr = BoundPinnedRouter(self, k, self.roots, self.opins, before)
         with mock.patch.object(ci, "_Popen", ir), \
                 mock.patch.object(cs, "_Popen", pr):
             try:
+                self.t0 = time.monotonic()
                 return ci.collect(self.t, SAMPLES_SRC, EPS, k.detached_ready,
-                                  lambda: self.custody,
-                                  time.monotonic() + timeout)
+                                  lambda: self.custody, self.t0 + timeout)
             finally:
                 for p in ir.procs:
                     self.assertIsNotNone(p.poll())
@@ -566,9 +581,23 @@ class CopyBoundRoute(unittest.TestCase):
         CopyProcess.assert_clean(self, k)
 
     def test_bound_success_revalidates_each_command(self):
+        # The inert monitor and detached fixtures are staged at their target
+        # phase before the unchanged 5s budget starts; the real installer
+        # children and every route/guard step stay inside it. On refusal,
+        # fail with the phase split instead of raising the budget.
         h = asym()
         k = Kids(h)
-        out = self.run_bound(k)
+        s0 = time.monotonic()
+        # Fallback reaper registered before any staging spawn.
+        stage(self, k, detached=True)
+        staged = time.monotonic() - s0
+        try:
+            out = self.run_bound(k)
+        except cm.MeasureError:
+            split = ", ".join("%s[%d]=%.3f" % (lb, i, t - self.t0)
+                              for lb, i, t in self.marks)
+            self.fail("bound budget refused at %.3f (staging %.3f outside): %s"
+                      % (time.monotonic() - self.t0, staged, split))
         self.assertEqual(out, cu.compare(enc(h.src + h.tgt), LEFT))
         self.assertEqual(sorted(x[1][1] for x in self.pr.execs),
                          ["check-allocation-pair"] * 2 + ["monitor-copy"] * 2)
