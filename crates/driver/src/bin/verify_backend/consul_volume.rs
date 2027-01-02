@@ -1085,6 +1085,50 @@ mod tests {
         assert_eq!((r, out.as_str()), (Ok(()), "observed\nunchanged\n"));
     }
 
+    /// Moves sibling `b` to modify index `m` (two digits, length preserved)
+    /// in both the receipt set and a txn reply.
+    fn b_at(stdin: Vec<u8>, txn: Vec<u8>, m: u64) -> (Vec<u8>, Vec<u8>) {
+        let s = String::from_utf8(stdin).unwrap();
+        let t = String::from_utf8(txn).unwrap();
+        let from = r#"volumes/b","Flags":15,"Value":"AWFi","CreateIndex":10,"ModifyIndex":20"#;
+        let to =
+            format!(r#"volumes/b","Flags":15,"Value":"AWFi","CreateIndex":10,"ModifyIndex":{m}"#);
+        assert!(s.contains(" b 10 20 ") && t.contains(from));
+        (
+            s.replacen(" b 10 20 ", &format!(" b 10 {m} "), 1)
+                .into_bytes(),
+            t.replacen(from, &to, 1).into_bytes(),
+        )
+    }
+
+    /// A changed `a@30` with predecessor 20 cannot follow a baseline that
+    /// already showed `b@40` (or `b@30`): refused after `observed` with no
+    /// confirming txn. A newer sibling under an unchanged `a`, or `a@30`
+    /// above every baseline index, still succeeds.
+    #[test]
+    fn watch_snapshot_orders_changed_successor_after_baseline() {
+        for names in [&["a", "b"][..], &["a", "b", "c"][..]] {
+            for m in [40, 30] {
+                let (stdin, snap) = b_at(set_input(names), snap_reply(names, SNAP_META), m);
+                let (r, out, reqs) =
+                    drive_watch_snap(&stdin, vec![snap.clone(), idx(a_next(), 30), snap]);
+                assert!(r.is_err(), "{names:?} b@{m}");
+                assert_eq!(out, "observed\n");
+                assert_order(&reqs, 2);
+            }
+            let (stdin, snap) = b_at(set_input(names), snap_reply(names, SNAP_META), 40);
+            let (r, out, reqs) =
+                drive_watch_snap(&stdin, vec![snap.clone(), idx(named_volume("a"), 20), snap]);
+            assert_eq!((r, out.as_str()), (Ok(()), "observed\nunchanged\n"));
+            assert_order(&reqs, 3);
+            let (stdin, snap) = b_at(set_input(names), snap_reply(names, SNAP_META), 25);
+            let (_, next) = b_at(set_input(names), snap_next(names), 25);
+            let (r, out, reqs) = drive_watch_snap(&stdin, vec![snap, idx(a_next(), 30), next]);
+            assert_eq!((r, out.as_str()), (Ok(()), "observed\nchanged\n"));
+            assert_order(&reqs, 3);
+        }
+    }
+
     /// Upper boundary: `u64::MAX` is accepted as an index by the transport and
     /// confirms when it equals the decoded candidate modify index.
     #[test]

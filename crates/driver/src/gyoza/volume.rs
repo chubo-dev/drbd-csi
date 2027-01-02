@@ -260,10 +260,13 @@ pub fn watch_volume(
     let volume_path = format!("/v1/kv/{volume_key}?consistent");
     let wait_path = format!("{volume_path}&index={}&wait=1s", r.modify);
     let next = indexed_entry(&volume_key, get(&wait_path)?)?;
+    // The baseline reads all preceded the wait, so a changed successor must
+    // be newer than every index they observed, including the epoch.
+    let baseline = r.modify.max(r.epoch_index);
     let changed = if same(&next, r.create, r.modify, r.flags, &r.bytes) {
         false
     } else if next.version.create == r.create
-        && next.version.modify > r.modify
+        && next.version.modify > baseline
         && next.predecessor == r.modify
     {
         true
@@ -599,6 +602,50 @@ mod watch_tests {
         let (r, paths, at) = drive(&receipt(), prefix(), Err(Unavailable));
         assert_eq!(r, Err(Unavailable));
         assert_eq!(paths.len(), 3);
+        assert_eq!(at, Some(3));
+    }
+
+    /// Receipt whose epoch (40) is newer than the watched volume (20).
+    fn late_epoch_receipt(epoch: u64) -> Vec<u8> {
+        format!("{EPOCH} {epoch} pv-1 10 20 15 6162\n").into_bytes()
+    }
+
+    fn late_prefix(epoch: u64) -> Vec<Reply> {
+        vec![ep_at(epoch), vol(10, 20, 15, b"ab"), ep_at(epoch)]
+    }
+
+    #[test]
+    fn changed_successor_not_newer_than_baseline_is_refused_after_observed() {
+        // Changed direct successors at or below the newest baseline index.
+        let cases: Vec<(u64, u64)> = vec![(40, 30), (40, 40), (u64::MAX, 30), (u64::MAX, u64::MAX)];
+        for (epoch, m) in cases {
+            let mut replies = late_prefix(epoch);
+            replies.push(vol(10, m, 20, b"ab"));
+            let (r, paths, at) = drive(&late_epoch_receipt(epoch), replies, Ok(()));
+            assert_eq!(r, Err(Unavailable), "epoch {epoch} modify {m}");
+            // Stops at the wait: no confirmation read or epoch reread.
+            assert_eq!(paths.len(), 4, "epoch {epoch} modify {m}");
+            assert_eq!(at, Some(3));
+        }
+    }
+
+    #[test]
+    fn unchanged_older_volume_under_newer_epoch_stays_valid() {
+        let mut replies = late_prefix(40);
+        replies.extend([vol(10, 20, 15, b"ab"), vol(10, 20, 15, b"ab"), ep_at(40)]);
+        let (r, paths, at) = drive(&late_epoch_receipt(40), replies, Ok(()));
+        assert_eq!(r, Ok(false));
+        assert_eq!(paths.len(), 6);
+        assert_eq!(at, Some(3));
+    }
+
+    #[test]
+    fn newer_successor_with_identical_bytes_beyond_epoch_succeeds() {
+        let mut replies = late_prefix(40);
+        replies.extend([vol(10, 41, 20, b"ab"), vol(10, 41, 20, b"ab"), ep_at(40)]);
+        let (r, paths, at) = drive(&late_epoch_receipt(40), replies, Ok(()));
+        assert_eq!(r, Ok(true));
+        assert_eq!(paths.len(), 6);
         assert_eq!(at, Some(3));
     }
 }
