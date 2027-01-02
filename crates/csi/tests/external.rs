@@ -934,6 +934,122 @@ async fn grpcurl_last_slot_contention_across_journal_reopen() {
     s.shutdown().await;
 }
 
+/// Two independent clients on separate listeners sharing one journal race
+/// distinct fresh names for the final free slot, with no pause and no
+/// chosen winner; the winner and loser are derived from the actual replies.
+/// No server-side overlap, physical allocation or fencing is assumed.
+#[tokio::test(flavor = "current_thread")]
+#[ignore = "requires external grpcurl"]
+async fn grpcurl_two_client_final_slot_race_across_journal_reopen() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("journal");
+    let read = || std::fs::read(&path).expect("read journal");
+
+    let runtime = FakeRuntime::initialize_journal(journal(&path, true)).expect("init");
+    let a = Server::start(dir.path(), "a.sock", runtime.clone());
+    let b = Server::start(dir.path(), "b.sock", runtime.clone());
+    let first = a.ok("CreateVolume", CREATE).await;
+    assert_eq!(volume_id(&first), ID);
+    let before = read();
+
+    let (out_2, out_rival) = tokio::join!(
+        a.call("CreateVolume", CREATE_2),
+        b.call("CreateVolume", CREATE_RIVAL),
+    );
+    let (won, lost, win_req, lose_req) = match (out_2.status.success(), out_rival.status.success())
+    {
+        (true, false) => (&out_2, &out_rival, CREATE_2, CREATE_RIVAL),
+        (false, true) => (&out_rival, &out_2, CREATE_RIVAL, CREATE_2),
+        _ => panic!(
+            "expected exactly one winner: ext-vol-2 {:?} {}, ext-vol-3 {:?} {}",
+            out_2.status.code(),
+            String::from_utf8_lossy(&out_2.stderr),
+            out_rival.status.code(),
+            String::from_utf8_lossy(&out_rival.stderr)
+        ),
+    };
+    assert_exhausted(lost);
+    let won = String::from_utf8(won.stdout.clone()).expect("utf8 stdout");
+    assert_eq!(volume_id(&won), ID2);
+    // Same capacity and topology as the original occupant, only the ID differs.
+    assert_eq!(
+        compact(&won),
+        compact(&first).replace(ID, ID2),
+        "winner reply"
+    );
+    assert!(compact(&won).contains(r#""capacityBytes":"134217728""#));
+    assert_json(
+        "GetCapacity",
+        &b.call("GetCapacity", CAPACITY_LAB).await,
+        CAPACITY_FULL,
+    );
+    let committed = read();
+    assert_eq!(
+        snaps(&committed),
+        snaps(&before) + 1,
+        "one appended snapshot"
+    );
+    assert!(committed.starts_with(&before), "append only");
+    a.shutdown().await;
+    b.shutdown().await;
+    drop(runtime);
+
+    let runtime = FakeRuntime::reopen_journal(journal(&path, false)).expect("reopen");
+    let s = Server::start(dir.path(), "c.sock", runtime.clone());
+    assert_eq!(read(), committed, "reopen must not touch the journal");
+    assert_eq!(compact(&s.ok("CreateVolume", win_req).await), compact(&won));
+    assert_exhausted(&s.call("CreateVolume", lose_req).await);
+    assert_eq!(
+        compact(&s.ok("CreateVolume", CREATE).await),
+        compact(&first)
+    );
+    assert_json(
+        "GetCapacity",
+        &s.call("GetCapacity", CAPACITY_LAB).await,
+        CAPACITY_FULL,
+    );
+    assert_eq!(read(), committed, "retries must not touch the journal");
+
+    // Free the winner only through the wire; the loser now fits as ID3.
+    s.ok("DeleteVolume", DELETE_2).await;
+    let freed = read();
+    assert_eq!(snaps(&freed), snaps(&committed) + 1, "one delete snapshot");
+    let third = s.ok("CreateVolume", lose_req).await;
+    assert_eq!(volume_id(&third), ID3);
+    assert_eq!(
+        compact(&third),
+        compact(&first).replace(ID, ID3),
+        "third reply"
+    );
+    let full = read();
+    assert_eq!(snaps(&full), snaps(&freed) + 1, "one create snapshot");
+    assert_json(
+        "GetCapacity",
+        &s.call("GetCapacity", CAPACITY_LAB).await,
+        CAPACITY_FULL,
+    );
+
+    // A stale delete of the old winner must not free the replacement.
+    s.ok("DeleteVolume", DELETE_2).await;
+    assert_eq!(read(), full, "stale delete must not touch the journal");
+    assert_eq!(
+        compact(&s.ok("CreateVolume", lose_req).await),
+        compact(&third)
+    );
+    assert_eq!(
+        compact(&s.ok("CreateVolume", CREATE).await),
+        compact(&first)
+    );
+    assert_exhausted(&s.call("CreateVolume", win_req).await);
+    assert_json(
+        "GetCapacity",
+        &s.call("GetCapacity", CAPACITY_LAB).await,
+        CAPACITY_FULL,
+    );
+    assert_eq!(read(), full, "full retries must not touch the journal");
+    s.shutdown().await;
+}
+
 fn volume_id(out: &str) -> String {
     let key = "\"volumeId\": \"";
     let start = out.find(key).expect("volumeId in create") + key.len();
