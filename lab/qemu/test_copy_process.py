@@ -405,6 +405,8 @@ class CopyProcess(unittest.TestCase):
                 self.refused(k, deadline=5.0)
                 self.assertIsNotNone(k.lost_at)
                 self.assertLess(k.lost_at, self.deadline_at)
+                # Refused by the custody check, not the overall deadline.
+                self.assertLess(self.refused_at, self.deadline_at)
                 self.assertLess(self.refused_at - k.lost_at, 2.5)
                 self.assertEqual(k.procs[i].returncode, -signal.SIGKILL)
 
@@ -677,9 +679,10 @@ class CopyChildren(unittest.TestCase):
 
     def run_kids(self, k, m=None, deadline=5.0):
         self.addCleanup(CopyProcess.fallback, k)
+        self.deadline_at = time.monotonic() + deadline
         return cp.collect_children(
             m or make(), k.start_one, k.detached_ready, k.start_detached,
-            k.intact, time.monotonic() + deadline)
+            k.intact, self.deadline_at)
 
     def assert_clean(self, k):
         for p in k.procs:
@@ -775,6 +778,9 @@ class CopyChildren(unittest.TestCase):
                 stage(self, k, detached=True)
                 self.refused(k, spawns=i + 1, deadline=5.0)
                 self.assertIsNotNone(k.lost_at)
+                self.assertLess(k.lost_at, self.deadline_at)
+                # Refused by the custody check, not the overall deadline.
+                self.assertLess(self.refused_at, self.deadline_at)
                 self.assertLess(self.refused_at - k.lost_at, 2.5)
                 self.assertEqual(len(k.dprocs), i + 1)
                 self.assertEqual(k.dprocs[i].returncode, -signal.SIGKILL)
