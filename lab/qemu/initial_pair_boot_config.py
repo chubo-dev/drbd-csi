@@ -21,12 +21,18 @@ module is loaded at boot: initial_provision_guest.unused requires both absent
 through scan and provisioning; actual module loading/ABI proof remains a later
 stage), verifies the pinned hashes, privately installs the exact
 initial_provision_guest.CONFIG as a fresh /run/drbd-csi/lvm/lvm.conf (tmpfs,
-exclusive create, never adopted or overwritten), syntax-checks sshd, requires no TCP LISTEN in /proc/net/tcp or tcp6, starts
-the sole sshd on 2222 (public key only, ForceCommand the existing wrapper),
-requires the sole listener be IPv4 0.0.0.0:2222 held by the pidfile sshd,
-and only then writes /run/initial-ready (tmpfs, so never stale across
-reboot). Any failing step exits before readiness; a post-start failure
-requires disposal, never retry. No continuous exclusion is claimed.
+exclusive create, never adopted or overwritten), syntax-checks sshd, requires no TCP LISTEN in /proc/net/tcp or tcp6, then
+backgrounds the fixed SUPERVISOR. The supervisor re-runs the pre check, starts
+the sole sshd on 2222 (-D -e, public key only, ForceCommand the existing
+wrapper) ONCE as its own direct subprocess.Popen child (sole waiter; a
+pidfile PID is never adopted, only required to corroborate), waits <=5s for
+the sole IPv4 0.0.0.0:2222 listener held by that original child (exe, ppid,
+start tick, socket inode), and only then exclusively creates /run/initial-ready
+(tmpfs, so never stale across reboot). It then re-checks the same snapshot at
+bounded intervals; any loss removes readiness, terminates/kills/reaps only
+its own Popen and refuses without restart. A post-start failure requires
+disposal of the guest, never retry. No continuous exclusion between
+observations and no trusted-controller custody is claimed.
 
 The exact Alpine DRBD module package/kernel pairing is NOT decided here: it
 must come from an explicit trusted prereq (module, kernel) configuration.
@@ -171,17 +177,25 @@ def _mount_check():
 PIDFILE = "/run/initial-sshd.pid"
 SSHD_EXE = "/usr/sbin/sshd"
 
-# Fixed, self-contained guest helper rendered into the local.d script (fixture
-# root/process trust only). "pre": both /proc/net/tcp and tcp6 must parse
-# strictly and hold no LISTEN row. "post": exactly one LISTEN, IPv4
-# 0.0.0.0:2222, none in tcp6, and its socket inode is held by the live process
-# named by the private pidfile, whose exe is /usr/sbin/sshd, ppid 1, started
-# no later than the pidfile time tolerance. This is only an endpoint snapshot;
-# it does not prove original-process custody or exclude rapid PID reuse. Any failure
-# prints one fixed line (no proc/credential content) and exits 1.
-ENDPOINT_CHECK = (
+# Fixed, self-contained guest endpoint library (fixture root/process trust
+# only), shared verbatim by ENDPOINT_CHECK and SUPERVISOR. pre(): both
+# /proc/net/tcp and tcp6 must parse strictly and hold no LISTEN row.
+# post(c, pp): c and pp are the EXPLICIT original child pid and its original
+# parent (the supervisor) pid, never read from the pidfile. Exactly one LISTEN,
+# IPv4 0.0.0.0:2222, none in tcp6; /proc/c/exe is /usr/sbin/sshd, its ppid is
+# exactly pp, its start tick is parsed, exactly one of its fds holds the
+# listener inode, the private pidfile merely CORROBORATES (must exist, be
+# root-owned, not group/other writable, and equal c), and exe, ppid and start
+# tick are re-read unchanged. Returns the snapshot (c, pp, start, inode).
+# This is only an endpoint snapshot: liveness of the original child comes from
+# the supervisor's own Popen.poll(), and no exclusion between observations is
+# claimed.
+ENDPOINT_LIB = (
     "import os,stat,sys,time\n"
     "M=1<<20\n"
+    "PORT=%r\n"
+    "PIDF=%r\n"
+    "X=%r\n"
     "def rd(p):\n"
     " f=open(p,'rb')\n"
     " try:d=f.read(M+1)\n"
@@ -201,45 +215,149 @@ ENDPOINT_CHECK = (
     "  int(a,16);int(q,16);int(c[3],16)\n"
     "  if c[3].upper()=='0A':o.append((a.upper(),q.upper(),c[9]))\n"
     " return o\n"
-    "def main(m):\n"
-    " v4=tab('/proc/net/tcp');v6=tab('/proc/net/tcp6')\n"
-    " if m=='pre':\n"
-    "  assert not v4 and not v6\n"
-    "  return\n"
-    " assert m=='post' and not v6 and len(v4)==1\n"
-    " assert v4[0][:2]==('00000000','%04X') and v4[0][2]!='0'\n"
-    " ino=v4[0][2];p='%s'\n"
-    " for _ in range(50):\n"
-    "  if os.path.lexists(p):break\n"
-    "  time.sleep(0.1)\n"
-    " st=os.lstat(p)\n"
-    " assert stat.S_ISREG(st.st_mode) and st.st_uid==0 and not st.st_mode&0o022\n"
-    " s=rd(p)\n"
-    " assert len(s)<=12 and s[-1:]=='\\n' and s[:-1].isdigit() and s[0]!='0'\n"
-    " b='/proc/%%d/'%%int(s)\n"
-    " assert os.readlink(b+'exe')=='%s'\n"
+    "def pre():\n"
+    " assert not tab('/proc/net/tcp') and not tab('/proc/net/tcp6')\n"
+    "def sf(b):\n"
     " t=rd(b+'stat').rsplit(')',1)[1].split()\n"
-    " assert len(t)>=20 and t[1]=='1' and t[19].isdigit()\n"
-    " bt=[l.split() for l in rd('/proc/stat').split('\\n') if l.startswith('btime ')]\n"
-    " assert len(bt)==1 and len(bt[0])==2 and bt[0][1].isdigit()\n"
-    " start=int(bt[0][1])+int(t[19])/os.sysconf('SC_CLK_TCK')\n"
-    " assert start<=st.st_mtime+2\n"
+    " assert len(t)>=20 and t[1].isdigit() and t[19].isdigit()\n"
+    " return t[1],t[19]\n"
+    "def post(c,pp):\n"
+    " assert type(c) is int and type(pp) is int and c>1 and pp>1 and c!=pp\n"
+    " v4=tab('/proc/net/tcp');v6=tab('/proc/net/tcp6')\n"
+    " assert not v6 and len(v4)==1\n"
+    " assert v4[0][:2]==('00000000',PORT) and v4[0][2]!='0'\n"
+    " ino=v4[0][2];b='/proc/'+str(c)+'/'\n"
+    " assert os.readlink(b+'exe')==X\n"
+    " q=sf(b)\n"
+    " assert q[0]==str(pp)\n"
     " n=os.listdir(b+'fd')\n"
     " assert len(n)<=256\n"
     " h=[x for x in n if os.readlink(b+'fd/'+x)=='socket:['+ino+']']\n"
     " assert len(h)==1\n"
+    " st=os.lstat(PIDF)\n"
+    " assert stat.S_ISREG(st.st_mode) and st.st_uid==0 and not st.st_mode&0o022\n"
+    " assert rd(PIDF)==str(c)+'\\n'\n"
+    " assert os.readlink(b+'exe')==X and sf(b)==q\n"
+    " return (c,pp,q[1],ino)\n"
+) % ("%04X" % PORT, PIDFILE, SSHD_EXE)
+
+# Standalone CLI over the library: "pre", or "post CHILD PARENT" with explicit
+# original pids (diagnostic only; cannot observe Popen liveness). Any failure
+# prints one fixed line (no proc/credential content) and exits 1.
+ENDPOINT_CHECK = ENDPOINT_LIB + (
+    "def main(a):\n"
+    " if a==['pre']:return pre()\n"
+    " assert len(a)==3 and a[0]=='post'\n"
+    " for x in a[1:]:assert x.isascii() and x.isdigit() and x[0]!='0' and len(x)<=10\n"
+    " post(int(a[1]),int(a[2]))\n"
     "try:\n"
-    " assert len(sys.argv)==2\n"
-    " main(sys.argv[1])\n"
+    " main(sys.argv[1:])\n"
     "except BaseException:\n"
     " sys.stderr.write('initial-endpoint-check-failed\\n')\n"
     " sys.exit(1)\n"
-) % (PORT, PIDFILE, SSHD_EXE)
+)
+
+SSHD_ARGV = [SSHD_EXE, "-D", "-e", "-f", SSHD_CONFIG]
+SSHD_ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C", "LC_ALL": "C"}
+START_WAIT = 5
+MONITOR_INTERVAL = 1
+
+# Fixed guest supervisor (library + this tail), backgrounded by local.d.
+# It is the sshd's sole owner and waiter: pre() once, ONE Popen of the fixed
+# argv (stdin/stdout/stderr DEVNULL, close_fds, cwd /, fixed env), with the
+# Linux parent-death signal (SIGKILL) armed in the child before exec and
+# getppid() re-verified so a lost supervisor cannot leave an unowned sshd.
+# Readiness only after post(child.pid, own pid) succeeds with poll() None
+# before and after, then O_EXCL|O_NOFOLLOW 0600 creation, then an identical
+# re-snapshot. It then re-checks the same snapshot every MONITOR_INTERVAL.
+# Any failure, signal or child exit: ignore further signals, remove readiness,
+# terminate -> bounded wait -> kill -> reap ONLY its own Popen (no process
+# groups, no pidfile PID), print one fixed line, exit 1, never restart.
+SUPERVISOR = ENDPOINT_LIB + (
+    "import signal,subprocess\n"
+    "R=%r\n"
+    "A=%r\n"
+    "E=%r\n"
+    "W=%r\n"
+    "I=%r\n"
+    "class Lost(BaseException):pass\n"
+    "def sig(n,f):raise Lost()\n"
+    "S=(signal.SIGTERM,signal.SIGINT,signal.SIGHUP)\n"
+    "def arm(pp,prctl):\n"
+    " signal.pthread_sigmask(signal.SIG_UNBLOCK,S)\n"
+    " if prctl(1,9,0,0,0)!=0 or os.getppid()!=pp:os._exit(127)\n"
+    "def ready():\n"
+    " f=os.open(R,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW|os.O_CLOEXEC,0o600)\n"
+    " try:\n"
+    "  st=os.fstat(f)\n"
+    "  assert stat.S_ISREG(st.st_mode) and st.st_uid==0 and st.st_nlink==1\n"
+    "  assert stat.S_IMODE(st.st_mode)==0o600 and st.st_size==0\n"
+    "  os.fsync(f)\n"
+    " finally:os.close(f)\n"
+    "def alive(c,s):\n"
+    " assert c.poll() is None\n"
+    " assert post(c.pid,s[1])==s\n"
+    " assert c.poll() is None\n"
+    "def dispose(c):\n"
+    " if c.poll() is None:\n"
+    "  c.terminate()\n"
+    "  try:\n"
+    "   c.wait(W)\n"
+    "   return\n"
+    "  except subprocess.TimeoutExpired:pass\n"
+    "  c.kill()\n"
+    " c.wait(W)\n"
+    "def sup(prctl):\n"
+    " pp=os.getpid();c=None\n"
+    " for n in S:signal.signal(n,sig)\n"
+    " try:\n"
+    "  pre()\n"
+    "  d=subprocess.DEVNULL\n"
+    "  signal.pthread_sigmask(signal.SIG_BLOCK,S)\n"
+    "  c=subprocess.Popen(A,stdin=d,stdout=d,stderr=d,close_fds=True,cwd='/',env=E,preexec_fn=lambda:arm(pp,prctl))\n"
+    "  signal.pthread_sigmask(signal.SIG_UNBLOCK,S)\n"
+    "  t=time.monotonic()+W;s=None\n"
+    "  while s is None:\n"
+    "   assert c.poll() is None\n"
+    "   try:s=post(c.pid,pp)\n"
+    "   except Exception:\n"
+    "    if time.monotonic()>=t:raise\n"
+    "    time.sleep(0.1)\n"
+    "  assert c.poll() is None\n"
+    "  ready()\n"
+    "  alive(c,s)\n"
+    "  while True:\n"
+    "   time.sleep(I)\n"
+    "   alive(c,s)\n"
+    " finally:\n"
+    "  for n in S:signal.signal(n,signal.SIG_IGN)\n"
+    "  signal.pthread_sigmask(signal.SIG_UNBLOCK,S)\n"
+    "  try:\n"
+    "   try:os.unlink(R)\n"
+    "   except FileNotFoundError:pass\n"
+    "  finally:\n"
+    "   if c is not None:dispose(c)\n"
+    "def main():\n"
+    " assert len(sys.argv)==1\n"
+    " import ctypes\n"
+    " prctl=ctypes.CDLL(None,use_errno=True).prctl\n"
+    " sup(prctl)\n"
+    "if __name__=='__main__':\n"
+    " try:main()\n"
+    " except BaseException:pass\n"
+    " sys.stderr.write('initial-endpoint-supervisor-failed\\n')\n"
+    " sys.exit(1)\n"
+) % (READY, SSHD_ARGV, SSHD_ENV, START_WAIT, MONITOR_INTERVAL)
 
 
 def _check(mode):
     import shlex
     return "%s -I -B -c %s %s" % (PYTHON, shlex.quote(ENDPOINT_CHECK), mode)
+
+
+def _supervise():
+    import shlex
+    return "%s -I -B -c %s </dev/null &" % (PYTHON, shlex.quote(SUPERVISOR))
 
 
 LVM_DIR = initial_provision_guest.ENV["LVM_SYSTEM_DIR"]
@@ -314,7 +432,9 @@ def _local(kernel):
     # No module load at boot: DRBD must stay absent for the provision
     # guest's identity/unused gate. Any failure leaves readiness absent; a
     # post-start or partial-config failure requires disposal, never retry.
-    # No claim of continuous exclusion or original sshd-process proof.
+    # The backgrounded SUPERVISOR alone starts sshd (as its direct child) and
+    # alone may create readiness; boot itself finishes. No claim of continuous
+    # exclusion between observations or of trusted-controller custody.
     return ("#!/bin/sh\n"
             "set -eu\n"
             "/bin/rm -f %s\n"
@@ -326,10 +446,8 @@ def _local(kernel):
             "%s\n"
             "/usr/sbin/sshd -t -f %s\n"
             "%s\n"
-            "/usr/sbin/sshd -f %s\n"
-            "%s\n"
-            ": > %s\n") % (READY, kernel, SUMS, _lvm(), SSHD_CONFIG, _check("pre"),
-                           SSHD_CONFIG, _check("post"), READY)
+            "%s\n") % (READY, kernel, SUMS, _lvm(), SSHD_CONFIG, _check("pre"),
+                       _supervise())
 
 
 def files(wrapper, key, prereq):

@@ -75,8 +75,12 @@ class RenderTest(unittest.TestCase):
         order = [local.index(s) for s in ("rm -f /run/initial-ready", "uname -r",
                                           "[ ! -e /proc/drbd ]\n", "[ ! -e /sys/module/drbd ]\n",
                                           "sha256sum -c", shlex.quote(B.LVM_HELPER), "sshd -t",
-                                          "/usr/sbin/sshd -f", ": > /run/initial-ready")]
+                                          shlex.quote(B.SUPERVISOR))]
         self.assertEqual(order, sorted(order))
+        self.assertNotIn(": > ", local)
+        self.assertNotIn("/usr/sbin/sshd -f", local)
+        outside = local.replace(shlex.quote(B.SUPERVISOR), "SUPERVISOR_SOURCE")
+        self.assertEqual(outside.count(B.READY), 1)  # only the initial rm; supervisor creates
         self.assertTrue(local.startswith("#!/bin/sh\nset -eu\n"))
         self.assertNotIn("modprobe", local)
         self.assertNotIn("modprobe", setup)
@@ -120,22 +124,30 @@ class RenderTest(unittest.TestCase):
     def _rendered_checks(self):
         _, files = user_files(B.render_user(b"wrapper", KEYS[0], PREREQ))
         local = files[B.LOCAL][1].decode()
-        lines = local.replace(shlex.quote(B.ENDPOINT_CHECK), "ENDPOINT_SOURCE").splitlines()
+        self.assertEqual(local.count(shlex.quote(B.SUPERVISOR)), 1)
+        lines = local.replace(shlex.quote(B.ENDPOINT_CHECK), "ENDPOINT_SOURCE").replace(
+            shlex.quote(B.SUPERVISOR), "SUPERVISOR_SOURCE").splitlines()
         checks = [(i, [B.ENDPOINT_CHECK if x == "ENDPOINT_SOURCE" else x for x in shlex.split(l)]) for i, l in enumerate(lines)
                   if l.startswith(B.PYTHON + " -I -B -c ") and "ENDPOINT_SOURCE" in l]
         return lines, checks
 
     def test_endpoint_checks_gate_readiness_in_rendered_order(self):
         lines, checks = self._rendered_checks()
-        self.assertEqual([c[1][-1] for c in checks], ["pre", "post"])
-        self.assertEqual(checks[0][1][4], checks[1][1][4])
-        self.assertEqual(checks[0][1][4], B.ENDPOINT_CHECK)
-        self.assertEqual(checks[0][1][:4], [B.PYTHON, "-I", "-B", "-c"])
-        start = lines.index("/usr/sbin/sshd -f " + B.SSHD_CONFIG)
-        ready = lines.index(": > " + B.READY)
-        self.assertEqual((checks[0][0], checks[1][0], ready), (start - 1, start + 1, start + 2))
+        self.assertEqual([c[1][-1] for c in checks], ["pre"])
+        self.assertEqual(checks[0][1], [B.PYTHON, "-I", "-B", "-c", B.ENDPOINT_CHECK, "pre"])
+        sup = [i for i, l in enumerate(lines) if "SUPERVISOR_SOURCE" in l]
+        self.assertEqual(sup, [checks[0][0] + 1])
+        self.assertEqual(sup[0], len(lines) - 1)  # last: boot finishes, supervisor backgrounded
+        self.assertEqual(lines[sup[0]],
+                         B.PYTHON + " -I -B -c SUPERVISOR_SOURCE </dev/null &")
+        self.assertEqual(lines[checks[0][0] - 1], "/usr/sbin/sshd -t -f " + B.SSHD_CONFIG)
         self.assertEqual(lines[:2], ["#!/bin/sh", "set -eu"])
         self.assertIn("PidFile %s\n" % B.PIDFILE, B.SSHD)
+        self.assertTrue(B.SUPERVISOR.startswith(B.ENDPOINT_LIB))
+        self.assertTrue(B.ENDPOINT_CHECK.startswith(B.ENDPOINT_LIB))
+        self.assertEqual(B.SSHD_ARGV, ["/usr/sbin/sshd", "-D", "-e", "-f", B.SSHD_CONFIG])
+        for banned in ("killpg", "setsid", "os.kill(", "start_new_session", "int(rd("):
+            self.assertNotIn(banned, B.SUPERVISOR)
 
     def test_stock_sshd_stop_and_rc_update_fail_closed(self):
         _, files = user_files(B.render_user(b"wrapper", KEYS[0], PREREQ))
@@ -157,7 +169,7 @@ class RenderTest(unittest.TestCase):
         files = {"/proc/net/tcp": tables[0], "/proc/net/tcp6": tables[1].replace(b"rem_address", b"remote_address", 1) if tables[1] else tables[1],
                  B.PIDFILE: pidfile,
                  "/proc/4242/stat": stat_line if stat_line is not None else
-                 ("4242 (sshd) S 1" + " 0" * 17 + " %d 0 0\n" % start_ticks).encode(),
+                 ("4242 (sshd) S 77" + " 0" * 17 + " %d 0 0\n" % start_ticks).encode(),
                  "/proc/stat": b"cpu 0\nbtime 1000\n"}
         fds = {"3": "socket:[%s]" % INO, "0": "/dev/null"} if fds is None else fds
         links = {"/proc/4242/exe": exe}
@@ -182,7 +194,8 @@ class RenderTest(unittest.TestCase):
                 mock.patch.object(os, "listdir", return_value=list(fds)), \
                 mock.patch.object(os, "sysconf", return_value=100), \
                 mock.patch("time.sleep"), \
-                mock.patch.object(sys, "argv", argv or ["-c", mode]), \
+                mock.patch.object(sys, "argv", argv or (["-c", mode, "4242", "77"] if mode == "post"
+                                                        else ["-c", mode])), \
                 mock.patch.object(sys, "stderr", err):
             try:
                 exec(compile(B.ENDPOINT_CHECK, "<endpoint-check>", "exec"), {})
@@ -215,10 +228,17 @@ class RenderTest(unittest.TestCase):
         self.assertFalse(self._run_check("pre", (H, H), argv=["-c"]))
         self.assertFalse(self._run_check("other", (H, H)))
 
-    def test_postcheck_requires_sole_listener_held_by_pidfile_sshd(self):
+    def test_postcheck_requires_sole_listener_held_by_explicit_original_child(self):
         H, r = self.HDR, self._row
         ok = (H + r("00000000", "08AE", "0A", "55501"), H)
         self.assertTrue(self._run_check("post", ok))
+        # Pids come only from the explicit owner arguments, never the pidfile.
+        for argv in (["-c", "post"], ["-c", "post", "4242"], ["-c", "post", "4242", "1"],
+                     ["-c", "post", "4243", "77"], ["-c", "post", "04242", "77"],
+                     ["-c", "post", "4242", "77", "x"], ["-c", "post", "4242", "4242"],
+                     ["-c", "post", "٤242", "77"]):
+            self.assertFalse(self._run_check("post", ok, argv=argv), argv)
+        self.assertFalse(self._run_check("post", ok, pidfile=b"4243\n"))  # mismatch, no adoption
         bad_st = os.stat_result((0o100622, 0, 0, 1, 0, 0, 5, 0, 1100, 0))
         link_st = os.stat_result((0o120777, 0, 0, 1, 0, 0, 5, 0, 1100, 0))
         user_st = os.stat_result((0o100600, 0, 0, 1, 1000, 0, 5, 0, 1100, 0))
@@ -236,8 +256,9 @@ class RenderTest(unittest.TestCase):
             dict(tables=ok, fds={"3": "socket:[999]"}),
             dict(tables=ok, fds={"3": "socket:[55501]", "4": "socket:[55501]"}),
             dict(tables=ok, stat_line=b"4242 (sshd) S 7" + b" 0" * 18 + b"\n"),
+            dict(tables=ok, stat_line=b"4242 (sshd) S 1" + b" 0" * 18 + b"\n"),
             dict(tables=ok, stat_line=b"broken\n"),
-            dict(tables=ok, start_ticks=20000),  # PID reused after pidfile written
+            dict(tables=ok, stat_line=b"4242 (sshd) S 77" + b" 0" * 17 + b" x 0 0\n"),
         ]
         for c in cases:
             tables = c.pop("tables")
@@ -309,6 +330,268 @@ def snapshot(root):
                 body = None
             out[os.path.relpath(p, root)] = (st.st_mode, body)
     return out
+
+
+class SupervisorTest(unittest.TestCase):
+    """Executes the exact generated SUPERVISOR with fake /proc and fake Popen."""
+
+    def _world(self, **kw):
+        w = types.SimpleNamespace(
+            calls=[], popens=[], ready=False, clock=0.0, sleeps=0, rc=None, stubborn=False,
+            started=False, listen_after=0, pre_listen=False, extra=b"", exe="/usr/sbin/sshd",
+            ppid=77, start=100, fds={"0": "/dev/null", "3": "socket:[55501]"},
+            pidfile=b"4242\n", open_error=None, handlers={},
+            row=RenderTest._row(None, "00000000", "08AE", "0A", "55501"),
+            on_sleep=lambda w: None, on_ready=lambda w: None)
+        for k, v in kw.items():
+            setattr(w, k, v)
+        return w
+
+    def _patches(self, w, stack):
+        import signal
+        import subprocess
+        H = RenderTest.HDR
+
+        def fake_open(path, mode="r", *a, **k):
+            if path == "/proc/net/tcp":
+                live = w.pre_listen or (w.started and w.sleeps >= w.listen_after)
+                d = H + (w.row + w.extra if live else b"")
+            elif path == "/proc/net/tcp6":
+                d = H.replace(b"rem_address", b"remote_address", 1)
+            elif path == B.PIDFILE and w.started and w.pidfile is not None:
+                d = w.pidfile
+            elif path == "/proc/4242/stat" and w.started:
+                d = ("4242 (sshd) S %d" % w.ppid + " 0" * 17 + " %d 0 0\n" % w.start).encode()
+            else:
+                raise FileNotFoundError(path)
+            return io.BytesIO(d)
+
+        def fake_readlink(path):
+            if w.started and path == "/proc/4242/exe":
+                return w.exe
+            if w.started and path.startswith("/proc/4242/fd/") and path[14:] in w.fds:
+                return w.fds[path[14:]]
+            raise FileNotFoundError(path)
+
+        def fake_lstat(path):
+            if path == B.PIDFILE and w.started and w.pidfile is not None:
+                return os.stat_result((0o100600, 0, 0, 1, 0, 0, 5, 0, 0, 0))
+            raise FileNotFoundError(path)
+
+        def fake_os_open(path, flags, mode=0o777):
+            w.calls.append(("create", path, bool(flags & os.O_EXCL), bool(flags & os.O_NOFOLLOW), mode))
+            if w.open_error is not None:
+                raise w.open_error
+            w.ready = True
+            return 99
+
+        def fake_close(fd):
+            self.assertEqual(fd, 99)
+            w.on_ready(w)
+
+        def fake_unlink(path):
+            w.calls.append(("unlink", path))
+            if not w.ready:
+                raise FileNotFoundError(path)
+            w.ready = False
+
+        def fake_sleep(x):
+            w.calls.append(("sleep", x))
+            w.sleeps += 1
+            w.clock += x
+            w.on_sleep(w)
+
+        class FakePopen:
+            def __init__(self, argv, **kw):
+                w.popens.append((argv, kw))
+                w.calls.append("popen")
+                w.started = True
+                self.pid = 4242
+
+            def poll(self):
+                return w.rc
+
+            def terminate(self):
+                w.calls.append("terminate")
+                if not w.stubborn:
+                    w.rc = -15
+
+            def kill(self):
+                w.calls.append("kill")
+                w.rc = -9
+
+            def wait(self, timeout=None):
+                w.calls.append(("wait", timeout))
+                if w.rc is None:
+                    raise subprocess.TimeoutExpired("sshd", timeout)
+                return w.rc
+
+        def fake_signal(n, h):
+            w.handlers[n] = h
+
+        lib = types.SimpleNamespace(prctl=mock.Mock(return_value=0))
+        w.prctl = lib.prctl
+        for p in (mock.patch("builtins.open", fake_open),
+                  mock.patch.object(os, "readlink", fake_readlink),
+                  mock.patch.object(os, "lstat", fake_lstat),
+                  mock.patch.object(os, "listdir", lambda p: list(w.fds)),
+                  mock.patch.object(os, "open", fake_os_open),
+                  mock.patch.object(os, "fstat", lambda fd: os.stat_result(
+                      (0o100600, 0, 0, 1, 0, 0, 0, 0, 0, 0))),
+                  mock.patch.object(os, "fsync", lambda fd: None),
+                  mock.patch.object(os, "close", fake_close),
+                  mock.patch.object(os, "unlink", fake_unlink),
+                  mock.patch.object(os, "getpid", return_value=77),
+                  mock.patch("time.sleep", fake_sleep),
+                  mock.patch("time.monotonic", lambda: w.clock),
+                  mock.patch.object(subprocess, "Popen", FakePopen),
+                  mock.patch.object(signal, "signal", fake_signal),
+                  mock.patch.object(signal, "pthread_sigmask", lambda how, s: set()),
+                  mock.patch("ctypes.CDLL", return_value=lib),
+                  mock.patch.object(sys, "argv", ["-c"])):
+            stack.enter_context(p)
+
+    def _run(self, w):
+        import contextlib
+        err = io.StringIO()
+        with contextlib.ExitStack() as stack:
+            self._patches(w, stack)
+            stack.enter_context(mock.patch.object(sys, "stderr", err))
+            with self.assertRaises(SystemExit) as cm:
+                exec(compile(B.SUPERVISOR, "<supervisor>", "exec"), {"__name__": "__main__"})
+        self.assertEqual(cm.exception.code, 1)  # never a success exit, never restart
+        self.assertEqual(err.getvalue(), "initial-endpoint-supervisor-failed\n")
+        self.assertFalse(w.ready)
+        self.assertLessEqual(len(w.popens), 1)
+        return w
+
+    def _term_after(self, n):
+        import signal
+
+        def hook(w):
+            if w.ready and sum(1 for c in w.calls if c == ("sleep", B.MONITOR_INTERVAL)) >= n:
+                w.handlers[signal.SIGTERM](signal.SIGTERM, None)
+        return hook
+
+    def test_original_child_readiness_monitor_and_shutdown_cleanup(self):
+        import signal
+        import subprocess
+        w = self._run(self._world(listen_after=3, on_sleep=self._term_after(3)))
+        self.assertEqual(len(w.popens), 1)
+        argv, kw = w.popens[0]
+        self.assertEqual(argv, ["/usr/sbin/sshd", "-D", "-e", "-f", B.SSHD_CONFIG])
+        self.assertEqual(sorted(kw), ["close_fds", "cwd", "env", "preexec_fn",
+                                      "stderr", "stdin", "stdout"])
+        self.assertEqual((kw["stdin"], kw["stdout"], kw["stderr"]), (subprocess.DEVNULL,) * 3)
+        self.assertEqual((kw["close_fds"], kw["cwd"], kw["env"]), (True, "/", B.SSHD_ENV))
+        self.assertEqual(w.calls.count(("create", B.READY, True, True, 0o600)), 1)
+        i = w.calls.index(("create", B.READY, True, True, 0o600))
+        self.assertEqual([c for c in w.calls[:i] if c != ("sleep", 0.1)], ["popen"])
+        self.assertEqual(w.calls[i + 1:], [("sleep", 1)] * 3 + [
+            ("unlink", B.READY), "terminate", ("wait", 5)])
+        self.assertEqual(set(w.handlers), {signal.SIGTERM, signal.SIGINT, signal.SIGHUP})
+        self.assertTrue(all(h is signal.SIG_IGN for h in w.handlers.values()))
+        # Parent-death signal armed in the child before exec; lost parent -> _exit.
+        with mock.patch.object(os, "getppid", return_value=77), \
+                mock.patch.object(signal, "pthread_sigmask", lambda how, s: set()):
+            self.assertIsNone(kw["preexec_fn"]())
+        w.prctl.assert_called_once_with(1, 9, 0, 0, 0)
+        for ppid, rc in ((1, 0), (77, -1)):
+            w.prctl.return_value = rc
+            with mock.patch.object(os, "getppid", return_value=ppid), \
+                    mock.patch.object(signal, "pthread_sigmask", lambda how, s: set()), \
+                    mock.patch.object(os, "_exit", side_effect=RuntimeError) as ex:
+                with self.assertRaises(RuntimeError):
+                    kw["preexec_fn"]()
+            ex.assert_called_once_with(127)
+
+    def _assert_disposed(self, w, ready_made, terminated=True):
+        made = [c for c in w.calls if type(c) is tuple and c[0] == "create"]
+        self.assertEqual(len(made), 1 if ready_made else 0)
+        self.assertEqual(w.calls.count("popen"), 1)
+        self.assertIn(("unlink", B.READY), w.calls)
+        tail = w.calls[w.calls.index(("unlink", B.READY)) + 1:]
+        self.assertEqual(tail, ["terminate", ("wait", 5)] if terminated else [("wait", 5)])
+
+    def test_no_readiness_without_sole_original_listener_within_bound(self):
+        cases = [dict(listen_after=10 ** 6), dict(exe="/usr/bin/python3"), dict(ppid=1),
+                 dict(pidfile=b"4243\n"), dict(pidfile=None), dict(fds={"3": "socket:[9]"}),
+                 dict(extra=RenderTest._row(None, "00000000", "0016", "0A", "9")),
+                 dict(fds={"3": "socket:[55501]", "4": "socket:[55501]"})]
+        for c in cases:
+            w = self._run(self._world(**c))
+            self._assert_disposed(w, False)
+            self.assertLessEqual(w.clock, B.START_WAIT + 0.2)
+
+    def test_listener_before_start_refuses_without_popen(self):
+        w = self._run(self._world(pre_listen=True))
+        self.assertEqual(w.popens, [])
+        self.assertEqual(w.calls, [("unlink", B.READY)])
+
+    def test_child_exit_before_or_after_readiness_is_reaped_never_restarted(self):
+        def exit_at(n):
+            def hook(w):
+                if w.sleeps >= n:
+                    w.rc = 0
+            return hook
+        w = self._run(self._world(listen_after=5, on_sleep=exit_at(2)))
+        self._assert_disposed(w, False, terminated=False)
+        w = self._run(self._world(on_sleep=exit_at(2)))
+        self._assert_disposed(w, True, terminated=False)
+
+    def test_substitution_after_readiness_removes_it_and_disposes_original(self):
+        muts = [("exe", "/usr/bin/python3"), ("ppid", 1), ("start", 101),
+                ("pidfile", b"4243\n"), ("pidfile", None), ("fds", {"3": "socket:[9]"}),
+                ("row", RenderTest._row(None, "00000000", "08AE", "0A", "55502")),
+                ("extra", RenderTest._row(None, "00000000", "0016", "0A", "9"))]
+        for name, value in muts:
+            for when in ("monitor", "post-write"):
+                def hook(w, name=name, value=value):
+                    setattr(w, name, value)
+                if when == "monitor":
+                    w = self._world(on_sleep=lambda w, h=hook: w.ready and w.sleeps >= 2 and h(w))
+                else:
+                    w = self._world(on_ready=hook)
+                self._assert_disposed(self._run(w), True)
+
+    def test_readiness_write_failure_and_stubborn_child(self):
+        w = self._run(self._world(open_error=FileExistsError()))
+        self._assert_disposed(w, True)  # attempted once, never adopted
+        w = self._run(self._world(stubborn=True, on_sleep=self._term_after(1)))
+        tail = w.calls[w.calls.index(("unlink", B.READY)) + 1:]
+        self.assertEqual(tail, ["terminate", ("wait", 5), "kill", ("wait", 5)])
+
+    def test_shutdown_interruption_during_start_wait(self):
+        import signal
+
+        def hook(w):
+            if w.sleeps == 2:
+                w.handlers[signal.SIGTERM](signal.SIGTERM, None)
+        w = self._run(self._world(listen_after=10, on_sleep=hook))
+        self._assert_disposed(w, False)
+
+    def test_signal_during_start_snapshot_is_not_swallowed(self):
+        import signal
+        w = self._world()
+        real = w.row
+
+        def hook(w):
+            if w.ready:  # regression guard: end the loop; create count then fails
+                w.handlers[signal.SIGTERM](signal.SIGTERM, None)
+            w.row = real  # listener would appear if the signal were swallowed
+        w.on_sleep = hook
+        w.row = b""
+        sent = []
+        orig_open = io.BytesIO
+
+        def fire():
+            if not sent and w.started:
+                sent.append(1)
+                w.handlers[signal.SIGTERM](signal.SIGTERM, None)
+        with mock.patch.object(io, "BytesIO", lambda d: (fire(), orig_open(d))[1]):
+            self._run(w)
+        self.assertEqual(sent, [1])
+        self._assert_disposed(w, False)
 
 
 class LvmHelperTest(unittest.TestCase):
