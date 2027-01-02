@@ -16,6 +16,7 @@ from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import copy_bound as cb  # noqa: E402
 import copy_guest as cg  # noqa: E402
 import copy_install as ci  # noqa: E402
 import copy_measure as cm  # noqa: E402
@@ -23,6 +24,8 @@ import copy_ssh as cs  # noqa: E402
 import copy_trial as ct  # noqa: E402
 import copy_usage as cu  # noqa: E402
 import initial as ini  # noqa: E402
+import initial_observer as cob  # noqa: E402
+import initial_probe as ip  # noqa: E402
 import initial_ssh as issh  # noqa: E402
 from test_copy_measure import HOSTS, INIT, LEFT, MADE, SAMPLES_SRC, enc  # noqa: E402
 from test_copy_pinned import PinnedRouter  # noqa: E402
@@ -159,7 +162,7 @@ class CopyInstall(unittest.TestCase):
             scan=lambda i: "blank-v1 %s 2147483648\n" % HOSTS[i],
             setup=lambda i: None, inspect=lambda i: MADE[i][:5],
             create=lambda i, run: MADE[i])
-        self.t.prepare(lambda i: BOUND[i])
+        self.plan = self.t.prepare(lambda i: BOUND[i])
         self.events = []
         self.custody = True
 
@@ -444,6 +447,207 @@ class CopyRoute(unittest.TestCase):
         self.assertTrue(os.path.exists(self.pin(0)))
         self.assertEqual(self.pr.execs, [])
         CopyProcess.assert_clean(self, k)
+
+
+# Inert copy_bound child: argv = here, root, selector, pins, host, boot, mode.
+# Identity comes from injected callbacks; nothing from stdin or the network.
+BOUND_CHILD = r"""
+import sys
+sys.path.insert(0, sys.argv[1])
+import copy_bound as cb
+a = sys.argv
+cb.PINS = a[4]
+calls = []
+def boot():
+    calls.append(1)
+    if a[7] == "drift" and len(calls) > 1:
+        return "12345678-1234-1234-1234-123456789abc"
+    return a[6]
+out = cb.route(a[2], a[3], sys.stdin.buffer, None,
+               hostname=lambda: a[5], boot_id=boot)
+sys.stdout.buffer.write(out)
+sys.stdout.buffer.flush()
+"""
+
+OTHER_BOOT = "12345678-1234-1234-1234-123456789abc"
+
+
+def observer_obj(t, plan, i, bound=BOUND):
+    """Independent #12 initial-pins object for guest i."""
+    return [i, t.run, list(HOSTS), plan, [list(b) for b in bound],
+            [11 + i, 21 + i], "a" * 64]
+
+
+def write_pins(path, obj):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(ip.canonical(obj))
+    os.chmod(path, 0o600)
+
+
+class BoundInstallRouter:
+    def __init__(self, tc, roots, pins, modes):
+        self.tc, self.roots, self.pins, self.modes = tc, roots, pins, modes
+        self.procs = []
+
+    def __call__(self, cmd, **kw):
+        i = [e[0] for e in EPS].index(int(cmd[cmd.index("-p") + 1]))
+        self.tc.assertEqual(cmd, issh._ssh_prefix(EPS[i]) + (ci.SELECTOR,))
+        self.tc.events.append(("install", i))
+        p = subprocess.Popen(
+            (sys.executable, "-I", "-B", "-c", BOUND_CHILD, HERE, self.roots[i],
+             cmd[-1], self.pins[i], HOSTS[i], INIT[i], self.modes.get(i, "ok")),
+            **kw)
+        self.procs.append(p)
+        return p
+
+
+class BoundPinnedRouter(PinnedRouter):
+    def __init__(self, tc, k, roots, pins, before=None):
+        super().__init__(tc, k, roots)
+        self.pins, self.before = pins, before
+        self.idcalls = [0, 0]
+
+    def __call__(self, cmd, **kw):
+        i = [e[0] for e in EPS].index(int(cmd[cmd.index("-p") + 1]))
+        self.tc.assertEqual(cmd[:-1], issh._ssh_prefix(EPS[i]))
+        self.tc.events.append(("child", i))
+        if self.before is not None:
+            self.before(i)
+
+        def execute(argv):
+            self.execs.append((i, argv))
+            a = ("guest_inventory",) + argv[1:]
+            if argv[1] == "monitor-copy":
+                return self.k.start_one(i, a)
+            return self.k.start_detached(i, a)
+
+        def host():
+            self.idcalls[i] += 1
+            return HOSTS[i]
+        with mock.patch.object(cb, "PINS", self.pins[i]):
+            return cb.route(self.roots[i], cmd[-1], None, execute,
+                            hostname=host, boot_id=lambda: INIT[i])
+
+
+class CopyBoundRoute(unittest.TestCase):
+    """Install and both measured calls via copy_bound.route per side, with
+    expected derived only from real temporary observer initial-pins."""
+
+    mkdir, pin = CopyInstall.mkdir, CopyInstall.pin
+
+    def setUp(self):
+        CopyInstall.setUp(self)
+        self.opins = []
+        for i in (0, 1):
+            p = os.path.join(self.mkdir("obs%d" % i), "initial-pins")
+            write_pins(p, observer_obj(self.t, self.plan, i))
+            self.opins.append(p)
+
+    def run_bound(self, k, modes=None, before=None, timeout=5.0):
+        self.addCleanup(CopyProcess.fallback, k)
+        ir = BoundInstallRouter(self, self.roots, self.opins, modes or {})
+        pr = self.pr = BoundPinnedRouter(self, k, self.roots, self.opins, before)
+        with mock.patch.object(ci, "_Popen", ir), \
+                mock.patch.object(cs, "_Popen", pr):
+            try:
+                return ci.collect(self.t, SAMPLES_SRC, EPS, k.detached_ready,
+                                  lambda: self.custody,
+                                  time.monotonic() + timeout)
+            finally:
+                for p in ir.procs:
+                    self.assertIsNotNone(p.poll())
+
+    def refused(self, k, **kw):
+        with self.assertRaises(cm.MeasureError) as cx:
+            self.run_bound(k, **kw)
+        self.assertEqual(str(cx.exception), "measurement refused")
+        self.assertIsNone(cx.exception.__cause__)
+        CopyProcess.assert_clean(self, k)
+
+    def test_bound_success_revalidates_each_command(self):
+        h = asym()
+        k = Kids(h)
+        out = self.run_bound(k)
+        self.assertEqual(out, cu.compare(enc(h.src + h.tgt), LEFT))
+        self.assertEqual(sorted(x[1][1] for x in self.pr.execs),
+                         ["check-allocation-pair"] * 2 + ["monitor-copy"] * 2)
+        # Per command: one live check before route plus one guard recheck.
+        self.assertEqual(self.pr.idcalls, [4, 4])
+        m = ct._derive(self.t, SAMPLES_SRC)
+        for i in (0, 1):
+            raw = cob._read_pins(self.opins[i])
+            prefix = b"observer-v1 " + hashlib.sha256(raw).hexdigest().encode() + b"\n"
+            with open(self.pin(i), "rb") as f:
+                self.assertEqual(f.read(), prefix + cg._encode(cs.commands(m, i)))
+            self.assertIsNone(cg._load(self.roots[i]))
+        CopyProcess.assert_clean(self, k)
+
+    def test_stale_peer_boot_refused_before_pin(self):
+        # Valid observer pins, local identity intact, peer old boot changed.
+        for i in (0, 1):
+            p = 1 - i
+            b = [list(x) for x in BOUND]
+            old = b[p][2]
+            b[p][2] = OTHER_BOOT
+            plan = self.plan.replace(old, OTHER_BOOT)
+            self.assertNotEqual(plan, self.plan)
+            obj = observer_obj(self.t, plan, i, tuple(tuple(x) for x in b))
+            os.unlink(self.opins[i])
+            write_pins(self.opins[i], obj)
+            with open(self.opins[i], "rb") as f:
+                self.assertEqual(cob._parse(f.read())[0], i)
+        self.refused(Kids(asym()))
+        self.assertFalse(any(e[0] == "child" for e in self.events))
+        self.assertFalse(os.path.exists(self.pin(0)))
+        self.assertFalse(os.path.exists(self.pin(1)))
+
+    def test_crossed_observer_pins_refused(self):
+        self.opins.reverse()
+        self.refused(Kids(asym()))
+        self.assertFalse(os.path.exists(self.pin(0)))
+
+    def test_identity_drift_after_stdin_refused(self):
+        self.refused(Kids(asym()), modes={0: "drift"})
+        self.assertFalse(any(e[0] == "child" for e in self.events))
+        self.assertFalse(os.path.exists(self.pin(0)))
+
+    def test_lost_observer_pins_second_side(self):
+        def before(i):
+            if i == 1 and os.path.exists(self.opins[1]):
+                os.unlink(self.opins[1])
+        self.refused(Kids(asym()), before=before)
+        self.assertTrue(os.path.exists(self.pin(1)))
+        self.assertFalse(any(e[0] == 1 for e in self.pr.execs))
+
+    def test_changed_observer_pins_refused(self):
+        def before(i):
+            os.unlink(self.opins[i])
+            obj = observer_obj(self.t, self.plan, i)
+            obj[6] = "b" * 64
+            write_pins(self.opins[i], obj)
+        self.refused(Kids(asym()), before=before)
+        self.assertEqual(self.pr.execs, [])
+
+    def test_device_substitution_after_monitors(self):
+        calls = [0, 0]
+
+        def before(i):
+            calls[i] += 1
+            if calls[i] == 2:
+                obj = observer_obj(self.t, self.plan, i)
+                obj[5][0] += 100
+                os.unlink(self.opins[i])
+                write_pins(self.opins[i], obj)
+
+        self.refused(Kids(asym()), before=before)
+        self.assertEqual([a[1] for _, a in self.pr.execs], ["monitor-copy"] * 2)
+
+    def test_malformed_observer_pins_refused(self):
+        os.unlink(self.opins[0])
+        write_pins(self.opins[0], ["x"])
+        self.refused(Kids(asym()))
+        self.assertFalse(os.path.exists(self.pin(0)))
 
 
 class RouteUnit(unittest.TestCase):

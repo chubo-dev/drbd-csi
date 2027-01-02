@@ -136,14 +136,25 @@ def _encode(pins):
     return (pins[0] + "\n" + pins[1] + "\n").encode("ascii")
 
 
-def install_pins(directory, pins):
+def _record_prefix(observer):
+    if observer is None:
+        return b""
+    if type(observer) is not bytes or not 0 < len(observer) <= 8192:
+        _refuse()
+    return b"observer-v1 " + hashlib.sha256(observer).hexdigest().encode("ascii") + b"\n"
+
+
+def install_pins(directory, pins, *, observer=None):
     """Create the fixed exclusive 0600 pin file once (never replaced or
     deleted) holding canonical ASCII monitor LF detached LF, then fsync the
-    file and the directory. Raises GuestRefused on any failure."""
+    file and the directory. When bound, the original observer record digest
+    precedes the commands in that same exclusive file. Raises GuestRefused
+    on any failure."""
     ok = False
     try:
         data = _encode(pins)
         if data is not None:
+            data = _record_prefix(observer) + data
             dfd = _private_dir(directory)
             try:
                 fd = os.open(PIN_FILE, os.O_WRONLY | os.O_CREAT | os.O_EXCL
@@ -174,7 +185,9 @@ def install_pins(directory, pins):
         _refuse()
 
 
-def _load(directory):
+def _load(directory, *, observer=None):
+    prefix = _record_prefix(observer)
+    limit = _MAX_PIN_FILE + len(prefix)
     dfd = _private_dir(directory)
     try:
         fd = os.open(PIN_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -186,11 +199,11 @@ def _load(directory):
         if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1
                 or st.st_uid != os.geteuid()
                 or stat.S_IMODE(st.st_mode) != 0o600
-                or not 0 < st.st_size <= _MAX_PIN_FILE):
+                or not 0 < st.st_size <= limit):
             return None
         data = b""
-        while len(data) <= _MAX_PIN_FILE:
-            chunk = os.read(fd, _MAX_PIN_FILE + 1 - len(data))
+        while len(data) <= limit:
+            chunk = os.read(fd, limit + 1 - len(data))
             if not chunk:
                 break
             data += chunk
@@ -198,6 +211,9 @@ def _load(directory):
         os.close(fd)
     if len(data) != st.st_size:
         return None
+    if not data.startswith(prefix):
+        return None
+    data = data[len(prefix):]
     text = data.decode("ascii")
     parts = text.split("\n")
     if len(parts) != 3 or parts[2] != "":
@@ -286,7 +302,12 @@ def _bound(pins, expected):
             and mon[1:4] == [vg, pool, hosts[side]])
 
 
-def route(directory, original, stream, expected, execute):
+def _guarded(guard, pins):
+    """No guard, or a trusted guard(pins) returning literal True."""
+    return guard is None or guard(pins) is True
+
+
+def route(directory, original, stream, expected, execute, *, guard=None, observer=None):
     """Disabled forced-command receiver: one authenticated-side route for the
     install and both pinned read-only calls. expected is the trusted immutable
     (run, side, (host0, host1), boot, vg, pool, lv) from a verified postboot
@@ -294,22 +315,34 @@ def route(directory, original, stream, expected, execute):
     installs exclusively, rereads and rebinds before returning the ack; any
     other command rechecks persisted pins against expected and then
     dispatches once. No install fallback. Any failure, including an executor
-    exception, raises a fixed unchained GuestRefused."""
+    exception, raises a fixed unchained GuestRefused.
+
+    Observer-bound callers must use the same record on every invocation.
+    The local prefix is never sent over the wire or used to infer identity.
+    Optional keyword-only guard is a trusted callable guard(pins) that must
+    return literal True after the blocking stdin read and before install,
+    after install readback, and immediately before dispatch; anything else
+    (including an exception) refuses. A guard refusal after install_pins
+    leaves the partial install terminal; there is no rollback or retry."""
     ok = False
     try:
-        if _expected_ok(expected) and type(original) is str:
+        if (_expected_ok(expected) and type(original) is str
+                and (guard is None or callable(guard))):
             if original == INSTALL_SELECTOR:
                 got = _read_pins(stream)
-                if got is not None and _bound(got[1], expected):
+                if (got is not None and _bound(got[1], expected)
+                        and _guarded(guard, got[1])):
                     data, pins = got
-                    install_pins(directory, pins)
-                    again = _load(directory)
-                    if again == pins and _bound(again, expected):
+                    install_pins(directory, pins, observer=observer)
+                    again = _load(directory, observer=observer)
+                    if (again == pins and _bound(again, expected)
+                            and _guarded(guard, again)):
                         out = install_ack(data)
                         ok = True
             elif callable(execute):
-                pins = _load(directory)
-                if pins is not None and _bound(pins, expected):
+                pins = _load(directory, observer=observer)
+                if (pins is not None and _bound(pins, expected)
+                        and _guarded(guard, pins)):
                     out = dispatch(original, pins, execute)
                     ok = True
     except Exception:
