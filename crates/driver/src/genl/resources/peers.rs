@@ -470,17 +470,10 @@ mod tests {
         ResourceState, SEQ, join,
     };
     use super::*;
+    use crate::genl::tests::attr;
 
     const FAM: u16 = 30;
     const PORT: u32 = 77;
-
-    fn attr(kind: u16, value: &[u8]) -> Vec<u8> {
-        let mut b = Vec::from(((value.len() + 4) as u16).to_ne_bytes());
-        b.extend(kind.to_ne_bytes());
-        b.extend(value);
-        b.resize(b.len().next_multiple_of(4), 0);
-        b
-    }
 
     fn u32a(kind: u16, v: u32) -> Vec<u8> {
         attr(kind, &v.to_ne_bytes())

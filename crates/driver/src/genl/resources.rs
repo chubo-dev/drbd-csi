@@ -25,7 +25,7 @@ use std::collections::HashSet;
 
 use std::io;
 
-use super::invalid;
+use super::{invalid, tlvs};
 
 mod lineage;
 mod peers;
@@ -199,36 +199,20 @@ fn u32_at(b: &[u8], i: usize) -> u32 {
     u32::from_ne_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]])
 }
 
-// Bounded TLV walk. Each step consumes at least four bytes.
-fn tlvs<'a>(
-    mut data: &'a [u8],
-    mut visit: impl FnMut(u16, &'a [u8]) -> io::Result<()>,
-) -> io::Result<()> {
-    while !data.is_empty() {
-        if data.len() < 4 {
-            return Err(invalid());
-        }
-        let len = usize::from(u16_at(data, 0));
-        let kind = u16_at(data, 2);
-        let value = data.get(4..len).ok_or_else(invalid)?;
-        data = data.get(len.next_multiple_of(4)..).ok_or_else(invalid)?;
-        visit(kind, value)?;
-    }
-    Ok(())
+// The driver must be able to read back every resource it creates.
+pub(super) fn valid_name(name: &[u8]) -> bool {
+    (1..=MAX_NAME).contains(&name.len())
+        && !matches!(name[0], b'.' | b'-')
+        && name
+            .iter()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
 }
 
 fn safe_name(value: &[u8]) -> io::Result<String> {
     let (&0, name) = value.split_last().ok_or_else(invalid)? else {
         return Err(invalid());
     };
-    if name.is_empty()
-        || name.len() > MAX_NAME
-        || name[0] == b'.'
-        || name[0] == b'-'
-        || !name
-            .iter()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
-    {
+    if !valid_name(name) {
         return Err(invalid());
     }
     String::from_utf8(name.to_vec()).map_err(|_| invalid())
@@ -669,31 +653,18 @@ pub fn dump_drbd_934_state() -> io::Result<Drbd934State> {
 
 #[cfg(target_os = "linux")]
 fn dump<R>(family: u16, cmd: u8, decode: fn(&[u8]) -> io::Result<R>) -> io::Result<Vec<R>> {
-    use nix::sys::socket::{
-        self, AddressFamily, MsgFlags, NetlinkAddr, SockFlag, SockProtocol, SockType, sockopt,
-    };
-    use nix::sys::time::{TimeVal, TimeValLike};
+    use nix::sys::socket::{self, MsgFlags, NetlinkAddr};
     use std::os::fd::AsRawFd;
     use std::time::{Duration, Instant};
     let deadline = Instant::now() + Duration::from_secs(5);
-    let sock = socket::socket(
-        AddressFamily::Netlink,
-        SockType::Raw,
-        SockFlag::SOCK_CLOEXEC,
-        SockProtocol::NetlinkGeneric,
-    )?;
+    let (sock, port) = super::request_socket(2)?;
     let fd = sock.as_raw_fd();
     let kernel = NetlinkAddr::new(0, 0);
-    socket::bind(fd, &kernel)?;
-    let local: NetlinkAddr = socket::getsockname(fd)?;
-    let timeout = TimeVal::seconds(2);
-    socket::setsockopt(&sock, sockopt::ReceiveTimeout, &timeout)?;
-    socket::setsockopt(&sock, sockopt::SendTimeout, &timeout)?;
-    let sent = request(family, local.pid(), cmd);
+    let sent = request(family, port, cmd);
     if socket::sendto(fd, &sent, &kernel, MsgFlags::empty())? != sent.len() {
         return Err(invalid());
     }
-    let mut state = Dump::new(family, local.pid(), decode);
+    let mut state = Dump::new(family, port, decode);
     // The extra byte exposes a datagram larger than the accepted maximum.
     let mut buf = vec![0; MAX_DATAGRAM + 1];
     loop {
@@ -718,18 +689,11 @@ fn dump<R>(family: u16, cmd: u8, decode: fn(&[u8]) -> io::Result<R>) -> io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::genl::tests::attr;
 
     const FAM: u16 = 30;
     const PORT: u32 = 77;
     const IGNORED: [u16; 3] = [4, 15, 19];
-
-    fn attr(kind: u16, value: &[u8]) -> Vec<u8> {
-        let mut b = Vec::from(((value.len() + 4) as u16).to_ne_bytes());
-        b.extend(kind.to_ne_bytes());
-        b.extend(value);
-        b.resize(b.len().next_multiple_of(4), 0);
-        b
-    }
 
     fn nlmsg(kind: u16, flags: u16, body: &[u8]) -> Vec<u8> {
         let mut m = Vec::from(((16 + body.len()) as u32).to_ne_bytes());

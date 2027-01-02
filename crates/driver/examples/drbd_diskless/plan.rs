@@ -2,8 +2,10 @@
 
 use drbd_csi::genl::{
     BackingEvidence, ConnectionState, DeviceState, DiskState, Drbd934State, PeerConnection,
-    PeerDevice, ReplicationState, ResourceState, Role,
+    PeerDevice, ReplicationState, ResourceOp, ResourceRequest, ResourceState, Role,
+    check_resource_reply,
 };
+use drbd_csi_core::NodeId;
 use std::io::{self, ErrorKind};
 
 pub const MAX_REPLY: usize = 65536;
@@ -244,11 +246,6 @@ fn attr(kind: u16, value: &[u8]) -> Vec<u8> {
     bytes
 }
 
-/// One native-endian request, sequence 1, NLM_F_REQUEST only.
-pub fn request(cmd: Cmd, family: u16, port: u32, host: &str) -> Vec<u8> {
-    request_for(cmd, family, port, host, None)
-}
-
 /// Local side of a fixed, disconnected lab pair.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[allow(dead_code)]
@@ -266,7 +263,38 @@ impl Side {
     }
 }
 
+/// Check inputs before family lookup. Only the socket IDs remain to be supplied.
+pub fn prepare(
+    cmd: Cmd,
+    host: &str,
+    side: Option<Side>,
+) -> io::Result<impl FnOnce(u16, u32) -> Vec<u8> + '_> {
+    if !valid_host(host) {
+        return Err(refuse("invalid lab resource name"));
+    }
+    let resource = match cmd {
+        Cmd::NewResource => {
+            let node = u8::try_from(side.map_or(0, Side::local))
+                .ok()
+                .and_then(NodeId::new)
+                .ok_or_else(|| refuse("invalid lab node"))?;
+            Some(ResourceRequest::new_resource(host, node)?)
+        }
+        Cmd::DelResource => Some(ResourceRequest::del_resource(host)?),
+        _ => None,
+    };
+    Ok(move |family, port| match resource {
+        Some(r) => r.encode(family, port),
+        None => encode_other(cmd, family, port, host, side),
+    })
+}
+
+#[cfg(test)]
 pub fn request_for(cmd: Cmd, family: u16, port: u32, host: &str, side: Option<Side>) -> Vec<u8> {
+    prepare(cmd, host, side).unwrap()(family, port)
+}
+
+fn encode_other(cmd: Cmd, family: u16, port: u32, host: &str, side: Option<Side>) -> Vec<u8> {
     let local = side.map_or(0, Side::local);
     let peer = side.map_or(PEER, Side::peer);
     let minor_cmd = matches!(cmd, Cmd::NewMinor | Cmd::DelMinor);
@@ -284,21 +312,6 @@ pub fn request_for(cmd: Cmd, family: u16, port: u32, host: &str, side: Option<Si
         ctx.extend(attr(6, &peer.to_ne_bytes()));
     }
     let mut body = attr(0x8002, &ctx);
-    if cmd == Cmd::NewResource {
-        // res_opts as in lab/qemu/lab0.res: on-no-data io-error, auto-promote
-        // no, local node-id, quorum majority (1024), on-no-quorum io-error,
-        // quorum-minimum-redundancy 1.
-        let opts = [
-            attr(2, &0u32.to_ne_bytes()),
-            attr(3, &[0]),
-            attr(4, &local.to_ne_bytes()),
-            attr(11, &1024i32.to_ne_bytes()),
-            attr(12, &0u32.to_ne_bytes()),
-            attr(13, &1i32.to_ne_bytes()),
-        ]
-        .concat();
-        body.extend(attr(0x8004, &opts));
-    }
     if cmd == Cmd::NewPeer {
         // net_conf: protocol C, two primaries disabled, fixed peer name.
         let net = [
@@ -343,19 +356,18 @@ pub fn request_for(cmd: Cmd, family: u16, port: u32, host: &str, side: Option<Si
 
 /// Accept only the family's own reply to `cmd` echoing the request header
 /// with the command's single success code (see `Cmd::success`).
+/// `NewResource` and `DelResource` use `genl::check_resource_reply`.
 pub fn check_reply(cmd: Cmd, data: &[u8], sent: &[u8], family: u16) -> io::Result<()> {
-    let bad = || io::Error::from(ErrorKind::InvalidData);
-    if sent.len() < 28
-        || sent[16] != cmd as u8
-        || !(28..=MAX_REPLY).contains(&data.len())
-        || u32::from_ne_bytes(data[0..4].try_into().map_err(|_| bad())?) as usize != data.len()
-        || data[4..6] != family.to_ne_bytes()
-        || data[6..8] != [0, 0]
-        || data[8..24] != sent[8..24]
-    {
-        return Err(bad());
+    match cmd {
+        Cmd::NewResource => {
+            return check_resource_reply(ResourceOp::NewResource, data, sent, family);
+        }
+        Cmd::DelResource => {
+            return check_resource_reply(ResourceOp::DelResource, data, sent, family);
+        }
+        _ => {}
     }
-    let code = i32::from_ne_bytes(data[24..28].try_into().map_err(|_| bad())?);
+    let code = drbd_csi::genl::admin_reply_code(cmd as u8, data, sent, family)?;
     if code != cmd.success() {
         return Err(io::Error::other(format!("DRBD {cmd:?} returned {code}")));
     }
@@ -367,6 +379,25 @@ mod tests {
     use super::*;
 
     const HOST: &str = "csi42";
+
+    fn request(cmd: Cmd, family: u16, port: u32, host: &str) -> Vec<u8> {
+        request_for(cmd, family, port, host, None)
+    }
+
+    #[test]
+    fn request_refuses_invalid_name_for_every_command() {
+        let all = [
+            SEQUENCE.as_slice(),
+            &[Cmd::NewPath, Cmd::DelPath, Cmd::Connect, Cmd::Disconnect],
+        ]
+        .concat();
+        for cmd in all {
+            for side in [None, Some(Side::Left), Some(Side::Right)] {
+                assert!(prepare(cmd, "csi4\0", side).is_err());
+                assert!(prepare(cmd, "", side).is_err());
+            }
+        }
+    }
 
     #[derive(Default)]
     struct Fake {

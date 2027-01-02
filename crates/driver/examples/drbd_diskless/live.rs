@@ -132,10 +132,9 @@ fn marker_facts(at_path: &fs::Metadata, at_fd: &fs::Metadata, uid: u32) -> io::R
 }
 
 fn exchange(cmd: plan::Cmd, host: &str) -> io::Result<()> {
-    exchange_with(
-        |family, port| plan::request(cmd, family, port, host),
-        |data, sent, family| plan::check_reply(cmd, data, sent, family),
-    )
+    exchange_with(plan::prepare(cmd, host, None)?, |data, sent, family| {
+        plan::check_reply(cmd, data, sent, family)
+    })
 }
 
 /// One fresh family lookup, one fresh socket, one request datagram built by

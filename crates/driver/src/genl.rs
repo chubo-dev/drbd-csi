@@ -1,6 +1,7 @@
 //! Generic Netlink discovery for the two DRBD family names.
 //!
-//! Only the explicit lab resource dump sends a DRBD command. An advertised operation does not
+//! Only the explicit lab resource dump sends a DRBD command; `ResourceRequest`
+//! only encodes bytes for a caller's own exchange. An advertised operation does not
 //! establish DRBD ABI compatibility or authorize a state change. IDs can
 //! change after a module reload. Never persist them or use a stale result.
 //! A lookup by name can trigger the kernel's module autoload mechanism.
@@ -10,9 +11,11 @@
 
 mod events;
 mod profile;
+mod resource_admin;
 mod resources;
 
 pub use events::Refresh;
+pub use resource_admin::{ResourceOp, ResourceRequest, admin_reply_code, check_resource_reply};
 pub use resources::{
     BackingEvidence, ConnectionState, DeviceState, DiskState, Drbd934State, PeerConnection,
     PeerDevice, ReplicationState, ResourceState, Role,
@@ -91,23 +94,33 @@ fn request(name: &[u8], port: u32) -> Vec<u8> {
     msg
 }
 
-// Only unflagged native-endian attributes occur in this controller schema.
-// Each iteration consumes at least four bytes of the bounded datagram.
-fn attrs(mut data: &[u8], mut visit: impl FnMut(u16, &[u8]) -> io::Result<()>) -> io::Result<()> {
+// Keep flags intact for DRBD nested attributes. Each step consumes at
+// least four bytes of the bounded datagram, including any alignment padding.
+fn tlvs<'a>(
+    mut data: &'a [u8],
+    mut visit: impl FnMut(u16, &'a [u8]) -> io::Result<()>,
+) -> io::Result<()> {
     while !data.is_empty() {
         let [a, b, c, d, ..] = *data else {
             return Err(invalid());
         };
         let len = usize::from(u16::from_ne_bytes([a, b]));
         let kind = u16::from_ne_bytes([c, d]);
-        if kind & 0xc000 != 0 {
-            return Err(invalid());
-        }
         let value = data.get(4..len).ok_or_else(invalid)?;
         data = data.get(len.next_multiple_of(4)..).ok_or_else(invalid)?;
         visit(kind, value)?;
     }
     Ok(())
+}
+
+// The controller schema accepts only unflagged native-endian attributes.
+fn attrs(data: &[u8], mut visit: impl FnMut(u16, &[u8]) -> io::Result<()>) -> io::Result<()> {
+    tlvs(data, |kind, value| {
+        if kind & 0xc000 != 0 {
+            return Err(invalid());
+        }
+        visit(kind, value)
+    })
 }
 
 fn operations(data: &[u8]) -> io::Result<Vec<(u8, u32)>> {
@@ -322,10 +335,11 @@ fn query(name: &[u8]) -> io::Result<Option<Family>> {
     Ok(query_group(name, None)?.map(|(family, _)| family))
 }
 
+// Sequence 1 is private to each fresh, unsubscribed request socket.
 #[cfg(target_os = "linux")]
-fn query_group(name: &[u8], want: Option<&[u8]>) -> io::Result<Option<(Family, Option<u32>)>> {
+fn request_socket(seconds: i64) -> io::Result<(std::os::fd::OwnedFd, u32)> {
     use nix::sys::socket::{
-        self, AddressFamily, MsgFlags, NetlinkAddr, SockFlag, SockProtocol, SockType, sockopt,
+        self, AddressFamily, NetlinkAddr, SockFlag, SockProtocol, SockType, sockopt,
     };
     use nix::sys::time::{TimeVal, TimeValLike};
     use std::os::fd::AsRawFd;
@@ -339,10 +353,20 @@ fn query_group(name: &[u8], want: Option<&[u8]>) -> io::Result<Option<(Family, O
     let kernel = NetlinkAddr::new(0, 0);
     socket::bind(fd, &kernel)?;
     let local: NetlinkAddr = socket::getsockname(fd)?;
-    let timeout = TimeVal::seconds(3);
+    let timeout = TimeVal::seconds(seconds);
     socket::setsockopt(&sock, sockopt::ReceiveTimeout, &timeout)?;
     socket::setsockopt(&sock, sockopt::SendTimeout, &timeout)?;
-    let sent = request(name, local.pid());
+    Ok((sock, local.pid()))
+}
+
+#[cfg(target_os = "linux")]
+fn query_group(name: &[u8], want: Option<&[u8]>) -> io::Result<Option<(Family, Option<u32>)>> {
+    use nix::sys::socket::{self, MsgFlags, NetlinkAddr};
+    use std::os::fd::AsRawFd;
+    let (sock, port) = request_socket(3)?;
+    let fd = sock.as_raw_fd();
+    let kernel = NetlinkAddr::new(0, 0);
+    let sent = request(name, port);
     if socket::sendto(fd, &sent, &kernel, MsgFlags::empty())? != sent.len() {
         return Err(invalid());
     }
@@ -359,7 +383,7 @@ fn query_group(name: &[u8], want: Option<&[u8]>) -> io::Result<Option<(Family, O
 mod tests {
     use super::*;
 
-    fn attr(kind: u16, value: &[u8]) -> Vec<u8> {
+    pub(super) fn attr(kind: u16, value: &[u8]) -> Vec<u8> {
         let mut bytes = Vec::from(((value.len() + 4) as u16).to_ne_bytes());
         bytes.extend(kind.to_ne_bytes());
         bytes.extend(value);

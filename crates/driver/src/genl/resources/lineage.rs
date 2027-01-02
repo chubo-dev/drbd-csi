@@ -772,18 +772,9 @@ pub fn dump_drbd_934_lineage() -> io::Result<Lineage934> {
 mod tests {
     use super::*;
     use crate::genl::resources::{CTX_VOLUME, RESOURCE_NAME};
+    use crate::genl::tests::attr;
 
     type E = Vec<(u16, Vec<u8>)>;
-
-    fn attr(kind: u16, value: &[u8]) -> Vec<u8> {
-        let len = 4 + value.len();
-        let mut v = Vec::new();
-        v.extend((len as u16).to_ne_bytes());
-        v.extend(kind.to_ne_bytes());
-        v.extend(value);
-        v.resize(len.next_multiple_of(4), 0);
-        v
-    }
 
     fn enc(entries: &[(u16, Vec<u8>)]) -> Vec<u8> {
         entries.iter().flat_map(|(k, v)| attr(*k, v)).collect()
