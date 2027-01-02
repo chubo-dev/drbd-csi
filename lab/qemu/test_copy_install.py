@@ -61,6 +61,66 @@ if mode == "linger":
 """
 
 
+# Inert route child: argv = here, root, selector, run, side, h0, h1, boot,
+# vg, pool, lv. The expected tuple comes from the test, never from stdin.
+ROUTE_CHILD = r"""
+import sys
+sys.path.insert(0, sys.argv[1])
+import copy_guest as cg
+a = sys.argv
+exp = (a[4], int(a[5]), (a[6], a[7]), a[8], a[9], a[10], a[11])
+out = cg.route(a[2], a[3], sys.stdin.buffer, exp, None)
+sys.stdout.buffer.write(out)
+sys.stdout.buffer.flush()
+"""
+
+
+def expected_for(t, i):
+    """Independent expected tuple from the test fixture, not the pins."""
+    return (t.run, i, HOSTS, INIT[i]) + MADE[i][3:6]
+
+
+class RouteInstallRouter:
+    """Install half of the single route: inert child calls cg.route."""
+
+    def __init__(self, tc, roots, expected):
+        self.tc, self.roots, self.expected = tc, roots, expected
+        self.procs = []
+
+    def __call__(self, cmd, **kw):
+        i = [e[0] for e in EPS].index(int(cmd[cmd.index("-p") + 1]))
+        self.tc.assertEqual(cmd, issh._ssh_prefix(EPS[i]) + (ci.SELECTOR,))
+        self.tc.events.append(("install", i))
+        run, side, hosts, boot, vg, pool, lv = self.expected(i)
+        p = subprocess.Popen(
+            (sys.executable, "-I", "-B", "-c", ROUTE_CHILD, HERE, self.roots[i],
+             cmd[-1], run, str(side), hosts[0], hosts[1], boot, vg, pool, lv),
+            **kw)
+        self.procs.append(p)
+        return p
+
+
+class RoutePinnedRouter(PinnedRouter):
+    """Command half of the same route, with that side's expected tuple."""
+
+    def __init__(self, tc, k, roots, expected):
+        super().__init__(tc, k, roots)
+        self.expected = expected
+
+    def __call__(self, cmd, **kw):
+        i = [e[0] for e in EPS].index(int(cmd[cmd.index("-p") + 1]))
+        self.tc.assertEqual(cmd[:-1], issh._ssh_prefix(EPS[i]))
+        self.tc.events.append(("child", i))
+
+        def execute(argv):
+            self.execs.append((i, argv))
+            a = ("guest_inventory",) + argv[1:]
+            if argv[1] == "monitor-copy":
+                return self.k.start_one(i, a)
+            return self.k.start_detached(i, a)
+        return cg.route(self.roots[i], cmd[-1], None, self.expected(i), execute)
+
+
 class InstallRouter:
     """Checks the exact ssh command and kwargs, then runs an inert child."""
 
@@ -306,6 +366,168 @@ class Receive(unittest.TestCase):
             self.bad(sel, data)
             self.assertFalse(os.path.exists(
                 os.path.join(self.root, cg.PIN_FILE)))
+
+
+class CopyRoute(unittest.TestCase):
+    """Install and both measured calls through ONE route per side."""
+
+    setUp, mkdir, pin = CopyInstall.setUp, CopyInstall.mkdir, CopyInstall.pin
+
+    def run_route(self, k, inst_exp=None, cmd_exp=None, timeout=5.0):
+        self.addCleanup(CopyProcess.fallback, k)
+        good = lambda i: expected_for(self.t, i)  # noqa: E731
+        ir = RouteInstallRouter(self, self.roots, inst_exp or good)
+        pr = self.pr = RoutePinnedRouter(self, k, self.roots, cmd_exp or good)
+        with mock.patch.object(ci, "_Popen", ir), \
+                mock.patch.object(cs, "_Popen", pr):
+            try:
+                out = ci.collect(self.t, SAMPLES_SRC, EPS, k.detached_ready,
+                                 lambda: self.custody,
+                                 time.monotonic() + timeout)
+            finally:
+                for p in ir.procs:
+                    self.assertIsNotNone(p.poll())
+        return out, ir, pr
+
+    def test_route_success_both_sides(self):
+        h = asym()
+        k = Kids(h)
+        out, ir, pr = self.run_route(k)
+        self.assertEqual(out, cu.compare(enc(h.src + h.tgt), LEFT))
+        self.assertEqual(self.events[:2], [("install", 0), ("install", 1)])
+        self.assertEqual(sorted(x[1][1] for x in pr.execs),
+                         ["check-allocation-pair"] * 2 + ["monitor-copy"] * 2)
+        m = ct._derive(self.t, SAMPLES_SRC)
+        for i in (0, 1):
+            pins = cs.commands(m, i)
+            with open(self.pin(i), "rb") as f:
+                self.assertEqual(f.read(), cg._encode(pins))
+            pair = cg._words(pins[1])
+            run, side, hosts, boot, vg, pool, lv = expected_for(self.t, i)
+            self.assertEqual(pair[2:10], [run, vg, pool, hosts[side],
+                                          hosts[0], hosts[1], lv, boot])
+            self.assertTrue(cg._bound(pins, expected_for(self.t, i)))
+            self.assertFalse(cg._bound(pins, expected_for(self.t, 1 - i)))
+        CopyProcess.assert_clean(self, k)
+
+    def check_install_refused(self, inst_exp):
+        k = Kids(asym())
+        start = time.monotonic()
+        with self.assertRaises(cm.MeasureError) as cx:
+            self.run_route(k, inst_exp=inst_exp)
+        self.assertLess(time.monotonic() - start, 10.0)
+        self.assertEqual(str(cx.exception), "measurement refused")
+        self.assertIsNone(cx.exception.__cause__)
+        self.assertFalse(any(e[0] == "child" for e in self.events))
+        self.assertFalse(os.path.exists(self.pin(0)))  # before pin creation
+        CopyProcess.assert_clean(self, k)
+
+    def test_route_swapped_side_refused_before_pin(self):
+        self.check_install_refused(lambda i: expected_for(self.t, 1 - i))
+
+    def test_route_stale_boot_refused(self):
+        self.check_install_refused(
+            lambda i: expected_for(self.t, i)[:3] + (MADE[i][2],)
+            + expected_for(self.t, i)[4:])
+
+    def test_route_renamed_host_refused(self):
+        self.check_install_refused(
+            lambda i: expected_for(self.t, i)[:2] + (("csi1", HOSTS[1]),)
+            + expected_for(self.t, i)[3:])
+
+    def test_route_dispatch_rechecks_pins(self):
+        k = Kids(asym())
+        changed = lambda i: expected_for(self.t, i)[:6] + (MADE[1 - i][5],)  # noqa: E731,E501
+        with self.assertRaises(cm.MeasureError) as cx:
+            self.run_route(k, cmd_exp=changed)
+        self.assertEqual(str(cx.exception), "measurement refused")
+        self.assertTrue(os.path.exists(self.pin(0)))
+        self.assertEqual(self.pr.execs, [])
+        CopyProcess.assert_clean(self, k)
+
+
+class RouteUnit(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.roots = []
+        for n in ("g0", "g1"):
+            d = os.path.join(self.tmp.name, n)
+            os.mkdir(d, 0o700)
+            os.chmod(d, 0o700)
+            self.roots.append(d)
+        self.d = os.path.join(self.tmp.name, "run")
+        os.mkdir(self.d, 0o700)
+        self.t = ini.BlankTrial(self.d, HOSTS)
+        self.addCleanup(os.close, self.t._dfd)
+        self.t.provision_blank(
+            inspect_disk=lambda i: MADE[i][:3],
+            scan=lambda i: "blank-v1 %s 2147483648\n" % HOSTS[i],
+            setup=lambda i: None, inspect=lambda i: MADE[i][:5],
+            create=lambda i, run: MADE[i])
+        self.t.prepare(lambda i: BOUND[i])
+        m = ct._derive(self.t, SAMPLES_SRC)
+        self.pins = [cs.commands(m, i) for i in (0, 1)]
+        self.calls = []
+
+    def ex(self, argv):
+        self.calls.append(argv)
+        return "ran"
+
+    def refuse(self, *a):
+        with self.assertRaises(cg.GuestRefused) as cx:
+            cg.route(*a)
+        self.assertEqual(str(cx.exception), "command refused")
+        self.assertIsNone(cx.exception.__cause__)
+        self.assertEqual(self.calls, [])
+
+    def test_crossed_valid_install_refused(self):
+        data = cg._encode(self.pins[1])
+        self.refuse(self.roots[0], cg.INSTALL_SELECTOR, io.BytesIO(data),
+                    expected_for(self.t, 0), self.ex)
+        self.assertFalse(os.path.exists(os.path.join(self.roots[0], cg.PIN_FILE)))
+
+    def test_exact_types_and_selector(self):
+        good = expected_for(self.t, 0)
+        data = cg._encode(self.pins[0])
+        bad = [good[:1] + (True,) + good[2:], good[:2] + (list(HOSTS),) + good[3:],
+               good[:-1], list(good)]
+        for e in bad:
+            self.refuse(self.roots[0], cg.INSTALL_SELECTOR, io.BytesIO(data),
+                        e, self.ex)
+        self.refuse(self.roots[0], cg.INSTALL_SELECTOR + " ", io.BytesIO(data),
+                    good, self.ex)
+        self.assertFalse(os.path.exists(os.path.join(self.roots[0], cg.PIN_FILE)))
+
+    def test_stream_failure_and_no_install_fallback(self):
+        class Boom:
+            def read(self, n):
+                raise RuntimeError("x")
+        good = expected_for(self.t, 0)
+        self.refuse(self.roots[0], cg.INSTALL_SELECTOR, Boom(), good, self.ex)
+        # No pins yet: a pinned command must not fall back to installing.
+        self.refuse(self.roots[0], self.pins[0][0],
+                    io.BytesIO(cg._encode(self.pins[0])), good, self.ex)
+        self.assertFalse(os.path.exists(os.path.join(self.roots[0], cg.PIN_FILE)))
+
+    def test_install_then_dispatch_once_and_terminal(self):
+        good = expected_for(self.t, 0)
+        data = cg._encode(self.pins[0])
+        ack = cg.route(self.roots[0], cg.INSTALL_SELECTOR, io.BytesIO(data),
+                       good, self.ex)
+        self.assertEqual(ack, cg.install_ack(data))
+        self.assertEqual(cg.route(self.roots[0], self.pins[0][1], None, good,
+                                  self.ex), "ran")
+        self.assertEqual(len(self.calls), 1)
+        self.calls = []
+        # Reinstall is terminal; swapped identity and changed fields refuse.
+        self.refuse(self.roots[0], cg.INSTALL_SELECTOR, io.BytesIO(data),
+                    good, self.ex)
+        self.refuse(self.roots[0], self.pins[0][0], None,
+                    expected_for(self.t, 1), self.ex)
+        self.refuse(self.roots[0], self.pins[0][0], None,
+                    good[:4] + (MADE[0][4], MADE[0][3], MADE[0][5]), self.ex)
+        self.refuse(self.roots[0], self.pins[1][0], None, good, self.ex)
 
 
 if __name__ == "__main__":

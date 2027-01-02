@@ -226,26 +226,97 @@ def receive(directory, original, stream):
     ok = False
     try:
         if type(original) is str and original == INSTALL_SELECTOR:
-            data = b""
-            while len(data) <= _MAX_PIN_FILE:
-                chunk = stream.read(_MAX_PIN_FILE + 1 - len(data))
-                if type(chunk) is not bytes:
-                    raise OSError()
-                if not chunk:
-                    break
-                data += chunk
-            if 0 < len(data) <= _MAX_PIN_FILE:
-                parts = data.decode("ascii").split("\n")
-                if len(parts) == 3 and parts[2] == "":
-                    pins = (parts[0], parts[1])
-                    if _encode(pins) == data:
-                        install_pins(directory, pins)
-                        ok = _load(directory) == pins
+            got = _read_pins(stream)
+            if got is not None:
+                data, pins = got
+                install_pins(directory, pins)
+                ok = _load(directory) == pins
     except Exception:
         ok = False
     if not ok:
         _refuse()
     return install_ack(data)
+
+
+def _read_pins(stream):
+    """Bounded canonical read of one pin file through EOF: (data, pins) or
+    None. Raises on stream failure."""
+    data = b""
+    while len(data) <= _MAX_PIN_FILE:
+        chunk = stream.read(_MAX_PIN_FILE + 1 - len(data))
+        if type(chunk) is not bytes:
+            raise OSError()
+        if not chunk:
+            break
+        data += chunk
+    if not 0 < len(data) <= _MAX_PIN_FILE:
+        return None
+    parts = data.decode("ascii").split("\n")
+    if len(parts) != 3 or parts[2] != "":
+        return None
+    pins = (parts[0], parts[1])
+    if _encode(pins) != data:
+        return None
+    return data, pins
+
+
+def _expected_ok(expected):
+    """Exact-type shape of the trusted (run, side, hosts, boot, vg, pool, lv)."""
+    if type(expected) is not tuple or len(expected) != 7:
+        return False
+    run, side, hosts, boot, vg, pool, lv = expected
+    return (type(side) is int and side in (0, 1)
+            and type(hosts) is tuple and len(hosts) == 2
+            and all(type(x) is str for x in (run, boot, vg, pool, lv) + hosts))
+
+
+def _bound(pins, expected):
+    """Validated pin words agree with every independently supplied field."""
+    if type(pins) is not tuple or len(pins) != 2 or not _expected_ok(expected):
+        return False
+    if _encode(pins) is None:
+        return False
+    mon, pair = _words(pins[0]), _words(pins[1])
+    if not _pins_ok(mon, pair):
+        return False
+    run, side, hosts, boot, vg, pool, lv = expected
+    prun, pvg, ppool, phost, h0, h1, plv, pboot = pair[2:10]
+    return (prun == run and (h0, h1) == hosts and phost == hosts[side]
+            and (pvg, ppool, plv) == (vg, pool, lv) and pboot == boot
+            and mon[1:4] == [vg, pool, hosts[side]])
+
+
+def route(directory, original, stream, expected, execute):
+    """Disabled forced-command receiver: one authenticated-side route for the
+    install and both pinned read-only calls. expected is the trusted immutable
+    (run, side, (host0, host1), boot, vg, pool, lv) from a verified postboot
+    witness, never SSH text. The install selector reads, binds to expected,
+    installs exclusively, rereads and rebinds before returning the ack; any
+    other command rechecks persisted pins against expected and then
+    dispatches once. No install fallback. Any failure, including an executor
+    exception, raises a fixed unchained GuestRefused."""
+    ok = False
+    try:
+        if _expected_ok(expected) and type(original) is str:
+            if original == INSTALL_SELECTOR:
+                got = _read_pins(stream)
+                if got is not None and _bound(got[1], expected):
+                    data, pins = got
+                    install_pins(directory, pins)
+                    again = _load(directory)
+                    if again == pins and _bound(again, expected):
+                        out = install_ack(data)
+                        ok = True
+            elif callable(execute):
+                pins = _load(directory)
+                if pins is not None and _bound(pins, expected):
+                    out = dispatch(original, pins, execute)
+                    ok = True
+    except Exception:
+        ok = False
+    if not ok:
+        _refuse()
+    return out
 
 
 def dispatch_pinned(directory, original, execute):
