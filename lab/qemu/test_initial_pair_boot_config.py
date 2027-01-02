@@ -3,8 +3,10 @@ boot, reboot, DRBD binding or LV zero proof is produced here."""
 
 import base64
 import hashlib
+import io
 import json
 import os
+import shlex
 import struct
 import sys
 import unittest
@@ -17,6 +19,8 @@ import initial_pair_nocloud as N
 import initial_qmp
 import test_initial_pair_nocloud as TN
 import test_initial_pair_payload as TP
+import test_initial_pair_loader as TL
+import initial_pair_boot as BOOT
 
 _Stop = initial_qmp._Stop
 PINS = TN.PINS
@@ -47,12 +51,12 @@ class RenderTest(unittest.TestCase):
         for line in ("Port 2222", "PasswordAuthentication no", "AllowAgentForwarding no",
                      "AllowTcpForwarding no", "DisableForwarding yes", "PermitTTY no",
                      "AuthenticationMethods publickey",
-                     "ForceCommand /usr/bin/python3 /root/initial-entry"):
+                     "ForceCommand " + B.FORCE):
             self.assertIn(line + "\n", sshd)
         self.assertNotIn("Subsystem", sshd)
         self.assertEqual(sshd.count("Port "), 1)
         self.assertEqual(files[B.KEYS][1].decode(),
-                         'restrict,command="/usr/bin/python3 /root/initial-entry" %s\n' % KEYS[0])
+                         'restrict,command="%s" %s\n' % (B.FORCE, KEYS[0]))
         sums = files[B.SUMS][1].decode()
         for path in (B.ENTRY, B.SSHD_CONFIG, B.KEYS):
             self.assertIn("%s  %s\n" % (hashlib.sha256(files[path][1]).hexdigest(),
@@ -67,6 +71,41 @@ class RenderTest(unittest.TestCase):
                                           ": > /run/initial-ready")]
         self.assertEqual(order, sorted(order))
         self.assertTrue(local.startswith("#!/bin/sh\nset -eu\n"))
+
+    def test_setup_installs_once_before_endpoint(self):
+        _, files = user_files(B.render_user(b"wrapper", KEYS[0], PREREQ))
+        setup = files[B.SETUP][1].decode()
+        ordered = [setup.index(s) for s in (
+            "apk add", "unset SSH_ORIGINAL_COMMAND", "/proc/self/mountinfo",
+            "/bin/mount -t iso9660 -o ro,nosuid,nodev,noexec /dev/sr0 /mnt",
+            B.INSTALL, "exec /bin/sh " + B.LOCAL)]
+        self.assertEqual(ordered, sorted(ordered))
+        self.assertNotIn(B.INSTALL, files[B.LOCAL][1].decode())
+        self.assertEqual(shlex.split(B.FORCE),
+                         [B.PYTHON, "-I", "-B", B.ENTRY, "route"])
+        self.assertEqual(shlex.split(B.INSTALL),
+                         [B.PYTHON, "-I", "-B", B.ENTRY, "install"])
+
+    def test_generated_mount_precheck_refuses_occupied_or_unknown_tree(self):
+        code = compile(shlex.split(B._mount_check())[0], "<mount-check>", "exec")
+        root = "1 0 11:0 / / rw - tmpfs tmpfs rw\n"
+        cases = [(root, [], False, True, True),
+                 (root, ["occupied"], False, True, False),
+                 (root, [], True, True, False),
+                 (root, [], False, False, False),
+                 (root + "2 1 11:1 / /mnt ro - iso9660 x ro\n", [], False, True, False),
+                 (root + "2 1 11:1 / /mnt/child ro - tmpfs x ro\n", [], False, True, False),
+                 ("", [], False, True, False), ("malformed\n", [], False, True, False)]
+        for rows, names, link, directory, accepted in cases:
+            with mock.patch.object(os.path, "isdir", return_value=directory), \
+                    mock.patch.object(os.path, "islink", return_value=link), \
+                    mock.patch.object(os, "listdir", return_value=names), \
+                    mock.patch("builtins.open", return_value=io.StringIO(rows)):
+                if accepted:
+                    exec(code, {})
+                else:
+                    with self.assertRaises(AssertionError):
+                        exec(code, {})
 
     def test_negative_keys(self):
         bad = [key(1) + " comment", "ssh-rsa " + key(1)[12:], key(1) + "\n",
@@ -182,6 +221,35 @@ class StageBootTest(TN.NoCloudTest):
         self.fresh("diag")
         self.assertEqual(self.stage(), "accepted")
         self.assertEqual(self.builds[0][2], N.meta_data(TP.RUN, 0))
+
+    def test_staged_command_matches_real_wrapper_contract(self):
+        self.fresh("caller")
+        self.assertEqual(self.bstage(), "accepted")
+        for i, media, _, user in self.builds:
+            _, files = user_files(user)
+            ns = TL.load(files[B.ENTRY][1])
+            self.assertEqual(B.PYTHON, ns["_PYTHON"])
+            self.assertEqual(ns["_MEDIA"], "/mnt/" + I.DIR.rstrip("/"))
+            _, root = self.side(i)
+            install = shlex.split(B.INSTALL)[3:]
+            route = shlex.split(B.FORCE)[3:]
+            self.assertEqual(ns["_run"](root, media, install, {}), 0)
+            self.execs.clear()
+            with mock.patch.object(os, "execve", self.fake_execve):
+                with TL.LoaderTest.boot_error(self, ns, "Uncertain"):
+                    ns["_run"](root, media, route,
+                                   {"SSH_ORIGINAL_COMMAND": BOOT.EXEC[0]})
+            self.assertEqual(len(self.execs), 1)
+            self.assertEqual(self.execs[0][1][-1], os.path.join(root, BOOT.SCRIPT))
+
+    def test_independent_checker_failure_gates_accept(self):
+        for name in ("check_user", "check_meta"):
+            self.fresh(name)
+            with mock.patch.object(B, name, side_effect=_Stop("checker")) as check:
+                with self.assertRaises(_Stop):
+                    self.bstage()
+            check.assert_called_once()
+            self.assertEqual(self.accepts, [])
 
     @unittest.skipUnless(sys.platform == "darwin" and os.path.isfile(I.TOOL),
                          "requires trusted macOS /usr/bin/bsdtar")

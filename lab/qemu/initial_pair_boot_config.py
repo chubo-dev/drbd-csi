@@ -10,7 +10,9 @@ configuration (module package token, exact kernel release token).
 
 Order in the guest (NOT executed here): cloud-init write_files installs the
 pinned wrapper and fixed endpoint config; runcmd runs initial-setup, which
-clears readiness, installs prerequisites, creates a guest-local host key,
+clears readiness, installs prerequisites, mounts the sole fixture seed CD
+read-only at /mnt and installs its verified /mnt/initial payload once,
+then creates a guest-local host key,
 disables the stock sshd, enables OpenRC local and execs the fixed local.d
 script. That script (also run on every reboot) clears readiness, requires the
 exact kernel release and a loadable drbd module, verifies the pinned hashes,
@@ -43,7 +45,8 @@ LOCAL = "/etc/local.d/initial-endpoint.start"
 READY = "/run/initial-ready"
 PORT = 2222
 PYTHON = "/usr/bin/python3"
-FORCE = PYTHON + " " + ENTRY
+FORCE = PYTHON + " -I -B " + ENTRY + " route"
+INSTALL = PYTHON + " -I -B " + ENTRY + " install"
 RUNCMD = [["/bin/sh", SETUP]]
 BASE_PACKAGES = ("python3", "openssh-server", "openssh-keygen", "lvm2",
                  "thin-provisioning-tools", "drbd-utils")
@@ -127,12 +130,31 @@ def _setup(module):
             "umask 077\n"
             "/bin/rm -f %s\n"
             "/sbin/apk add --no-cache %s %s\n"
+            "unset SSH_ORIGINAL_COMMAND\n"
+            "%s -I -B -c %s\n"
+            "/bin/mount -t iso9660 -o ro,nosuid,nodev,noexec /dev/sr0 /mnt\n"
+            "%s\n"
             "[ -e /etc/ssh/ssh_host_ed25519_key ] || "
             "/usr/bin/ssh-keygen -q -t ed25519 -N '' -f /etc/ssh/ssh_host_ed25519_key\n"
             "/sbin/rc-update del sshd default >/dev/null 2>&1 || :\n"
             "/sbin/rc-service sshd stop >/dev/null 2>&1 || :\n"
             "/sbin/rc-update add local default\n"
-            "exec /bin/sh %s\n") % (READY, " ".join(BASE_PACKAGES), module, LOCAL)
+            "exec /bin/sh %s\n") % (READY, " ".join(BASE_PACKAGES), module,
+                                    PYTHON, _mount_check(), INSTALL, LOCAL)
+
+
+def _mount_check():
+    # Fixed first-boot fixture only: the trusted launcher must bind the sole
+    # seed CD to sr0. Refuse an occupied mount tree rather than stack a mount.
+    import shlex
+    source = ("import os; "
+              "assert os.path.isdir('/mnt') and not os.path.islink('/mnt'); "
+              "assert not os.listdir('/mnt'); "
+              "rows=open('/proc/self/mountinfo',encoding='ascii').read().splitlines(); "
+              "assert rows and all(len(r.split()) >= 6 for r in rows); "
+              "assert all(r.split()[4] != '/mnt' and not r.split()[4].startswith('/mnt/') "
+              "for r in rows)")
+    return shlex.quote(source)
 
 
 def _local(kernel):
