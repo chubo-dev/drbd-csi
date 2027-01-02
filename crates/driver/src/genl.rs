@@ -1,6 +1,7 @@
 //! Generic Netlink discovery for the two DRBD family names.
 //!
-//! Only the explicit lab resource dump sends a DRBD command. An advertised operation does not
+//! Only the explicit lab resource dump sends a DRBD command; `ResourceRequest`
+//! only encodes bytes for a caller's own exchange. An advertised operation does not
 //! establish DRBD ABI compatibility or authorize a state change. IDs can
 //! change after a module reload. Never persist them or use a stale result.
 //! A lookup by name can trigger the kernel's module autoload mechanism.
@@ -10,9 +11,11 @@
 
 mod events;
 mod profile;
+mod resource_admin;
 mod resources;
 
 pub use events::Refresh;
+pub use resource_admin::{ResourceOp, ResourceRequest, admin_reply_code, check_resource_reply};
 pub use resources::{
     BackingEvidence, ConnectionState, DeviceState, DiskState, Drbd934State, PeerConnection,
     PeerDevice, ReplicationState, ResourceState, Role,

@@ -882,7 +882,7 @@ impl Effects for Live<'_, '_> {
                 loss::before(step)?;
                 let r = match step {
                     Step::Admin(cmd) => live::exchange_with_guards(
-                        |family, port| plan::request_for(cmd, family, port, host, side),
+                        plan::prepare(cmd, host, side)?,
                         |data, sent, family| plan::check_reply(cmd, data, sent, family),
                         before_send,
                         // After one full send, immediately before recvfrom.

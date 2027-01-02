@@ -87,10 +87,9 @@ impl Guest for Lossy {
         }
         // Real exchange; the kernel reply is validated before anything is
         // suppressed. A timeout or failure here propagates unchanged.
-        live::exchange_with(
-            |family, port| plan::request(cmd, family, port, host),
-            |data, sent, family| plan::check_reply(cmd, data, sent, family),
-        )?;
+        live::exchange_with(plan::prepare(cmd, host, None)?, |data, sent, family| {
+            plan::check_reply(cmd, data, sent, family)
+        })?;
         self.suppressed += 1;
         Err(io::Error::new(
             ErrorKind::TimedOut,

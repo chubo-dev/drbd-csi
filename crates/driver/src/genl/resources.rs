@@ -217,18 +217,20 @@ fn tlvs<'a>(
     Ok(())
 }
 
+// The driver must be able to read back every resource it creates.
+pub(super) fn valid_name(name: &[u8]) -> bool {
+    (1..=MAX_NAME).contains(&name.len())
+        && !matches!(name[0], b'.' | b'-')
+        && name
+            .iter()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
+}
+
 fn safe_name(value: &[u8]) -> io::Result<String> {
     let (&0, name) = value.split_last().ok_or_else(invalid)? else {
         return Err(invalid());
     };
-    if name.is_empty()
-        || name.len() > MAX_NAME
-        || name[0] == b'.'
-        || name[0] == b'-'
-        || !name
-            .iter()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
-    {
+    if !valid_name(name) {
         return Err(invalid());
     }
     String::from_utf8(name.to_vec()).map_err(|_| invalid())
