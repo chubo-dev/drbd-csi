@@ -23,19 +23,19 @@ use super::{
 pub(super) const GET_CONNECTIONS: u8 = 32;
 pub(super) const GET_PEER_DEVICES: u8 = 33;
 const CTX_CONN_NAME: u16 = 5;
-const CTX_PEER_NODE: u16 = 6;
-const PATHS: u16 = 28;
+pub(super) const CTX_PEER_NODE: u16 = 6;
+pub(super) const PATHS: u16 = 28;
 const MY_ADDR: u16 = 0x4001;
 const PEER_ADDR: u16 = 0x4002;
 const MAX_ADDR: usize = 128;
 const MAX_CONN_NAME: usize = 128; // including the NUL
 const MAX_PEER_NODE: u32 = 31;
-const NET_CONF: u16 = 5 | NESTED;
-const NET_PROTOCOL: u16 = 6; // wire_protocol, u32
-const NET_TWO_PRIMARIES: u16 = 24; // two_primaries, u8 flag
+pub(super) const NET_CONF: u16 = 5 | NESTED;
+pub(super) const NET_PROTOCOL: u16 = 6; // wire_protocol, u32
+pub(super) const NET_TWO_PRIMARIES: u16 = 24; // two_primaries, u8 flag
 const PROTOCOL_C: u32 = 3;
-const CONNECTION_INFO: u16 = 17 | NESTED;
-const CONNECTION_STATS: u16 = 21 | NESTED;
+pub(super) const CONNECTION_INFO: u16 = 17 | NESTED;
+pub(super) const CONNECTION_STATS: u16 = 21 | NESTED;
 const PEER_DEVICE_INFO: u16 = 18 | NESTED;
 const PEER_DEVICE_STATS: u16 = 22 | NESTED;
 const PEER_DEVICE_CONF: u16 = 27 | NESTED;
@@ -212,7 +212,7 @@ fn loopback_paths() -> [u8; 40] {
 
 /// Exact PATHS payload for one of the two reciprocal lab pair profiles:
 /// left 10.99.0.11:7788 -> 10.99.0.12:7788, right the reverse.
-fn pair_paths(left: bool) -> [u8; 40] {
+pub(super) fn pair_paths(left: bool) -> [u8; 40] {
     let (a, b) = ([10, 99, 0, 11], [10, 99, 0, 12]);
     if left {
         paths_for(a, b)
@@ -340,6 +340,53 @@ fn protocol_c_single_primary(net: &[u8]) -> io::Result<bool> {
         Ok(())
     })?;
     Ok(!flagged && protocol == Some(PROTOCOL_C) && two_primaries == Some(false))
+}
+
+/// NET_CONF fields of the fixed 9.3.4 first-use policy (net_conf_to_skb).
+const NET_CSUMS_ALG: u16 = 5;
+const NET_AFTER_SB_0P: u16 = 17;
+const NET_AFTER_SB_1P: u16 = 18;
+const NET_AFTER_SB_2P: u16 = 19;
+const NET_RR_CONFLICT: u16 = 20;
+const NET_FENCING_POLICY: u16 = 30;
+/// Native u32 fields that must each be explicitly 0: ASB_DISCONNECT for
+/// after-sb-0/1/2pri and rr-conflict, FP_DONT_CARE for fencing.
+const NET_POLICY_ZERO: [u16; 5] = [
+    NET_AFTER_SB_0P,
+    NET_AFTER_SB_1P,
+    NET_AFTER_SB_2P,
+    NET_RR_CONFLICT,
+    NET_FENCING_POLICY,
+];
+
+/// First-use only. Same framing walk as [`protocol_c_single_primary`] on
+/// the same NET_CONF bytes. Duplicates and wrong widths are errors. True only
+/// when csums_alg is exactly one NUL byte and every field in
+/// [`NET_POLICY_ZERO`] is present, plain and explicitly zero. A flagged
+/// alias of any policy field yields false. Absence is never a default.
+/// Retains no field value or string.
+pub(super) fn net_first_use_policy(net: &[u8]) -> io::Result<bool> {
+    let mut csums_empty = None;
+    let mut zero = [None; NET_POLICY_ZERO.len()];
+    let mut flagged = false;
+    tlvs(net, |kind, value| {
+        let dup = if kind == NET_CSUMS_ALG {
+            csums_empty.replace(value == [0u8]).is_some()
+        } else if let Some(i) = NET_POLICY_ZERO.iter().position(|&k| k == kind) {
+            zero[i].replace(u32_field(value)? == 0).is_some()
+        } else {
+            let plain = kind & 0x3fff;
+            if plain != kind && (plain == NET_CSUMS_ALG || NET_POLICY_ZERO.contains(&plain)) {
+                flagged = true;
+            }
+            false
+        };
+        if dup {
+            return Err(invalid());
+        }
+        Ok(())
+    })?;
+    Ok(!flagged && csums_empty == Some(true) && zero.iter().all(|z| *z == Some(true)))
 }
 
 pub(super) fn connection_row(payload: &[u8]) -> io::Result<PeerConnection> {

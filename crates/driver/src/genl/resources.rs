@@ -406,8 +406,27 @@ fn disk_conf_width(kind: u16) -> Option<Width> {
 /// immediately precede the u64 field 4. Returns whether backing (1), meta
 /// (2) and index (3) are exactly the trial flex-internal configuration.
 fn trial_disk_conf(data: &[u8]) -> io::Result<bool> {
+    parse_disk_conf(data).map(|(trial, _)| trial)
+}
+
+/// rs_discard_granularity (DISK_CONF 25, native u32) value required by the
+/// fixed 9.3.4 first-use profile.
+const DISK_RS_DISCARD_GRANULARITY: u16 = 25;
+
+/// First-use only: the same strict DISK_CONF validation as
+/// [`trial_disk_conf`], plus positive evidence that field 25 is present,
+/// plain and exactly zero. Absent is not treated as a default. Returns only
+/// a boolean; no configuration value is retained.
+pub(super) fn disk_conf_first_use_policy(data: &[u8]) -> io::Result<bool> {
+    let (_, discard) = parse_disk_conf(data)?;
+    Ok(discard == Some(0))
+}
+
+/// Shared strict parser: (trial flex-internal, rs_discard_granularity).
+fn parse_disk_conf(data: &[u8]) -> io::Result<(bool, Option<u32>)> {
     let mut seen = [false; 28];
     let (mut backing, mut meta, mut index) = (None, None, None);
+    let mut discard = None;
     let mut rest = data;
     let mut pad_pending = false;
     let mut pad_used = false;
@@ -453,6 +472,8 @@ fn trial_disk_conf(data: &[u8]) -> io::Result<bool> {
             Width::Bytes(n) if value.len() == n => {
                 if kind == 3 {
                     index = Some(u32_at(value, 0) as i32);
+                } else if kind == DISK_RS_DISCARD_GRANULARITY {
+                    discard = Some(u32_at(value, 0));
                 }
             }
             Width::Bytes(_) => return Err(invalid()),
@@ -467,7 +488,10 @@ fn trial_disk_conf(data: &[u8]) -> io::Result<bool> {
     let (Some(backing), Some(meta), Some(index)) = (backing, meta, index) else {
         return Err(invalid());
     };
-    Ok(backing == TRIAL_PATH && meta == TRIAL_PATH && index == FLEX_INTERNAL)
+    Ok((
+        backing == TRIAL_PATH && meta == TRIAL_PATH && index == FLEX_INTERNAL,
+        discard,
+    ))
 }
 
 fn backing_evidence(info_path: &[u8], disk_conf: Option<&[u8]>) -> io::Result<BackingEvidence> {
@@ -628,23 +652,17 @@ impl<R> Dump<R> {
 }
 
 #[cfg(target_os = "linux")]
-fn same_family(id: u16) -> io::Result<()> {
-    if super::fresh_drbd_934_id()? != id {
-        return Err(io::Error::new(
-            io::ErrorKind::Interrupted,
-            "DRBD family changed during dump",
-        ));
-    }
-    Ok(())
+fn same_family(pin: (u16, u32)) -> io::Result<()> {
+    super::same_pin(pin, super::fresh_drbd_934_events()?)
 }
 
 /// Lab-only: list DRBD resource names on the isolated 9.3.4 guest.
 /// The result is an unauthoritative snapshot and authorizes nothing.
 #[cfg(target_os = "linux")]
 pub fn dump_drbd_934_resource_names() -> io::Result<Vec<String>> {
-    let id = super::fresh_drbd_934_id()?;
-    let names = dump(id, GET_RESOURCES, name_row)?;
-    same_family(id)?;
+    let pin = super::fresh_drbd_934_events()?;
+    let names = dump(pin.0, GET_RESOURCES, name_row)?;
+    same_family(pin)?;
     unique_names(names)
 }
 
@@ -655,15 +673,23 @@ pub fn dump_drbd_934_resource_names() -> io::Result<Vec<String>> {
 /// unauthoritative observation; quorum cannot grant writes. Never cache it.
 #[cfg(target_os = "linux")]
 pub fn dump_drbd_934_state() -> io::Result<Drbd934State> {
-    let id = super::fresh_drbd_934_id()?;
+    dump_state_pinned(super::fresh_drbd_934_events()?)
+}
+
+/// Four dumps with the (family, `events` group) `pin` checked immediately
+/// before the first and after each. Only the family ID goes on the wire.
+#[cfg(target_os = "linux")]
+pub(super) fn dump_state_pinned(pin: (u16, u32)) -> io::Result<Drbd934State> {
+    same_family(pin)?;
+    let id = pin.0;
     let resources = dump(id, GET_RESOURCES, state_row)?;
-    same_family(id)?;
+    same_family(pin)?;
     let devices = dump(id, GET_DEVICES, device_row)?;
-    same_family(id)?;
+    same_family(pin)?;
     let connections = dump(id, peers::GET_CONNECTIONS, peers::connection_row)?;
-    same_family(id)?;
+    same_family(pin)?;
     let peer_devices = dump(id, peers::GET_PEER_DEVICES, peers::peer_device_row)?;
-    same_family(id)?;
+    same_family(pin)?;
     peers::join_peers(join(resources, devices)?, connections, peer_devices)
 }
 

@@ -266,6 +266,36 @@ impl Drbd934TrialWatch {
     }
 }
 
+/// Lab-only, read-only strict quiet window, separate from
+/// [`Drbd934TrialWatch`]. `begin` uses a fresh normal-buffer socket (not
+/// starved), pins the family and `events` group, subscribes exactly once
+/// and drops a complete profile-checked baseline. `check` verifies the same
+/// group and does one nonblocking receive: only EAGAIN passes. Any datagram,
+/// ACK, empty or truncated read, overflow, interruption or other error
+/// fails and latches permanently. `finish` is the last check and consumes
+/// the window. No filtering, wait, retry or resubscription. An invalidation
+/// guard only: never proof of historical exclusion, never an authorization.
+#[cfg(target_os = "linux")]
+pub struct Drbd934QuietWindow(events::QuietWindow<events::Live>);
+
+#[cfg(target_os = "linux")]
+impl Drbd934QuietWindow {
+    /// Subscribe once and discard a complete, profile-checked baseline.
+    pub fn begin() -> io::Result<Self> {
+        events::QuietWindow::begin(events::Live::default()).map(Self)
+    }
+
+    /// Refuse queued data, loss or group drift and latch any failure.
+    pub fn check(&mut self) -> io::Result<()> {
+        self.0.check()
+    }
+
+    /// Perform one last nonblocking check and consume the subscription.
+    pub fn finish(self) -> io::Result<()> {
+        self.0.finish()
+    }
+}
+
 /// Lab-only: full fresh resnapshot after an uncertain command outcome,
 /// without waiting. Never issues or replays any command.
 #[cfg(target_os = "linux")]
@@ -278,13 +308,36 @@ pub fn recover_drbd_934_state() -> io::Result<(Drbd934State, Refresh)> {
 fn fresh_drbd_934_events() -> io::Result<(u16, u32)> {
     let drbd = query_group(Name::Drbd.wire(), Some(b"events\0"))?;
     let drbd2 = discover(Name::Drbd2)?;
+    accept_934(drbd, drbd2.as_ref())
+}
+
+// Shared acceptance for every 9.3.4 lookup: exact `events` group, matching
+// operation profile and absent `drbd2`. A correct op table never compensates
+// for a missing group. Not atomic; a reload reusing both IDs is invisible.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn accept_934(
+    drbd: Option<(Family, Option<u32>)>,
+    drbd2: Option<&Family>,
+) -> io::Result<(u16, u32)> {
     match drbd {
-        Some((f, Some(group))) if profile::matches(Some(&f), drbd2.as_ref()) => Ok((f.id, group)),
+        Some((f, Some(group))) if profile::matches(Some(&f), drbd2) => Ok((f.id, group)),
         _ => Err(io::Error::new(
             ErrorKind::Unsupported,
             "unrecognized DRBD controller profile",
         )),
     }
+}
+
+// Every checkpoint compares the full (family, group) tuple.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn same_pin(expected: (u16, u32), fresh: (u16, u32)) -> io::Result<()> {
+    if fresh != expected {
+        return Err(io::Error::new(
+            ErrorKind::Interrupted,
+            "DRBD family or events group changed",
+        ));
+    }
+    Ok(())
 }
 
 /// Compare both live controller reports with the observed DRBD 9.3.4 profile.
@@ -295,19 +348,12 @@ pub fn check_drbd_934_profile() -> io::Result<()> {
     fresh_drbd_934_id().map(|_| ())
 }
 
-/// Fresh lookup of both families, required to match the 9.3.4 profile.
+/// Fresh lookup of both families, required to match the 9.3.4 profile,
+/// including exactly one usable `events` multicast group on `drbd`.
 /// Returns the current `drbd` ID for immediate use only; never cache it.
 #[cfg(target_os = "linux")]
 pub fn fresh_drbd_934_id() -> io::Result<u16> {
-    let drbd = discover(Name::Drbd)?;
-    let drbd2 = discover(Name::Drbd2)?;
-    match drbd {
-        Some(f) if profile::matches(Some(&f), drbd2.as_ref()) => Ok(f.id),
-        _ => Err(io::Error::new(
-            ErrorKind::Unsupported,
-            "unrecognized DRBD controller profile",
-        )),
-    }
+    fresh_drbd_934_events().map(|(id, _)| id)
 }
 
 /// Look up one family. Only a matching controller ENOENT is absence.
@@ -390,6 +436,49 @@ mod tests {
         let mut op = attr(1, &id.to_ne_bytes());
         op.extend(attr(2, &10u32.to_ne_bytes()));
         op
+    }
+
+    // Matches the 9.3.4 profile in `profile.rs`.
+    fn observed(id: u16) -> Family {
+        let mut operations: Vec<(u8, u32)> = (5..=29)
+            .chain(42..=47)
+            .chain([49])
+            .map(|c| (c, 11))
+            .collect();
+        operations.extend([30, 31, 32, 33, 38, 50].map(|c| (c, 4)));
+        Family {
+            id,
+            version: 2,
+            header_size: 8,
+            max_attr: 0,
+            operations,
+        }
+    }
+
+    #[test]
+    fn lookup_requires_events_group_despite_valid_ops() {
+        assert_eq!(
+            accept_934(Some((observed(30), Some(9))), None).unwrap(),
+            (30, 9)
+        );
+        // Missing group (also how decode reports absent/renamed/malformed when
+        // not already rejected there) fails even with a correct op table.
+        let err = accept_934(Some((observed(30), None)), None).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unsupported);
+        assert!(accept_934(None, None).is_err());
+        assert!(accept_934(Some((observed(30), Some(9))), Some(&observed(31))).is_err());
+        let mut bad = observed(30);
+        bad.operations.pop();
+        assert!(accept_934(Some((bad, Some(9))), None).is_err());
+    }
+
+    #[test]
+    fn pin_compares_family_and_group() {
+        same_pin((30, 9), (30, 9)).unwrap();
+        for drift in [(30, 10), (31, 9), (31, 10)] {
+            let err = same_pin((30, 9), drift).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Interrupted);
+        }
     }
 
     #[test]

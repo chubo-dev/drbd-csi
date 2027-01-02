@@ -161,6 +161,30 @@ trait Effects {
         host: &str,
         side: Option<plan::Side>,
         window: Option<timing::Window>,
+    ) -> Result<(), String> {
+        timing::require_window(step, side, window)?;
+        self.dispatch(step, host, side, window)
+    }
+    /// Only the standalone reverse steps, always under the original hold.
+    fn send_stop(
+        &mut self,
+        step: Step,
+        host: &str,
+        side: plan::Side,
+        window: timing::Window,
+    ) -> Result<(), String> {
+        if !SEQUENCE[7..].contains(&step) {
+            return Err("invalid terminal step".into());
+        }
+        self.dispatch(step, host, Some(side), Some(window))
+    }
+    /// Common exchange. Both entry paths above validate the step and window.
+    fn dispatch(
+        &mut self,
+        step: Step,
+        host: &str,
+        side: Option<plan::Side>,
+        window: Option<timing::Window>,
     ) -> Result<(), String>;
     /// Hold mode only. `None` only when the release file is absent;
     /// otherwise its exact private contents and (dev, ino).
@@ -214,6 +238,25 @@ trait Effects {
     /// four fresh dumps with the wake reason. A wake is never a command
     /// acknowledgement and grants no authority. Errors carry only the kind.
     fn watch(&mut self) -> Result<(Drbd934State, drbd_csi::genl::Refresh), String>;
+    /// Agreement mode only, once per run, when the join first sees an
+    /// exact joined candidate. Begins the strict quiet window (normal
+    /// buffer, one subscription, dropped baseline). Reuse is refused.
+    fn begin_quiet(&mut self) -> Result<(), String>;
+    /// One strict nonblocking checkpoint of the pending quiet window;
+    /// missing window is an error. Veto only, never authority.
+    fn quiet_check(&mut self) -> Result<(), String>;
+    /// Last checkpoint; consumes the pending quiet window.
+    fn quiet_finish(&mut self) -> Result<(), String>;
+}
+
+/// Agreement-only watches held by `Live`. The trial watch (begun before
+/// Ready) and the strict quiet window (begun at the first joined
+/// candidate) are independent; neither substitutes for the other.
+#[derive(Default)]
+pub struct Watches {
+    trial: Option<drbd_csi::genl::Drbd934TrialWatch>,
+    quiet: Option<drbd_csi::genl::Drbd934QuietWindow>,
+    quiet_used: bool,
 }
 
 /// Agreement-only relay, written by the trusted harness only after it saw
@@ -333,6 +376,7 @@ pub struct Pair {
     hold: bool,
     connect: bool,
     agree: bool,
+    stop: bool,
 }
 
 impl Pair {
@@ -343,6 +387,15 @@ impl Pair {
             agree: true,
             ..Self::new_connect(host, left, right)?
         })
+    }
+    pub fn new_stop(host: &str, left: &str, right: &str) -> Result<Self, String> {
+        Ok(Self {
+            stop: true,
+            ..Self::new_agree(host, left, right)?
+        })
+    }
+    pub fn stops(&self) -> bool {
+        self.stop
     }
     pub fn agrees(&self) -> bool {
         self.agree
@@ -394,6 +447,7 @@ impl Pair {
             hold: false,
             connect: false,
             agree: false,
+            stop: false,
         })
     }
     pub fn plan(&self, local: &str) -> String {
@@ -488,6 +542,14 @@ pub fn run_hold(g: &mut Live<'_, '_>, host: &str, pair: &Pair) -> Result<(), Str
 pub fn run_connect(g: &mut Live<'_, '_>, host: &str, pair: &Pair) -> Result<(), String> {
     let line = g.line.to_owned();
     join::connected(g, host, pair, &line)
+}
+
+pub use join::stop::require_stdin_pipe;
+
+pub fn run_stop(g: &mut Live<'_, '_>, host: &str, pair: &Pair) -> Result<(), String> {
+    let line = g.line.to_owned();
+    let run = crate::placement::installed().and_then(|p| p.run());
+    join::stop::stopped(g, host, pair, &line, run, join::stop::stdin_wait)
 }
 
 fn pair_check(g: &mut impl Effects, host: &str, pair: &Pair, stage: usize) -> Result<(), String> {
@@ -647,8 +709,8 @@ pub struct Live<'a, 'r> {
     /// Original (rdev, raw dm/uuid, raw size), held across observations.
     pub held: Option<(u64, Vec<u8>, Vec<u8>)>,
     /// Agreement only: the trial watch begun before Ready, consumed once
-    /// before Initial. Initialized `None`.
-    pub watch: Option<drbd_csi::genl::Drbd934TrialWatch>,
+    /// before Initial, and the strict quiet window. Initialized `None`.
+    pub watch: Option<Watches>,
 }
 
 fn check_var_lib() -> Result<(), String> {
@@ -794,7 +856,9 @@ impl Effects for Live<'_, '_> {
         }
         self.evidence(&rows)?;
         if before_attach {
-            crate::initialize::readback(self.bound)?;
+            // The original held rdev; never learned from the readback.
+            let pinned = self.held.as_ref().ok_or("no held identity")?.0;
+            crate::initialize::readback(self.bound, pinned)?;
             match self.outer.tick() {
                 drbd_csi::poll::monitor::Tick::Idle
                 | drbd_csi::poll::monitor::Tick::Polled(Ok(_)) => {}
@@ -850,14 +914,13 @@ impl Effects for Live<'_, '_> {
 
     // Without cfg(test) the observer lines vanish and `r` is returned as is.
     #[cfg_attr(not(test), allow(clippy::let_and_return))]
-    fn send(
+    fn dispatch(
         &mut self,
         step: Step,
         host: &str,
         side: Option<plan::Side>,
         window: Option<timing::Window>,
     ) -> Result<(), String> {
-        timing::require_window(step, side, window)?;
         // The sample that passed the last full capacity gate; nothing
         // ticks between that gate and here. Original origin, lower bound.
         let sample = self.outer.observation().map(|o| o.observed_at);
@@ -1006,17 +1069,52 @@ impl Effects for Live<'_, '_> {
     }
 
     fn begin_watch(&mut self) -> Result<(), String> {
-        if self.watch.is_some() {
+        let ws = self.watch.get_or_insert_with(Watches::default);
+        if ws.trial.is_some() {
             return Err("duplicate watch begin".into());
         }
         let w =
             drbd_csi::genl::Drbd934TrialWatch::begin().map_err(|e| format!("{:?}", e.kind()))?;
-        self.watch = Some(w);
+        ws.trial = Some(w);
         Ok(())
     }
 
     fn watch(&mut self) -> Result<(Drbd934State, drbd_csi::genl::Refresh), String> {
-        let w = self.watch.take().ok_or("no pending watch")?;
+        let w = self
+            .watch
+            .as_mut()
+            .and_then(|ws| ws.trial.take())
+            .ok_or("no pending watch")?;
+        w.finish().map_err(|e| format!("{:?}", e.kind()))
+    }
+
+    fn begin_quiet(&mut self) -> Result<(), String> {
+        let ws = self.watch.get_or_insert_with(Watches::default);
+        if ws.quiet_used {
+            return Err("quiet window reused".into());
+        }
+        ws.quiet_used = true;
+        let w =
+            drbd_csi::genl::Drbd934QuietWindow::begin().map_err(|e| format!("{:?}", e.kind()))?;
+        ws.quiet = Some(w);
+        Ok(())
+    }
+
+    fn quiet_check(&mut self) -> Result<(), String> {
+        let w = self
+            .watch
+            .as_mut()
+            .and_then(|ws| ws.quiet.as_mut())
+            .ok_or("no pending quiet window")?;
+        w.check().map_err(|e| format!("{:?}", e.kind()))
+    }
+
+    fn quiet_finish(&mut self) -> Result<(), String> {
+        let w = self
+            .watch
+            .as_mut()
+            .and_then(|ws| ws.quiet.take())
+            .ok_or("no pending quiet window")?;
         w.finish().map_err(|e| format!("{:?}", e.kind()))
     }
 
@@ -1154,6 +1252,13 @@ mod tests {
         watch_ms: u64,
         /// Agree: a trial watch is begun and not yet consumed.
         pending_watch: bool,
+        /// Agree: quiet window state (pending, ever begun).
+        pending_quiet: bool,
+        quiet_used: bool,
+        /// Agree: the nth (0-based) quiet checkpoint (checks then finish)
+        /// reports this arrival/loss and latches.
+        quiet_loss: Option<usize>,
+        quiet_failed: bool,
         /// Kernel veto: when set, every passing LVM capacity gate runs the
         /// real `check_charge_with` against this scripted kernel once.
         kernel: Option<crate::monitor::kernel::fake::Fake>,
@@ -1211,6 +1316,23 @@ mod tests {
             }
             Ok(())
         }
+
+        /// One strict checkpoint: missing window, latched failure or the
+        /// scripted arrival/loss refuses; identical state never helps.
+        fn quiet_point(&mut self) -> Result<(), String> {
+            if !self.pending_quiet {
+                return Err("no pending quiet window".into());
+            }
+            if self.quiet_failed {
+                return Err("quiet window already failed".into());
+            }
+            let n = count(self, "quiet-check") + count(self, "quiet-finish") - 1;
+            if self.quiet_loss == Some(n) {
+                self.quiet_failed = true;
+                return Err("InvalidData".into());
+            }
+            Ok(())
+        }
     }
 
     impl Effects for Fake {
@@ -1230,6 +1352,7 @@ mod tests {
                     hold: false,
                     connect: false,
                     agree: false,
+                    stop: false,
                 }
                 .state(self.done),
                 None => expected(self.done, HOST),
@@ -1336,7 +1459,7 @@ mod tests {
         fn delete_refusal(&mut self) -> Result<(), String> {
             self.hit("delete_refusal")
         }
-        fn send(
+        fn dispatch(
             &mut self,
             step: Step,
             resource: &str,
@@ -1347,7 +1470,7 @@ mod tests {
             assert_eq!(resource, HOST);
             // Same pure send-boundary checks as Live::send, on the fake
             // clock without advancing it; a refusal records no send.
-            timing::require_window(step, side, window)?;
+
             // Pre-delay sample and floor; the guard reads the elapsed time
             // after any scripted dispatch delay.
             let sample = self.clock_ms;
@@ -1495,6 +1618,25 @@ mod tests {
         }
         fn joined_initial(&mut self, _expected: &Drbd934State) -> Result<(), String> {
             self.hit("initial")
+        }
+        fn begin_quiet(&mut self) -> Result<(), String> {
+            self.hit("begin-quiet")?;
+            if self.quiet_used {
+                return Err("quiet window reused".into());
+            }
+            self.quiet_used = true;
+            self.pending_quiet = true;
+            Ok(())
+        }
+        fn quiet_check(&mut self) -> Result<(), String> {
+            self.hit("quiet-check")?;
+            self.quiet_point()
+        }
+        fn quiet_finish(&mut self) -> Result<(), String> {
+            self.hit("quiet-finish")?;
+            let r = self.quiet_point();
+            self.pending_quiet = false;
+            r
         }
         fn initial(&mut self) -> Result<Option<Release>, String> {
             self.hit("pair-initial")?;
@@ -1708,6 +1850,122 @@ mod tests {
         join::connected(f, host, &p, &agree_line(host))
     }
 
+    fn terminal(f: &mut Fake, host: &str, edit: impl FnOnce(&mut Vec<u8>)) -> Result<(), String> {
+        let p = Pair::new_stop(host, HOST, "csi43")?;
+        let run = "0123456789abcdef0123456789abcdef";
+        let line = format!("agree2 {run} simulated-plan\n");
+        join::stop::stopped(f, host, &p, &line, Some(run), |remaining, limit| {
+            assert!(remaining <= HOLD_LIMIT);
+            let mut input = format!("Stop-v1 {} {line}", p.local_index()).into_bytes();
+            assert_eq!(limit, input.len() + 1);
+            edit(&mut input);
+            Ok(input)
+        })
+    }
+
+    #[test]
+    fn terminal_only_reverses_under_the_original_window() {
+        for host in [HOST, "csi43"] {
+            let pair = Pair::new_stop(host, HOST, "csi43").unwrap();
+            let fresh = || Fake {
+                side: Some(pair.side),
+                step_ms: 10,
+                ..Fake::default()
+            };
+            let mut ok = fresh();
+            assert!(join::connected(&mut ok, host, &pair, "agree1 bad\n").is_err());
+            assert!(
+                join::stop::stopped(
+                    &mut ok,
+                    host,
+                    &pair,
+                    "agree1 bad\n",
+                    None,
+                    |_, _| unreachable!()
+                )
+                .is_err()
+            );
+            assert!(ok.calls.is_empty());
+            terminal(&mut ok, host, |_| {}).unwrap();
+            assert_eq!(ok.sent, [&SEQUENCE[..5], &SEQUENCE[7..]].concat());
+            assert_eq!(
+                ok.readies,
+                [format!("Ready {HOST} csi43 {}\n", pair.local_index())]
+            );
+            assert_eq!(ok.hold_pauses, 0);
+            assert!(ok.pending_watch && ok.quiet_used && !ok.pending_quiet);
+            for (i, _, w) in &ok.windows {
+                assert_eq!(w.is_some(), *i >= 5);
+            }
+            for i in 5..10 {
+                let mut late = Fake {
+                    dispatch_ms: Some((i, 60_000)),
+                    ..fresh()
+                };
+                assert!(terminal(&mut late, host, |_| {}).is_err());
+                assert_eq!(late.sent, ok.sent[..i]);
+                let mut lost = Fake {
+                    lose_reply: Some(i + 3),
+                    ..fresh()
+                };
+                assert!(terminal(&mut lost, host, |_| {}).is_err());
+                assert_eq!(lost.sent, ok.sent[..=i]);
+                assert_eq!(lost.recoveries, 1);
+            }
+            // Every fallible observation and send, including postchecks.
+            for i in 0..ok.calls.len() {
+                let mut fail = Fake {
+                    fail_at: Some(i),
+                    ..fresh()
+                };
+                assert!(terminal(&mut fail, host, |_| {}).is_err(), "{i}");
+                assert_eq!(fail.calls, ok.calls[..=i]);
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_rejects_bad_input_or_activity_before_reversing() {
+        for host in [HOST, "csi43"] {
+            let pair = Pair::new_stop(host, HOST, "csi43").unwrap();
+            let fresh = || Fake {
+                side: Some(pair.side),
+                ..Fake::default()
+            };
+            for edit in 0..6 {
+                let mut f = fresh();
+                assert!(
+                    terminal(&mut f, host, |v| match edit {
+                        0 => v.clear(),
+                        1 => v.push(0),
+                        2 => v[8] ^= 1,
+                        3 => v[17] ^= 1,
+                        4 => {
+                            v.pop();
+                        }
+                        _ => *v = b"connect-v2 0 stale\n".to_vec(),
+                    })
+                    .is_err()
+                );
+                assert_eq!(f.sent, SEQUENCE[..5]);
+            }
+            let mut marker = Fake {
+                pre_release: true,
+                ..fresh()
+            };
+            assert!(terminal(&mut marker, host, |_| unreachable!()).is_err());
+            assert!(marker.sent.is_empty());
+            for n in 0..5 {
+                let mut f = Fake {
+                    quiet_loss: Some(n),
+                    ..fresh()
+                };
+                assert!(terminal(&mut f, host, |_| {}).is_err());
+                assert_eq!(f.sent, SEQUENCE[..5]);
+            }
+        }
+    }
+
     #[test]
     fn late_dispatch_stops_at_the_exact_send() {
         for host in [HOST, "csi43"] {
@@ -1912,6 +2170,110 @@ mod tests {
         // Missing pending watch: no fallback subscription.
         let mut f = agree_fake(HOST);
         assert_eq!(f.watch().unwrap_err(), "no pending watch");
+    }
+
+    #[test]
+    fn agree_quiet_window_spans_retained_joined_observations() {
+        for host in [HOST, "csi43"] {
+            let mut f = agree_fake(host);
+            run_agree_fake(&mut f, host).unwrap();
+            assert_eq!(f.sent, SEQUENCE);
+            assert_eq!(count(&f, "begin-quiet"), 1);
+            assert_eq!(count(&f, "quiet-check"), 2);
+            assert_eq!(count(&f, "quiet-finish"), 1);
+            assert!(!f.pending_quiet);
+            assert!(f.readies[1].starts_with("WhileJoined "));
+            assert!(f.readies[2].starts_with("Joined "));
+            assert!(f.readies[3].starts_with("Initial "));
+            let b = nth_call(&f, "begin-quiet", 0);
+            let first = nth_call(&f, "initial", 0);
+            // After Connect, before the first retained joined_initial, with
+            // the state gate reconfirmed after subscription.
+            assert!(nth_call(&f, "send", CONNECT) < b && b < first);
+            assert!(f.calls[b..first].contains(&"state"));
+            assert!(nth_call(&f, "quiet-check", 0) < nth_call(&f, "ready", 1));
+            assert!(nth_call(&f, "ready", 1) < nth_call(&f, "quiet-check", 1));
+            assert!(nth_call(&f, "quiet-check", 1) < nth_call(&f, "ready", 2));
+            let fin = nth_call(&f, "quiet-finish", 0);
+            assert!(nth_call(&f, "initial", 1) < fin && nth_call(&f, "watch", 0) < fin);
+            assert!(nth_call(&f, "allocation", 1) < fin);
+            assert!(fin < nth_call(&f, "ready", 3));
+            assert!(!f.calls[fin..nth_call(&f, "ready", 3)].contains(&"send"));
+            // The pre-Ready trial watch stays independent.
+            assert_eq!(count(&f, "begin-watch"), 1);
+            assert!(nth_call(&f, "begin-watch", 0) < nth_call(&f, "ready", 0));
+        }
+        // Non-agreement callers keep existing behavior.
+        let mut f = connect_fake(HOST);
+        run_connect_fake(&mut f, HOST).unwrap();
+        for name in ["begin-quiet", "quiet-check", "quiet-finish"] {
+            assert_eq!(count(&f, name), 0, "{name}");
+        }
+        // Missing window: no fallback.
+        let mut f = agree_fake(HOST);
+        assert_eq!(f.quiet_check().unwrap_err(), "no pending quiet window");
+        assert_eq!(f.quiet_finish().unwrap_err(), "no pending quiet window");
+    }
+
+    #[test]
+    fn agree_quiet_window_failures_stop_the_spent_trial() {
+        for host in [HOST, "csi43"] {
+            // Begin failure and reused window: before any retained sample.
+            let mut a = Fake {
+                fail_named: Some(("begin-quiet", 0)),
+                ..agree_fake(host)
+            };
+            let mut b = Fake {
+                quiet_used: true,
+                ..agree_fake(host)
+            };
+            for (f, want) in [(&mut a, "injected"), (&mut b, "quiet window reused")] {
+                let e = run_agree_fake(f, host).unwrap_err();
+                assert!(
+                    e.contains("quiet window begin failed") && e.contains(want),
+                    "{e}"
+                );
+                assert_eq!(f.sent, SEQUENCE[..=CONNECT]);
+                assert_eq!(f.readies.len(), 1);
+                assert_eq!(count(f, "initial"), 0);
+                assert_eq!(count(f, "allocation"), 0);
+            }
+            // Arrival or loss at each checkpoint, first through last, even
+            // though every snapshot stays identical.
+            for (n, lines) in [(0, 1), (1, 2), (2, 3)] {
+                let mut f = Fake {
+                    quiet_loss: Some(n),
+                    ..agree_fake(host)
+                };
+                let e = run_agree_fake(&mut f, host).unwrap_err();
+                assert!(e.contains("quiet window: InvalidData"), "{e}");
+                assert_eq!(f.sent, SEQUENCE[..=CONNECT]);
+                assert_eq!(f.readies.len(), lines);
+                assert!(!f.readies.iter().any(|r| r.starts_with("Initial ")));
+                let last = *f.calls.last().unwrap();
+                assert!(last == "quiet-check" || last == "quiet-finish", "{last}");
+                if n == 2 {
+                    stopped_after_joined(&f, &e, "quiet window");
+                }
+            }
+            // A failing post-subscription state gate stops before any
+            // retained sample.
+            let ok = {
+                let mut f = agree_fake(host);
+                run_agree_fake(&mut f, host).unwrap();
+                f
+            };
+            let k = nth_call(&ok, "begin-quiet", 0);
+            let first = nth_call(&ok, "initial", 0);
+            let mut f = agree_fake(host);
+            f.fail_named = Some((
+                "state",
+                ok.calls[..k].iter().filter(|&&c| c == "state").count(),
+            ));
+            assert!(run_agree_fake(&mut f, host).is_err());
+            assert_eq!(count(&f, "initial"), 0, "reconfirm gate {k} {first}");
+            assert_eq!(f.sent, SEQUENCE[..=CONNECT]);
+        }
     }
 
     /// The run stopped after Joined: Connect was the last send and no

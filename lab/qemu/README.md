@@ -139,8 +139,19 @@ Run `./target/release/examples/drbd_discover --check-934` to require the
 controller profile seen on Alpine 3.24.1, Linux 6.18.68-0-virt with DRBD
 9.3.4 and the usermode helper disabled. The check requires `drbd` version
 2, an 8-byte header, family max attribute 0, the exact 38 operations and
-their flags, and an absent `drbd2`. Query errors and differences exit
-nonzero. The dynamic family ID and operation order can vary.
+their flags, exactly one usable `events` multicast group on `drbd`, and an
+absent `drbd2`. A missing, extra, renamed or malformed group fails the
+check even when the operations match. Query errors and differences exit
+nonzero. The dynamic family and group IDs and operation order can vary.
+Plain discovery output is not filtered by this check.
+
+Every 9.3.4 lookup before a dump or command uses this same check. Resource,
+state and lineage dumps pin the (family ID, `events` group ID) pair and
+recheck both before the first state dump and after every dump; any change,
+including a group-only rotation under the same family ID, discards the
+whole result even if a later lookup matches again. Only the family ID is
+sent. A module reload that reuses both IDs cannot be detected, and the
+checks remain non-atomic observations that authorize nothing.
 
 [DRBD 9.3.4](https://github.com/LINBIT/drbd/tree/e59b287b199f7224468af85b68a10e83c68213f5/drbd)
 pins [the command numbers](https://github.com/LINBIT/drbd-headers/blob/778d527bdb01eb2d4fe86aea143b73c3294f119b/uapi/linux/drbd_genl.h#L405-L446)

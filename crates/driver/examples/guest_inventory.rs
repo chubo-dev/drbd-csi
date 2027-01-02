@@ -103,6 +103,7 @@ fn main() -> std::process::ExitCode {
         | "init-pair-hold"
         | "init-pair-connect"
         | "init-pair-agree"
+        | "init-pair-stop"
         | "init-pair-path"
         | "audit-pair"
         | "diagnose-pair"
@@ -227,6 +228,10 @@ fn main() -> std::process::ExitCode {
             };
         }
         let pair_result = match mode {
+            "init-pair-stop" => Some(
+                initialize::init_pair_stop(vg, pool, host, left, right)
+                    .map(|_| "PairStopped".to_owned()),
+            ),
             "init-pair-agree" => Some(
                 initialize::init_pair_agree(vg, pool, host, left, right)
                     .map(|_| "PairAgreedConnectedThenDisconnected".to_owned()),
