@@ -22,6 +22,7 @@ drbd-csi-store = { path = "crates/store" }
 [workspace.lints.rust]
 unsafe_code = "deny"
 missing_docs = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)'] }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

@@ -453,15 +453,15 @@ fn promote_guard(d: &Desired, o: &Observed) -> Result<(), Hold> {
     }
     let released = d.former_owners.iter().all(|f| {
         f.release.is_some_and(|r| {
-            let mask = match r.kind {
-                crate::Release::Revoked => o.connected_secondaries,
-                crate::Release::Fenced => o.held_fences,
-            };
-            r.generation == d.generation
-                && r.boot == f.boot
-                && r.node == f.node
-                && r.incarnation == d.incarnation
-                && mask & (1u32 << f.node.get()) != 0
+            crate::types::release_matches(
+                r,
+                d.incarnation,
+                d.generation,
+                f.node,
+                f.boot,
+                o.connected_secondaries,
+                o.held_fences,
+            )
         })
     });
     if !released {
@@ -917,6 +917,58 @@ mod tests {
             H::new(first, ready()).tick(),
             hold(Hold::PriorWriterUnreleased)
         );
+    }
+
+    #[test]
+    fn release_must_match_each_transfer_field_even_with_both_masks_set() {
+        let mut d = desired();
+        d.generation = gen_(8);
+        let mut o = ready();
+        o.held_fences = u32::MAX;
+        o.connected_secondaries = u32::MAX;
+        let owner = node(31);
+        for kind in [Release::Fenced, Release::Revoked] {
+            let exact = ReleaseEvidence {
+                kind,
+                node: owner,
+                incarnation: INC,
+                generation: d.generation,
+                boot: BOOT,
+            };
+            let owners = |evidence| {
+                FormerOwners::from_slice(&[FormerOwner {
+                    node: owner,
+                    boot: BOOT,
+                    release: Some(evidence),
+                }])
+                .unwrap()
+            };
+            for mismatch in [
+                ReleaseEvidence {
+                    generation: gen_(7),
+                    ..exact
+                },
+                ReleaseEvidence {
+                    boot: BootId(9),
+                    ..exact
+                },
+                ReleaseEvidence {
+                    incarnation: Incarnation(43),
+                    ..exact
+                },
+                ReleaseEvidence {
+                    node: node(30),
+                    ..exact
+                },
+            ] {
+                d.former_owners = owners(mismatch);
+                assert_eq!(H::new(d, o).tick(), hold(Hold::PriorWriterUnreleased));
+            }
+            d.former_owners = owners(exact);
+            let mut h = H::new(d, o);
+            let result = h.tick();
+            assert_eq!(h.issued(result), Action::Promote);
+        }
     }
 
     #[test]
