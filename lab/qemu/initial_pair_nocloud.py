@@ -59,30 +59,47 @@ def user_data(wrapper):
 def _originals(media, expected, guard):
     out = {}
     for name, limit, want in zip(M.NAMES, M.LIMITS, expected):
-        guard()
-        try:
-            fd = os.open(os.path.join(media, name), os.O_RDONLY | os.O_NOFOLLOW)
-        except OSError:
-            raise _Stop("nocloud-media") from None
-        try:
-            st = os.fstat(fd)
-            if not (stat.S_ISREG(st.st_mode) and 0 < st.st_size <= limit):
-                raise _Stop("nocloud-media")
-            data = b""
-            while len(data) <= limit:
-                chunk = os.read(fd, limit + 1 - len(data))
-                if not chunk:
-                    break
-                data += chunk
-        except OSError:
-            raise _Stop("nocloud-media") from None
-        finally:
-            os.close(fd)
-        if not (0 < len(data) <= limit
-                and hmac.compare_digest(hashlib.sha256(data).hexdigest(), want)):
+        data = _read(media, name, limit, guard)
+        if not hmac.compare_digest(hashlib.sha256(data).hexdigest(), want):
             raise _Stop("nocloud-media")
         out[PREFIX + name] = data
     return out
+
+
+def _read(media, name, limit, guard):
+    """Bounded read of one private staged file (owner, 0600, nlink 1, no FIFO)."""
+    guard()
+    try:
+        fd = os.open(os.path.join(media, name),
+                     os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | M._CLO)
+    except OSError:
+        raise _Stop("nocloud-media") from None
+    try:
+        st = os.fstat(fd)
+        if not (stat.S_ISREG(st.st_mode) and st.st_uid == os.geteuid()
+                and st.st_nlink == 1 and stat.S_IMODE(st.st_mode) == 0o600
+                and 0 < st.st_size <= limit):
+            raise _Stop("nocloud-media")
+        parts, n = [], 0
+        while True:
+            guard()
+            chunk = os.read(fd, min(M.CHUNK, limit + 1 - n))
+            if not chunk:
+                break
+            n += len(chunk)
+            parts.append(chunk)
+            if n > limit:
+                raise _Stop("nocloud-media")
+        data = b"".join(parts)
+        if len(data) != st.st_size:
+            raise _Stop("nocloud-media")
+    except OSError:
+        raise _Stop("nocloud-media") from None
+    finally:
+        os.close(fd)
+    if not 0 < len(data) <= limit:
+        raise _Stop("nocloud-media")
+    return data
 
 
 def _verify(result, meta, user, originals, expected):

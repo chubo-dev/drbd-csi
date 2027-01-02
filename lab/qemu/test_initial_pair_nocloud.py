@@ -105,7 +105,7 @@ class NoCloudTest(TP.Base):
             with mock.patch.object(os, "execve", self.fake_execve):
                 self.assertEqual(ns["_run"](root, media, [ENTRY, "install"], {}), 0)
                 del self.execs[:]
-                with self.assertRaises(Exception):
+                with TL.LoaderTest.boot_error(self, ns, "Uncertain"):
                     ns["_run"](root, media, [ENTRY, "route"],
                                {"SSH_ORIGINAL_COMMAND": B.EXEC[0]})
             self.assertEqual(len(self.execs), 1)
