@@ -1,0 +1,158 @@
+"""Issue 12 NoCloud seed staging for both trusted entries (disabled, inert).
+
+stage() wraps initial_pair_loader.stage with script as BOTH provision and
+observer (pins[0] must equal pins[3]). For each side, in order, it renders
+immutable meta-data and user-data bytes. user-data is "#cloud-config\\n"
+followed by one JSON object whose only key is write_files, carrying exactly
+one entry: /root/initial-entry, root:root, 0500, b64 content of the trusted
+loader wrapper. There is no runcmd, bootcmd, key or other autoexecution, and
+no wrapper is written into the payload directory.
+
+build(i, media, meta, user) is a TRUSTED TEST BUILDER ONLY. It returns
+(image, readback): immutable ISO bytes and an independent dict of exact
+regular file path -> bytes extracted FROM that image. A future real ISO
+reader must independently parse the exact image bytes and reject aliases,
+duplicates and links. Nothing is launched until the final cloud config,
+including prerequisites and the sole endpoint, has been reviewed.
+
+Both sides must verify before accept(((image, sha256hex), ...)) is called
+once. Any failure stops with an opaque _Stop; there is no retry or fallback.
+"""
+
+import base64
+import hashlib
+import hmac
+import json
+import os
+import stat
+
+import initial_pair_loader as L
+import initial_pair_media as M
+import initial_qmp
+
+_Stop = initial_qmp._Stop
+ENTRY = "/root/initial-entry"
+ISO_MAX = 64 << 20
+HEADER = b"#cloud-config\n"
+PREFIX = "initial/"
+
+
+def meta_data(run, i):
+    doc = {"instance-id": "drbd-initial-%s-side%d" % (run, i),
+           "local-hostname": "initial-side%d" % i}
+    return json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("ascii") + b"\n"
+
+
+def user_data(wrapper):
+    if not (type(wrapper) is bytes and wrapper):
+        raise _Stop("nocloud-wrapper")
+    doc = {"write_files": [{
+        "path": ENTRY,
+        "owner": "root:root",
+        "permissions": "0500",
+        "encoding": "b64",
+        "content": base64.b64encode(wrapper).decode("ascii"),
+    }]}
+    return HEADER + json.dumps(doc, sort_keys=True, separators=(",", ":")).encode("ascii") + b"\n"
+
+
+def _originals(media, expected, guard):
+    out = {}
+    for name, limit, want in zip(M.NAMES, M.LIMITS, expected):
+        guard()
+        try:
+            fd = os.open(os.path.join(media, name), os.O_RDONLY | os.O_NOFOLLOW)
+        except OSError:
+            raise _Stop("nocloud-media") from None
+        try:
+            st = os.fstat(fd)
+            if not (stat.S_ISREG(st.st_mode) and 0 < st.st_size <= limit):
+                raise _Stop("nocloud-media")
+            data = b""
+            while len(data) <= limit:
+                chunk = os.read(fd, limit + 1 - len(data))
+                if not chunk:
+                    break
+                data += chunk
+        except OSError:
+            raise _Stop("nocloud-media") from None
+        finally:
+            os.close(fd)
+        if not (0 < len(data) <= limit
+                and hmac.compare_digest(hashlib.sha256(data).hexdigest(), want)):
+            raise _Stop("nocloud-media")
+        out[PREFIX + name] = data
+    return out
+
+
+def _verify(result, meta, user, originals, expected):
+    if not (type(result) is tuple and len(result) == 2):
+        raise _Stop("nocloud-image")
+    image, readback = result
+    if not (type(image) is bytes and 0 < len(image) <= ISO_MAX):
+        raise _Stop("nocloud-image")
+    digest = hashlib.sha256(image).hexdigest()
+    want = dict(originals)
+    want["meta-data"] = meta
+    want["user-data"] = user
+    if not (type(readback) is dict and all(type(k) is str for k in readback)
+            and sorted(readback) == sorted(want)):
+        raise _Stop("nocloud-readback")
+    for key, data in want.items():
+        got = readback[key]
+        if not (type(got) is bytes and hmac.compare_digest(got, data)):
+            raise _Stop("nocloud-readback")
+    for name, limit, pin in zip(M.NAMES, M.LIMITS, expected):
+        got = readback[PREFIX + name]
+        if not (0 < len(got) <= limit
+                and hmac.compare_digest(hashlib.sha256(got).hexdigest(), pin)):
+            raise _Stop("nocloud-readback")
+    if not hmac.compare_digest(hashlib.sha256(image).hexdigest(), digest):
+        raise _Stop("nocloud-image")
+    return image, digest
+
+
+def stage(parent, run, pairs, script, binary, boot, pins, guard, build, accept):
+    """Stage, seed and verify both sides; accept once after both verify."""
+    if not (callable(guard) and callable(build) and callable(accept)):
+        raise _Stop("nocloud-config")
+    if not (type(pins) is tuple and len(pins) == 4 and pins[0] == pins[3]):
+        raise _Stop("nocloud-pins")
+
+    def inner(plan):
+        guard()
+        if not (type(plan) is tuple and len(plan) == 2):
+            raise _Stop("nocloud-plan")
+        released = []
+        for i, (media, expected, wrapper) in enumerate(plan):
+            guard()
+            if not (type(expected) is tuple and expected[1:] == pins
+                    and media == os.path.join(parent, "side%d" % i, "media")
+                    and wrapper == L.render(boot, expected)):
+                raise _Stop("nocloud-plan")
+            originals = _originals(media, expected, guard)
+            meta = meta_data(run, i)
+            user = user_data(wrapper)
+            guard()
+            try:
+                result = build(i, media, meta, user)
+            except _Stop:
+                raise
+            except Exception:
+                raise _Stop("nocloud-build") from None
+            guard()
+            released.append(_verify(result, meta, user, originals, expected))
+            guard()
+        if len(released) != 2:
+            raise _Stop("nocloud-plan")
+        guard()
+        try:
+            out = accept(tuple(released))
+        except _Stop:
+            raise
+        except Exception:
+            raise _Stop("nocloud-accept") from None
+        guard()
+        return out
+
+    return L.stage(parent, run, pairs, script, binary, boot, script, pins, guard, inner)
