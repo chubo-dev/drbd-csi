@@ -791,11 +791,9 @@ fn check_initial(a: &Sample, b: &Sample, expected: &Drbd934State, sectors: u64) 
     let active = [a, b].iter().any(|s| {
         !s.device_activity.idle() || !s.peer_activity.idle() || !s.connection_activity.idle()
     });
-    let policy = [a, b]
-        .iter()
-        .all(|s| s.disk_policy == PolicyEvidence(true) && s.net_policy == PolicyEvidence(true));
     if active
-        || !policy
+        || !first_use_policy(a)
+        || !first_use_policy(b)
         || [a, b].iter().any(|s| s.device.flags & !MDF_AL_CLEAN != 0)
         || [a, b].iter().any(|s| !peer_flags_first_use(&s.peer))
         || a.state != *expected
@@ -900,10 +898,24 @@ pub struct CopyPoint934 {
     pub out_of_sync: u64,
 }
 
-/// Joined: existing joined validator, then the first-use shape check of the
-/// one sample against itself and its own state (shape only), and zero
-/// directional counters. Otherwise: the existing transfer validator once.
+/// Positive first-use policy evidence in one sample: both the redacted
+/// DISK_CONF and NET_CONF evidence are present and exactly the first-use
+/// profile. Missing or unsafe evidence is false, never a default.
+fn first_use_policy(s: &Sample) -> bool {
+    s.disk_policy == PolicyEvidence(true) && s.net_policy == PolicyEvidence(true)
+}
+
+/// Every phase first requires positive first-use policy evidence in this one
+/// sample; a valid earlier sample never covers it. Joined: existing joined
+/// validator, then the first-use shape check of the one sample against itself
+/// and its own state (shape only), and zero directional counters. Otherwise
+/// (no idle-only Joined checks): the existing transfer validator once. The
+/// generic transfer observation stays permissive about policy. Sampled policy
+/// is not allocation totals, and neither proves quiescent thin mappings.
 fn copy_point(s: &Sample) -> io::Result<CopyPoint934> {
+    if !first_use_policy(s) {
+        return Err(invalid());
+    }
     let resource = s
         .state
         .devices
@@ -1996,6 +2008,40 @@ mod tests {
         bad.peer.failed = 1;
         assert!(copy_point(&bad).is_err());
         assert!(!format!("{s:?}").to_lowercase().contains("uuid"));
+    }
+
+    #[test]
+    fn copy_point_refuses_lost_policy_in_every_phase() {
+        const N: u64 = 260_000;
+        let ok = policy_sample(N, disk_policy(), net_policy()).unwrap();
+        assert_eq!(copy_point(&ok).unwrap().phase, CopyPhase934::Joined);
+        let bads = [
+            policy_sample(N, Vec::new(), net_policy()).unwrap(),
+            policy_sample(N, disk_policy(), Vec::new()).unwrap(),
+            policy_sample(N, Vec::new(), Vec::new()).unwrap(),
+            policy_sample(N, attr(25, &65536u32.to_ne_bytes()), net_policy()).unwrap(),
+            policy_sample(N, disk_policy(), net_with(|e| set(e, 5, b"md5\0".to_vec()))).unwrap(),
+        ];
+        let phases: [fn() -> Sample; 4] =
+            [source, target, || established(true), || established(false)];
+        for (i, bad) in bads.iter().enumerate() {
+            // Joined, parsed straight from the wire, refuses.
+            assert!(copy_point(bad).is_err(), "joined {i}");
+            for (k, phase) in phases.iter().enumerate() {
+                let good = phase();
+                assert!(copy_point(&good).is_ok(), "control {k}");
+                // A valid previous sample never covers a bad one.
+                let mut s = phase();
+                s.disk_policy = bad.disk_policy;
+                s.net_policy = bad.net_policy;
+                assert!(copy_point(&s).is_err(), "phase {k} bad {i}");
+                // Generic transfer observation stays permissive.
+                assert_eq!(
+                    transfer(&s).unwrap().to_string(),
+                    transfer(&good).unwrap().to_string()
+                );
+            }
+        }
     }
 
     #[test]

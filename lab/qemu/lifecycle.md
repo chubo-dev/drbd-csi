@@ -1332,7 +1332,14 @@ SyncSource (node 0) or SyncTarget (node 1) points, then Established with
 quorum, zero outstanding and exactly 262056 sectors sent or received
 respectively. Reject reverse traffic, counter decrease, increasing
 out-of-sync sectors, missing phases, regressions or a failed dump.
-A copy shorter than the polling interval can be missed and must then
+Every typed point, Joined, SyncSource, SyncTarget and Established alike,
+must carry positive first-use DISK_CONF and NET_CONF policy evidence in
+that same sample. Missing or unsafe policy on either peer fails the dump
+and the run; an earlier valid point never covers it. Active points get no
+idle-only Joined checks, and the generic `transfer` line stays permissive
+about policy. Sampled policy, allocation totals and independent proof of
+quiescent thin mappings are distinct evidence; a one-chunk target alone
+can neither prove nor disprove a full copy. A copy shorter than the polling interval can be missed and must then
 remain unproven.
 
 Only a complete pressure-free run emits the final usage line. Lifetime
@@ -1346,6 +1353,94 @@ These sampled peaks cannot establish a continuous maximum, bind the pool
 to a replica, or prove that the traffic was a successful full copy.
 Require separate custody, lineage, event and quiescent mapping evidence.
 No observation permits a storage operation.
+
+Bilateral offline comparison (`copy_usage.py`): after both peers'
+`monitor-copy` runs and an independently obtained detached
+`check-allocation-pair` on each, concatenate on stdin, in this order, the source
+block (its sample lines with `peer=1`, its `usage` line, its
+`mapped_bytes=… budget_bytes=…` line) then the target block (`peer=0`), and
+run `python3 -I lab/qemu/copy_usage.py LEFT < bundle`. Both peers'
+`monitor-copy` and both detached `check-allocation-pair` probes must have
+succeeded before a bundle is formed. Single-node `check-allocation` cannot
+read the paired markers. Run on each side
+`guest_inventory check-allocation-pair --run RUN VG_UUID POOL_UUID HOST
+LEFT RIGHT LV_UUID INIT_BOOT EXPECTED_PLAN` with the retained external
+complete `agree2 RUN …` line without its LF (never read from disk). `--run` is mandatory and the
+current boot must equal `INIT_BOOT`; it shares every `audit-pair-agree`
+gate, mutates nothing, claims no authority and prints only
+`mapped_bytes=N budget_bytes=B`. A trusted controller may instead import
+`copy_measure.Measurement`, constructed before monitoring from the retained
+run, ordered hosts, witnessed creates, init boots and plan, whose one-shot
+`collect` builds both argument vectors, validates both monitor outputs
+before either detached probe and returns only the redacted comparison; its
+callbacks are trusted, not authenticated, and it has not been run live.
+`copy_measure.collect_pipes(measurement, start, finish, detached, intact,
+deadline)` drives that `collect` from the two concurrent monitors' four
+caller-owned nonblocking stdout/stderr read ends, draining all of them with
+`select` (at most 100 ms waits, 4 KiB fair reads) so a long run cannot stall
+on a full pipe. The caller must bound its own callbacks. A fixed monotonic
+deadline rejects late responses, including the detached probes. It requires EOF on all four, empty
+stderr, stdout within the input cap and a later `finish()` of exactly
+`(0, 0)` after the controller verified exits, custody and detach; it never
+closes or reconfigures the descriptors or launches processes. Failure
+suppresses all remaining probes and the report. Tested only with in-process pipe
+writers.
+An optional keyword-only `on_joined` (measurement-only, #258) is called
+once, with no arguments and between custody checks, after the first full
+select round in which both stdout buffers hold only complete LF rows, each
+passing the same per-sample checks as final validation and all `Joined`
+(at most samples-2 per side), with at least one row each, no partial bytes,
+no stderr and all four pipes still open. It must return literal `True`.
+A non-`Joined` row, a bad row, EOF or deadline before the notice, or a
+false, raising, late or reentrant callback refuses the run with no report or
+detached probe. The notice records validated buffered evidence only: it is
+not a simultaneous barrier or a permission, stream health may change at once,
+and no action may depend on it. Final validation is unchanged.
+
+`copy_process.collect_processes(measurement, start_one, detached_ready,
+detached, intact, deadline, *, on_joined=None)` (import-only, #258) calls
+`collect_pipes` once from two local child processes. The trusted, bounded
+`start_one(i, argv)` gets the exact monitor argv in order and transfers one
+new `subprocess.Popen` (binary stdout/stderr pipes, stdin DEVNULL, no other
+reaper, writers or descendants, default SIGCHLD). The caller authenticates
+transport and owns the external watchdog for uncertain cleanup. The caller
+checks custody, the same supervisor PID, the active measurement
+and the deadline around each start and before later callbacks.
+Both original processes must exit 0. After closing their pipes and validating
+both reports, the caller requires literal `True` from `detached_ready()` before any
+detached probe. Failure closes the pipes and attempts to kill and reap only
+its own live children through `Popen` within a fixed cleanup window.
+Tests use inert host Python children. Live sparse transfer, metadata recovery
+and guest integration remain untested.
+
+The measurement’s peer attribution is exercised end to end, simulated only, by the
+unprivileged Linux example test
+`monitor::tests::copy_window_wire_conforms_to_python_measurement`: the real
+Rust producer for a source and a substantially sparser target history plus
+the real Bare detached formatter, piped (at most 4 KiB, 10 s bound) to
+`python3 -I -B lab/qemu/check_copy_wire.py`, which requires only a Python 3
+standard library on `PATH`. Run it with `cargo test -p drbd-csi --example
+guest_inventory monitor::tests::copy_window_wire_conforms_to_python_measurement -- --exact`.
+`LEFT` is the only and required
+argument: the externally pinned left guest name (`csi` plus 1 to 16 ASCII
+digits, such as a generated `csi12345678`), checked before any input is
+read. It is never inferred from the bundle and never echoed. It opens no
+paths and runs nothing; an input read failure is the fixed refusal. Input is at most 128 KiB of exact ASCII
+LF lines with unpadded decimals. Each side must have 3 to 60 contiguous
+`Held` samples with stable geometry, a nonzero 64 KiB aligned data total
+and 8 MiB metadata total, used within totals, every row on both peers naming
+exactly `LEFT`, the copy sequence above, and a `usage` line that matches an
+exact recomputation. Kernel readings must be 64 KiB (data) and 4 KiB
+(metadata) aligned; lifetime data peak at most 128 MiB (one thin volume),
+metadata growth at most 1 MiB and peak at most 4 MiB. The detached mapped
+bytes must be chunk aligned, within and equal to the final kernel data
+reading, with `budget_bytes` exactly 128 MiB; `AfterDetach` lines are not
+accepted. Only when both sides pass does it print one redacted line per side
+(lifetime and window peaks and growth, detached bytes); otherwise one fixed
+error and exit 1. This is a conservative comparison on an idle unchanged
+pool, not proof of no writes, continuous peaks, clock alignment between
+peers or any minimum target density. The caller owns exit status, custody,
+binding and probe order, and the result grants no authority.
 
 Geometry cross-check (`monitor-active` and `monitor-usage`): both guards of
 every sample, including the first, must report kernel `data_total` and

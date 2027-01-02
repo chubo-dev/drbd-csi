@@ -33,16 +33,53 @@ fn gate(g: &mut impl Effects, host: &str) -> Result<(), String> {
     g.fixture()
 }
 
-/// Gate, measure, gate, check and emit exactly one flushed line.
-pub(super) fn measure<G: Effects>(
+/// A checked detached measurement: mapped bytes within the budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Measured {
+    pub bytes: u64,
+    pub budget: u64,
+}
+
+/// How a successful measurement is printed. Selected only by the caller's
+/// mode; never changes any gate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Style {
+    /// Legacy diagnostic `AfterDetach mapped_bytes=N budget_bytes=B`.
+    AfterDetach,
+    /// `check-allocation-pair`: bare `mapped_bytes=N budget_bytes=B`.
+    Bare,
+}
+
+/// Pure formatting of an already checked measurement, with one LF.
+pub(super) fn format_measured(m: Measured, style: Style) -> String {
+    let Measured { bytes, budget } = m;
+    match style {
+        Style::AfterDetach => format!("AfterDetach mapped_bytes={bytes} budget_bytes={budget}\n"),
+        Style::Bare => format!("mapped_bytes={bytes} budget_bytes={budget}\n"),
+    }
+}
+
+/// Gate, measure, gate and check; no output.
+fn measure_checked<G: Effects>(
     g: &mut G,
     host: &str,
     budget: u64,
     sectors: impl FnOnce(&mut G) -> Result<u64, String>,
-) -> Result<(), String> {
-    gate(g, host)?;
-    let mapped = sectors(g).map_err(|e| format!("thin allocation: {e}"))?;
-    gate(g, host)?;
+) -> Result<Measured, String> {
+    measure_steps(g, |g| gate(g, host), budget, sectors)
+}
+
+/// Sequencing of `measure_checked`: gate, one read, gate, then the pure
+/// overflow and budget checks. Any refusal withholds the measurement.
+fn measure_steps<S>(
+    s: &mut S,
+    mut gate: impl FnMut(&mut S) -> Result<(), String>,
+    budget: u64,
+    sectors: impl FnOnce(&mut S) -> Result<u64, String>,
+) -> Result<Measured, String> {
+    gate(s)?;
+    let mapped = sectors(s).map_err(|e| format!("thin allocation: {e}"))?;
+    gate(s)?;
     let bytes = mapped
         .checked_mul(SECTOR)
         .ok_or("thin allocation overflow")?;
@@ -51,9 +88,30 @@ pub(super) fn measure<G: Effects>(
             "thin allocation over budget: mapped_bytes={bytes} budget_bytes={budget}"
         ));
     }
-    g.ready(&format!(
-        "AfterDetach mapped_bytes={bytes} budget_bytes={budget}\n"
-    ))
+    Ok(Measured { bytes, budget })
+}
+
+/// Gate, measure, gate, check and emit exactly one flushed line.
+#[cfg(test)]
+pub(super) fn measure<G: Effects>(
+    g: &mut G,
+    host: &str,
+    budget: u64,
+    sectors: impl FnOnce(&mut G) -> Result<u64, String>,
+) -> Result<(), String> {
+    measure_styled(g, host, budget, Style::AfterDetach, sectors)
+}
+
+/// `measure` with an explicit output style.
+pub(super) fn measure_styled<G: Effects>(
+    g: &mut G,
+    host: &str,
+    budget: u64,
+    style: Style,
+    sectors: impl FnOnce(&mut G) -> Result<u64, String>,
+) -> Result<(), String> {
+    let m = measure_checked(g, host, budget, sectors)?;
+    g.ready(&format_measured(m, style))
 }
 
 /// Kernel agreement bracket for the exclusive single-thin fixture: `gate`
@@ -276,12 +334,30 @@ impl super::Live<'_, '_> {
         )
     }
 
+    /// `check-allocation-pair`: exactly the `audit_allocation` sequence and
+    /// gates, emitting only the bare `mapped_bytes=N budget_bytes=B` line.
+    pub fn check_allocation_pair(&mut self) -> Result<(), String> {
+        audit_steps(
+            self,
+            |l| l.held.is_some(),
+            |l| {
+                let host = l.host;
+                gate(l, host)
+            },
+            |l| l.finish_allocation_styled(Style::Bare),
+        )
+    }
+
     /// Requires the identity pinned during the trial.
     pub fn finish_allocation(&mut self) -> Result<(), String> {
+        self.finish_allocation_styled(Style::AfterDetach)
+    }
+
+    fn finish_allocation_styled(&mut self, style: Style) -> Result<(), String> {
         self.held.as_ref().ok_or("no held identity")?;
         let host = self.host;
         let budget = self.size.data_charge_bytes();
-        measure(self, host, budget, |l| l.agreed_mapped_sectors())
+        measure_styled(self, host, budget, style, |l| l.agreed_mapped_sectors())
     }
 
     /// Shared by `joined_allocation` and `finish_allocation`: the held
@@ -329,6 +405,72 @@ impl super::Live<'_, '_> {
 #[cfg(test)]
 mod audit_tests {
     use super::audit_steps;
+    use super::{Measured, Style, format_measured, measure_steps};
+
+    /// Gate results by call; `read` is the mapped sector result.
+    fn steps(
+        gates: [Result<(), String>; 2],
+        read: Result<u64, String>,
+        budget: u64,
+    ) -> (Result<Measured, String>, Vec<&'static str>) {
+        let mut log: Vec<&'static str> = Vec::new();
+        let mut g = gates.into_iter();
+        let r = measure_steps(
+            &mut log,
+            |l| {
+                l.push("gate");
+                g.next().unwrap()
+            },
+            budget,
+            |l| {
+                l.push("read");
+                read
+            },
+        );
+        (r, log)
+    }
+
+    #[test]
+    fn styles_format_the_same_measurement() {
+        let (r, log) = steps([Ok(()), Ok(())], Ok(8), 4096);
+        assert_eq!(log, ["gate", "read", "gate"]);
+        let m = r.unwrap();
+        assert_eq!(
+            m,
+            Measured {
+                bytes: 4096,
+                budget: 4096
+            }
+        );
+        assert_eq!(
+            format_measured(m, Style::AfterDetach),
+            "AfterDetach mapped_bytes=4096 budget_bytes=4096\n"
+        );
+        assert_eq!(
+            format_measured(m, Style::Bare),
+            "mapped_bytes=4096 budget_bytes=4096\n"
+        );
+    }
+
+    #[test]
+    fn refusals_withhold_the_measurement() {
+        // Late second gate.
+        let (r, log) = steps([Ok(()), Err("drift".into())], Ok(8), 4096);
+        assert_eq!(r, Err("drift".into()));
+        assert_eq!(log, ["gate", "read", "gate"]);
+        // First gate: never reads.
+        let (r, log) = steps([Err("in use".into()), Ok(())], Ok(8), 4096);
+        assert!(r.is_err());
+        assert_eq!(log, ["gate"]);
+        // Thin/kernel disagreement surfaces from the read.
+        let (r, _) = steps([Ok(()), Ok(())], Err("kernel disagrees".into()), 4096);
+        assert_eq!(r, Err("thin allocation: kernel disagrees".into()));
+        // Overflow and over budget.
+        let (r, _) = steps([Ok(()), Ok(())], Ok(u64::MAX), u64::MAX);
+        assert_eq!(r, Err("thin allocation overflow".into()));
+        let (r, _) = steps([Ok(()), Ok(())], Ok(9), 4096);
+        assert!(r.is_err());
+    }
 
     #[derive(Default)]
     struct S {
