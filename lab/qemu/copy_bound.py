@@ -12,13 +12,20 @@ pair's final plan word plus LF equal to the observer plan) after the
 blocking stdin read, after install readback and immediately before each
 dispatch, including the monitor. Observer pins and command input stay
 distinct. The private command file also commits to the complete initial-pins
-record on installation. This detects a changed executable digest or device
-numbers across separate calls, even if the agreement text still matches.
-It cannot detect replacement of both files together.
+record on installation. This detects a changed executable digest RECORD
+or device numbers in the observer pins across separate calls, even if the
+agreement text still matches. It never hashes the actual executable: an
+immutable, externally verified executable is a prerequisite. It cannot
+detect replacement of both files together.
+
+This is the only trusted observer-derived forced-command entry.
+copy_guest.dispatch_pinned is legacy inert test support and refuses
+observer-prefixed pin files.
 
 Trusted external prerequisites: the preverified private immutable guest
-directory under a trusted parent, the pinned executable, and the original
-observer pin delivery. No real exec, main, storage, network or retry.
+directory under a trusted parent, the immutable verified pinned executable,
+and the original observer pin delivery. No real exec, main, storage,
+network or retry.
 """
 
 import copy_guest as cg

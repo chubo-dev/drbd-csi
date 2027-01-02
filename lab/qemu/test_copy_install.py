@@ -734,5 +734,135 @@ class RouteUnit(unittest.TestCase):
         self.refuse(self.roots[0], self.pins[1][0], None, good, self.ex)
 
 
+class BoundRouteUnit(RouteUnit):
+    """Adverse in-process cases through the actual copy_bound.route."""
+
+    def setUp(self):
+        super().setUp()
+        self.plan = cg._words(self.pins[0][1])[-1] + "\n"
+        self.opath = os.path.join(self.tmp.name, "initial-pins")
+        write_pins(self.opath, observer_obj(self.t, self.plan, 0))
+        with open(self.opath, "rb") as f:
+            self.raw = f.read()
+        p = mock.patch.object(cb, "PINS", self.opath)
+        p.start()
+        self.addCleanup(p.stop)
+        self.pinfile = os.path.join(self.roots[0], cg.PIN_FILE)
+
+    def croute(self, original, stream=None, execute=None):
+        return cb.route(self.roots[0], original, stream, execute or self.ex,
+                        hostname=lambda: HOSTS[0], boot_id=lambda: INIT[0])
+
+    def crefuse(self, original, stream=None, execute=None):
+        with self.assertRaises(cg.GuestRefused) as cx:
+            self.croute(original, stream, execute)
+        self.assertEqual(str(cx.exception), "command refused")
+        self.assertIsNone(cx.exception.__cause__)
+        self.assertEqual(self.calls, [])
+
+    def plant(self, data):
+        fd = os.open(self.pinfile, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.chmod(self.pinfile, 0o600)
+
+    def install(self):
+        data = cg._encode(self.pins[0])
+        return self.croute(cg.INSTALL_SELECTOR, io.BytesIO(data)), data
+
+    def test_bound_install_then_dispatch(self):
+        ack, data = self.install()
+        self.assertEqual(ack, cg.install_ack(data))
+        self.assertEqual(self.croute(self.pins[0][1]), "ran")
+        self.assertEqual(len(self.calls), 1)
+
+    def test_older_unprefixed_pins_refused(self):
+        self.plant(cg._encode(self.pins[0]))
+        self.crefuse(self.pins[0][0])
+        self.crefuse(self.pins[0][1])
+
+    def test_altered_pair_with_correct_prefix_refused(self):
+        # Keep the command pair canonical and internally consistent while
+        # changing only the remote LV in its agreement. Local validation must
+        # pass so this reaches the independent observer-plan binding.
+        changed = self.pins[0][1].replace(MADE[1][5], MADE[1][5].replace("F", "G"))
+        self.assertNotEqual(changed, self.pins[0][1])
+        bad = (self.pins[0][0], changed)
+        encoded = cg._encode(bad)
+        self.assertIsNotNone(encoded)
+        self.plant(cg._record_prefix(self.raw) + encoded)
+        self.crefuse(self.pins[0][0])
+        self.crefuse(changed)
+
+    def test_other_observer_hash_refused(self):
+        self.plant(cg._record_prefix(self.raw + b" ") + cg._encode(self.pins[0]))
+        self.crefuse(self.pins[0][0])
+        self.crefuse(self.pins[0][1])
+
+    def test_observer_mutation_during_blocked_read_refused(self):
+        tc = self
+
+        class Mutating(io.BytesIO):
+            done = False
+
+            def read(self, *a):
+                if not Mutating.done:
+                    Mutating.done = True
+                    os.unlink(tc.opath)
+                    write_pins(tc.opath, observer_obj(tc.t, tc.plan, 0)[:-1]
+                               + ["b" * 64])
+                return super().read(*a)
+
+        self.crefuse(cg.INSTALL_SELECTOR,
+                     Mutating(cg._encode(self.pins[0])))
+        self.assertTrue(Mutating.done)
+        self.assertFalse(os.path.exists(self.pinfile))
+
+    def test_lost_ack_then_reinstall_preserves_original(self):
+        self.install()  # ack lost in transit
+        with open(self.pinfile, "rb") as f:
+            before = f.read()
+        self.crefuse(cg.INSTALL_SELECTOR,
+                     io.BytesIO(cg._encode(self.pins[0])))
+        with open(self.pinfile, "rb") as f:
+            self.assertEqual(f.read(), before)
+
+    def test_executor_exception_unchained_no_retry(self):
+        self.install()
+        n = []
+
+        def boom(argv):
+            n.append(argv)
+            raise RuntimeError("secret-free")
+
+        with self.assertRaises(cg.GuestRefused) as cx:
+            self.croute(self.pins[0][1], execute=boom)
+        self.assertIsNone(cx.exception.__cause__)
+        self.assertTrue(cx.exception.__suppress_context__
+                        or cx.exception.__context__ is None)
+        self.assertEqual(len(n), 1)
+
+    def test_direct_dispatch_executor_exception(self):
+        n = []
+
+        def boom(argv):
+            n.append(argv)
+            raise OSError()
+
+        with self.assertRaises(cg.GuestRefused) as cx:
+            cg.dispatch(self.pins[0][0], self.pins[0], boom)
+        self.assertEqual(str(cx.exception), "command refused")
+        self.assertIsNone(cx.exception.__cause__)
+        self.assertIsNone(cx.exception.__context__)
+        self.assertEqual(len(n), 1)
+
+    def test_legacy_dispatch_of_observer_bound_pins_refused(self):
+        self.install()
+        with self.assertRaises(cg.GuestRefused) as cx:
+            cg.dispatch_pinned(self.roots[0], self.pins[0][0], self.ex)
+        self.assertIsNone(cx.exception.__cause__)
+        self.assertEqual(self.calls, [])
+
+
 if __name__ == "__main__":
     unittest.main()

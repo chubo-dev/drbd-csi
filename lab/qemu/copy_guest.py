@@ -353,9 +353,13 @@ def route(directory, original, stream, expected, execute, *, guard=None, observe
 
 
 def dispatch_pinned(directory, original, execute):
-    """dispatch() against pins read from the private per-guest directory.
-    Pins never come from SSH_ORIGINAL_COMMAND. Any failure, including an
-    executor exception, raises a fixed unchained GuestRefused."""
+    """Legacy, inert test support only; never a forced-command path and
+    grants no authority. dispatch() against unprefixed pins read from the
+    private per-guest directory; observer-prefixed (copy_bound) pin files
+    always refuse here. The only trusted forced-command entry is
+    copy_bound.route. Pins never come from SSH_ORIGINAL_COMMAND. Any
+    failure, including an executor exception, raises a fixed unchained
+    GuestRefused."""
     ok = False
     try:
         pins = _load(directory)
@@ -388,4 +392,14 @@ def dispatch(original, expected, execute):
         ok = False
     if not ok:
         _refuse()
-    return execute(argv)
+    # Exactly one executor call; any exception becomes a fixed unchained
+    # GuestRefused (raised outside the handler, so no __context__ either).
+    ok = False
+    try:
+        out = execute(argv)
+        ok = True
+    except Exception:
+        ok = False
+    if not ok:
+        _refuse()
+    return out
