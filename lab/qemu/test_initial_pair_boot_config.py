@@ -107,6 +107,132 @@ class RenderTest(unittest.TestCase):
                     with self.assertRaises(AssertionError):
                         exec(code, {})
 
+    def _rendered_checks(self):
+        _, files = user_files(B.render_user(b"wrapper", KEYS[0], PREREQ))
+        local = files[B.LOCAL][1].decode()
+        lines = local.replace(shlex.quote(B.ENDPOINT_CHECK), "ENDPOINT_SOURCE").splitlines()
+        checks = [(i, [B.ENDPOINT_CHECK if x == "ENDPOINT_SOURCE" else x for x in shlex.split(l)]) for i, l in enumerate(lines)
+                  if l.startswith(B.PYTHON + " -I -B -c ")]
+        return lines, checks
+
+    def test_endpoint_checks_gate_readiness_in_rendered_order(self):
+        lines, checks = self._rendered_checks()
+        self.assertEqual([c[1][-1] for c in checks], ["pre", "post"])
+        self.assertEqual(checks[0][1][4], checks[1][1][4])
+        self.assertEqual(checks[0][1][4], B.ENDPOINT_CHECK)
+        self.assertEqual(checks[0][1][:4], [B.PYTHON, "-I", "-B", "-c"])
+        start = lines.index("/usr/sbin/sshd -f " + B.SSHD_CONFIG)
+        ready = lines.index(": > " + B.READY)
+        self.assertEqual((checks[0][0], checks[1][0], ready), (start - 1, start + 1, start + 2))
+        self.assertEqual(lines[:2], ["#!/bin/sh", "set -eu"])
+        self.assertIn("PidFile %s\n" % B.PIDFILE, B.SSHD)
+
+    def test_stock_sshd_stop_and_rc_update_fail_closed(self):
+        _, files = user_files(B.render_user(b"wrapper", KEYS[0], PREREQ))
+        setup = files[B.SETUP][1].decode()
+        self.assertNotIn("|| :", setup)
+        self.assertNotIn("2>&1", setup)
+        lines = setup.splitlines()
+        self.assertIn("/sbin/rc-service sshd stop", lines)
+        self.assertIn("[ ! -e /etc/runlevels/default/sshd ]", lines)
+        self.assertIn("[ -e /etc/runlevels/default/local ]", lines)
+        self.assertLess(lines.index("/sbin/rc-service sshd stop"),
+                        lines.index("exec /bin/sh " + B.LOCAL))
+        self.assertEqual(setup.count(B.READY), 1)  # only the initial rm
+
+    def _run_check(self, mode, tables, pidfile=b"4242\n", exe="/usr/sbin/sshd",
+                   stat_line=None, fds=None, pid_st=None, start_ticks=100,
+                   argv=None):
+        INO = "55501"
+        files = {"/proc/net/tcp": tables[0], "/proc/net/tcp6": tables[1].replace(b"rem_address", b"remote_address", 1) if tables[1] else tables[1],
+                 B.PIDFILE: pidfile,
+                 "/proc/4242/stat": stat_line if stat_line is not None else
+                 ("4242 (sshd) S 1" + " 0" * 17 + " %d 0 0\n" % start_ticks).encode(),
+                 "/proc/stat": b"cpu 0\nbtime 1000\n"}
+        fds = {"3": "socket:[%s]" % INO, "0": "/dev/null"} if fds is None else fds
+        links = {"/proc/4242/exe": exe}
+        links.update({"/proc/4242/fd/" + k: v for k, v in fds.items()})
+
+        def fake_open(path, mode="r", *a, **k):
+            if path not in files or files[path] is None:
+                raise FileNotFoundError(path)
+            return io.BytesIO(files[path])
+
+        def fake_readlink(path):
+            if path not in links:
+                raise FileNotFoundError(path)
+            return links[path]
+
+        st = pid_st or os.stat_result((0o100600, 0, 0, 1, 0, 0, 5, 0, 1100, 0))
+        err = io.StringIO()
+        with mock.patch("builtins.open", fake_open), \
+                mock.patch.object(os, "readlink", fake_readlink), \
+                mock.patch.object(os, "lstat", return_value=st), \
+                mock.patch.object(os.path, "lexists", return_value=True), \
+                mock.patch.object(os, "listdir", return_value=list(fds)), \
+                mock.patch.object(os, "sysconf", return_value=100), \
+                mock.patch("time.sleep"), \
+                mock.patch.object(sys, "argv", argv or ["-c", mode]), \
+                mock.patch.object(sys, "stderr", err):
+            try:
+                exec(compile(B.ENDPOINT_CHECK, "<endpoint-check>", "exec"), {})
+            except SystemExit as e:
+                self.assertEqual(e.code, 1)
+                self.assertEqual(err.getvalue(), "initial-endpoint-check-failed\n")
+                return False
+        self.assertEqual(err.getvalue(), "")
+        return True
+
+    HDR = b"  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
+
+    def _row(self, addr, port, st, ino):
+        return ("   0: %s:%s 00000000:0000 %s 00000000:00000000 00:00000000 00000000"
+                "     0        0 %s 1 0000000000000000 100 0 0 10 0\n"
+                % (addr, port, st, ino)).encode()
+
+    def test_precheck_refuses_any_listener_or_bad_table(self):
+        H, r = self.HDR, self._row
+        v6 = "0" * 32
+        est = r("0100007F", "0016", "01", "7")
+        self.assertTrue(self._run_check("pre", (H, H)))
+        self.assertTrue(self._run_check("pre", (H + est, H)))
+        for tables in ((H + r("00000000", "0016", "0A", "9"), H),
+                       (H, H + r(v6, "0016", "0A", "9")),
+                       (None, H), (H, None), (b"", H), (b"garbage\n", H),
+                       (H + b"   0: zz:0016 x 0A\n", H), (H.rstrip(b"\n"), H),
+                       (H + est * 1 + b"x" * (1 << 20), H)):
+            self.assertFalse(self._run_check("pre", tables), tables[:1])
+        self.assertFalse(self._run_check("pre", (H, H), argv=["-c"]))
+        self.assertFalse(self._run_check("other", (H, H)))
+
+    def test_postcheck_requires_sole_listener_held_by_pidfile_sshd(self):
+        H, r = self.HDR, self._row
+        ok = (H + r("00000000", "08AE", "0A", "55501"), H)
+        self.assertTrue(self._run_check("post", ok))
+        bad_st = os.stat_result((0o100622, 0, 0, 1, 0, 0, 5, 0, 1100, 0))
+        link_st = os.stat_result((0o120777, 0, 0, 1, 0, 0, 5, 0, 1100, 0))
+        user_st = os.stat_result((0o100600, 0, 0, 1, 1000, 0, 5, 0, 1100, 0))
+        cases = [
+            dict(tables=(H, H)),
+            dict(tables=(ok[0] + r("00000000", "0016", "0A", "9"), H)),
+            dict(tables=(ok[0], H + r("0" * 32, "08AE", "0A", "9"))),
+            dict(tables=(H + r("0100007F", "08AE", "0A", "55501"), H)),
+            dict(tables=(H + r("00000000", "08AE", "0A", "0"), H)),
+            dict(tables=ok, pidfile=None), dict(tables=ok, pidfile=b"abc\n"),
+            dict(tables=ok, pidfile=b"4242"), dict(tables=ok, pidfile=b"04242\n"),
+            dict(tables=ok, pid_st=bad_st), dict(tables=ok, pid_st=link_st),
+            dict(tables=ok, pid_st=user_st),
+            dict(tables=ok, exe="/usr/bin/python3"),
+            dict(tables=ok, fds={"3": "socket:[999]"}),
+            dict(tables=ok, fds={"3": "socket:[55501]", "4": "socket:[55501]"}),
+            dict(tables=ok, stat_line=b"4242 (sshd) S 7" + b" 0" * 18 + b"\n"),
+            dict(tables=ok, stat_line=b"broken\n"),
+            dict(tables=ok, start_ticks=20000),  # PID reused after pidfile written
+        ]
+        for c in cases:
+            tables = c.pop("tables")
+            self.assertFalse(self._run_check("post", tables, **c), c)
+
     def test_negative_keys(self):
         bad = [key(1) + " comment", "ssh-rsa " + key(1)[12:], key(1) + "\n",
                'command="sh" ' + key(1), key(1)[:-4] + "AAA=", "ssh-ed25519 " + "A" * 68,

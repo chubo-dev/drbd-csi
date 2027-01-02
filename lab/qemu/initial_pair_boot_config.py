@@ -13,12 +13,16 @@ pinned wrapper and fixed endpoint config; runcmd runs initial-setup, which
 clears readiness, installs prerequisites, mounts the sole fixture seed CD
 read-only at /mnt and installs its verified /mnt/initial payload once,
 then creates a guest-local host key,
-disables the stock sshd, enables OpenRC local and execs the fixed local.d
+disables and stops the stock sshd (any failure terminates), enables OpenRC
+local and execs the fixed local.d
 script. That script (also run on every reboot) clears readiness, requires the
 exact kernel release and a loadable drbd module, verifies the pinned hashes,
-syntax-checks and starts the sole sshd on 2222 (public key only, ForceCommand
-the existing wrapper), and only then writes /run/initial-ready (tmpfs, so
-never stale across reboot). Any failing step exits before readiness.
+syntax-checks sshd, requires no TCP LISTEN in /proc/net/tcp or tcp6, starts
+the sole sshd on 2222 (public key only, ForceCommand the existing wrapper),
+requires the sole listener be IPv4 0.0.0.0:2222 held by the pidfile sshd,
+and only then writes /run/initial-ready (tmpfs, so never stale across
+reboot). Any failing step exits before readiness; a post-start failure
+requires disposal, never retry. No continuous exclusion is claimed.
 
 The exact Alpine DRBD module package/kernel pairing is NOT decided here: it
 must come from an explicit trusted prereq (module, kernel) configuration.
@@ -136,9 +140,11 @@ def _setup(module):
             "%s\n"
             "[ -e /etc/ssh/ssh_host_ed25519_key ] || "
             "/usr/bin/ssh-keygen -q -t ed25519 -N '' -f /etc/ssh/ssh_host_ed25519_key\n"
-            "/sbin/rc-update del sshd default >/dev/null 2>&1 || :\n"
-            "/sbin/rc-service sshd stop >/dev/null 2>&1 || :\n"
+            "[ ! -e /etc/runlevels/default/sshd ] || /sbin/rc-update del sshd default\n"
+            "[ ! -e /etc/runlevels/default/sshd ]\n"
+            "/sbin/rc-service sshd stop\n"
             "/sbin/rc-update add local default\n"
+            "[ -e /etc/runlevels/default/local ]\n"
             "exec /bin/sh %s\n") % (READY, " ".join(BASE_PACKAGES), module,
                                     PYTHON, _mount_check(), INSTALL, LOCAL)
 
@@ -157,7 +163,83 @@ def _mount_check():
     return shlex.quote(source)
 
 
+PIDFILE = "/run/initial-sshd.pid"
+SSHD_EXE = "/usr/sbin/sshd"
+
+# Fixed, self-contained guest helper rendered into the local.d script (fixture
+# root/process trust only). "pre": both /proc/net/tcp and tcp6 must parse
+# strictly and hold no LISTEN row. "post": exactly one LISTEN, IPv4
+# 0.0.0.0:2222, none in tcp6, and its socket inode is held by the live process
+# named by the private pidfile, whose exe is /usr/sbin/sshd, ppid 1, started
+# no later than the pidfile time tolerance. This is only an endpoint snapshot;
+# it does not prove original-process custody or exclude rapid PID reuse. Any failure
+# prints one fixed line (no proc/credential content) and exits 1.
+ENDPOINT_CHECK = (
+    "import os,stat,sys,time\n"
+    "M=1<<20\n"
+    "def rd(p):\n"
+    " f=open(p,'rb')\n"
+    " try:d=f.read(M+1)\n"
+    " finally:f.close()\n"
+    " assert 0<len(d)<=M\n"
+    " return d.decode('ascii')\n"
+    "def tab(p):\n"
+    " r=rd(p).split('\\n')\n"
+    " assert len(r)<=4098 and r[0].split()[:4]==['sl','local_address',('remote_address' if p.endswith('tcp6') else 'rem_address'),'st']\n"
+    " assert r[-1]==''\n"
+    " o=[]\n"
+    " for x in r[1:-1]:\n"
+    "  c=x.split()\n"
+    "  assert len(c)>=10 and c[0][-1:]==':' and c[0][:-1].isdigit()\n"
+    "  a,q=c[1].split(':')\n"
+    "  assert len(a) in (8,32) and len(q)==4 and len(c[3])==2 and c[9].isdigit()\n"
+    "  int(a,16);int(q,16);int(c[3],16)\n"
+    "  if c[3].upper()=='0A':o.append((a.upper(),q.upper(),c[9]))\n"
+    " return o\n"
+    "def main(m):\n"
+    " v4=tab('/proc/net/tcp');v6=tab('/proc/net/tcp6')\n"
+    " if m=='pre':\n"
+    "  assert not v4 and not v6\n"
+    "  return\n"
+    " assert m=='post' and not v6 and len(v4)==1\n"
+    " assert v4[0][:2]==('00000000','%04X') and v4[0][2]!='0'\n"
+    " ino=v4[0][2];p='%s'\n"
+    " for _ in range(50):\n"
+    "  if os.path.lexists(p):break\n"
+    "  time.sleep(0.1)\n"
+    " st=os.lstat(p)\n"
+    " assert stat.S_ISREG(st.st_mode) and st.st_uid==0 and not st.st_mode&0o022\n"
+    " s=rd(p)\n"
+    " assert len(s)<=12 and s[-1:]=='\\n' and s[:-1].isdigit() and s[0]!='0'\n"
+    " b='/proc/%%d/'%%int(s)\n"
+    " assert os.readlink(b+'exe')=='%s'\n"
+    " t=rd(b+'stat').rsplit(')',1)[1].split()\n"
+    " assert len(t)>=20 and t[1]=='1' and t[19].isdigit()\n"
+    " bt=[l.split() for l in rd('/proc/stat').split('\\n') if l.startswith('btime ')]\n"
+    " assert len(bt)==1 and len(bt[0])==2 and bt[0][1].isdigit()\n"
+    " start=int(bt[0][1])+int(t[19])/os.sysconf('SC_CLK_TCK')\n"
+    " assert start<=st.st_mtime+2\n"
+    " n=os.listdir(b+'fd')\n"
+    " assert len(n)<=256\n"
+    " h=[x for x in n if os.readlink(b+'fd/'+x)=='socket:['+ino+']']\n"
+    " assert len(h)==1\n"
+    "try:\n"
+    " assert len(sys.argv)==2\n"
+    " main(sys.argv[1])\n"
+    "except BaseException:\n"
+    " sys.stderr.write('initial-endpoint-check-failed\\n')\n"
+    " sys.exit(1)\n"
+) % (PORT, PIDFILE, SSHD_EXE)
+
+
+def _check(mode):
+    import shlex
+    return "%s -I -B -c %s %s" % (PYTHON, shlex.quote(ENDPOINT_CHECK), mode)
+
+
 def _local(kernel):
+    # Post-start failure leaves readiness absent; the guest must be disposed,
+    # never retried. No claim of continuous exclusion is made.
     return ("#!/bin/sh\n"
             "set -eu\n"
             "/bin/rm -f %s\n"
@@ -166,8 +248,11 @@ def _local(kernel):
             "cd /\n"
             "/usr/bin/sha256sum -c -s %s\n"
             "/usr/sbin/sshd -t -f %s\n"
+            "%s\n"
             "/usr/sbin/sshd -f %s\n"
-            ": > %s\n") % (READY, kernel, SUMS, SSHD_CONFIG, SSHD_CONFIG, READY)
+            "%s\n"
+            ": > %s\n") % (READY, kernel, SUMS, SSHD_CONFIG, _check("pre"),
+                           SSHD_CONFIG, _check("post"), READY)
 
 
 def files(wrapper, key, prereq):
