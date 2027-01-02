@@ -14,6 +14,7 @@ Run the portable checks with `sh scripts/check.sh`. They need Rust and the
 pinned toolchain components. They do not need root, Linux or storage devices.
 
 - [Writer handoff](docs/design/ownership.md) defines when promotion must wait.
+- [Verus proof](docs/verification.md) checks the release decision for one former writer.
 - [State store](docs/design/store.md) describes the single-key CAS protocol.
 - [Simulation](docs/simulation.md) explains the model bounds and replay.
 - [Three-guest lab](lab/qemu/baseline.md) records real DRBD quorum and thin

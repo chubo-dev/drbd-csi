@@ -1,10 +1,14 @@
 //! Bounded identifiers, step inputs and typed outputs.
 
+#[cfg(verus_keep_ghost)]
+use vstd::prelude::*;
+
 /// Maximum number of volumes one [`crate::Core`] tracks at once.
 pub const MAX_VOLUMES: usize = 64;
 /// Volume identifiers are strictly below this bound.
 pub const MAX_VOLUME_ID: u32 = 1 << 20;
 /// DRBD node identifiers are strictly below this bound.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const MAX_NODES: u8 = 32;
 /// Largest accepted attachment generation.
 pub const MAX_GENERATION: u64 = 1 << 62;
@@ -45,6 +49,7 @@ impl VolumeId {
 
 /// DRBD node identifier below [`MAX_NODES`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub struct NodeId(u8);
 
 impl NodeId {
@@ -67,6 +72,7 @@ impl NodeId {
 
 /// Attachment generation `G`, in `1..=MAX_GENERATION`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub struct Generation(u64);
 
 impl Generation {
@@ -92,10 +98,12 @@ impl Generation {
 
 /// Opaque boot identifier of a node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub struct BootId(pub u64);
 
 /// Opaque volume incarnation recorded in the store and on disk.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub struct Incarnation(pub u128);
 
 /// Per-volume command identifier, unique within one core.
@@ -123,6 +131,7 @@ pub enum Tri {
 
 /// Kind of release evidence for a former owner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub enum Release {
     /// R1: the owner's agent recorded `Revoked(G, node, boot)` after demoting.
     Revoked,
@@ -132,6 +141,7 @@ pub enum Release {
 
 /// Release evidence bound to a transfer and a boot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub struct ReleaseEvidence {
     /// R1 or R2.
     pub kind: Release,
@@ -143,6 +153,40 @@ pub struct ReleaseEvidence {
     pub generation: Generation,
     /// Boot ID the evidence names.
     pub boot: BootId,
+}
+
+/// Check one former writer against this transfer and its live R1 or R2 evidence.
+#[cfg_attr(verus_keep_ghost, verus_spec(accepted =>
+    ensures
+        accepted == (
+            evidence.incarnation.0 == incarnation.0
+            && evidence.generation.0 == generation.0
+            && evidence.node.0 == node.0
+            && evidence.boot.0 == boot.0
+            && node.0 < 32
+            && (evidence.kind is Fenced ==> (held_fences & (1u32 << node.0)) != 0)
+            && (evidence.kind is Revoked ==> (connected_secondaries & (1u32 << node.0)) != 0)
+        ),
+))]
+pub(crate) fn release_matches(
+    evidence: ReleaseEvidence,
+    incarnation: Incarnation,
+    generation: Generation,
+    node: NodeId,
+    boot: BootId,
+    connected_secondaries: u32,
+    held_fences: u32,
+) -> bool {
+    let mask = match evidence.kind {
+        Release::Revoked => connected_secondaries,
+        Release::Fenced => held_fences,
+    };
+    node.0 < MAX_NODES
+        && evidence.generation.0 == generation.0
+        && evidence.boot.0 == boot.0
+        && evidence.node.0 == node.0
+        && evidence.incarnation.0 == incarnation.0
+        && mask & (1u32 << node.0) != 0
 }
 
 /// A node named by a generation since the last confirmed exclusive release.
