@@ -131,6 +131,55 @@ def _verify(result, meta, user, originals, expected):
 
 def stage(parent, run, pairs, script, binary, boot, pins, guard, build, accept):
     """Stage, seed and verify both sides; accept once after both verify."""
+    def seed(i, wrapper):
+        return meta_data(run, i), user_data(wrapper), None
+    return _stage(parent, run, pairs, script, binary, boot, pins, guard, build,
+                  accept, seed)
+
+
+def stage_boot(parent, run, pairs, script, binary, boot, pins, keys, prereq,
+               guard, build, accept):
+    """Opt-in inert paired boot staging (issue 12; nothing is launched).
+
+    keys: two distinct strict Ed25519 PUBLIC key lines, one per side.
+    prereq(i, hostname) -> (module_pkg, kernel_release): explicit trusted
+    prerequisite configuration; any failure is terminal before that side's
+    build. Meta-data hostname is pairs[i][0]. Read-back meta/user-data are
+    independently parsed and checked before accept.
+    """
+    import initial_pair_boot_config as B
+    if not (callable(prereq) and type(keys) is tuple and len(keys) == 2):
+        raise _Stop("nocloud-config")
+    keys = tuple(B.public_key(k) for k in keys)
+    if keys[0] == keys[1]:
+        raise _Stop("boot-key")
+    if not (type(pairs) is tuple and len(pairs) == 2
+            and all(type(p) is tuple and len(p) >= 1 for p in pairs)):
+        raise _Stop("boot-hostname")
+    hosts = tuple(B.hostname(p[0]) for p in pairs)
+    if hosts[0] == hosts[1]:
+        raise _Stop("boot-hostname")
+
+    def seed(i, wrapper):
+        try:
+            config = prereq(i, hosts[i])
+        except _Stop:
+            raise
+        except Exception:
+            raise _Stop("boot-prereq") from None
+        config = B.prerequisite(config)
+        meta = B.meta_data(run, i, hosts[i])
+        user = B.render_user(wrapper, keys[i], config)
+
+        def check(readback):
+            B.check_meta(readback["meta-data"], run, i, hosts[i])
+            B.check_user(readback["user-data"], wrapper, keys[i], config)
+        return meta, user, check
+    return _stage(parent, run, pairs, script, binary, boot, pins, guard, build,
+                  accept, seed)
+
+
+def _stage(parent, run, pairs, script, binary, boot, pins, guard, build, accept, seed):
     if not (callable(guard) and callable(build) and callable(accept)):
         raise _Stop("nocloud-config")
     if not (type(pins) is tuple and len(pins) == 4 and pins[0] == pins[3]):
@@ -148,8 +197,7 @@ def stage(parent, run, pairs, script, binary, boot, pins, guard, build, accept):
                     and wrapper == L.render(boot, expected)):
                 raise _Stop("nocloud-plan")
             originals = _originals(media, expected, guard)
-            meta = meta_data(run, i)
-            user = user_data(wrapper)
+            meta, user, check = seed(i, wrapper)
             guard()
             try:
                 result = build(i, media, meta, user)
@@ -158,7 +206,10 @@ def stage(parent, run, pairs, script, binary, boot, pins, guard, build, accept):
             except Exception:
                 raise _Stop("nocloud-build") from None
             guard()
-            released.append(_verify(result, meta, user, originals, expected))
+            verified = _verify(result, meta, user, originals, expected)
+            if check is not None:
+                check(result[1])
+            released.append(verified)
             guard()
         if len(released) != 2:
             raise _Stop("nocloud-plan")

@@ -263,3 +263,11 @@ def stage(parent, run, pairs, script, binary, boot, pins, guard, accept):
         raise _Stop("iso-config")
     return N.stage(parent, run, pairs, script, binary, boot, pins, guard,
                    builder(guard), accept)
+
+
+def stage_boot(parent, run, pairs, script, binary, boot, pins, keys, prereq, guard, accept):
+    """Opt-in inert paired boot ISOs; accept once after both independently verify."""
+    if not (callable(guard) and callable(accept)):
+        raise _Stop("iso-config")
+    return N.stage_boot(parent, run, pairs, script, binary, boot, pins, keys, prereq,
+                        guard, builder(guard), accept)
